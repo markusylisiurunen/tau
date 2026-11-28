@@ -4,6 +4,7 @@ import { formatPathForDisplay } from "../utils/format.js";
 
 export type Command = (
   | { type: "help" }
+  | { type: "copySessionId" }
   | { type: "copyText" }
   | { type: "exportResponse" }
   | { type: "copyCode" }
@@ -44,6 +45,7 @@ interface CommandDefinition<Ctx, T extends Command = Command> extends CommandInf
 
 export interface CommandDispatchContext {
   help: () => void;
+  copySessionId: () => Promise<void>;
   copyText: () => Promise<void>;
   exportResponse: () => Promise<void>;
   copyCode: () => Promise<void>;
@@ -146,7 +148,9 @@ export class CommandRegistry<Ctx = unknown> {
     }
 
     const hasThemes = (themes?.length ?? 0) > 0;
-    const commands = this.list().filter((command) => command.argument !== "theme" || hasThemes);
+    const commands = this.list().filter(
+      (command) => command.id !== "copySessionId" && (command.argument !== "theme" || hasThemes),
+    );
     const commandEntries = commands.map((command): [string, string] => [
       command.usage,
       command.description,
@@ -372,6 +376,20 @@ export function createCommandRegistry(): CommandRegistry<CommandDispatchContext>
       return { type: "exportResponse", extra };
     },
     run: (ctx) => ctx.exportResponse(),
+  });
+
+  registry.register({
+    id: "copySessionId",
+    usage: "/copy-session-id",
+    description: "copy the current session ID to the clipboard",
+    argument: "none",
+    allowDuringStreaming: true,
+    parse: (raw) => {
+      const { command, extra } = splitCommandInput(raw);
+      if (command !== "/copy-session-id") return null;
+      return { type: "copySessionId", extra };
+    },
+    run: (ctx) => ctx.copySessionId(),
   });
 
   registry.register({

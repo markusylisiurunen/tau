@@ -249,6 +249,7 @@ export class SessionChatController {
     this.commandRegistry = createCommandRegistry();
     this.commandHandlers = {
       help: () => this.showHelp(),
+      copySessionId: () => this.copySessionId(),
       copyText: () => this.copyLastAssistantText(),
       exportResponse: () => this.exportLastAssistantResponse(),
       copyCode: () => this.copyLastAssistantCode(),
@@ -284,7 +285,7 @@ export class SessionChatController {
     this.view.setThinkingVisibility(this.showThinking);
     this.view.addMessage({
       type: "app_intro",
-      title: this.buildStartupIntroTitle(),
+      title: `tau v${APP_VERSION} · ${this.snapshot.sessionId}`,
       body: this.buildStartupIntroBody(),
     });
     this.renderSnapshot(this.snapshot);
@@ -581,8 +582,8 @@ export class SessionChatController {
     };
   }
 
-  private buildStartupIntroTitle(): string {
-    const parts = [`tau v${APP_VERSION}`];
+  private buildStartupInventorySummary(): string {
+    const parts: string[] = [];
     const contextFiles = this.getContextFilePaths();
     if (contextFiles.length > 0) {
       parts.push(`${contextFiles.length} context file${contextFiles.length === 1 ? "" : "s"}`);
@@ -608,6 +609,9 @@ export class SessionChatController {
     const lines: AppIntroModel["body"] = [
       "`/help` commands · `@` files · `@@` skills and agents · `!` or `!!` bash",
     ];
+
+    const summary = this.buildStartupInventorySummary();
+    if (summary) lines.push("", summary);
 
     const contextFiles = this.getContextFilePaths()
       .sort((a, b) => b.split("/").length - a.split("/").length || a.localeCompare(b))
@@ -3031,6 +3035,17 @@ export class SessionChatController {
       }
     } finally {
       this.markdownExportAbortController = undefined;
+    }
+  }
+
+  private async copySessionId(): Promise<void> {
+    try {
+      await copyTextToClipboard(this.snapshot.sessionId);
+      this.view.showFooterNotice("copied session id to clipboard.", "default");
+    } catch (error) {
+      this.view.addTranscriptNotice("failed to copy to clipboard", "error", [
+        (error as Error).message,
+      ]);
     }
   }
 

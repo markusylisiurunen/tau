@@ -1,6 +1,6 @@
 # TUI
 
-`tau` starts the terminal interface in the current directory, and `tau attach` starts the same interface against a [remote host](remote-sessions.md). `/help` lists every command, key, loaded skill, and context file. This page covers what is hard to discover on your own.
+`tau` starts the terminal interface in the current directory, and `tau attach` starts the same interface against a [remote host](remote-sessions.md). `/help` lists commands, keyboard shortcuts, loaded skills, and context files. This page covers what is hard to discover on your own.
 
 ## Sending input
 

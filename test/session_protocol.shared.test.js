@@ -1652,6 +1652,7 @@ describe("session_protocol", () => {
       model: { provider: "anthropic", id: "claude-opus-4-8", reasoning: "medium" },
       workingDirectory: "/repo",
       createdAt: 1,
+      originHistoryEntryId: "origin",
       run: {
         revision: 1,
         status: "succeeded",

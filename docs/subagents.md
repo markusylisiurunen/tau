@@ -63,7 +63,7 @@ In the TUI, Alt+Down selects a running subagent and Ctrl+G interrupts it. Interr
 
 ## Lifetime
 
-Subagents belong to the session and are saved with it. They keep running when clients detach, and they stay available while the session does, including after the host unloads the session or restarts. A reopened subagent is idle and keeps its conversation and last response, so the main agent can send a follow-up to the same ID. A turn cut off by a restart is marked interrupted and is not run again, and messages still queued for it are dropped. A restored subagent does not notify the main agent again. Rewind removes subagents started by the removed messages, and it is refused while a subagent is running.
+Subagents belong to the session and are saved with it. They keep running when clients detach, and they stay available after the host unloads the session or restarts. A reopened subagent is idle and keeps its conversation, so the main agent can send a follow-up to the same ID. A restart interrupts a running subagent turn without running it again and drops its pending messages. A subagent whose saved conversation is gone cannot be reopened, and the session shows a notice instead. Rewind removes subagents started by the removed messages, and it is refused while a subagent is running.
 
 Running subagents keep their setup after `/reload`. Subagents are recorded in [history](history.md) as child sessions.
 

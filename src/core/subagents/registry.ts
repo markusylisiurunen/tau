@@ -8,7 +8,7 @@ import type {
 
 type NativeSubagentSettings = Omit<
   NativeSubagentConfig,
-  "delegationPolicy" | "systemPrompt" | "workingDirectory" | "autoCompactThresholdTokens"
+  "systemPrompt" | "workingDirectory" | "autoCompactThresholdTokens"
 >;
 export type SubagentEffectiveSettings =
   | NativeSubagentSettings

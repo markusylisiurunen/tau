@@ -38,7 +38,7 @@ const CostRatesSchema = z
   })
   .passthrough();
 
-export const ModelSchema = z
+const ModelSchema = z
   .object({
     id: z.string().min(1),
     name: z.string().min(1),

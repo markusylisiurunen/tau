@@ -15,13 +15,16 @@ import {
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
-import { InvalidWorkerCheckpointError, type WorkerStore } from "../core/subagents/checkpoint.js";
+import {
+  InvalidSubagentStateError,
+  type SubagentStateStore,
+} from "../core/subagents/state_store.js";
 import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
 import {
   createStoredSessionDocument,
-  createWorkerDocument,
+  createSubagentStateDocument,
   parseStoredSessionDocument,
-  parseWorkerDocument,
+  parseSubagentStateDocument,
   UnsupportedStoredSessionVersionError,
 } from "./session_snapshot_migrations.js";
 import {
@@ -64,8 +67,8 @@ export class FileSessionStore implements SessionStore {
     this.directory = options.directory;
   }
 
-  workers(sessionId: string): WorkerStore {
-    const directory = `${this.snapshotPath(sessionId)}.workers`;
+  subagentStates(sessionId: string): SubagentStateStore {
+    const directory = `${this.snapshotPath(sessionId)}.subagents`;
     const pathFor = (id: string) => join(directory, snapshotFilename(id));
     return {
       read: async (id) => {
@@ -77,18 +80,18 @@ export class FileSessionStore implements SessionStore {
           throw error;
         }
         try {
-          return parseWorkerDocument(JSON.parse(raw));
+          return parseSubagentStateDocument(JSON.parse(raw));
         } catch (cause) {
           if (cause instanceof UnsupportedStoredSessionVersionError) throw cause;
-          throw new InvalidWorkerCheckpointError(`invalid worker checkpoint: ${id}`, { cause });
+          throw new InvalidSubagentStateError(`invalid subagent state: ${id}`, { cause });
         }
       },
-      save: async (id, worker) => {
+      save: async (id, state) => {
         await mkdir(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
         const path = pathFor(id),
           temp = `${path}.${randomUUID()}.tmp`;
         try {
-          await writeFile(temp, JSON.stringify(createWorkerDocument(worker)), {
+          await writeFile(temp, JSON.stringify(createSubagentStateDocument(state)), {
             mode: PRIVATE_FILE_MODE,
             flag: "wx",
           });

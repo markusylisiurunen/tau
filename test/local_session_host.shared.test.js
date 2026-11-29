@@ -212,6 +212,7 @@ function createRunningSubagentState(id = "child-1") {
     },
     workingDirectory: "/repo",
     createdAt: 1,
+    originHistoryEntryId: "origin",
     run: {
       revision: 1,
       status: "running",
@@ -3335,6 +3336,7 @@ describe("LocalSessionHost", () => {
           },
           workingDirectory: "/repo",
           createdAt: 1,
+          originHistoryEntryId: "origin",
           run: {
             revision: 1,
             status: "running",
@@ -3825,7 +3827,7 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("preserves unavailable worker membership without warning again on every recovery", async () => {
+  it("removes a subagent it cannot reopen and reports it once", async () => {
     const store = new MemorySessionStore();
     const storedSnapshot = createStoredSnapshot({
       sessionId: "stored-subagent",
@@ -3846,6 +3848,7 @@ describe("LocalSessionHost", () => {
           },
           workingDirectory: "/repo",
           createdAt: 1,
+          originHistoryEntryId: "origin",
           run: {
             revision: 1,
             status: "succeeded",
@@ -3912,13 +3915,15 @@ describe("LocalSessionHost", () => {
         ...storedSnapshot.agentState,
         modelContextKey: recoveredSession.runtime.snapshot().modelContextKey,
       },
+      agents: {},
+      facets: { "session-facet": storedSnapshot.facets["session-facet"] },
       timeline: {
         epoch: 1,
         sequence: 1,
         items: [
           expect.objectContaining({
             notice: expect.objectContaining({
-              kind: "tau.worker.unavailable",
+              kind: "tau.subagent.unavailable",
               data: { id: "agent-1" },
             }),
           }),
@@ -4686,13 +4691,12 @@ describe("LocalSessionHost", () => {
       const session = await host.createSession(localCreateInput);
       const origin = await session.record({ text: "delegate" });
       const supervisor = session.runtime.supervisor;
-      const acceptance = supervisor.spawn({
+      const child = supervisor.spawn({
         parentId: supervisor.mainAgentId,
         notifyOnCompletion: false,
         launchEpoch: supervisor.prepareSpawn(supervisor.mainAgentId),
         runtimeConfig: {
           kind: "native",
-          delegationPolicy: { subagentLaunchModels: personas[0].subagentLaunchModels },
           systemPrompt: "child system",
           autoCompactThresholdTokens: 80000,
           workingDirectory: "/repo",
@@ -4709,7 +4713,7 @@ describe("LocalSessionHost", () => {
         mcp: new McpManager(),
         agents: { persona: personas[0] },
       });
-      const agent = [...supervisor.records.values()].at(-1).runtime.agent;
+      const agent = supervisor.records.get(child.id).runtime.agent;
       agent.spec.model.stream = () => ({
         async *[Symbol.asyncIterator]() {
           await gate.promise;
@@ -4721,7 +4725,6 @@ describe("LocalSessionHost", () => {
           return message;
         },
       });
-      const child = await acceptance;
       await vi.waitFor(() => expect(agent.status).toBe("running"));
       host.setRetention(session.sessionId, 60_000);
       host.releaseSession(session);
@@ -4746,7 +4749,7 @@ describe("LocalSessionHost", () => {
       expect((await reopened.snapshot()).costTotal).toBe(priorTotal);
       const workers = reopened.runtime.supervisor;
       expect(workers.read(child.id).usage.cost).toBe(priorTotal);
-      expect(workers.getLastResponse(child.id)?.text).toBe("done");
+      await expect(workers.getLastResponse(child.id)).resolves.toBe("done");
       const resumed = workers.records.get(child.id).runtime.agent;
       const contexts = [];
       resumed.spec.model.stream = (context) => {
@@ -4758,10 +4761,10 @@ describe("LocalSessionHost", () => {
           },
         };
       };
-      await workers.sendInput({ id: child.id, prompt: "follow-up", mode: "queue" });
+      workers.sendInput({ id: child.id, prompt: "follow-up", mode: "queue" });
       await workers.waitForIdle();
       expect(JSON.stringify(contexts[0].messages)).toContain("done");
-      expect(workers.getLastResponse(child.id)?.text).toBe("second");
+      await expect(workers.getLastResponse(child.id)).resolves.toBe("second");
     } finally {
       gate.resolve();
       await reopenedHost?.shutdown();
@@ -4778,12 +4781,11 @@ describe("LocalSessionHost", () => {
       const parent = await host.createSession(localCreateInput);
       const origin = await parent.record({ text: "delegate work" });
       const supervisor = parent.runtime.supervisor;
-      const acceptance = supervisor.spawn({
+      const child = supervisor.spawn({
         parentId: supervisor.mainAgentId,
         launchEpoch: supervisor.prepareSpawn(supervisor.mainAgentId),
         runtimeConfig: {
           kind: "native",
-          delegationPolicy: { subagentLaunchModels: personas[0].subagentLaunchModels },
           systemPrompt: "child system",
           autoCompactThresholdTokens: 80000,
           workingDirectory: "/repo/child",
@@ -4800,7 +4802,7 @@ describe("LocalSessionHost", () => {
         mcp: new McpManager(),
         agents: { persona: personas[0] },
       });
-      const agent = [...supervisor.records.values()].at(-1).runtime.agent;
+      const agent = supervisor.records.get(child.id).runtime.agent;
       const replies = ["first answer", "steered answer", "follow-up answer"];
       agent.spec.model.stream = () => ({
         async *[Symbol.asyncIterator]() {
@@ -4811,7 +4813,6 @@ describe("LocalSessionHost", () => {
           return fauxAssistantMessage(replies.shift());
         },
       });
-      const child = await acceptance;
       await vi.waitFor(() => expect(agent.status).toBe("running"));
       supervisor.sendInput({ id: child.id, mode: "steer", prompt: "change focus" });
       gate.resolve();

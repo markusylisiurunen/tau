@@ -1,4 +1,7 @@
-import { createMemoryWorkerStore, type WorkerStore } from "../core/subagents/checkpoint.js";
+import {
+  createMemorySubagentStateStore,
+  type SubagentStateStore,
+} from "../core/subagents/state_store.js";
 import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
 import {
   assertExpectedSessionRevision,
@@ -11,11 +14,11 @@ export class MemorySessionStore implements SessionStore {
   private readonly snapshots = new Map<string, SessionProtocolSnapshot>();
   private readonly leases = new Set<string>();
 
-  private readonly children = new Map<string, WorkerStore>();
-  workers(sessionId: string): WorkerStore {
-    const workers = this.children.get(sessionId) ?? createMemoryWorkerStore();
-    this.children.set(sessionId, workers);
-    return workers;
+  private readonly states = new Map<string, SubagentStateStore>();
+  subagentStates(sessionId: string): SubagentStateStore {
+    const states = this.states.get(sessionId) ?? createMemorySubagentStateStore();
+    this.states.set(sessionId, states);
+    return states;
   }
 
   async acquireSession(sessionId: string): Promise<() => Promise<void>> {

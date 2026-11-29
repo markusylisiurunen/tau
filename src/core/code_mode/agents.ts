@@ -18,7 +18,13 @@ import {
   describeSubagentLaunchChoices,
   resolveSubagentEffectiveSettings,
 } from "../subagents/registry.js";
-import type { ResolveSubagentPrompt, SubagentRuntimeConfig } from "../subagents/types.js";
+import { queryTrace, readTraceContent, readTraceText } from "../subagents/trace.js";
+import type {
+  ResolveSubagentPrompt,
+  SubagentLaunchModel,
+  SubagentRuntimeConfig,
+  SubagentStateSnapshot,
+} from "../subagents/types.js";
 import type { AgentJobRegistry } from "../tools/agent_jobs.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import type { Persona } from "../types.js";
@@ -40,6 +46,7 @@ export type AgentsPackageOptions = {
   resolveSubagentPrompt?: ResolveSubagentPrompt;
 };
 const id = z.string().min(1).max(256);
+const ref = z.string().min(1).max(1024);
 const workerMessage = z
   .string()
   .trim()
@@ -62,13 +69,54 @@ const spawnOptions = z.strictObject({
 });
 const traceOptions = z.strictObject({
   kinds: z
-    .array(z.enum(["input", "assistant", "tool_call", "tool_result", "notice", "status"]))
-    .max(6)
+    .array(z.enum(["input", "assistant", "tool_call", "tool_result"]))
+    .max(4)
     .optional(),
   toolName: z.string().min(1).max(256).optional(),
   limit: z.number().int().min(1).max(50).optional(),
   cursor: z.string().max(4096).optional(),
 });
+
+async function resolveSubagentConfig(
+  options: AgentsPackageOptions,
+  launchModel: SubagentLaunchModel | undefined,
+  cwd: string,
+): Promise<SubagentRuntimeConfig> {
+  const settings = resolveSubagentEffectiveSettings({ persona: options.persona, launchModel });
+  if (settings.kind === "claude-code") return { ...settings, workingDirectory: cwd };
+  const systemPrompt =
+    cwd === resolve(options.cwd)
+      ? options.subagentSystemPrompt
+      : await options.resolveSubagentPrompt?.({ cwd, persona: options.persona });
+  if (!systemPrompt) throw new Error("Subagent working-directory instructions are unavailable");
+  return {
+    ...settings,
+    workingDirectory: cwd,
+    systemPrompt,
+    autoCompactThresholdTokens: getEffectiveAutoCompactThresholdTokens(
+      settings.model.contextWindow,
+      launchModel
+        ? (options.persona.subagentAutoCompactThresholdTokens?.[
+            `${settings.model.provider}/${settings.model.id}`
+          ] ?? null)
+        : options.autoCompactThresholdTokens,
+    ),
+  };
+}
+
+/** Rebuilds a reopened worker's configuration from the parent's current persona and catalog. */
+export function resolveSavedSubagentConfig(
+  options: AgentsPackageOptions,
+  state: SubagentStateSnapshot,
+): Promise<SubagentRuntimeConfig> {
+  const model = `${state.model.provider}/${state.model.id}:${state.model.reasoning}`;
+  const inherited = describeSubagentLaunchChoices(options.persona).inherited === model;
+  const { launchModel, error } = inherited
+    ? {}
+    : parseSubagentLaunchModel(model, { resolveModel: options.modelResolver });
+  if (!inherited && !launchModel) throw new Error(error ?? `unknown model '${model}'`);
+  return resolveSubagentConfig(options, launchModel, state.workingDirectory);
+}
 
 export const agentsPackageDescription =
   "Start, steer, and wait for worker agents, and read what they did.";
@@ -145,38 +193,8 @@ export function createAgentsPackage(
       if (input.notifyOnCompletion) requireCapability(notifications, COMPLETION_NOTIFICATIONS);
       const launchEpoch = supervisor.prepareSpawn();
       const launchModel = input.model ? parseAllowedLaunchModel(input.model) : undefined;
-      const settings = resolveSubagentEffectiveSettings({
-        persona: options.persona,
-        launchModel,
-      });
       const cwd = resolve(options.cwd, input.workingDirectory ?? ".");
-      let runtimeConfig: SubagentRuntimeConfig;
-      if (settings.kind === "claude-code") runtimeConfig = { ...settings, workingDirectory: cwd };
-      else {
-        const systemPrompt =
-          cwd === resolve(options.cwd)
-            ? options.subagentSystemPrompt
-            : await options.resolveSubagentPrompt?.({ cwd, persona: options.persona });
-        if (!systemPrompt)
-          throw new Error("Subagent working-directory instructions are unavailable");
-        runtimeConfig = {
-          ...settings,
-          workingDirectory: cwd,
-          systemPrompt,
-          delegationPolicy: {
-            subagentLaunchModels: options.persona.subagentLaunchModels,
-            subagentAutoCompactThresholdTokens: options.persona.subagentAutoCompactThresholdTokens,
-          },
-          autoCompactThresholdTokens: getEffectiveAutoCompactThresholdTokens(
-            settings.model.contextWindow,
-            launchModel
-              ? (options.persona.subagentAutoCompactThresholdTokens?.[
-                  `${settings.model.provider}/${settings.model.id}`
-                ] ?? null)
-              : options.autoCompactThresholdTokens,
-          ),
-        };
-      }
+      const runtimeConfig = await resolveSubagentConfig(options, launchModel, cwd);
       context.signal.throwIfAborted();
       return supervisor.spawn({
         ...options,
@@ -216,7 +234,7 @@ export function createAgentsPackage(
       const [state] = await supervisor.waitForAgents([agentId], signal);
       return state;
     }),
-    readResponse: method(z.tuple([id]), ([agentId]) => {
+    readResponse: method(z.tuple([id]), async ([agentId]) => {
       const state = supervisor.read(agentId);
       if (state.status !== "idle" || state.reason !== "completed") {
         throw new AgentRequestError(
@@ -224,32 +242,25 @@ export function createAgentsPackage(
           "The latest worker turn did not complete normally",
         );
       }
-      const response = supervisor.getLastResponse(agentId);
-      if (!response?.complete)
-        throw new AgentRequestError("expired_content", "No complete worker response is available");
-      return response.text;
+      const response = await supervisor.getLastResponse(agentId);
+      if (response === undefined)
+        throw new AgentRequestError("expired_content", "No worker response is available");
+      return response;
     }),
-    trace: method(z.tuple([id, traceOptions.optional()]), ([agentId, filters]) =>
-      supervisor.getTrace(agentId).trace(filters ?? {}),
+    trace: method(z.tuple([id, traceOptions.optional()]), async ([agentId, filters]) =>
+      queryTrace(await supervisor.conversation(agentId), filters ?? {}),
     ),
     readContent: method(
-      z.tuple([
-        id,
-        z.string().min(1).max(256),
-        z.strictObject({ cursor: z.string().max(4096).optional() }).optional(),
-      ]),
-      ([agentId, ref, settings]) =>
-        supervisor.getTrace(agentId).readContent({ ref, cursor: settings?.cursor }),
+      z.tuple([id, ref, z.strictObject({ cursor: z.string().max(4096).optional() }).optional()]),
+      async ([agentId, contentRef, settings]) =>
+        readTraceContent(await supervisor.conversation(agentId), contentRef, settings?.cursor),
     ),
-    readText: method(z.tuple([id, z.number().int().positive()]), ([agentId, seq]) => {
-      const result = supervisor.getTrace(agentId).readText(seq, Infinity);
-      if (!result.complete)
-        throw new AgentRequestError("expired_content", "The full trace text is unavailable");
-      return result.text;
-    }),
-    setCompletionNotification: method(z.tuple([id, z.boolean()]), async ([agentId, enabled]) => {
+    readText: method(z.tuple([id, ref]), async ([agentId, contentRef]) =>
+      readTraceText(await supervisor.conversation(agentId), contentRef),
+    ),
+    setCompletionNotification: method(z.tuple([id, z.boolean()]), ([agentId, enabled]) => {
       requireCapability(notifications, COMPLETION_NOTIFICATIONS);
-      await supervisor.setCompletionNotification(agentId, enabled);
+      supervisor.setCompletionNotification(agentId, enabled);
       return supervisor.read(agentId);
     }),
   };

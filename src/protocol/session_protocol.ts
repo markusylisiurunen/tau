@@ -997,7 +997,7 @@ export type SessionProtocolToolRun =
 export type SessionProtocolAgentRunFailure =
   | { kind: "interrupted"; message: string }
   | {
-      kind: "auto-compaction-failed" | "model-subturn-limit" | "runtime-error" | "checkpoint-error";
+      kind: "auto-compaction-failed" | "model-subturn-limit" | "runtime-error";
       message: string;
     }
   | {
@@ -1052,6 +1052,10 @@ export type SessionProtocolAgentRun = {
   };
   workingDirectory: string;
   createdAt: number;
+  /** The main-agent history entry whose turn started this subagent's tree. */
+  originHistoryEntryId: string;
+  /** The Claude Code session a Claude Code subagent resumes, once Claude Code reports it. */
+  claudeCodeSessionId?: string;
   run: SessionProtocolAgentRunState;
   costTotal: number;
   usage: {
@@ -2487,12 +2491,7 @@ const sessionProtocolAgentUsageSchema = z
 const sessionProtocolAgentFailedRunFailureSchema = z.discriminatedUnion("kind", [
   z
     .object({
-      kind: z.enum([
-        "auto-compaction-failed",
-        "model-subturn-limit",
-        "runtime-error",
-        "checkpoint-error",
-      ]),
+      kind: z.enum(["auto-compaction-failed", "model-subturn-limit", "runtime-error"]),
       message: z.string(),
     })
     .strip(),
@@ -2543,7 +2542,7 @@ const sessionProtocolAgentRunStateSchema = z.discriminatedUnion("status", [
     .strip(),
 ]);
 
-export const sessionProtocolAgentRunSchema = z
+const sessionProtocolAgentRunSchema = z
   .object({
     id: nonEmptyStringSchema,
     parentId: nonEmptyStringSchema,
@@ -2559,6 +2558,8 @@ export const sessionProtocolAgentRunSchema = z
       .strip(),
     workingDirectory: nonEmptyStringSchema,
     createdAt: z.number().finite(),
+    originHistoryEntryId: nonEmptyStringSchema,
+    claudeCodeSessionId: z.string().uuid().optional(),
     run: sessionProtocolAgentRunStateSchema,
     costTotal: z.number().finite(),
     usage: sessionProtocolAgentUsageSchema,

@@ -1,9 +1,9 @@
 import { z } from "zod";
 import { CLAUDE_CODE_MODEL_IDS } from "./claude_code_models.js";
-import { observableEventSchema } from "./events.js";
+import { traceItemSchema } from "./events.js";
 
 const tokenCount = z.number().finite().nonnegative();
-export const tokenUsageSchema = z.object({
+const tokenUsageSchema = z.object({
   input: tokenCount,
   output: tokenCount,
   cacheRead: tokenCount,
@@ -22,6 +22,11 @@ export const claudeCodeInputSchema = z.object({
 });
 
 export type ClaudeCodeInput = z.infer<typeof claudeCodeInputSchema>;
+
+export const claudeCodeReadInputSchema = z.object({
+  cwd: z.string(),
+  sessionId: z.string().uuid(),
+});
 
 const historyEventSchema = z.discriminatedUnion("type", [
   z.object({
@@ -58,7 +63,7 @@ export const claudeCodeEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("history"), event: historyEventSchema }),
   z.object({ type: z.literal("control"), path: z.string().min(1) }),
   z.object({ type: z.literal("unconsumed_input"), message: z.string() }),
-  z.object({ type: z.literal("trace"), event: observableEventSchema }),
+  z.object({ type: z.literal("trace_item"), item: traceItemSchema }),
   z.object({ type: z.literal("session"), id: z.string().uuid() }),
   z.object({ type: z.literal("assistant"), text: z.string().max(8192) }),
   z.object({

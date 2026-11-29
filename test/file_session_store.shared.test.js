@@ -60,12 +60,59 @@ async function withTempStore(test) {
 }
 
 describe("FileSessionStore", () => {
-  it("reports an unsupported worker checkpoint version to recovery", async () => {
+  it("saves a subagent's conversation beside its session and rejects newer formats", async () => {
     await withTempStore(async (store, directory) => {
-      const workers = join(directory, "c2Vzc2lvbi0x.json.workers");
-      await mkdir(workers, { recursive: true });
-      await writeFile(join(workers, "Y2hpbGQ.json"), JSON.stringify({ version: 999, worker: {} }));
-      await expect(store.workers("session-1").read("child")).rejects.toBeInstanceOf(
+      const states = store.subagentStates("session-1");
+      const state = {
+        agentId: "child",
+        revision: 3,
+        modelContextKey: "openai/gpt:medium",
+        historyEntries: [
+          { id: "u", message: { role: "user", content: "task", timestamp: 1 } },
+          {
+            id: "a",
+            message: {
+              role: "assistant",
+              content: [
+                { type: "text", text: "running" },
+                { type: "toolCall", id: "call", name: "bash", arguments: { command: "pwd" } },
+              ],
+              api: "openai-responses",
+              provider: "openai",
+              model: "gpt",
+              usage: {
+                input: 1,
+                output: 1,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 2,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+              stopReason: "toolUse",
+              timestamp: 2,
+            },
+          },
+          {
+            id: "r",
+            message: {
+              role: "toolResult",
+              toolCallId: "call",
+              toolName: "bash",
+              content: [{ type: "text", text: "/repo" }],
+              isError: false,
+              timestamp: 3,
+            },
+          },
+        ],
+      };
+      await states.save("child", state);
+      await expect(store.subagentStates("session-1").read("child")).resolves.toEqual(state);
+      await states.remove("child");
+      await expect(states.read("child")).resolves.toBeUndefined();
+
+      const saved = join(directory, "c2Vzc2lvbi0x.json.subagents");
+      await writeFile(join(saved, "Y2hpbGQ.json"), JSON.stringify({ version: 999, state: {} }));
+      await expect(states.read("child")).rejects.toBeInstanceOf(
         UnsupportedStoredSessionVersionError,
       );
     });
@@ -500,7 +547,7 @@ describe("FileSessionStore", () => {
     });
   });
 
-  it("drops pre-checkpoint worker projections without discarding session history", async () => {
+  it("drops subagents saved before they could be reopened, keeping session history", async () => {
     await withTempStore(async (store, directory) => {
       const snapshot = createSnapshot("session-1", "hello");
       const legacy = structuredClone(snapshot);

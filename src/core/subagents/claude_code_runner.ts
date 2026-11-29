@@ -3,6 +3,7 @@ import { accessSync, constants } from "node:fs";
 import { createServer } from "node:net";
 import { delimiter, join } from "node:path";
 import {
+  getSessionMessages,
   type Options,
   query,
   type SDKAssistantMessage,
@@ -13,8 +14,9 @@ import {
   type ClaudeCodeEvent,
   type ClaudeCodeInput,
   claudeCodeInputSchema,
+  claudeCodeReadInputSchema,
 } from "./claude_code_protocol.js";
-import type { ContentBlock } from "./events.js";
+import type { ContentBlock, TraceItem } from "./events.js";
 import { boundedHistoryText, boundedHistoryValue, boundedTraceBlocks } from "./trace.js";
 
 type ClaudeMessageContent = SDKUserMessage["message"]["content"];
@@ -118,16 +120,9 @@ function findClaudeExecutable(): string {
 
 export async function runClaudeCode(
   raw: unknown,
-  send: (event: ClaudeCodeEvent) => void,
+  emit: (event: ClaudeCodeEvent) => void,
   directory: string,
 ): Promise<void> {
-  const emit = (event: ClaudeCodeEvent) => {
-    if (event.type === "trace") {
-      if ("content" in event.event) event.event.content = boundedTraceBlocks(event.event.content);
-      else event.event.arguments = boundedTraceBlocks(event.event.arguments);
-    }
-    send(event);
-  };
   const input = claudeCodeInputSchema.parse(raw);
   let authorized = false;
   let allowPrompt!: () => void;
@@ -273,11 +268,6 @@ export async function runClaudeCode(
       for (const uuid of consumedInputs(message)) recordConsumedInput(uuid);
       if (message.type === "system" && message.subtype === "init") {
         emit({ type: "session", id: message.session_id });
-      } else if (message.type === "system" && message.subtype === "compact_boundary") {
-        emit({
-          type: "trace",
-          event: { kind: "notice", code: "compaction.compacted", content: [] },
-        });
       } else if (message.type === "stream_event" && message.parent_tool_use_id === null) {
         observedResponse = true;
         const event = message.event;
@@ -301,9 +291,6 @@ export async function runClaudeCode(
       } else if (message.type === "assistant" && message.parent_tool_use_id === null) {
         observedResponse = true;
         emitUsage(message.message);
-        const content = message.message.content.filter((block) => block.type === "text");
-        if (content.length)
-          emit({ type: "trace", event: { kind: "assistant", content: claudeContent(content) } });
         const sourceId = message.uuid;
         for (const [index, block] of message.message.content.entries()) {
           if (block.type === "text" && block.text) {
@@ -330,15 +317,6 @@ export async function runClaudeCode(
                 (value): value is string => typeof value === "string",
               ) ?? block.name;
             const argumentsValue = JSON.parse(JSON.stringify(block.input));
-            emit({
-              type: "trace",
-              event: {
-                kind: "tool_call",
-                callId: block.id,
-                toolName: block.name,
-                arguments: [{ type: "json", value: argumentsValue }],
-              },
-            });
             emit({
               type: "history",
               event: {
@@ -377,16 +355,6 @@ export async function runClaudeCode(
             },
           });
           emit({ type: "tool", ...call, failed: block.is_error === true });
-          emit({
-            type: "trace",
-            event: {
-              kind: "tool_result",
-              callId: block.tool_use_id,
-              toolName: call.name,
-              outcome: block.is_error ? "failed" : "succeeded",
-              content: claudeContent(block.content),
-            },
-          });
         }
       } else if (message.type === "result") {
         for (const uuid of consumedInputs(message)) outstanding.delete(uuid);
@@ -448,5 +416,75 @@ export async function runClaudeCode(
     server.close();
     conversation?.close();
     allowPrompt();
+  }
+}
+
+/** Emits the conversation of a saved Claude Code session as trace items, oldest first. */
+export async function readClaudeCodeConversation(
+  raw: unknown,
+  emit: (event: ClaudeCodeEvent) => void,
+): Promise<void> {
+  const input = claudeCodeReadInputSchema.parse(raw);
+  const messages = await getSessionMessages(input.sessionId, { dir: input.cwd });
+  if (!messages.length) throw new Error(`Claude Code session ${input.sessionId} was not found`);
+  const toolNames = new Map<string, string>();
+  // Claude Code saves each content block of one model response as its own message.
+  // Its text comes first, at the position of the response's first message.
+  let response: { id: string; text: ContentBlock[]; index: number } | undefined;
+  const items: TraceItem[] = [];
+  const flush = () => {
+    if (response && !response.text.length) items.splice(response.index, 1);
+    response = undefined;
+  };
+  for (const entry of messages) {
+    if (entry.parent_tool_use_id !== null) continue;
+    if (entry.type === "assistant") {
+      const message = entry.message as SDKAssistantMessage["message"];
+      if (response?.id !== message.id) {
+        flush();
+        response = { id: message.id, text: [], index: items.length };
+        items.push({ key: entry.uuid, kind: "assistant", content: response.text });
+      }
+      for (const block of message.content) {
+        if (block.type === "text" && block.text)
+          response.text.push({ type: "text", text: block.text });
+        else if (block.type === "tool_use") {
+          toolNames.set(block.id, block.name);
+          items.push({
+            key: `${entry.uuid}/${block.id}`,
+            kind: "tool_call",
+            callId: block.id,
+            toolName: block.name,
+            arguments: [{ type: "json", value: JSON.parse(JSON.stringify(block.input ?? null)) }],
+          });
+        }
+      }
+      continue;
+    }
+    if (entry.type !== "user") continue;
+    flush();
+    const content = (entry.message as SDKUserMessage["message"]).content;
+    const input: ContentBlock[] = [];
+    for (const block of typeof content === "string"
+      ? [{ type: "text" as const, text: content }]
+      : content) {
+      if (block.type === "tool_result")
+        items.push({
+          key: `${entry.uuid}/${block.tool_use_id}`,
+          kind: "tool_result",
+          callId: block.tool_use_id,
+          toolName: toolNames.get(block.tool_use_id) ?? "unknown",
+          outcome: block.is_error ? "failed" : "succeeded",
+          content: claudeContent(block.content),
+        });
+      else input.push(...claudeContent([block]));
+    }
+    if (input.length) items.push({ key: entry.uuid, kind: "input", content: input });
+  }
+  flush();
+  for (const item of items) {
+    if ("content" in item) item.content = boundedTraceBlocks(item.content);
+    else item.arguments = boundedTraceBlocks(item.arguments);
+    emit({ type: "trace_item", item });
   }
 }

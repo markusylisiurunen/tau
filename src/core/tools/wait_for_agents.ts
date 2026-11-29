@@ -21,8 +21,7 @@ import { TOOL_NAME_WAIT_FOR_AGENTS } from "./tool_names.js";
 const WAIT_FOR_AGENTS_DESCRIPTION = [
   "Wait until at least one of the requested subagents is idle, then return the state of every requested subagent.",
   "For an idle subagent, the result also contains the last assistant message from its latest turn. A subagent that is not idle gets state only.",
-  "response_seq is that message's trace seq: read more retained text with readText(id, seq) from @tau/agents in code, and tool evidence with trace(id).",
-  "response_complete is false when the text was shortened to fit the output budget or is no longer fully available.",
+  "response_complete is false when the text was shortened to fit the output budget. In code, @tau/agents reads a completed turn's full reply with readResponse(id), and other messages and tool evidence with trace(id).",
   "response_partial is true when the turn failed or was interrupted, so the message may not be a final answer.",
   "response: none means the latest turn produced no assistant message.",
 ].join(" ");
@@ -150,8 +149,13 @@ export function createWaitForAgentsToolDefinition(
             const agents = await supervisor.waitForAgents(ids, signal);
             const states = agents.map((state) => supervisor.getSnapshot(state.id)!);
             const outputBudget = Math.floor((parsedArgs.data.maxOutputTokens ?? 8192) / ids.length);
+            const responses = await Promise.all(
+              agents.map((agent) =>
+                agent.status === "idle" ? supervisor.getLastResponse(agent.id) : undefined,
+              ),
+            );
             const resultText = agents
-              .map((agent) => {
+              .map((agent, index) => {
                 const lines = [
                   `id: ${agent.id}`,
                   `title: ${JSON.stringify(agent.title)}`,
@@ -161,14 +165,13 @@ export function createWaitForAgentsToolDefinition(
                 ];
                 if (agent.status !== "idle") return lines.join("\n");
                 if (agent.reason === "failed") lines.push(`error: ${JSON.stringify(agent.error)}`);
-                const response = supervisor.getLastResponse(agent.id);
-                if (!response) {
+                const response = responses[index];
+                if (response === undefined) {
                   lines.push("response: none");
                 } else {
-                  const output = truncateForTokens(response.text, { maxTokens: outputBudget });
+                  const output = truncateForTokens(response, { maxTokens: outputBudget });
                   lines.push(
-                    `response_seq: ${response.seq}`,
-                    `response_complete: ${response.complete && !output.truncated}`,
+                    `response_complete: ${!output.truncated}`,
                     `response_partial: ${agent.reason !== "completed"}`,
                     "",
                     "--- response ---",

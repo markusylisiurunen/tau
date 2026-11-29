@@ -42,7 +42,7 @@ function createPromptContext(overrides = {}) {
 
 function createRuntime(overrides = {}) {
   return ChatRuntime.create({
-    workerStore: new MemorySessionStore().workers("main"),
+    subagentStates: new MemorySessionStore().subagentStates("main"),
     sessionId: "session-1",
     createdAt: Date.parse("2026-01-01T00:00:00.000Z"),
     persona: createPersona(),

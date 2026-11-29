@@ -424,7 +424,6 @@ export class LocalSessionHost implements TauSessionHost {
       sessionStartedAt: createdAt,
       mcpServers: mcp.listServers(),
     });
-    const workerStore = this.store.workers(sessionId);
     const runtime = ChatRuntime.create({
       sessionId,
       createdAt,
@@ -440,11 +439,7 @@ export class LocalSessionHost implements TauSessionHost {
       eventSink: async (event) => await hostedSession.enqueueRuntimeEvent(event),
       subagentEventSink: async (event) => await hostedSession.recordSubagentEvent(event),
       history: this.history.query(this.historyRemote),
-      workerStore: {
-        read: workerStore.read,
-        save: (id, worker) => hostedSession.persistWorker(() => workerStore.save(id, worker)),
-        remove: (id) => hostedSession.persistWorker(() => workerStore.remove(id)),
-      },
+      subagentStates: this.store.subagentStates(sessionId),
       openSubagentHistory: (child) => {
         const recorder = new HistoryRecorder(
           this.history.openSession(
@@ -1955,39 +1950,21 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
   async reconcileRecoveredState(recovery: AgentStateRecovery): Promise<void> {
     this.assertActive();
-    const members = new Map(this.agents);
-    const restored = await this.runtime.restoreWorkers([...members.values()]);
+    const restored = await this.runtime.restoreSubagents([...this.agents.values()]);
     await this.enqueueMutation(async () => {
-      for (const worker of restored) {
-        if (this.agents.get(worker.id)?.run.status === "running")
-          this.agents.set(worker.id, worker);
-        members.delete(worker.id);
-      }
-      for (const [id, worker] of members) {
-        if (worker.run.status === "running") {
-          this.agents.set(id, {
-            ...worker,
-            availability: "idle",
-            run: {
-              ...worker.run,
-              status: "interrupted",
-              interruptRequested: true,
-              finishedAt: Date.now(),
-              failure: {
-                kind: "interrupted",
-                message: "Worker checkpoint unavailable after restart.",
-              },
-            },
-          });
-        }
-        const noticeId = `worker-unavailable-${id}`;
-        if (this.timeline.items.some((item) => item.id === noticeId)) continue;
-        this.appendNoticeTimelineItem(noticeId, Date.now(), {
-          kind: "tau.worker.unavailable",
+      for (const agent of restored) this.agents.set(agent.id, agent);
+      // A subagent whose conversation cannot be found or rebuilt cannot continue, so the
+      // snapshot commit below removes it.
+      for (const id of this.agents.keys()) {
+        if (this.session.hasSubagent(id)) continue;
+        this.appendNoticeTimelineItem(`subagent-unavailable-${id}`, Date.now(), {
+          kind: "tau.subagent.unavailable",
           version: 1,
           severity: "warn",
           subject: { type: "session" },
-          presentation: projectSessionProtocolNoticePresentation("worker unavailable", [id]),
+          presentation: projectSessionProtocolNoticePresentation("subagent could not be reopened", [
+            id,
+          ]),
           data: { id },
         });
       }
@@ -2013,7 +1990,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         this.tools.set(tool.id, nextTool);
         recoveredTools.push({ tool: nextTool, result: recovered });
       }
-      await this.commitSnapshot();
+      await this.commitSnapshot({ removeMissingAgents: true });
       for (const { tool, result } of recoveredTools) {
         await this.appendToolHistory(tool, result.historyEntryId, result.message);
       }
@@ -2509,10 +2486,6 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
     const { revision, ...current } = this.committedSnapshot;
     return JSON.stringify(current) === JSON.stringify(next) ? revision : revision + 1;
-  }
-
-  persistWorker(write: () => Promise<void>) {
-    return this.enqueueMutation(write);
   }
 
   async recordSubagentEvent(event: SubagentEvent): Promise<void> {

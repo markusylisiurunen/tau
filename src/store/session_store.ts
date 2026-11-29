@@ -1,4 +1,4 @@
-import type { WorkerStore } from "../core/subagents/checkpoint.js";
+import type { SubagentStateStore } from "../core/subagents/state_store.js";
 import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
 import { validateSessionProtocolResult } from "../protocol/session_protocol.js";
 
@@ -7,7 +7,7 @@ export type SessionStoreCommitOptions = {
 };
 
 export interface SessionStore {
-  workers(sessionId: string): WorkerStore;
+  subagentStates(sessionId: string): SubagentStateStore;
   acquireSession(sessionId: string): Promise<() => Promise<void>>;
   commitSessionSnapshot(
     snapshot: SessionProtocolSnapshot,

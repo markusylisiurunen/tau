@@ -24,7 +24,7 @@ import type { Persona } from "../types.js";
 import { getUsageCostTotal, getUsageTotals } from "../usage/logs.js";
 import { extractAssistantText } from "../utils/messages.js";
 import { runtimeFailure } from "./errors.js";
-import type { ContentBlock, ObservableEvent } from "./events.js";
+import type { ContentBlock, TraceItem } from "./events.js";
 import { buildSubagentSystemPrompt } from "./prompt.js";
 import { formatSubagentsForPrompt } from "./registry.js";
 import type {
@@ -49,15 +49,10 @@ export class NativeSubagentRuntime implements SubagentRuntime {
   private readonly historySink?: HistoryRecordSink;
   private readonly historyAdapter = new NativeHistoryAdapter();
   private readonly toolPresentations = new Map<string, ToolRunPresentation>();
-  private readonly toolOutcomes = new Map<
-    string,
-    "succeeded" | "failed" | "blocked" | "cancelled"
-  >();
   private readonly blockedToolCalls = new Map<string, string>();
   private steering: { prompt: string; submitted: boolean }[] = [];
   private readonly deliveries = new Set<Promise<void>>();
   private interrupted = false;
-
   private savedRevision?: number;
 
   constructor(
@@ -75,9 +70,7 @@ export class NativeSubagentRuntime implements SubagentRuntime {
       systemPrompt: options.agents.persona.systemPrompt,
       model: config.model,
       settings: config.settings,
-      subagentLaunchModels: config.delegationPolicy.subagentLaunchModels,
-      subagentAutoCompactThresholdTokens:
-        config.delegationPolicy.subagentAutoCompactThresholdTokens,
+      subagentLaunchModels: options.agents.persona.subagentLaunchModels,
     };
     const capabilities = workerCapabilities({
       delegation: options.delegation,
@@ -95,7 +88,7 @@ export class NativeSubagentRuntime implements SubagentRuntime {
         }
       : undefined;
     this.agent = new AgentRuntime({
-      state: restored,
+      ...(restored ? { state: restored } : {}),
       agentId: options.id,
       spec: createAgentSpec({
         autoCompactThresholdTokens: config.autoCompactThresholdTokens,
@@ -122,8 +115,11 @@ export class NativeSubagentRuntime implements SubagentRuntime {
         }),
       }),
       eventSink: async (event) => {
-        if ("revision" in event && event.revision !== this.savedRevision)
-          await options.checkpoint();
+        if ("revision" in event && event.revision !== this.savedRevision) {
+          const state = this.agent.snapshot();
+          await options.onEvent({ type: "native_state", state });
+          this.savedRevision = state.revision;
+        }
         await this.recordEvent(event);
         if (this.historySink) {
           for (const input of this.historyAdapter.translate(event)) await this.historySink(input);
@@ -137,12 +133,56 @@ export class NativeSubagentRuntime implements SubagentRuntime {
       archiveAutoCompaction: createAutoCompactionArchiver(options.backend),
     });
     this.historySink = options.openHistory?.();
+    this.savedRevision = restored?.revision;
   }
 
-  checkpoint() {
-    const context = this.agent.snapshot();
-    this.savedRevision = context.revision;
-    return { kind: "native" as const, config: this.config, context };
+  async conversation(): Promise<TraceItem[]> {
+    return this.agent.historyEntriesSnapshot.flatMap(({ id, message }): TraceItem[] => {
+      if (message.role === "user")
+        return [
+          {
+            key: id,
+            kind: "input",
+            content:
+              typeof message.content === "string"
+                ? [{ type: "text", text: message.content }]
+                : nativeContent(message.content),
+          },
+        ];
+      if (message.role === "toolResult")
+        return [
+          {
+            key: `${id}/${message.toolCallId}`,
+            kind: "tool_result",
+            callId: message.toolCallId,
+            toolName: message.toolName,
+            outcome: message.isError ? "failed" : "succeeded",
+            content: nativeContent(message.content),
+          },
+        ];
+      if (message.role !== "assistant") return [];
+      const text = message.content.filter((block) => block.type === "text");
+      return [
+        ...(text.length
+          ? [{ key: id, kind: "assistant" as const, content: nativeContent(text) }]
+          : []),
+        ...message.content.flatMap((block) =>
+          block.type === "toolCall"
+            ? [
+                {
+                  key: `${id}/${block.id}`,
+                  kind: "tool_call" as const,
+                  callId: block.id,
+                  toolName: block.name,
+                  arguments: [
+                    { type: "json" as const, value: JSON.parse(JSON.stringify(block.arguments)) },
+                  ],
+                },
+              ]
+            : [],
+        ),
+      ];
+    });
   }
 
   get model() {
@@ -189,7 +229,6 @@ export class NativeSubagentRuntime implements SubagentRuntime {
   async submit(prompt: string): Promise<SubagentRuntimeSettlement> {
     this.interrupted = false;
     this.toolPresentations.clear();
-    this.toolOutcomes.clear();
     this.blockedToolCalls.clear();
     let outcome: SubagentRuntimeOutcome;
     try {
@@ -244,47 +283,9 @@ export class NativeSubagentRuntime implements SubagentRuntime {
     return { status: "succeeded", response: extractAssistantText(result.finalMessage).trim() };
   }
 
-  private async trace(event: ObservableEvent): Promise<void> {
-    await this.options.onEvent({ type: "trace", event });
-  }
-
   private async recordEvent(event: AgentEvent): Promise<void> {
     this.deliverSteering();
-    if (event.type === "tool_call_admitted")
-      await this.trace({
-        kind: "tool_call",
-        callId: event.toolCall.id,
-        toolName: event.toolCall.name,
-        arguments: [{ type: "json", value: JSON.parse(JSON.stringify(event.toolCall.arguments)) }],
-      });
-    if (event.type === "tool_run_finished" || event.type === "tool_run_blocked")
-      this.toolOutcomes.set(
-        event.toolCallId,
-        event.type === "tool_run_blocked" ? "blocked" : event.outcome,
-      );
-    const results =
-      event.type === "tool_result"
-        ? [event.message]
-        : event.type === "tool_recovery"
-          ? event.toolResults
-          : [];
-    for (const message of results) {
-      const outcome = this.toolOutcomes.get(message.toolCallId);
-      if (!outcome) throw new Error(`Missing outcome for tool result ${message.toolCallId}`);
-      await this.trace({
-        kind: "tool_result",
-        callId: message.toolCallId,
-        toolName: message.toolName,
-        outcome,
-        content: nativeContent(message.content),
-      });
-      this.toolOutcomes.delete(message.toolCallId);
-    }
-    if (event.type === "compaction_end")
-      await this.trace({ kind: "notice", code: `compaction.${event.outcome}`, content: [] });
     if (event.type === "assistant_final") {
-      const content = event.message.content.filter((block) => block.type === "text");
-      if (content.length) await this.trace({ kind: "assistant", content: nativeContent(content) });
       const usage = getUsageTotals(event.message.usage);
       const cost = getUsageCostTotal(event.message.usage);
       await this.options.onEvent({

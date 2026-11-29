@@ -9,6 +9,7 @@ import {
   type SDKAssistantMessage,
   type SDKMessage,
   type SDKUserMessage,
+  type SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
   type ClaudeCodeEvent,
@@ -16,8 +17,14 @@ import {
   claudeCodeInputSchema,
   claudeCodeReadInputSchema,
 } from "./claude_code_protocol.js";
+import { AgentRequestError } from "./errors.js";
 import type { ContentBlock, TraceItem } from "./events.js";
-import { boundedHistoryText, boundedHistoryValue, boundedTraceBlocks } from "./trace.js";
+import {
+  answerTraceRequest,
+  boundedHistoryText,
+  boundedHistoryValue,
+  boundedTraceBlocks,
+} from "./trace.js";
 
 type ClaudeMessageContent = SDKUserMessage["message"]["content"];
 type ClaudeToolResult = Extract<
@@ -419,7 +426,7 @@ export async function runClaudeCode(
   }
 }
 
-/** Emits the conversation of a saved Claude Code session as trace items, oldest first. */
+/** Answers a trace request from a saved Claude Code session, so only the answer leaves it. */
 export async function readClaudeCodeConversation(
   raw: unknown,
   emit: (event: ClaudeCodeEvent) => void,
@@ -427,28 +434,40 @@ export async function readClaudeCodeConversation(
   const input = claudeCodeReadInputSchema.parse(raw);
   const messages = await getSessionMessages(input.sessionId, { dir: input.cwd });
   if (!messages.length) throw new Error(`Claude Code session ${input.sessionId} was not found`);
+  let answer: unknown;
+  try {
+    answer = answerTraceRequest(claudeTraceItems(messages), input.request);
+  } catch (error) {
+    if (!(error instanceof AgentRequestError)) throw error;
+    emit({ type: "trace_error", code: error.code, message: error.message.slice(0, 8192) });
+    return;
+  }
+  type Answer = Extract<ClaudeCodeEvent, { type: "trace_answer" }>["answer"];
+  emit({ type: "trace_answer", ...(answer === undefined ? {} : { answer: answer as Answer }) });
+}
+
+function claudeTraceItems(messages: SessionMessage[]): TraceItem[] {
   const toolNames = new Map<string, string>();
-  // Claude Code saves each content block of one model response as its own message.
-  // Its text comes first, at the position of the response's first message.
-  let response: { id: string; text: ContentBlock[]; index: number } | undefined;
   const items: TraceItem[] = [];
-  const flush = () => {
-    if (response && !response.text.length) items.splice(response.index, 1);
-    response = undefined;
-  };
+  // Claude Code saves each block of a model response as its own message. Adjacent text
+  // blocks of one response form one entry, and calls keep their place between them.
+  let response: string | undefined;
   for (const entry of messages) {
     if (entry.parent_tool_use_id !== null) continue;
     if (entry.type === "assistant") {
       const message = entry.message as SDKAssistantMessage["message"];
-      if (response?.id !== message.id) {
-        flush();
-        response = { id: message.id, text: [], index: items.length };
-        items.push({ key: entry.uuid, kind: "assistant", content: response.text });
-      }
       for (const block of message.content) {
-        if (block.type === "text" && block.text)
-          response.text.push({ type: "text", text: block.text });
-        else if (block.type === "tool_use") {
+        const last = items.at(-1);
+        if (block.type === "text" && block.text) {
+          if (response === message.id && last?.kind === "assistant")
+            last.content.push({ type: "text", text: block.text });
+          else
+            items.push({
+              key: entry.uuid,
+              kind: "assistant",
+              content: [{ type: "text", text: block.text }],
+            });
+        } else if (block.type === "tool_use") {
           toolNames.set(block.id, block.name);
           items.push({
             key: `${entry.uuid}/${block.id}`,
@@ -459,10 +478,11 @@ export async function readClaudeCodeConversation(
           });
         }
       }
+      response = message.id;
       continue;
     }
     if (entry.type !== "user") continue;
-    flush();
+    response = undefined;
     const content = (entry.message as SDKUserMessage["message"]).content;
     const input: ContentBlock[] = [];
     for (const block of typeof content === "string"
@@ -481,10 +501,9 @@ export async function readClaudeCodeConversation(
     }
     if (input.length) items.push({ key: entry.uuid, kind: "input", content: input });
   }
-  flush();
   for (const item of items) {
     if ("content" in item) item.content = boundedTraceBlocks(item.content);
     else item.arguments = boundedTraceBlocks(item.arguments);
-    emit({ type: "trace_item", item });
   }
+  return items;
 }

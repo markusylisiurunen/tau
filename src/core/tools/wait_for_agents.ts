@@ -20,10 +20,9 @@ import { TOOL_NAME_WAIT_FOR_AGENTS } from "./tool_names.js";
 
 const WAIT_FOR_AGENTS_DESCRIPTION = [
   "Wait until at least one of the requested subagents is idle, then return the state of every requested subagent.",
-  "For an idle subagent, the result also contains the last assistant message from its latest turn. A subagent that is not idle gets state only.",
-  "response_complete is false when the text was shortened to fit the output budget. In code, @tau/agents reads a completed turn's full reply with readResponse(id), and other messages and tool evidence with trace(id).",
-  "response_partial is true when the turn failed or was interrupted, so the message may not be a final answer.",
-  "response: none means the latest turn produced no assistant message.",
+  "When a subagent's latest turn completed, the result also contains that turn's reply.",
+  "response_complete is false when the reply was shortened to fit the output budget. In code, @tau/agents reads the full reply with readResponse(id), and the messages and tool evidence of any turn, including a failed or interrupted one, with trace(id).",
+  "response: none means the completed turn ended without a reply, and response: unavailable gives the reason the reply could not be read.",
 ].join(" ");
 
 const WAIT_FOR_AGENTS_IDS_DESCRIPTION = "List of single-line subagent ids to wait for.";
@@ -149,10 +148,16 @@ export function createWaitForAgentsToolDefinition(
             const agents = await supervisor.waitForAgents(ids, signal);
             const states = agents.map((state) => supervisor.getSnapshot(state.id)!);
             const outputBudget = Math.floor((parsedArgs.data.maxOutputTokens ?? 8192) / ids.length);
+            // One unreadable conversation must not hide the other workers' results.
             const responses = await Promise.all(
-              agents.map((agent) =>
-                agent.status === "idle" ? supervisor.getLastResponse(agent.id) : undefined,
-              ),
+              agents.map(async (agent) => {
+                if (agent.status !== "idle" || agent.reason !== "completed") return undefined;
+                try {
+                  return { text: await supervisor.getLastResponse(agent.id) };
+                } catch (error) {
+                  return { error: error instanceof Error ? error.message : String(error) };
+                }
+              }),
             );
             const resultText = agents
               .map((agent, index) => {
@@ -166,13 +171,15 @@ export function createWaitForAgentsToolDefinition(
                 if (agent.status !== "idle") return lines.join("\n");
                 if (agent.reason === "failed") lines.push(`error: ${JSON.stringify(agent.error)}`);
                 const response = responses[index];
-                if (response === undefined) {
+                if (!response) return lines.join("\n");
+                if ("error" in response) {
+                  lines.push(`response: unavailable (${response.error})`);
+                } else if (response.text === undefined) {
                   lines.push("response: none");
                 } else {
-                  const output = truncateForTokens(response, { maxTokens: outputBudget });
+                  const output = truncateForTokens(response.text, { maxTokens: outputBudget });
                   lines.push(
                     `response_complete: ${!output.truncated}`,
-                    `response_partial: ${agent.reason !== "completed"}`,
                     "",
                     "--- response ---",
                     output.content || "(none)",

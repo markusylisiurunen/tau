@@ -11,11 +11,11 @@ import type { AgentJobRegistry } from "../tools/agent_jobs.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import { appendUsageLogEntry, type UsageRecorder } from "../usage/logs.js";
 import { AgentRequestError } from "./errors.js";
-import type { SubagentRuntimeEvent, TraceItem } from "./events.js";
+import type { SubagentRuntimeEvent } from "./events.js";
 import { formatActiveSubagentsForCompaction } from "./format.js";
 import { createSubagentRuntime, type SubagentLaunch, type SubagentRuntime } from "./runtime.js";
 import { InvalidSubagentStateError, type SubagentStateStore } from "./state_store.js";
-import { latestReply } from "./trace.js";
+import type { TraceAnswers, TraceRequest } from "./trace.js";
 import type {
   SubagentCapacitySnapshot,
   SubagentConversationState,
@@ -322,7 +322,8 @@ export class AgentSupervisor {
 
   /**
    * Reopens the saved workers of a recovered session as idle workers, parents first.
-   * Returns the workers it reopened; the others could not be found or rebuilt.
+   * Returns the workers it reopened; the others have no saved conversation. A worker whose
+   * configuration cannot be rebuilt fails the reopen.
    */
   async restore(
     agents: AgentsPackageOptions,
@@ -361,8 +362,12 @@ export class AgentSupervisor {
     let config: SubagentRuntimeConfig;
     try {
       config = await resolveSavedSubagentConfig(agents, state);
-    } catch {
-      return undefined;
+    } catch (error) {
+      // The conversation is intact, so the session must stay openable once this is fixed.
+      throw new Error(
+        `subagent ${state.id} could not be reopened: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
     }
     if (config.kind === "claude-code") {
       if (!state.claudeCodeSessionId) return undefined;
@@ -483,9 +488,9 @@ export class AgentSupervisor {
     };
   }
 
-  /** The worker's conversation, read from the worker itself. */
-  conversation(id: string): Promise<TraceItem[]> {
-    return this.requireRecord(id).runtime.conversation();
+  /** Answers a read of the worker's conversation from the worker itself. */
+  readTrace<R extends TraceRequest>(id: string, request: R): Promise<TraceAnswers[R["type"]]> {
+    return this.requireRecord(id).runtime.readTrace(request);
   }
 
   async waitForAgents(ids: string[], signal?: AbortSignal): Promise<SubagentConversationState[]> {
@@ -541,11 +546,14 @@ export class AgentSupervisor {
     return this.read(id);
   }
 
-  /** The last assistant text of the latest turn, read from the worker's conversation. */
+  /**
+   * The reply of the latest turn, read from the worker's conversation. Only a completed turn has
+   * one, because the conversation of a failed turn may not show where that turn began.
+   */
   async getLastResponse(id: string): Promise<string | undefined> {
     const record = this.requireRecord(id);
-    if (record.run.status === "running") return undefined;
-    return latestReply(await record.runtime.conversation());
+    if (record.run.status !== "succeeded") return undefined;
+    return await record.runtime.readTrace({ type: "reply" });
   }
 
   getSnapshot(id: string): SubagentStateSnapshot | undefined {
@@ -758,9 +766,9 @@ export class ScopedAgentSupervisor {
     for (const id of ids) this.check(id);
     return this.supervisor.waitForAgents(ids, signal);
   }
-  conversation(id: string) {
+  readTrace<R extends TraceRequest>(id: string, request: R) {
     this.check(id);
-    return this.supervisor.conversation(id);
+    return this.supervisor.readTrace(id, request);
   }
   getSnapshot(id: string) {
     this.check(id);

@@ -10,8 +10,9 @@ import type { AgentJobRegistry } from "../tools/agent_jobs.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import type { AgentSupervisor } from "./agent_supervisor.js";
 import { type ClaudeCodeRestore, ClaudeCodeRuntime } from "./claude_code_runtime.js";
-import type { SubagentRuntimeEvent, TraceItem } from "./events.js";
+import type { SubagentRuntimeEvent } from "./events.js";
 import { NativeSubagentRuntime } from "./native_subagent_runtime.js";
+import type { TraceAnswers, TraceRequest } from "./trace.js";
 import type {
   ClaudeCodeSubagentConfig,
   NativeSubagentConfig,
@@ -30,8 +31,8 @@ export type SubagentRuntimeSettlement = {
 };
 
 export interface SubagentRuntime {
-  /** The worker's conversation, which is the only record of what it did. */
-  conversation(): Promise<TraceItem[]>;
+  /** Answers from the worker's conversation, which is the only record of what it did. */
+  readTrace<R extends TraceRequest>(request: R): Promise<TraceAnswers[R["type"]]>;
   readonly model: SubagentStateSnapshot["model"];
   readonly contextWindow: number;
   readonly pendingSteering: number;

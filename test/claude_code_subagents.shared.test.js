@@ -7,7 +7,11 @@ import { claudeCodeOptions } from "../dist/core/subagents/claude_code_runner.js"
 import { ClaudeCodeRuntime } from "../dist/core/subagents/claude_code_runtime.js";
 import { parseSubagentLaunchModel } from "../dist/core/subagents/launch_model.js";
 import { createMemorySubagentStateStore } from "../dist/core/subagents/state_store.js";
-import { boundedHistoryText, boundedHistoryValue } from "../dist/core/subagents/trace.js";
+import {
+  answerTraceRequest,
+  boundedHistoryText,
+  boundedHistoryValue,
+} from "../dist/core/subagents/trace.js";
 
 const sessionId = "ce4518fa-4b3f-44ef-a1a3-2f7edc024b8d";
 const prefix = "tau-claude-code:";
@@ -53,7 +57,8 @@ function fixture(run, { conversation = [] } = {}) {
       const { entry, input } = JSON.parse(options.stdin);
       if (entry === "readClaudeCodeConversation") {
         reads.push(input);
-        for (const item of conversation) emit(options, { type: "trace_item", item });
+        const answer = answerTraceRequest(conversation, input.request);
+        emit(options, { type: "trace_answer", ...(answer === undefined ? {} : { answer }) });
         return ok;
       }
       calls.push({ input, options, script, args });
@@ -238,7 +243,9 @@ describe("Claude Code supervised lifecycle", () => {
     expect(restored.map((state) => state.id)).toEqual([id]);
     expect(reopened.supervisor.read(id)).toMatchObject({ status: "idle", reason: "completed" });
     await expect(reopened.supervisor.getLastResponse(id)).resolves.toBe("first answer");
-    expect(reopened.reads).toEqual([{ cwd: "/remote/workspace", sessionId }]);
+    expect(reopened.reads).toEqual([
+      { cwd: "/remote/workspace", sessionId, request: { type: "reply" } },
+    ]);
     expect(reopened.calls).toEqual([]);
 
     reopened.supervisor.sendInput({ id, prompt: "follow up", mode: "queue" });

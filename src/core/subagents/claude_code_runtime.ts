@@ -11,13 +11,14 @@ import {
   claudeCodeInputSchema,
   claudeCodeReadInputSchema,
 } from "./claude_code_protocol.js";
-import { runtimeFailure } from "./errors.js";
-import type { SubagentRuntimeEvent, TraceItem } from "./events.js";
+import { AgentRequestError, runtimeFailure } from "./errors.js";
+import type { SubagentRuntimeEvent } from "./events.js";
 import type {
   SubagentRuntime,
   SubagentRuntimeOutcome,
   SubagentRuntimeSettlement,
 } from "./runtime.js";
+import { answerTraceRequest, type TraceAnswers, type TraceRequest } from "./trace.js";
 import type { ClaudeCodeSubagentConfig } from "./types.js";
 
 const MAX_EVENT_BYTES = 8 * 1024 * 1024;
@@ -100,20 +101,21 @@ export class ClaudeCodeRuntime implements SubagentRuntime {
     }
   }
 
-  async conversation(): Promise<TraceItem[]> {
-    if (!this.sessionId) return [];
+  async readTrace<R extends TraceRequest>(request: R): Promise<TraceAnswers[R["type"]]> {
+    if (!this.sessionId) return answerTraceRequest([], request);
     const input = claudeCodeReadInputSchema.parse({
       cwd: this.options.config.workingDirectory,
       sessionId: this.sessionId,
+      request,
     });
-    const items: TraceItem[] = [];
+    let reply: Extract<ClaudeCodeEvent, { type: "trace_answer" | "trace_error" }> | undefined;
     let error: string | undefined;
     let buffer = "";
     const decoder = new StringDecoder("utf8");
     const accept = (line: string) => {
       if (!line.startsWith(EVENT_PREFIX)) return;
       const event = claudeCodeEventSchema.parse(JSON.parse(line.slice(EVENT_PREFIX.length)));
-      if (event.type === "trace_item") items.push(event.item);
+      if (event.type === "trace_answer" || event.type === "trace_error") reply = event;
       else if (event.type === "error") error = event.message;
     };
     const result = await this.options.backend.runNodeScript(RUNNER_BOOTSTRAP, [], {
@@ -141,9 +143,10 @@ export class ClaudeCodeRuntime implements SubagentRuntime {
       },
     });
     if (error) throw new Error(error);
-    if (result.exitCode !== 0 || result.timedOut || result.aborted)
+    if (result.exitCode !== 0 || result.timedOut || result.aborted || !reply)
       throw new Error(`Claude Code conversation could not be read. ${result.stderr.slice(-2048)}`);
-    return items;
+    if (reply.type === "trace_error") throw new AgentRequestError(reply.code, reply.message);
+    return reply.answer as TraceAnswers[R["type"]];
   }
 
   private async deliverInput(message: string): Promise<boolean> {

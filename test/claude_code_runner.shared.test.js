@@ -161,7 +161,7 @@ function createRuntimeOptions(directory, events) {
 }
 
 describe("bundled Claude Agent SDK runner", () => {
-  it("reads a saved session as one assistant entry per response, in order", async () => {
+  it("answers trace requests from a saved session in block order", async () => {
     const config = mkdtempSync(join(tmpdir(), "tau-claude-config-"));
     const workspace = realpathSync(mkdtempSync(join(tmpdir(), "tau-claude-workspace-")));
     const sessionId = "ce4518fa-4b3f-44ef-a1a3-2f7edc024b8d";
@@ -187,6 +187,10 @@ describe("bundled Claude Agent SDK runner", () => {
           },
         ],
         [
+          "assistant",
+          { id: "msg_1", role: "assistant", content: [{ type: "text", text: "Running it." }] },
+        ],
+        [
           "user",
           {
             role: "user",
@@ -197,7 +201,11 @@ describe("bundled Claude Agent SDK runner", () => {
         ],
         [
           "assistant",
-          { id: "msg_2", role: "assistant", content: [{ type: "text", text: "Fixed it." }] },
+          { id: "msg_2", role: "assistant", content: [{ type: "text", text: "Fixed it. " }] },
+        ],
+        [
+          "assistant",
+          { id: "msg_2", role: "assistant", content: [{ type: "text", text: "Done." }] },
         ],
       ].map(([type, message], index) => {
         const uuid = `00000000-0000-4000-8000-00000000000${index}`;
@@ -206,29 +214,59 @@ describe("bundled Claude Agent SDK runner", () => {
         return JSON.stringify({ ...line, timestamp: new Date().toISOString(), isSidechain: false });
       });
       writeFileSync(join(project, `${sessionId}.jsonl`), `${lines.join("\n")}\n`);
-      const items = [];
-      await readClaudeCodeConversation({ sessionId, cwd: workspace }, (event) =>
-        items.push(event.item),
-      );
-      expect(items.map(({ key: _key, ...item }) => item)).toEqual([
-        { kind: "input", content: [{ type: "text", text: "fix the bug" }] },
-        { kind: "assistant", content: [{ type: "text", text: "Looking." }] },
-        {
-          kind: "tool_call",
-          callId: "toolu_1",
-          toolName: "Bash",
-          arguments: [{ type: "json", value: { command: "npm test" } }],
+      const ask = async (request) => {
+        const events = [];
+        await readClaudeCodeConversation({ sessionId, cwd: workspace, request }, (event) =>
+          events.push(event),
+        );
+        expect(events).toHaveLength(1);
+        return events[0];
+      };
+      const inline = (text) => ({ kind: "inline", blocks: [{ type: "text", text }] });
+      expect(await ask({ type: "trace", options: {} })).toEqual({
+        type: "trace_answer",
+        answer: {
+          entries: [
+            { kind: "input", content: inline("fix the bug") },
+            { kind: "assistant", content: inline("Looking.") },
+            {
+              kind: "tool_call",
+              callId: "toolu_1",
+              toolName: "Bash",
+              arguments: {
+                kind: "inline",
+                blocks: [{ type: "json", value: { command: "npm test" } }],
+              },
+            },
+            { kind: "assistant", content: inline("Running it.") },
+            {
+              kind: "tool_result",
+              callId: "toolu_1",
+              toolName: "Bash",
+              outcome: "failed",
+              content: inline("1 failed"),
+            },
+            {
+              kind: "assistant",
+              content: {
+                kind: "inline",
+                blocks: [
+                  { type: "text", text: "Fixed it. " },
+                  { type: "text", text: "Done." },
+                ],
+              },
+            },
+          ],
         },
-        {
-          kind: "tool_result",
-          callId: "toolu_1",
-          toolName: "Bash",
-          outcome: "failed",
-          content: [{ type: "text", text: "1 failed" }],
-        },
-        { kind: "assistant", content: [{ type: "text", text: "Fixed it." }] },
-      ]);
-      expect(new Set(items.map((item) => item.key)).size).toBe(items.length);
+      });
+      expect(await ask({ type: "reply" })).toEqual({
+        type: "trace_answer",
+        answer: "Fixed it. Done.",
+      });
+      expect(await ask({ type: "text", ref: "gone" })).toMatchObject({
+        type: "trace_error",
+        code: "expired_content",
+      });
     } finally {
       vi.unstubAllEnvs();
       rmSync(config, { recursive: true, force: true });

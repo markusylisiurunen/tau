@@ -28,11 +28,44 @@ function present(item: TraceItem): TraceEntry {
     : ({ ...entry, content: content(entry.content) } as TraceEntry);
 }
 
-/** Pages back from the newest matching item of the worker's conversation. */
-export function queryTrace(
+export type TraceOptions = {
+  kinds?: TraceKind[];
+  toolName?: string;
+  limit?: number;
+  cursor?: string;
+};
+
+/** A read of a worker's conversation, answered where the conversation is saved. */
+export type TraceRequest =
+  | { type: "trace"; options: TraceOptions }
+  | { type: "content"; ref: string; cursor?: string }
+  | { type: "text"; ref: string }
+  | { type: "reply" };
+
+export type TraceAnswers = {
+  trace: ReturnType<typeof queryTrace>;
+  content: ReturnType<typeof readTraceContent>;
+  text: string;
+  reply: string | undefined;
+};
+
+export function answerTraceRequest<R extends TraceRequest>(
   items: readonly TraceItem[],
-  options: { kinds?: TraceKind[]; toolName?: string; limit?: number; cursor?: string },
-) {
+  request: R,
+): TraceAnswers[R["type"]] {
+  const answer =
+    request.type === "trace"
+      ? queryTrace(items, request.options)
+      : request.type === "content"
+        ? readTraceContent(items, request.ref, request.cursor)
+        : request.type === "text"
+          ? readTraceText(items, request.ref)
+          : latestReply(items);
+  return answer as TraceAnswers[R["type"]];
+}
+
+/** Pages back from the newest matching item of the worker's conversation. */
+export function queryTrace(items: readonly TraceItem[], options: TraceOptions) {
   const query = JSON.stringify([options.kinds ?? null, options.toolName ?? null]);
   let end = items.length;
   if (options.cursor) {
@@ -99,7 +132,10 @@ export function readTraceContent(items: readonly TraceItem[], ref: string, curso
 }
 
 export function readTraceText(items: readonly TraceItem[], ref: string): string {
-  const blocks = findContent(items, ref);
+  return plainText(findContent(items, ref));
+}
+
+function plainText(blocks: ContentBlock[]): string {
   if (blocks.some((block) => block.type === "unavailable"))
     throw new AgentRequestError("expired_content", "The full text is unavailable");
   if (blocks.some((block) => block.type !== "text"))
@@ -107,14 +143,10 @@ export function readTraceText(items: readonly TraceItem[], ref: string): string 
   return textOf(blocks);
 }
 
-/** The last assistant text after the newest input, which is the latest turn's reply. */
+/** The conversation's closing assistant text, which is a completed turn's reply. */
 export function latestReply(items: readonly TraceItem[]): string | undefined {
-  for (let index = items.length - 1; index >= 0; index--) {
-    const item = items[index]!;
-    if (item.kind === "input") return undefined;
-    if (item.kind === "assistant") return textOf(item.content);
-  }
-  return undefined;
+  const last = items.at(-1);
+  return last?.kind === "assistant" ? plainText(last.content) : undefined;
 }
 
 function textOf(blocks: ContentBlock[]): string {

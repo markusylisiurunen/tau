@@ -33,6 +33,7 @@ import type {
   SubagentRuntimeOutcome,
   SubagentRuntimeSettlement,
 } from "./runtime.js";
+import { answerTraceRequest, type TraceAnswers, type TraceRequest } from "./trace.js";
 import type { NativeSubagentConfig } from "./types.js";
 
 function nativeContent(content: (TextContent | ImageContent)[]): ContentBlock[] {
@@ -136,7 +137,11 @@ export class NativeSubagentRuntime implements SubagentRuntime {
     this.savedRevision = restored?.revision;
   }
 
-  async conversation(): Promise<TraceItem[]> {
+  async readTrace<R extends TraceRequest>(request: R): Promise<TraceAnswers[R["type"]]> {
+    return answerTraceRequest(this.traceItems(), request);
+  }
+
+  private traceItems(): TraceItem[] {
     return this.agent.historyEntriesSnapshot.flatMap(({ id, message }): TraceItem[] => {
       if (message.role === "user")
         return [
@@ -161,27 +166,29 @@ export class NativeSubagentRuntime implements SubagentRuntime {
           },
         ];
       if (message.role !== "assistant") return [];
-      const text = message.content.filter((block) => block.type === "text");
-      return [
-        ...(text.length
-          ? [{ key: id, kind: "assistant" as const, content: nativeContent(text) }]
-          : []),
-        ...message.content.flatMap((block) =>
-          block.type === "toolCall"
-            ? [
-                {
-                  key: `${id}/${block.id}`,
-                  kind: "tool_call" as const,
-                  callId: block.id,
-                  toolName: block.name,
-                  arguments: [
-                    { type: "json" as const, value: JSON.parse(JSON.stringify(block.arguments)) },
-                  ],
-                },
-              ]
-            : [],
-        ),
-      ];
+      // Adjacent text blocks form one entry, and calls keep their place between them.
+      const items: TraceItem[] = [];
+      for (const [index, block] of message.content.entries()) {
+        const last = items.at(-1);
+        if (block.type === "text") {
+          if (last?.kind === "assistant") last.content.push({ type: "text", text: block.text });
+          else
+            items.push({
+              key: `${id}#${index}`,
+              kind: "assistant",
+              content: [{ type: "text", text: block.text }],
+            });
+        } else if (block.type === "toolCall") {
+          items.push({
+            key: `${id}/${block.id}`,
+            kind: "tool_call",
+            callId: block.id,
+            toolName: block.name,
+            arguments: [{ type: "json", value: JSON.parse(JSON.stringify(block.arguments)) }],
+          });
+        }
+      }
+      return items;
     });
   }
 

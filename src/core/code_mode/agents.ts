@@ -18,7 +18,6 @@ import {
   describeSubagentLaunchChoices,
   resolveSubagentEffectiveSettings,
 } from "../subagents/registry.js";
-import { queryTrace, readTraceContent, readTraceText } from "../subagents/trace.js";
 import type {
   ResolveSubagentPrompt,
   SubagentLaunchModel,
@@ -247,16 +246,20 @@ export function createAgentsPackage(
         throw new AgentRequestError("expired_content", "No worker response is available");
       return response;
     }),
-    trace: method(z.tuple([id, traceOptions.optional()]), async ([agentId, filters]) =>
-      queryTrace(await supervisor.conversation(agentId), filters ?? {}),
+    trace: method(z.tuple([id, traceOptions.optional()]), ([agentId, filters]) =>
+      supervisor.readTrace(agentId, { type: "trace", options: filters ?? {} }),
     ),
     readContent: method(
       z.tuple([id, ref, z.strictObject({ cursor: z.string().max(4096).optional() }).optional()]),
-      async ([agentId, contentRef, settings]) =>
-        readTraceContent(await supervisor.conversation(agentId), contentRef, settings?.cursor),
+      ([agentId, contentRef, settings]) =>
+        supervisor.readTrace(agentId, {
+          type: "content",
+          ref: contentRef,
+          ...(settings?.cursor ? { cursor: settings.cursor } : {}),
+        }),
     ),
-    readText: method(z.tuple([id, ref]), async ([agentId, contentRef]) =>
-      readTraceText(await supervisor.conversation(agentId), contentRef),
+    readText: method(z.tuple([id, ref]), ([agentId, contentRef]) =>
+      supervisor.readTrace(agentId, { type: "text", ref: contentRef }),
     ),
     setCompletionNotification: method(z.tuple([id, z.boolean()]), ([agentId, enabled]) => {
       requireCapability(notifications, COMPLETION_NOTIFICATIONS);

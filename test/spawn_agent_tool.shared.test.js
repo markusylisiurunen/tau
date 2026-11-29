@@ -267,9 +267,10 @@ describe("agents capability", () => {
   });
 
   it("returns bounded settled responses and metadata for running workers", async () => {
-    const getLastResponse = vi.fn(async (id) =>
-      id === "empty" ? undefined : `${id} ${"evidence ".repeat(100)}`,
-    );
+    const getLastResponse = vi.fn(async (id) => {
+      if (id === "broken") throw new Error("transcript is gone");
+      return id === "empty" ? undefined : `${id} ${"evidence ".repeat(100)}`;
+    });
     const agents = [
       { id: "done", status: "idle", reason: "completed" },
       {
@@ -278,7 +279,8 @@ describe("agents capability", () => {
         reason: "failed",
         error: { code: "provider-error", message: "failed" },
       },
-      { id: "empty", status: "idle", reason: "interrupted" },
+      { id: "empty", status: "idle", reason: "completed" },
+      { id: "broken", status: "idle", reason: "completed" },
       { id: "busy", status: "working" },
     ].map((state) => ({ ...state, title: state.id, pending: { queue: 0, steer: 0 } }));
     const tool = createWaitForAgentsToolDefinition({
@@ -311,12 +313,12 @@ describe("agents capability", () => {
       truncateToolText(text, { maxLines: 17, maxLineChars: 512, strategy: "middle" }),
     );
     expect(text).toContain("done evidence");
-    expect(text).toContain("partial evidence");
+    expect(text).not.toContain("partial evidence");
+    expect(text).toContain("response: unavailable (transcript is gone)");
     expect(text).toContain("response_complete: false");
-    expect(text).toContain("response_partial: true");
     expect(text).toContain("response: none");
     expect(text).not.toContain("evidence ".repeat(100));
-    expect(getLastResponse.mock.calls.map(([id]) => id)).toEqual(["done", "partial", "empty"]);
+    expect(getLastResponse.mock.calls.map(([id]) => id)).toEqual(["done", "empty", "broken"]);
   });
 });
 
@@ -406,11 +408,16 @@ describe("worker traces", () => {
     );
   });
 
-  it("finds the latest turn's reply only after its newest input", () => {
+  it("takes the reply from the closing assistant text and refuses an unavailable one", () => {
     expect(latestReply(items)).toBe("2");
     expect(latestReply([...items, { key: "u2", kind: "input", content: text("again") }])).toBe(
       undefined,
     );
+    expect(() =>
+      latestReply([
+        { key: "a", kind: "assistant", content: [{ type: "unavailable", reason: "big" }] },
+      ]),
+    ).toThrow(expect.objectContaining({ code: "expired_content" }));
   });
 });
 

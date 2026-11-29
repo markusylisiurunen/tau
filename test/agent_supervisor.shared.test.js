@@ -11,7 +11,6 @@ import { personas } from "../dist/core/personas.js";
 import { renderSubagentPrefixPrompt } from "../dist/core/static/index.js";
 import { AgentSupervisor } from "../dist/core/subagents/agent_supervisor.js";
 import { createMemorySubagentStateStore } from "../dist/core/subagents/state_store.js";
-import { queryTrace } from "../dist/core/subagents/trace.js";
 import { AgentJobRegistry } from "../dist/core/tools/agent_jobs.js";
 import { BashJobRegistry } from "../dist/core/tools/bash_jobs.js";
 import { ToolCatalog } from "../dist/core/tools/catalog.js";
@@ -197,12 +196,55 @@ describe("AgentSupervisor", () => {
     reopened.sendInput({ id: done.id, prompt: "continue", mode: "queue" });
     await reopened.waitForAgents([done.id]);
     expect(
-      queryTrace(await reopened.conversation(done.id), {}).entries.map((entry) => entry.kind),
+      (await reopened.readTrace(done.id, { type: "trace", options: {} })).entries.map(
+        (entry) => entry.kind,
+      ),
     ).toEqual(["input", "assistant", "input", "assistant"]);
     await expect(store.read(done.id)).resolves.toMatchObject({
       historyEntries: expect.objectContaining({ length: 4 }),
     });
     reopened.dispose();
+  });
+
+  it("fails the reopen when a worker's configuration cannot be rebuilt, keeping its state", async () => {
+    const store = createMemorySubagentStateStore();
+    const options = {
+      store,
+      mainAgentId: "main",
+      onEvent: () => {},
+      onCompletion: () => {},
+      recordUsage: () => {},
+    };
+    const supervisor = new AgentSupervisor(options);
+    const spawnOptions = createSpawnOptions();
+    const elsewhere = supervisor.spawn({
+      ...spawnOptions,
+      runtimeConfig: { ...spawnOptions.runtimeConfig, workingDirectory: "/elsewhere" },
+    });
+    getRecord(supervisor, elsewhere.id).runtime.agent.spec.model.stream = () =>
+      createStream(createAssistant("done"));
+    await supervisor.waitForIdle();
+    const saved = [supervisor.getSnapshot(elsewhere.id)];
+    supervisor.dispose();
+    const agents = {
+      ...spawnOptions,
+      ...spawnOptions.agents,
+      cwd: "/repo",
+      subagentSystemPrompt: "child system",
+      autoCompactThresholdTokens: 80000,
+      modelResolver: () => personas[0].model,
+    };
+    await expect(
+      new AgentSupervisor(options).restore(agents, saved, { notifyOnCompletion: false }),
+    ).rejects.toThrow(elsewhere.id);
+    await expect(store.read(elsewhere.id)).resolves.toBeDefined();
+    const fixed = new AgentSupervisor(options);
+    await expect(
+      fixed.restore({ ...agents, resolveSubagentPrompt: async () => "elsewhere system" }, saved, {
+        notifyOnCompletion: false,
+      }),
+    ).resolves.toHaveLength(1);
+    fixed.dispose();
   });
 
   it("opens native history only after runtime construction succeeds", () => {
@@ -680,9 +722,9 @@ describe("worker conversation scheduling", () => {
       pending: { queue: 0, steer: 0 },
     });
     expect(
-      queryTrace(await supervisor.conversation(record.id), { kinds: ["assistant"] }).entries.map(
-        (entry) => entry.content.blocks[0].text,
-      ),
+      (
+        await supervisor.readTrace(record.id, { type: "trace", options: { kinds: ["assistant"] } })
+      ).entries.map((entry) => entry.content.blocks[0].text),
     ).toEqual(["first", "second", "third"]);
     supervisor.dispose();
   });
@@ -710,8 +752,9 @@ describe("worker conversation scheduling", () => {
     await supervisor.waitForAgents([record.id]);
     expect(record.run.response).toBe("steered answer");
     expect(
-      queryTrace(await supervisor.conversation(record.id), { kinds: ["input"] }).entries.at(-1)
-        .content.blocks[0].text,
+      (
+        await supervisor.readTrace(record.id, { type: "trace", options: { kinds: ["input"] } })
+      ).entries.at(-1).content.blocks[0].text,
     ).toMatch(/change focus$/);
     supervisor.dispose();
   });
@@ -927,7 +970,7 @@ describe("nested supervision", () => {
       for (const id of [a.id, sibling.id, "main"]) {
         for (const call of [
           () => scope.read(id),
-          () => scope.conversation(id),
+          () => scope.readTrace(id, { type: "reply" }),
           () => scope.getSnapshot(id),
           () => scope.getLastResponse(id),
           () => scope.sendInput({ id, mode: "queue", prompt: "no" }),

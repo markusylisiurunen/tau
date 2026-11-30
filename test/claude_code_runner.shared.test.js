@@ -207,6 +207,18 @@ describe("bundled Claude Agent SDK runner", () => {
           "assistant",
           { id: "msg_2", role: "assistant", content: [{ type: "text", text: "Done." }] },
         ],
+        [
+          "assistant",
+          {
+            id: "msg_3",
+            role: "assistant",
+            content: [
+              { type: "text", text: "Checking again." },
+              { type: "tool_use", id: "toolu_2", name: "Bash", input: { command: "git status" } },
+              { type: "text", text: "Clean." },
+            ],
+          },
+        ],
       ].map(([type, message], index) => {
         const uuid = `00000000-0000-4000-8000-00000000000${index}`;
         const line = { type, uuid, parentUuid, sessionId, cwd: workspace, message };
@@ -256,12 +268,30 @@ describe("bundled Claude Agent SDK runner", () => {
                 ],
               },
             },
+            { kind: "assistant", content: inline("Checking again.") },
+            {
+              kind: "tool_call",
+              callId: "toolu_2",
+              toolName: "Bash",
+              arguments: {
+                kind: "inline",
+                blocks: [{ type: "json", value: { command: "git status" } }],
+              },
+            },
+            { kind: "assistant", content: inline("Clean.") },
           ],
         },
       });
-      expect(await ask({ type: "reply" })).toEqual({
+      expect(await ask({ type: "reply" })).toEqual({ type: "trace_answer", answer: "Clean." });
+      // Text entries from one saved record keep separate references.
+      const record = "00000000-0000-4000-8000-000000000007";
+      expect(await ask({ type: "text", ref: `${record}#0` })).toEqual({
         type: "trace_answer",
-        answer: "Fixed it. Done.",
+        answer: "Checking again.",
+      });
+      expect(await ask({ type: "text", ref: `${record}#2` })).toEqual({
+        type: "trace_answer",
+        answer: "Clean.",
       });
       expect(await ask({ type: "text", ref: "gone" })).toMatchObject({
         type: "trace_error",

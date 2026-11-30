@@ -456,14 +456,14 @@ function claudeTraceItems(messages: SessionMessage[]): TraceItem[] {
     if (entry.parent_tool_use_id !== null) continue;
     if (entry.type === "assistant") {
       const message = entry.message as SDKAssistantMessage["message"];
-      for (const block of message.content) {
+      for (const [index, block] of message.content.entries()) {
         const last = items.at(-1);
         if (block.type === "text" && block.text) {
           if (response === message.id && last?.kind === "assistant")
             last.content.push({ type: "text", text: block.text });
           else
             items.push({
-              key: entry.uuid,
+              key: `${entry.uuid}#${index}`,
               kind: "assistant",
               content: [{ type: "text", text: block.text }],
             });

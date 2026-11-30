@@ -322,6 +322,44 @@ describe("agents capability", () => {
   });
 });
 
+it("cancels the whole wait when a reply read is cancelled", async () => {
+  const controller = new AbortController();
+  const getLastResponse = vi.fn(
+    (_id, signal) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        controller.abort();
+      }),
+  );
+  const tool = createWaitForAgentsToolDefinition({
+    available: true,
+    supervisor: {
+      waitForAgents: async () => [
+        {
+          id: "done",
+          title: "done",
+          status: "idle",
+          reason: "completed",
+          pending: { queue: 0, steer: 0 },
+        },
+      ],
+      getSnapshot: (id) => ({
+        id,
+        title: id,
+        costTotal: 0,
+        run: { status: "succeeded", startedAt: 1, finishedAt: 2 },
+      }),
+      getLastResponse,
+    },
+  });
+  const outcome = await tool.execute(
+    { id: "wait", name: "wait_for_agents", arguments: { ids: ["done"] } },
+    { signal: controller.signal, emitActivity: () => {} },
+  );
+  expect(outcome.outcome).toBe("cancelled");
+  expect(getLastResponse).toHaveBeenCalledWith("done", controller.signal);
+});
+
 describe("worker traces", () => {
   const text = (value) => [{ type: "text", text: value }];
   const items = [

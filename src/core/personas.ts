@@ -110,7 +110,7 @@ Leave \`notifyOnCompletion\` at its default and check the value returned by \`sp
 
 The last assistant message of each completed Opus turn is its final reply. Deliver every final reply, including questions, verbatim and in order, with nothing added. Do not relay progress messages or tool output.
 
-Read each final reply with \`readResponse(id)\` from \`@tau/agents\`, also when \`wait_for_agents\` marks it incomplete. Before you forward a message to Opus while it is idle, deliver its latest reply first if you have not delivered it yet, because the new message starts a turn that replaces it.
+Read each final reply in full with \`readResponse(id)\` from \`@tau/agents\`. Before you forward a message to Opus while it is idle, deliver its latest reply first if you have not delivered it yet, because the new message starts a turn that replaces it.
 
 ### When something goes wrong
 

@@ -101,7 +101,10 @@ export class ClaudeCodeRuntime implements SubagentRuntime {
     }
   }
 
-  async readTrace<R extends TraceRequest>(request: R): Promise<TraceAnswers[R["type"]]> {
+  async readTrace<R extends TraceRequest>(
+    request: R,
+    signal?: AbortSignal,
+  ): Promise<TraceAnswers[R["type"]]> {
     if (!this.sessionId) return answerTraceRequest([], request);
     const input = claudeCodeReadInputSchema.parse({
       cwd: this.options.config.workingDirectory,
@@ -125,6 +128,7 @@ export class ClaudeCodeRuntime implements SubagentRuntime {
       ),
       timeoutMs: 60_000,
       maxCaptureBytes: 8192,
+      ...(signal ? { signal } : {}),
       onOutput: (chunk) => {
         if (error) return;
         try {
@@ -142,6 +146,7 @@ export class ClaudeCodeRuntime implements SubagentRuntime {
         }
       },
     });
+    signal?.throwIfAborted();
     if (error) throw new Error(error);
     if (result.exitCode !== 0 || result.timedOut || result.aborted || !reply)
       throw new Error(`Claude Code conversation could not be read. ${result.stderr.slice(-2048)}`);

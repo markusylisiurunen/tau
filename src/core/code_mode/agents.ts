@@ -233,7 +233,7 @@ export function createAgentsPackage(
       const [state] = await supervisor.waitForAgents([agentId], signal);
       return state;
     }),
-    readResponse: method(z.tuple([id]), async ([agentId]) => {
+    readResponse: method(z.tuple([id]), async ([agentId], { signal }) => {
       const state = supervisor.read(agentId);
       if (state.status !== "idle" || state.reason !== "completed") {
         throw new AgentRequestError(
@@ -241,25 +241,29 @@ export function createAgentsPackage(
           "The latest worker turn did not complete normally",
         );
       }
-      const response = await supervisor.getLastResponse(agentId);
+      const response = await supervisor.getLastResponse(agentId, signal);
       if (response === undefined)
         throw new AgentRequestError("expired_content", "No worker response is available");
       return response;
     }),
-    trace: method(z.tuple([id, traceOptions.optional()]), ([agentId, filters]) =>
-      supervisor.readTrace(agentId, { type: "trace", options: filters ?? {} }),
+    trace: method(z.tuple([id, traceOptions.optional()]), ([agentId, filters], { signal }) =>
+      supervisor.readTrace(agentId, { type: "trace", options: filters ?? {} }, signal),
     ),
     readContent: method(
       z.tuple([id, ref, z.strictObject({ cursor: z.string().max(4096).optional() }).optional()]),
-      ([agentId, contentRef, settings]) =>
-        supervisor.readTrace(agentId, {
-          type: "content",
-          ref: contentRef,
-          ...(settings?.cursor ? { cursor: settings.cursor } : {}),
-        }),
+      ([agentId, contentRef, settings], { signal }) =>
+        supervisor.readTrace(
+          agentId,
+          {
+            type: "content",
+            ref: contentRef,
+            ...(settings?.cursor ? { cursor: settings.cursor } : {}),
+          },
+          signal,
+        ),
     ),
-    readText: method(z.tuple([id, ref]), ([agentId, contentRef]) =>
-      supervisor.readTrace(agentId, { type: "text", ref: contentRef }),
+    readText: method(z.tuple([id, ref]), ([agentId, contentRef], { signal }) =>
+      supervisor.readTrace(agentId, { type: "text", ref: contentRef }, signal),
     ),
     setCompletionNotification: method(z.tuple([id, z.boolean()]), ([agentId, enabled]) => {
       requireCapability(notifications, COMPLETION_NOTIFICATIONS);

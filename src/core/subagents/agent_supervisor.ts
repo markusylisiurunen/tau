@@ -489,8 +489,12 @@ export class AgentSupervisor {
   }
 
   /** Answers a read of the worker's conversation from the worker itself. */
-  readTrace<R extends TraceRequest>(id: string, request: R): Promise<TraceAnswers[R["type"]]> {
-    return this.requireRecord(id).runtime.readTrace(request);
+  readTrace<R extends TraceRequest>(
+    id: string,
+    request: R,
+    signal?: AbortSignal,
+  ): Promise<TraceAnswers[R["type"]]> {
+    return this.requireRecord(id).runtime.readTrace(request, signal);
   }
 
   async waitForAgents(ids: string[], signal?: AbortSignal): Promise<SubagentConversationState[]> {
@@ -550,10 +554,10 @@ export class AgentSupervisor {
    * The reply of the latest turn, read from the worker's conversation. Only a completed turn has
    * one, because the conversation of a failed turn may not show where that turn began.
    */
-  async getLastResponse(id: string): Promise<string | undefined> {
+  async getLastResponse(id: string, signal?: AbortSignal): Promise<string | undefined> {
     const record = this.requireRecord(id);
     if (record.run.status !== "succeeded") return undefined;
-    return await record.runtime.readTrace({ type: "reply" });
+    return await record.runtime.readTrace({ type: "reply" }, signal);
   }
 
   getSnapshot(id: string): SubagentStateSnapshot | undefined {
@@ -766,16 +770,16 @@ export class ScopedAgentSupervisor {
     for (const id of ids) this.check(id);
     return this.supervisor.waitForAgents(ids, signal);
   }
-  readTrace<R extends TraceRequest>(id: string, request: R) {
+  readTrace<R extends TraceRequest>(id: string, request: R, signal?: AbortSignal) {
     this.check(id);
-    return this.supervisor.readTrace(id, request);
+    return this.supervisor.readTrace(id, request, signal);
   }
   getSnapshot(id: string) {
     this.check(id);
     return this.supervisor.getSnapshot(id);
   }
-  getLastResponse(id: string) {
+  getLastResponse(id: string, signal?: AbortSignal) {
     this.check(id);
-    return this.supervisor.getLastResponse(id);
+    return this.supervisor.getLastResponse(id, signal);
   }
 }

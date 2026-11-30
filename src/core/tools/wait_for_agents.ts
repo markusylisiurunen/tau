@@ -153,8 +153,10 @@ export function createWaitForAgentsToolDefinition(
               agents.map(async (agent) => {
                 if (agent.status !== "idle" || agent.reason !== "completed") return undefined;
                 try {
-                  return { text: await supervisor.getLastResponse(agent.id) };
+                  return { text: await supervisor.getLastResponse(agent.id, signal) };
                 } catch (error) {
+                  // Cancellation ends the whole wait, not just this worker's read.
+                  if (signal.aborted) throw error;
                   return { error: error instanceof Error ? error.message : String(error) };
                 }
               }),

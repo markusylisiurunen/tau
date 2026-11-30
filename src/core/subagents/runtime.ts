@@ -32,7 +32,10 @@ export type SubagentRuntimeSettlement = {
 
 export interface SubagentRuntime {
   /** Answers from the worker's conversation, which is the only record of what it did. */
-  readTrace<R extends TraceRequest>(request: R): Promise<TraceAnswers[R["type"]]>;
+  readTrace<R extends TraceRequest>(
+    request: R,
+    signal?: AbortSignal,
+  ): Promise<TraceAnswers[R["type"]]>;
   readonly model: SubagentStateSnapshot["model"];
   readonly contextWindow: number;
   readonly pendingSteering: number;

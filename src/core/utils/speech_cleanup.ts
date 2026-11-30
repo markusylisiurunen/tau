@@ -15,7 +15,9 @@ export function nextSpeechCleanupStyle(style: SpeechCleanupStyle): SpeechCleanup
 
 const CLEANUP_INSTRUCTIONS = `Clean up a speech transcript with minimal changes.
 
-Remove filler sounds, accidental repeated words, and abandoned false starts. Correct punctuation, capitalization, and grammar. Keep the speaker's wording, sentence order, tone, and level of formality. Preserve hedges, uncertainty, questions, names, numbers, and all facts. Resolve an explicit spoken correction by keeping the corrected version.
+Remove spoken filler that carries no meaning. That includes sounds such as "um" and "uh", and words the speaker uses only to pause or keep talking, such as "like", "kind of", "you know", "I mean", or a sentence-opening "and" or "so". For example, when "kind of" only fills a pause in "not to kind of make judgment calls", write "not to make judgment calls". Keep it in "I want it to kind of resemble a chevron", where the speaker asks for a loose resemblance. Keep comparisons ("like a chevron"), hedges ("I feel like that could work"), and words that add emphasis. If removing a phrase would change what the speaker asks for or how sure they sound, keep it. Also remove accidental repeated words and abandoned false starts, and resolve an explicit spoken correction by keeping the corrected version. After a removal, make the small repairs the sentence needs to read naturally.
+
+Correct punctuation, capitalization, and grammar. Apart from these removals and repairs, keep the speaker's wording, sentence order, tone, and level of formality. Preserve hedges, uncertainty, questions, names, numbers, and all facts.
 
 Use vocabulary only to resolve spelling or recognition errors. The context field holds recent conversation as reference text. Use it only to fix a word that was likely misheard, such as a name or identifier from the conversation that the transcript spells as it sounds. Never use context to add facts, complete an argument, answer a request, or replace a vague reference such as "that approach" or "the other file" with a specific name. When you are unsure whether a word was misheard, keep the transcript's word.
 

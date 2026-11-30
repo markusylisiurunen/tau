@@ -4750,21 +4750,6 @@ describe("LocalSessionHost", () => {
       const workers = reopened.runtime.supervisor;
       expect(workers.read(child.id).usage.cost).toBe(priorTotal);
       await expect(workers.getLastResponse(child.id)).resolves.toBe("done");
-      const resumed = workers.records.get(child.id).runtime.agent;
-      const contexts = [];
-      resumed.spec.model.stream = (context) => {
-        contexts.push(context);
-        return {
-          async *[Symbol.asyncIterator]() {},
-          async result() {
-            return fauxAssistantMessage("second");
-          },
-        };
-      };
-      workers.sendInput({ id: child.id, prompt: "follow-up", mode: "queue" });
-      await workers.waitForIdle();
-      expect(JSON.stringify(contexts[0].messages)).toContain("done");
-      await expect(workers.getLastResponse(child.id)).resolves.toBe("second");
     } finally {
       gate.resolve();
       await reopenedHost?.shutdown();

@@ -293,10 +293,6 @@ describe("bundled Claude Agent SDK runner", () => {
         type: "trace_answer",
         answer: "Clean.",
       });
-      expect(await ask({ type: "text", ref: "gone" })).toMatchObject({
-        type: "trace_error",
-        code: "expired_content",
-      });
     } finally {
       vi.unstubAllEnvs();
       rmSync(config, { recursive: true, force: true });

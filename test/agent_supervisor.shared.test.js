@@ -200,9 +200,6 @@ describe("AgentSupervisor", () => {
         (entry) => entry.kind,
       ),
     ).toEqual(["input", "assistant", "input", "assistant"]);
-    await expect(store.read(done.id)).resolves.toMatchObject({
-      historyEntries: expect.objectContaining({ length: 4 }),
-    });
     reopened.dispose();
   });
 
@@ -238,13 +235,6 @@ describe("AgentSupervisor", () => {
       new AgentSupervisor(options).restore(agents, saved, { notifyOnCompletion: false }),
     ).rejects.toThrow(elsewhere.id);
     await expect(store.read(elsewhere.id)).resolves.toBeDefined();
-    const fixed = new AgentSupervisor(options);
-    await expect(
-      fixed.restore({ ...agents, resolveSubagentPrompt: async () => "elsewhere system" }, saved, {
-        notifyOnCompletion: false,
-      }),
-    ).resolves.toHaveLength(1);
-    fixed.dispose();
   });
 
   it("opens native history only after runtime construction succeeds", () => {

@@ -10,6 +10,7 @@ import {
   LEGACY_SESSION_MODEL_CONTEXT_KEY,
   STORED_SESSION_DOCUMENT_FORMAT,
   STORED_SESSION_DOCUMENT_VERSION,
+  UnsupportedStoredSessionVersionError,
 } from "../dist/store/session_snapshot_migrations.js";
 import { SessionStoreConflictError } from "../dist/store/session_store.js";
 import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
@@ -59,6 +60,64 @@ async function withTempStore(test) {
 }
 
 describe("FileSessionStore", () => {
+  it("saves a subagent's conversation beside its session and rejects newer formats", async () => {
+    await withTempStore(async (store, directory) => {
+      const states = store.subagentStates("session-1");
+      const state = {
+        agentId: "child",
+        revision: 3,
+        modelContextKey: "openai/gpt:medium",
+        historyEntries: [
+          { id: "u", message: { role: "user", content: "task", timestamp: 1 } },
+          {
+            id: "a",
+            message: {
+              role: "assistant",
+              content: [
+                { type: "text", text: "running" },
+                { type: "toolCall", id: "call", name: "bash", arguments: { command: "pwd" } },
+              ],
+              api: "openai-responses",
+              provider: "openai",
+              model: "gpt",
+              usage: {
+                input: 1,
+                output: 1,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 2,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+              stopReason: "toolUse",
+              timestamp: 2,
+            },
+          },
+          {
+            id: "r",
+            message: {
+              role: "toolResult",
+              toolCallId: "call",
+              toolName: "bash",
+              content: [{ type: "text", text: "/repo" }],
+              isError: false,
+              timestamp: 3,
+            },
+          },
+        ],
+      };
+      await states.save("child", state);
+      await expect(store.subagentStates("session-1").read("child")).resolves.toEqual(state);
+      await states.remove("child");
+      await expect(states.read("child")).resolves.toBeUndefined();
+
+      const saved = join(directory, "c2Vzc2lvbi0x.json.subagents");
+      await writeFile(join(saved, "Y2hpbGQ.json"), JSON.stringify({ version: 999, state: {} }));
+      await expect(states.read("child")).rejects.toBeInstanceOf(
+        UnsupportedStoredSessionVersionError,
+      );
+    });
+  });
+
   it("excludes another process and recovers ownership after its exit", async () => {
     await withTempStore(async (store, directory) => {
       const child = spawn(
@@ -484,6 +543,21 @@ describe("FileSessionStore", () => {
         state: "settled",
         outcome: legacy.messages.find((message) => message.id === "entry-1").turn,
       };
+      await expect(store.loadSession("session-1")).resolves.toEqual(snapshot);
+    });
+  });
+
+  it("drops subagents saved before they could be reopened, keeping session history", async () => {
+    await withTempStore(async (store, directory) => {
+      const snapshot = createSnapshot("session-1", "hello");
+      const legacy = structuredClone(snapshot);
+      legacy.agents.child = {};
+      legacy.facets.child = { subject: { type: "agent", id: "child" } };
+      await mkdir(directory, { recursive: true });
+      await writeFile(
+        join(directory, "c2Vzc2lvbi0x.json"),
+        JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 17, snapshot: legacy }),
+      );
       await expect(store.loadSession("session-1")).resolves.toEqual(snapshot);
     });
   });

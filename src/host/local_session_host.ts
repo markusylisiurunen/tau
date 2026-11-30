@@ -439,6 +439,7 @@ export class LocalSessionHost implements TauSessionHost {
       eventSink: async (event) => await hostedSession.enqueueRuntimeEvent(event),
       subagentEventSink: async (event) => await hostedSession.recordSubagentEvent(event),
       history: this.history.query(this.historyRemote),
+      subagentStates: this.store.subagentStates(sessionId),
       openSubagentHistory: (child) => {
         const recorder = new HistoryRecorder(
           this.history.openSession(
@@ -1949,7 +1950,24 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
   async reconcileRecoveredState(recovery: AgentStateRecovery): Promise<void> {
     this.assertActive();
+    const restored = await this.runtime.restoreSubagents([...this.agents.values()]);
     await this.enqueueMutation(async () => {
+      for (const agent of restored) this.agents.set(agent.id, agent);
+      // A subagent whose conversation cannot be found or rebuilt cannot continue, so the
+      // snapshot commit below removes it.
+      for (const id of this.agents.keys()) {
+        if (this.session.hasSubagent(id)) continue;
+        this.appendNoticeTimelineItem(`subagent-unavailable-${id}`, Date.now(), {
+          kind: "tau.subagent.unavailable",
+          version: 1,
+          severity: "warn",
+          subject: { type: "session" },
+          presentation: projectSessionProtocolNoticePresentation("subagent could not be reopened", [
+            id,
+          ]),
+          data: { id },
+        });
+      }
       const recoveredTools: Array<{
         tool: Exclude<SessionProtocolToolRun, { status: "streaming" }>;
         result: AgentStateRecovery["recoveredToolResults"][number];
@@ -1972,7 +1990,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         this.tools.set(tool.id, nextTool);
         recoveredTools.push({ tool: nextTool, result: recovered });
       }
-      await this.commitSnapshot();
+      await this.commitSnapshot({ removeMissingAgents: true });
       for (const { tool, result } of recoveredTools) {
         await this.appendToolHistory(tool, result.historyEntryId, result.message);
       }
@@ -3559,13 +3577,6 @@ function normalizeRecoveredSnapshot(snapshot: SessionProtocolSnapshot): {
         outcome: abortedTurnOutcome(),
       };
     }
-  }
-  if (Object.keys(recovered.agents).length > 0) {
-    changed = true;
-    recovered.agents = {};
-    recovered.facets = Object.fromEntries(
-      Object.entries(recovered.facets).filter(([, facet]) => facet.subject.type !== "agent"),
-    );
   }
   const recoveredAt = Date.now();
   for (const [id, operation] of Object.entries(recovered.operations)) {

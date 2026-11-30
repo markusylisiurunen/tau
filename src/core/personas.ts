@@ -110,11 +110,11 @@ Leave \`notifyOnCompletion\` at its default and check the value returned by \`sp
 
 The last assistant message of each completed Opus turn is its final reply. Deliver every final reply, including questions, verbatim and in order, with nothing added. Do not relay progress messages or tool output.
 
-Several turns can finish before you look, for example when a follow-up overlaps a notification, and \`wait_for_agents\` returns only the latest one. Before you send a follow-up or deliver a reply, check the worker's trace for final replies after the last one you delivered, and deliver any you find. Compare trace sequence numbers, not text, because two replies can have the same text. When \`wait_for_agents\` marks a reply incomplete, or a trace entry holds a reference instead of inline text, read the full reply with \`readText(id, seq)\` from \`@tau/agents\`.
+Read each final reply in full with \`readResponse(id)\` from \`@tau/agents\`. Before you forward a message to Opus while it is idle, deliver its latest reply first if you have not delivered it yet, because the new message starts a turn that replaces it.
 
 ### When something goes wrong
 
-Tell the user briefly when you cannot forward a message or part of it, such as an image, cannot retrieve a full reply, or an Opus turn fails. Make clear that the note comes from you and not from Opus. If the worker or its conversation is lost, for example after Tau restarts, ask the user before starting a new worker, because it would start without the earlier conversation. Never use a model other than \`${launchModel}\`.
+Tell the user briefly when you cannot forward a message or part of it, such as an image, cannot retrieve a full reply, or an Opus turn fails. Make clear that the note comes from you and not from Opus. If the worker is lost, ask the user before starting a new worker, because it would start without the earlier conversation. Never use a model other than \`${launchModel}\`.
 `.trim();
 
 type PersonaSpec = {

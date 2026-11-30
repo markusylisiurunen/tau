@@ -1,11 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import { HistoryRecorder } from "../dist/core/history/recorder.js";
 import { resolveModel } from "../dist/core/models/catalog.js";
+import { personas } from "../dist/core/personas.js";
 import { AgentSupervisor } from "../dist/core/subagents/agent_supervisor.js";
 import { claudeCodeOptions } from "../dist/core/subagents/claude_code_runner.js";
 import { ClaudeCodeRuntime } from "../dist/core/subagents/claude_code_runtime.js";
 import { parseSubagentLaunchModel } from "../dist/core/subagents/launch_model.js";
-import { boundedHistoryText, boundedHistoryValue } from "../dist/core/subagents/trace.js";
+import { createMemorySubagentStateStore } from "../dist/core/subagents/state_store.js";
+import {
+  answerTraceRequest,
+  boundedHistoryText,
+  boundedHistoryValue,
+} from "../dist/core/subagents/trace.js";
 
 const sessionId = "ce4518fa-4b3f-44ef-a1a3-2f7edc024b8d";
 const prefix = "tau-claude-code:";
@@ -41,21 +47,31 @@ function emit(options, event) {
   options.onOutput(Buffer.from(`${prefix}${JSON.stringify(event)}\n`));
 }
 
-function fixture(run) {
+function fixture(run, { conversation = [] } = {}) {
   const calls = [];
+  const reads = [];
   const events = [];
   const recordUsage = vi.fn();
   const backend = {
     runNodeScript: vi.fn(async (script, args, options) => {
-      const input = JSON.parse(options.stdin).input;
+      const { entry, input } = JSON.parse(options.stdin);
+      if (entry === "readClaudeCodeConversation") {
+        reads.push(input);
+        const answer = answerTraceRequest(conversation, input.request);
+        emit(options, { type: "trace_answer", ...(answer === undefined ? {} : { answer }) });
+        return ok;
+      }
       calls.push({ input, options, script, args });
       return await run(input, options, calls.length);
     }),
   };
   const openHistory = vi.fn();
+  const onCompletion = vi.fn();
   const supervisor = new AgentSupervisor({
+    store: createMemorySubagentStateStore(),
     mainAgentId: "main",
     onEvent: (event) => events.push(event),
+    onCompletion,
     recordUsage,
     openHistory,
   });
@@ -78,7 +94,18 @@ function fixture(run) {
       config: {},
       backend,
     });
-  return { supervisor, spawn, calls, events, recordUsage, backend, openHistory };
+  const agents = { persona: personas[0], modelResolver: resolveModel, backend };
+  return {
+    supervisor,
+    spawn,
+    agents,
+    calls,
+    reads,
+    events,
+    recordUsage,
+    onCompletion,
+    openHistory,
+  };
 }
 
 describe("Claude Code launch models", () => {
@@ -183,7 +210,63 @@ describe("Claude Code supervised lifecycle", () => {
       workingDirectory: "/remote/workspace",
       createdAt: expect.any(Number),
     });
-    f.supervisor.reset();
+    f.supervisor.dispose();
+  });
+
+  it("reopens its Claude session and reads the reply from it without counting usage twice", async () => {
+    const first = fixture(async (_input, options) => {
+      emit(options, { type: "session", id: sessionId });
+      emit(options, result("first answer", 10));
+      return ok;
+    });
+    const { id } = first.spawn();
+    await first.supervisor.waitForIdle();
+    const saved = first.supervisor.getSnapshot(id);
+    expect(saved.claudeCodeSessionId).toBe(sessionId);
+    first.supervisor.dispose();
+
+    const conversation = [
+      { key: "u1", kind: "input", content: [{ type: "text", text: "first task" }] },
+      { key: "a1", kind: "assistant", content: [{ type: "text", text: "first answer" }] },
+    ];
+    // Claude Code reports totals for the whole resumed session.
+    const reopened = fixture(
+      async (_input, options) => {
+        emit(options, result("second answer", 25));
+        return ok;
+      },
+      { conversation },
+    );
+    const restored = await reopened.supervisor.restore(reopened.agents, [saved], {
+      notifyOnCompletion: false,
+    });
+    expect(restored.map((state) => state.id)).toEqual([id]);
+    expect(reopened.supervisor.read(id)).toMatchObject({ status: "idle", reason: "completed" });
+    await expect(reopened.supervisor.getLastResponse(id)).resolves.toBe("first answer");
+    expect(reopened.reads).toEqual([
+      { cwd: "/remote/workspace", sessionId, request: { type: "reply" } },
+    ]);
+    expect(reopened.calls).toEqual([]);
+
+    reopened.supervisor.sendInput({ id, prompt: "follow up", mode: "queue" });
+    await reopened.supervisor.waitForIdle();
+    expect(reopened.calls[0].input).toMatchObject({ sessionId, prompt: "follow up" });
+    expect(reopened.supervisor.read(id).usage).toMatchObject({ input: 25, cost: 0.25 });
+    expect(reopened.recordUsage.mock.calls.map(([entry]) => entry.usage.input)).toEqual([15]);
+    expect(reopened.onCompletion).not.toHaveBeenCalled();
+    reopened.supervisor.dispose();
+  });
+
+  it("cannot be reopened before Claude Code reported its session", async () => {
+    const first = fixture(async () => ({ ...ok, exitCode: 1 }));
+    const { id } = first.spawn();
+    await first.supervisor.waitForIdle();
+    const saved = first.supervisor.getSnapshot(id);
+    first.supervisor.dispose();
+    const reopened = fixture(async () => ok);
+    await expect(
+      reopened.supervisor.restore(reopened.agents, [saved], { notifyOnCompletion: false }),
+    ).resolves.toEqual([]);
   });
 
   it("deduplicates message usage across blocks, interruption, and resumed results", async () => {
@@ -231,7 +314,7 @@ describe("Claude Code supervised lifecycle", () => {
     expect(f.recordUsage.mock.calls.reduce((total, [entry]) => total + entry.cost.total, 0)).toBe(
       0.15,
     );
-    f.supervisor.reset();
+    f.supervisor.dispose();
   });
 
   it("interrupts through the backend signal and permits a follow-up on the same session", async () => {
@@ -262,7 +345,7 @@ describe("Claude Code supervised lifecycle", () => {
     );
     expect((await f.supervisor.waitForAgents([id]))[0].reason).toBe("completed");
     expect(f.calls[1].input.sessionId).toBe(sessionId);
-    f.supervisor.reset();
+    f.supervisor.dispose();
   });
 
   it("disposes running Claude children when their origins are removed", async () => {
@@ -342,7 +425,7 @@ describe("Claude Code supervised lifecycle", () => {
     expect(history[0]).toMatchObject({ type: "message", entry: { id: "answer" } });
     expect(history[0].entry.timestamp).toBeGreaterThanOrEqual(startedAt);
     expect(history[0].entry.timestamp).toBeLessThanOrEqual(Date.now());
-    f.supervisor.reset();
+    f.supervisor.dispose();
   });
 
   it("pairs a replayed unfinished call after interruption", async () => {
@@ -392,7 +475,7 @@ describe("Claude Code supervised lifecycle", () => {
     ]);
     expect(entries[0].timestamp).toBeGreaterThanOrEqual(startedAt);
     expect(entries[0].timestamp).toBeLessThanOrEqual(Date.now());
-    f.supervisor.reset();
+    f.supervisor.dispose();
   });
 
   it.each(["malformed", "exit"])("fails closed on %s results", async (kind) => {
@@ -406,7 +489,7 @@ describe("Claude Code supervised lifecycle", () => {
     const [state] = await f.supervisor.waitForAgents([id]);
     expect(state.reason).toBe("failed");
     expect(f.calls).toHaveLength(1);
-    f.supervisor.reset();
+    f.supervisor.dispose();
   });
 
   it("preserves queued input when steering delivery fails", async () => {
@@ -439,11 +522,8 @@ describe("Claude Code supervised lifecycle", () => {
         "queued task",
       ]);
       expect(f.supervisor.read(id).pending).toEqual({ queue: 0, steer: 0 });
-      expect(f.supervisor.getTrace(id).trace({ kinds: ["notice"] }).entries).toEqual(
-        expect.arrayContaining([expect.objectContaining({ code: "input.discarded" })]),
-      );
     } finally {
-      f.supervisor.reset();
+      f.supervisor.dispose();
     }
   });
 
@@ -456,7 +536,7 @@ describe("Claude Code supervised lifecycle", () => {
     const id = f.spawn().id;
     await f.supervisor.waitForAgents([id]);
     expect(f.supervisor.getSnapshot(id).run.response).toBe("valmista: ää 漢");
-    f.supervisor.reset();
+    f.supervisor.dispose();
   });
 });
 

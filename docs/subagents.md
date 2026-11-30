@@ -63,7 +63,7 @@ In the TUI, Alt+Down selects a running subagent and Ctrl+G interrupts it. Interr
 
 ## Lifetime
 
-Subagents belong to the running session on the host. They keep running when clients detach. They end when the host unloads the session, and none survive a host restart, so important results should reach the main agent or a file before that. Rewind removes subagents started by the removed messages, and it is refused while a subagent is running.
+Subagents are saved with their session. They keep running when clients detach, and after the host unloads the session or restarts they come back idle with their conversation, so the main agent can send a follow-up to the same ID. A restart interrupts a running subagent turn and drops its pending messages. If a subagent's model or project instructions cannot be loaded, the session does not open until that is fixed. Rewind removes subagents started by the removed messages, and it is refused while a subagent is running.
 
 Running subagents keep their setup after `/reload`. Subagents are recorded in [history](history.md) as child sessions.
 
@@ -95,4 +95,4 @@ These workers differ from native subagents:
 - They get Claude Code's Bash, Read, Glob, Grep, Write, Edit, WebSearch, WebFetch, and Skill tools.
 - They run with permission checks bypassed and the Claude Code sandbox disabled, so review the local Claude settings first.
 - They cannot start subagents or use Tau's `code` capabilities, `tau_docs`, or MCP connections. Hooks and automatic memory are off.
-- A follow-up resumes the same Claude session while the parent session is alive.
+- A follow-up resumes the same Claude session, also after a host restart, as long as Claude Code's saved session is still on the execution environment.

@@ -212,6 +212,7 @@ function createRunningSubagentState(id = "child-1") {
     },
     workingDirectory: "/repo",
     createdAt: 1,
+    originHistoryEntryId: "origin",
     run: {
       revision: 1,
       status: "running",
@@ -3335,6 +3336,7 @@ describe("LocalSessionHost", () => {
           },
           workingDirectory: "/repo",
           createdAt: 1,
+          originHistoryEntryId: "origin",
           run: {
             revision: 1,
             status: "running",
@@ -3787,7 +3789,7 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("loads version 14 worker ancestry and prompt context before recovering live-only workers", async () => {
+  it("loads version 14 prompt context without recovering live-only workers", async () => {
     const directory = mkdtempSync(join(tmpdir(), "tau-nested-recovery-"));
     const host = createHost(new FileSessionStore({ directory }));
     let recoveredHost;
@@ -3810,7 +3812,7 @@ describe("LocalSessionHost", () => {
       );
       const store = new FileSessionStore({ directory });
       const loaded = await store.loadSession(snapshot.sessionId);
-      expect(loaded.agents[agent.id]).toMatchObject({ parentId: snapshot.sessionId, depth: 1 });
+      expect(loaded.agents).toEqual({});
       expect(loaded.bootstrap.prompt.subagentSystemPrompt).toBe(basePrompt);
       recoveredHost = createHost(store);
       const recovered = await recoveredHost.observeSession(snapshot.sessionId);
@@ -3825,7 +3827,7 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("discards and persists unrecoverable subagent presentation on every recovery", async () => {
+  it("removes a subagent it cannot reopen and reports it once", async () => {
     const store = new MemorySessionStore();
     const storedSnapshot = createStoredSnapshot({
       sessionId: "stored-subagent",
@@ -3836,7 +3838,7 @@ describe("LocalSessionHost", () => {
           id: "agent-1",
 
           title: "stale child",
-          parentId: "main",
+          parentId: "stored-subagent",
           depth: 1,
           availability: "idle",
           model: {
@@ -3846,6 +3848,7 @@ describe("LocalSessionHost", () => {
           },
           workingDirectory: "/repo",
           createdAt: 1,
+          originHistoryEntryId: "origin",
           run: {
             revision: 1,
             status: "succeeded",
@@ -3914,9 +3917,29 @@ describe("LocalSessionHost", () => {
       },
       agents: {},
       facets: { "session-facet": storedSnapshot.facets["session-facet"] },
+      timeline: {
+        epoch: 1,
+        sequence: 1,
+        items: [
+          expect.objectContaining({
+            notice: expect.objectContaining({
+              kind: "tau.subagent.unavailable",
+              data: { id: "agent-1" },
+            }),
+          }),
+        ],
+      },
     });
     await expect(recoveredSession.snapshot()).resolves.toEqual(persisted);
     expect(recoveredSession.session.hasSubagent("agent-1")).toBe(false);
+    await host.shutdown();
+    const reopenedHost = createHost(store);
+    try {
+      const reopened = await reopenedHost.observeSession(storedSnapshot.sessionId);
+      expect((await reopened.snapshot()).timeline).toEqual(persisted.timeline);
+    } finally {
+      await reopenedHost.shutdown();
+    }
   });
 
   it("lists and canonicalizes unversioned sessions before recovery returns", async () => {
@@ -4659,7 +4682,10 @@ describe("LocalSessionHost", () => {
   });
 
   it("keeps running subagents alive after release and preserves idle workers under retention", async () => {
-    const host = createHost(new MemorySessionStore());
+    const directory = mkdtempSync(join(tmpdir(), "tau-workers-"));
+    const store = new FileSessionStore({ directory });
+    const host = createHost(store);
+    let reopenedHost;
     const gate = deferred();
     try {
       const session = await host.createSession(localCreateInput);
@@ -4694,7 +4720,9 @@ describe("LocalSessionHost", () => {
           yield* [];
         },
         async result() {
-          return fauxAssistantMessage("done");
+          const message = fauxAssistantMessage("done");
+          message.usage.cost.input = message.usage.cost.total = 0.01;
+          return message;
         },
       });
       await vi.waitFor(() => expect(agent.status).toBe("running"));
@@ -4708,12 +4736,25 @@ describe("LocalSessionHost", () => {
       await supervisor.waitForIdle();
       expect(await host.observeSession(session.sessionId)).toBe(session);
       expect(supervisor.read(child.id).status).toBe("idle");
+      const priorTotal = (await session.snapshot()).costTotal;
+      expect(priorTotal).toBe(0.01);
+      // A failed parent rewind leaves the committed worker recoverable.
+      expect(supervisor.retainOrigins(new Set())).toEqual([child.id]);
       host.setRetention(session.sessionId, null);
       host.releaseSession(session);
       expect(await host.collectSession(session.sessionId)).toEqual({ disposed: true });
+      await host.shutdown();
+      reopenedHost = createHost(new FileSessionStore({ directory }));
+      const reopened = await reopenedHost.observeSession(session.sessionId);
+      expect((await reopened.snapshot()).costTotal).toBe(priorTotal);
+      const workers = reopened.runtime.supervisor;
+      expect(workers.read(child.id).usage.cost).toBe(priorTotal);
+      await expect(workers.getLastResponse(child.id)).resolves.toBe("done");
     } finally {
       gate.resolve();
+      await reopenedHost?.shutdown();
       await host.shutdown();
+      rmSync(directory, { force: true, recursive: true });
     }
   });
 

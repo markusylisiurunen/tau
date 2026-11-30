@@ -10,7 +10,12 @@ import {
 } from "../dist/core/code_mode/agents.js";
 import { loadModelResolver } from "../dist/core/models/catalog.js";
 import { personas } from "../dist/core/personas.js";
-import { AgentTrace } from "../dist/core/subagents/trace.js";
+import {
+  latestReply,
+  queryTrace,
+  readTraceContent,
+  readTraceText,
+} from "../dist/core/subagents/trace.js";
 import { truncateToolText } from "../dist/core/tools/presentation.js";
 import { createWaitForAgentsToolDefinition } from "../dist/core/tools/wait_for_agents.js";
 
@@ -236,7 +241,7 @@ describe("agents capability", () => {
 
   it("reads the whole response only after the latest worker turn completes normally", async () => {
     const text = "x".repeat(100_001);
-    const getLastResponse = vi.fn(() => ({ seq: 7, text, complete: true }));
+    const getLastResponse = vi.fn(async () => text);
     const { api, supervisor } = fixture({ supervisor: { getLastResponse } });
     for (const state of [
       { status: "working" },
@@ -249,7 +254,7 @@ describe("agents capability", () => {
     expect(getLastResponse).not.toHaveBeenCalled();
     supervisor.read.mockReturnValue({ status: "idle", reason: "completed" });
     await expect(api.readResponse(["worker"], context())).resolves.toBe(text);
-    getLastResponse.mockReturnValueOnce(undefined);
+    getLastResponse.mockResolvedValueOnce(undefined);
     await expect(api.readResponse(["worker"], context())).rejects.toThrow();
   });
 
@@ -262,15 +267,10 @@ describe("agents capability", () => {
   });
 
   it("returns bounded settled responses and metadata for running workers", async () => {
-    const getLastResponse = vi.fn((id) =>
-      id === "empty"
-        ? undefined
-        : {
-            seq: 7,
-            text: `${id} ${"evidence ".repeat(100)}`,
-            complete: true,
-          },
-    );
+    const getLastResponse = vi.fn(async (id) => {
+      if (id === "broken") throw new Error("transcript is gone");
+      return id === "empty" ? undefined : `${id} ${"evidence ".repeat(100)}`;
+    });
     const agents = [
       { id: "done", status: "idle", reason: "completed" },
       {
@@ -279,7 +279,8 @@ describe("agents capability", () => {
         reason: "failed",
         error: { code: "provider-error", message: "failed" },
       },
-      { id: "empty", status: "idle", reason: "interrupted" },
+      { id: "empty", status: "idle", reason: "completed" },
+      { id: "broken", status: "idle", reason: "completed" },
       { id: "busy", status: "working" },
     ].map((state) => ({ ...state, title: state.id, pending: { queue: 0, steer: 0 } }));
     const tool = createWaitForAgentsToolDefinition({
@@ -312,75 +313,149 @@ describe("agents capability", () => {
       truncateToolText(text, { maxLines: 17, maxLineChars: 512, strategy: "middle" }),
     );
     expect(text).toContain("done evidence");
-    expect(text).toContain("partial evidence");
-    expect(text).toContain("response_seq: 7");
+    expect(text).not.toContain("partial evidence");
+    expect(text).toContain("response: unavailable (transcript is gone)");
     expect(text).toContain("response_complete: false");
-    expect(text).toContain("response_partial: true");
     expect(text).toContain("response: none");
     expect(text).not.toContain("evidence ".repeat(100));
-    expect(getLastResponse.mock.calls.map(([id]) => id)).toEqual(["done", "partial", "empty"]);
+    expect(getLastResponse.mock.calls.map(([id]) => id)).toEqual(["done", "empty", "broken"]);
   });
 });
 
+it("cancels the whole wait when a reply read is cancelled", async () => {
+  const controller = new AbortController();
+  const getLastResponse = vi.fn(
+    (_id, signal) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        controller.abort();
+      }),
+  );
+  const tool = createWaitForAgentsToolDefinition({
+    available: true,
+    supervisor: {
+      waitForAgents: async () => [
+        {
+          id: "done",
+          title: "done",
+          status: "idle",
+          reason: "completed",
+          pending: { queue: 0, steer: 0 },
+        },
+      ],
+      getSnapshot: (id) => ({
+        id,
+        title: id,
+        costTotal: 0,
+        run: { status: "succeeded", startedAt: 1, finishedAt: 2 },
+      }),
+      getLastResponse,
+    },
+  });
+  const outcome = await tool.execute(
+    { id: "wait", name: "wait_for_agents", arguments: { ids: ["done"] } },
+    { signal: controller.signal, emitActivity: () => {} },
+  );
+  expect(outcome.outcome).toBe("cancelled");
+  expect(getLastResponse).toHaveBeenCalledWith("done", controller.signal);
+});
+
 describe("worker traces", () => {
-  it("retains image content beyond 16 MiB and evicts it at 64 MiB", () => {
-    const trace = new AgentTrace();
-    const content = [{ type: "image", mimeType: "image/png", data: "x".repeat(5 * 1024 * 1024) }];
-    trace.append({ kind: "assistant", content });
-    const first = trace.trace({}).entries[0];
-    for (let i = 1; i < 4; i++) trace.append({ kind: "assistant", content });
-    expect(trace.trace({}).historyEvicted).toBe(false);
-    expect(trace.readContent({ ref: first.content.ref }).blocks).toEqual(content);
-    for (let i = 4; i < 13; i++) trace.append({ kind: "assistant", content });
-    expect(trace.trace({}).historyEvicted).toBe(true);
-    expect(() => trace.readContent({ ref: first.content.ref })).toThrow();
+  const text = (value) => [{ type: "text", text: value }];
+  const items = [
+    { key: "u1", kind: "input", content: text("task") },
+    { key: "a1", kind: "assistant", content: text("0") },
+    { key: "a1/c1", kind: "tool_call", callId: "c1", toolName: "bash", arguments: [] },
+    {
+      key: "r1/c1",
+      kind: "tool_result",
+      callId: "c1",
+      toolName: "bash",
+      outcome: "failed",
+      content: text("no"),
+    },
+    { key: "a2", kind: "assistant", content: text("1") },
+    { key: "a3", kind: "assistant", content: text("2") },
+  ];
+
+  it("pages back from the newest match and rejects cursors from another query or a removed item", () => {
+    const first = queryTrace(items, { kinds: ["assistant"], limit: 2 });
+    expect(first.entries.map((entry) => entry.content.blocks[0].text)).toEqual(["1", "2"]);
+    const next = queryTrace(items, { kinds: ["assistant"], limit: 2, cursor: first.nextCursor });
+    expect(next).toEqual({
+      entries: [{ kind: "assistant", content: { kind: "inline", blocks: text("0") } }],
+    });
+    expect(queryTrace(items, { toolName: "bash" }).entries.map((entry) => entry.kind)).toEqual([
+      "tool_call",
+      "tool_result",
+    ]);
+    expect(() => queryTrace(items, { kinds: ["input"], cursor: first.nextCursor })).toThrow(
+      expect.objectContaining({ code: "invalid_cursor" }),
+    );
+    const compacted = items.filter((item) => item.key !== "a2");
+    expect(() => queryTrace(compacted, { kinds: ["assistant"], cursor: first.nextCursor })).toThrow(
+      expect.objectContaining({ code: "invalid_cursor" }),
+    );
   });
 
-  it("paginates a stable filtered view while new evidence arrives", () => {
-    const trace = new AgentTrace();
-    for (let i = 0; i < 5; i++)
-      trace.append({ kind: "assistant", content: [{ type: "text", text: String(i) }] });
-    const first = trace.trace({ kinds: ["assistant"], limit: 2 });
-    trace.append({ kind: "assistant", content: [{ type: "text", text: "new" }] });
-    const next = trace.trace({ kinds: ["assistant"], limit: 2, cursor: first.nextCursor });
-    expect(first.entries.map((entry) => entry.seq)).toEqual([4, 5]);
-    expect(next.entries.map((entry) => entry.seq)).toEqual([2, 3]);
-    expect(() => trace.trace({ kinds: ["input"], cursor: first.nextCursor })).toThrow();
-  });
-
-  it("reads large Unicode text exactly and reports bounded or unavailable text", () => {
-    const trace = new AgentTrace();
-    const text = "界😀\n".repeat(20000);
-    trace.append({ kind: "assistant", content: [{ type: "text", text }] });
-    const entry = trace.trace({}).entries[0];
-    expect(entry.content.kind).toBe("reference");
+  it("reads large Unicode text exactly and refuses unavailable text", () => {
+    const value = "界😀\n".repeat(20000);
+    const large = [{ key: "a", kind: "assistant", content: text(value) }];
+    const entry = queryTrace(large, {}).entries[0];
+    expect(entry.content).toMatchObject({ kind: "reference", ref: "a" });
     let cursor;
     let actual = "";
     do {
-      const page = trace.readContent({ ref: entry.content.ref, cursor });
+      const page = readTraceContent(large, entry.content.ref, cursor);
       actual += page.blocks[0].text;
       cursor = page.nextCursor;
     } while (cursor);
-    expect(actual).toBe(text);
-    expect(trace.readText(entry.seq, 100)).toEqual({ text: text.slice(0, 100), complete: false });
-    trace.append({
-      kind: "assistant",
-      content: [{ type: "unavailable", reason: "source truncation" }],
-    });
-    expect(trace.readText(2).complete).toBe(false);
+    expect(actual).toBe(value);
+    expect(readTraceText(large, "a")).toBe(value);
+    const unavailable = [
+      { key: "b", kind: "assistant", content: [{ type: "unavailable", reason: "too large" }] },
+    ];
+    expect(() => readTraceText(unavailable, "b")).toThrow(
+      expect.objectContaining({ code: "expired_content" }),
+    );
+    expect(() => readTraceText(large, "gone")).toThrow(
+      expect.objectContaining({ code: "expired_content" }),
+    );
   });
 
-  it("keeps images out of pages and rejects expired references", () => {
-    const trace = new AgentTrace();
+  it("keeps images out of pages", () => {
     const image = { type: "image", mimeType: "image/png", data: "aGVsbG8=" };
-    trace.append({ kind: "assistant", content: [image] });
-    const entry = trace.trace({}).entries[0];
-    expect(entry.content.kind).toBe("reference");
-    expect(trace.readContent({ ref: entry.content.ref }).blocks).toEqual([image]);
-    expect(() => trace.readText(entry.seq)).toThrow();
-    for (let i = 0; i < 4096; i++) trace.append({ kind: "status", status: "working" });
-    expect(trace.trace({}).historyEvicted).toBe(true);
-    expect(() => trace.readContent({ ref: entry.content.ref })).toThrow();
+    const withImage = [
+      {
+        key: "r",
+        kind: "tool_result",
+        callId: "c",
+        toolName: "read",
+        outcome: "succeeded",
+        content: [image],
+      },
+    ];
+    expect(queryTrace(withImage, {}).entries[0].content).toEqual({
+      kind: "reference",
+      ref: "r",
+      bytes: expect.any(Number),
+    });
+    expect(readTraceContent(withImage, "r").blocks).toEqual([image]);
+    expect(() => readTraceText(withImage, "r")).toThrow(
+      expect.objectContaining({ code: "content_type" }),
+    );
+  });
+
+  it("takes the reply from the closing assistant text and refuses an unavailable one", () => {
+    expect(latestReply(items)).toBe("2");
+    expect(latestReply([...items, { key: "u2", kind: "input", content: text("again") }])).toBe(
+      undefined,
+    );
+    expect(() =>
+      latestReply([
+        { key: "a", kind: "assistant", content: [{ type: "unavailable", reason: "big" }] },
+      ]),
+    ).toThrow(expect.objectContaining({ code: "expired_content" }));
   });
 });
 

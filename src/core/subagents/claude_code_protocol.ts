@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { CLAUDE_CODE_MODEL_IDS } from "./claude_code_models.js";
-import { observableEventSchema } from "./events.js";
+import type { TraceRequest } from "./trace.js";
 
 const tokenCount = z.number().finite().nonnegative();
 const tokenUsageSchema = z.object({
@@ -22,6 +22,13 @@ export const claudeCodeInputSchema = z.object({
 });
 
 export type ClaudeCodeInput = z.infer<typeof claudeCodeInputSchema>;
+
+export const claudeCodeReadInputSchema = z.object({
+  cwd: z.string(),
+  sessionId: z.string().uuid(),
+  // A TraceRequest, which the trace functions validate as they answer it.
+  request: z.custom<TraceRequest>((value) => typeof value === "object" && value !== null),
+});
 
 const historyEventSchema = z.discriminatedUnion("type", [
   z.object({
@@ -58,7 +65,8 @@ export const claudeCodeEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("history"), event: historyEventSchema }),
   z.object({ type: z.literal("control"), path: z.string().min(1) }),
   z.object({ type: z.literal("unconsumed_input"), message: z.string() }),
-  z.object({ type: z.literal("trace"), event: observableEventSchema }),
+  z.object({ type: z.literal("trace_answer"), answer: z.json().optional() }),
+  z.object({ type: z.literal("trace_error"), code: z.string(), message: z.string().max(8192) }),
   z.object({ type: z.literal("session"), id: z.string().uuid() }),
   z.object({ type: z.literal("assistant"), text: z.string().max(8192) }),
   z.object({

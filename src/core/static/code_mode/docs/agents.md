@@ -35,7 +35,7 @@ function interrupt(id: string, options?: { wait?: boolean; scope?: "agent" | "su
 function waitUntilIdle(id: string): Promise<Worker>;
 function readResponse(id: string): Promise<string>;
 function trace(id: string, options?: TraceOptions): Promise<TracePage>;
-function readText(id: string, seq: number): Promise<string>;
+function readText(id: string, ref: string): Promise<string>;
 function readContent(id: string, ref: string, options?: { cursor?: string }): Promise<ContentPage>;
 function setCompletionNotification(id: string, enabled: boolean): Promise<Worker>;
 
@@ -73,26 +73,23 @@ type Worker = {
 );
 
 type TraceOptions = {
-  kinds?: Array<"input" | "assistant" | "tool_call" | "tool_result" | "notice" | "status">;
+  kinds?: Array<"input" | "assistant" | "tool_call" | "tool_result">;
   toolName?: string;
   limit?: number; // 1–50, default 20
   cursor?: string;
 };
-type TracePage = { entries: TraceEntry[]; nextCursor?: string; historyEvicted: boolean };
-type TraceEntry = { seq: number; timestamp: number } & (
-  | { kind: "input"; mode: "initial" | "queue" | "steer"; content: TraceContent }
+type TracePage = { entries: TraceEntry[]; nextCursor?: string };
+type TraceEntry =
+  | { kind: "input"; content: TraceContent }
   | { kind: "assistant"; content: TraceContent }
   | { kind: "tool_call"; callId: string; toolName: string; arguments: TraceContent }
   | {
       kind: "tool_result";
       callId: string;
       toolName: string;
-      outcome: "succeeded" | "failed" | "blocked" | "cancelled";
+      outcome: "succeeded" | "failed";
       content: TraceContent;
-    }
-  | { kind: "notice"; code: string; content: TraceContent }
-  | { kind: "status"; status: "working" | "stopping" | "idle"; reason?: "completed" | "failed" | "interrupted" }
-);
+    };
 type TraceContent =
   | { kind: "inline"; blocks: ContentBlock[] }
   | { kind: "reference"; ref: string; bytes: number };
@@ -114,11 +111,13 @@ Completion notifications tell you when a worker you started finishes, so you can
 
 `waitUntilIdle` returns once the worker has no active turn or pending input, also after a failed or interrupted turn. It does not wait for the worker's descendants or jobs, and cancelling the wait leaves the worker running.
 
+Workers keep their conversation when Tau restarts and come back idle. A turn cut off by the restart ends as interrupted, and its pending input is dropped.
+
 ## Responses and traces
 
 `readResponse` returns the full text of the latest turn and fails unless that turn completed normally. A completed turn can still report that the worker did not accomplish its task.
 
-`trace` returns the newest matching entries, and `nextCursor` pages back through older ones. Small content is inline. Larger content has a `ref`: read it with `readText` for an assistant or tool result entry, or page through it with `readContent`, joining text blocks in order. The trace is bounded and ends with the worker, and `historyEvicted` reports that early entries were dropped.
+`trace` reads the worker's conversation: the messages it received, its replies, and its tool calls and results. It returns the newest matching entries, and `nextCursor` pages back through older ones. Small content is inline. Larger content has a `ref`: read its text with `readText`, or page through it with `readContent`, joining text blocks in order. Compaction replaces older messages with a summary, so they leave the trace and their refs and cursors expire. Pending input and status are in `read`, not in the trace.
 
 ## Errors
 

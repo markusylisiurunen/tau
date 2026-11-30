@@ -1052,6 +1052,10 @@ export type SessionProtocolAgentRun = {
   };
   workingDirectory: string;
   createdAt: number;
+  /** The main-agent history entry whose turn started this subagent's tree. */
+  originHistoryEntryId: string;
+  /** The Claude Code session a Claude Code subagent resumes, once Claude Code reports it. */
+  claudeCodeSessionId?: string;
   run: SessionProtocolAgentRunState;
   costTotal: number;
   usage: {
@@ -1631,7 +1635,7 @@ const modelToolResultMessageSchema = z
     timestamp: z.number().finite(),
   })
   .strip();
-const modelMessageSchema = z.union([
+export const modelMessageSchema = z.union([
   z.custom<IntermediateSystemMessage>(isIntermediateSystemMessage),
   modelUserMessageSchema,
   modelAssistantMessageSchema,
@@ -2554,6 +2558,8 @@ const sessionProtocolAgentRunSchema = z
       .strip(),
     workingDirectory: nonEmptyStringSchema,
     createdAt: z.number().finite(),
+    originHistoryEntryId: nonEmptyStringSchema,
+    claudeCodeSessionId: z.string().uuid().optional(),
     run: sessionProtocolAgentRunStateSchema,
     costTotal: z.number().finite(),
     usage: sessionProtocolAgentUsageSchema,
@@ -2580,7 +2586,7 @@ const sessionProtocolFacetSchema = z
   })
   .strip();
 
-const sessionProtocolAgentStateSnapshotSchema = z
+export const sessionProtocolAgentStateSnapshotSchema = z
   .object({
     revision: z.number().int().nonnegative(),
     modelContextKey: nonEmptyStringSchema,

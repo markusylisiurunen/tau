@@ -1,5 +1,6 @@
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -12,7 +13,9 @@ import { setTimeout } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import { HistoryRecorder } from "../dist/core/history/recorder.js";
 import { AgentSupervisor } from "../dist/core/subagents/agent_supervisor.js";
+import { readClaudeCodeConversation } from "../dist/core/subagents/claude_code_runner.js";
 import { ClaudeCodeRuntime } from "../dist/core/subagents/claude_code_runtime.js";
+import { createMemorySubagentStateStore } from "../dist/core/subagents/state_store.js";
 import { spawnWithCapture } from "../dist/core/utils/spawn_capture.js";
 
 // A protocol peer, not an Anthropic client. Exercises the shipped SDK bundle's
@@ -158,6 +161,145 @@ function createRuntimeOptions(directory, events) {
 }
 
 describe("bundled Claude Agent SDK runner", () => {
+  it("answers trace requests from a saved session in block order", async () => {
+    const config = mkdtempSync(join(tmpdir(), "tau-claude-config-"));
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), "tau-claude-workspace-")));
+    const sessionId = "ce4518fa-4b3f-44ef-a1a3-2f7edc024b8d";
+    vi.stubEnv("CLAUDE_CONFIG_DIR", config);
+    try {
+      const project = join(config, "projects", workspace.replace(/[^a-zA-Z0-9]/g, "-"));
+      mkdirSync(project, { recursive: true });
+      let parentUuid = null;
+      const lines = [
+        ["user", { role: "user", content: "fix the bug" }],
+        [
+          "assistant",
+          { id: "msg_1", role: "assistant", content: [{ type: "text", text: "Looking." }] },
+        ],
+        [
+          "assistant",
+          {
+            id: "msg_1",
+            role: "assistant",
+            content: [
+              { type: "tool_use", id: "toolu_1", name: "Bash", input: { command: "npm test" } },
+            ],
+          },
+        ],
+        [
+          "assistant",
+          { id: "msg_1", role: "assistant", content: [{ type: "text", text: "Running it." }] },
+        ],
+        [
+          "user",
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "toolu_1", content: "1 failed", is_error: true },
+            ],
+          },
+        ],
+        [
+          "assistant",
+          { id: "msg_2", role: "assistant", content: [{ type: "text", text: "Fixed it. " }] },
+        ],
+        [
+          "assistant",
+          { id: "msg_2", role: "assistant", content: [{ type: "text", text: "Done." }] },
+        ],
+        [
+          "assistant",
+          {
+            id: "msg_3",
+            role: "assistant",
+            content: [
+              { type: "text", text: "Checking again." },
+              { type: "tool_use", id: "toolu_2", name: "Bash", input: { command: "git status" } },
+              { type: "text", text: "Clean." },
+            ],
+          },
+        ],
+      ].map(([type, message], index) => {
+        const uuid = `00000000-0000-4000-8000-00000000000${index}`;
+        const line = { type, uuid, parentUuid, sessionId, cwd: workspace, message };
+        parentUuid = uuid;
+        return JSON.stringify({ ...line, timestamp: new Date().toISOString(), isSidechain: false });
+      });
+      writeFileSync(join(project, `${sessionId}.jsonl`), `${lines.join("\n")}\n`);
+      const ask = async (request) => {
+        const events = [];
+        await readClaudeCodeConversation({ sessionId, cwd: workspace, request }, (event) =>
+          events.push(event),
+        );
+        expect(events).toHaveLength(1);
+        return events[0];
+      };
+      const inline = (text) => ({ kind: "inline", blocks: [{ type: "text", text }] });
+      expect(await ask({ type: "trace", options: {} })).toEqual({
+        type: "trace_answer",
+        answer: {
+          entries: [
+            { kind: "input", content: inline("fix the bug") },
+            { kind: "assistant", content: inline("Looking.") },
+            {
+              kind: "tool_call",
+              callId: "toolu_1",
+              toolName: "Bash",
+              arguments: {
+                kind: "inline",
+                blocks: [{ type: "json", value: { command: "npm test" } }],
+              },
+            },
+            { kind: "assistant", content: inline("Running it.") },
+            {
+              kind: "tool_result",
+              callId: "toolu_1",
+              toolName: "Bash",
+              outcome: "failed",
+              content: inline("1 failed"),
+            },
+            {
+              kind: "assistant",
+              content: {
+                kind: "inline",
+                blocks: [
+                  { type: "text", text: "Fixed it. " },
+                  { type: "text", text: "Done." },
+                ],
+              },
+            },
+            { kind: "assistant", content: inline("Checking again.") },
+            {
+              kind: "tool_call",
+              callId: "toolu_2",
+              toolName: "Bash",
+              arguments: {
+                kind: "inline",
+                blocks: [{ type: "json", value: { command: "git status" } }],
+              },
+            },
+            { kind: "assistant", content: inline("Clean.") },
+          ],
+        },
+      });
+      expect(await ask({ type: "reply" })).toEqual({ type: "trace_answer", answer: "Clean." });
+      // Text entries from one saved record keep separate references.
+      const record = "00000000-0000-4000-8000-000000000007";
+      expect(await ask({ type: "text", ref: `${record}#0` })).toEqual({
+        type: "trace_answer",
+        answer: "Checking again.",
+      });
+      expect(await ask({ type: "text", ref: `${record}#2` })).toEqual({
+        type: "trace_answer",
+        answer: "Clean.",
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(config, { recursive: true, force: true });
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
   it.each(["success", "error_during_execution"])(
     "preserves streamed steering across an earlier %s result",
     async (outcome) => {
@@ -166,6 +308,7 @@ describe("bundled Claude Agent SDK runner", () => {
       const history = [];
       let sent = false;
       const supervisor = new AgentSupervisor({
+        store: createMemorySubagentStateStore(),
         mainAgentId: "main",
         openHistory: () => async (event) => history.push(event),
         recordUsage: vi.fn(),
@@ -206,14 +349,8 @@ describe("bundled Claude Agent SDK runner", () => {
             .filter((event) => event.type === "message" && event.entry.type === "user")
             .map((event) => event.entry.content),
         ).toEqual(["initial instruction", "updated instruction"]);
-        expect(
-          supervisor
-            .getTrace(state.id)
-            .trace({ kinds: ["assistant"] })
-            .entries.map((entry) => supervisor.getTrace(state.id).readText(entry.seq).text),
-        ).toEqual(["working", outcome === "success" ? "updated instruction" : "finished"]);
       } finally {
-        supervisor.reset();
+        supervisor.dispose();
         rmSync(directory, { recursive: true, force: true });
       }
     },
@@ -348,14 +485,6 @@ describe("bundled Claude Agent SDK runner", () => {
       expect(activities.filter((activity) => activity.type === "assistant")).toEqual([
         { type: "assistant", text: "finished" },
       ]);
-      expect(events.filter((event) => event.type === "trace")).toContainEqual(
-        expect.objectContaining({
-          event: expect.objectContaining({
-            kind: "tool_result",
-            content: [{ type: "text", text: "large-output".repeat(100000) }],
-          }),
-        }),
-      );
       const usage = events.filter((event) => event.type === "usage");
       expect(usage.reduce((total, event) => total + event.entry.usage.input, 0)).toBe(7);
       expect(usage.reduce((total, event) => total + event.entry.usage.output, 0)).toBe(4);
@@ -426,6 +555,7 @@ describe("bundled Claude Agent SDK runner", () => {
     const recordUsage = vi.fn();
     const events = [];
     const supervisor = new AgentSupervisor({
+      store: createMemorySubagentStateStore(),
       mainAgentId: "main",
       recordUsage,
       onEvent: (event) => events.push(event),
@@ -473,7 +603,7 @@ describe("bundled Claude Agent SDK runner", () => {
       expect(readFileSync(join(directory, "terminated"), "utf8")).toBe("yes");
     } finally {
       if (id) await supervisor.interrupt(id);
-      supervisor.reset();
+      supervisor.dispose();
       rmSync(directory, { recursive: true, force: true });
     }
   }, 20_000);

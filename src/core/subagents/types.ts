@@ -69,6 +69,8 @@ export type SubagentStateSnapshot = {
   };
   workingDirectory: string;
   createdAt: number;
+  originHistoryEntryId: string;
+  claudeCodeSessionId?: string;
   run: SubagentRunSnapshot;
   costTotal: number;
   usage: SubagentUsageSnapshot;

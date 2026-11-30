@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { AgentRuntime } from "../agent/agent_runtime.js";
 import { AVAILABLE, unavailable } from "../agent/capabilities.js";
-import type { AgentsPackageOptions } from "../code_mode/agents.js";
+import { type AgentsPackageOptions, resolveSavedSubagentConfig } from "../code_mode/agents.js";
 import type { SessionRuntimeSettings } from "../config/index.js";
 import type { OpenSubagentHistory } from "../history/recorder.js";
 import type { HistoryQuery } from "../history/types.js";
@@ -13,8 +13,9 @@ import { appendUsageLogEntry, type UsageRecorder } from "../usage/logs.js";
 import { AgentRequestError } from "./errors.js";
 import type { SubagentRuntimeEvent } from "./events.js";
 import { formatActiveSubagentsForCompaction } from "./format.js";
-import { createSubagentRuntime, type SubagentRuntime } from "./runtime.js";
-import { AgentTrace } from "./trace.js";
+import { createSubagentRuntime, type SubagentLaunch, type SubagentRuntime } from "./runtime.js";
+import { InvalidSubagentStateError, type SubagentStateStore } from "./state_store.js";
+import type { TraceAnswers, TraceRequest } from "./trace.js";
 import type {
   SubagentCapacitySnapshot,
   SubagentConversationState,
@@ -25,6 +26,26 @@ import type {
   SubagentStateSnapshot,
   SubagentUsageSnapshot,
 } from "./types.js";
+
+type RegisterOptions = {
+  parentId: string;
+  notifyOnCompletion: boolean;
+  agents: AgentsPackageOptions;
+  title: string;
+  originHistoryEntryId: string;
+  config: SessionRuntimeSettings;
+  backend: ToolExecutionBackend;
+  jobs: AgentJobRegistry;
+  history: HistoryQuery;
+  mcp: McpManager;
+  personaId?: string;
+};
+
+type SpawnOptions = RegisterOptions & {
+  launchEpoch: number;
+  runtimeConfig: SubagentRuntimeConfig;
+  prompt: string;
+};
 
 const MAX_ACTIVE_SUBAGENTS = 16;
 
@@ -44,14 +65,13 @@ type SubagentRecord = {
   workingDirectory: string;
   createdAt: number;
   originHistoryEntryId: string;
+  claudeCodeSessionId?: string;
   personaId?: string;
   runtime: SubagentRuntime;
   run: SubagentRunSnapshot;
   costTotal: number;
   usage: SubagentUsageSnapshot;
   completion: Promise<void>;
-  trace: AgentTrace;
-  lastAssistantSeq?: number;
   pending: { prompt: string; mode: "queue" | "steer" }[];
 };
 
@@ -92,6 +112,7 @@ export class AgentSupervisor {
       onCompletion: (state: SubagentStateSnapshot) => void;
       recordUsage?: UsageRecorder;
       openHistory?: OpenSubagentHistory;
+      store: SubagentStateStore;
       deps?: CoreDeps;
     },
   ) {
@@ -143,25 +164,31 @@ export class AgentSupervisor {
     return parent.launchEpoch;
   }
 
+  /** Stops the workers in memory. Their saved state stays for the next time the session opens. */
   dispose(): void {
     this.disposed = true;
-    this.reset();
-    this.records.get(this.mainAgentId)?.runtime.dispose();
-    this.records.delete(this.mainAgentId);
+    this.mainLaunchEpoch++;
+    for (const record of this.records.values()) record.runtime.dispose();
+    this.records.clear();
   }
 
-  reset(): void {
-    this.retainOrigins(new Set());
-  }
-
-  retainOrigins(originHistoryEntryIds: ReadonlySet<string>): void {
+  /** Drops workers whose origin is gone and returns their IDs for {@link forget}. */
+  retainOrigins(originHistoryEntryIds: ReadonlySet<string>): string[] {
+    const removed: string[] = [];
     this.mainLaunchEpoch++;
     for (const record of this.delegatedRecords()) {
       const id = record.id;
       if (originHistoryEntryIds.has(record.originHistoryEntryId)) continue;
+      removed.push(id);
       this.records.delete(id);
       record.runtime.dispose();
     }
+    return removed;
+  }
+
+  /** Deletes the saved state of removed workers, after the parent has committed their removal. */
+  async forget(ids: readonly string[]): Promise<void> {
+    for (const id of ids) await this.options.store.remove(id);
   }
 
   getCapacity(): SubagentCapacitySnapshot {
@@ -187,22 +214,7 @@ export class AgentSupervisor {
     return `<active-subagents>\n${state}\n</active-subagents>`;
   }
 
-  spawn(options: {
-    parentId: string;
-    notifyOnCompletion: boolean;
-    launchEpoch: number;
-    agents: AgentsPackageOptions;
-    runtimeConfig: SubagentRuntimeConfig;
-    prompt: string;
-    title: string;
-    originHistoryEntryId: string;
-    config: SessionRuntimeSettings;
-    backend: ToolExecutionBackend;
-    jobs: AgentJobRegistry;
-    history: HistoryQuery;
-    mcp: McpManager;
-    personaId?: string;
-  }): SubagentConversationState {
+  spawn(options: SpawnOptions): SubagentConversationState {
     if (options.notifyOnCompletion && options.parentId !== this.mainAgentId)
       throw new AgentRequestError("invalid_arguments", "Only main can subscribe to completions");
     if (this.getActiveCount() >= MAX_ACTIVE_SUBAGENTS) {
@@ -212,22 +224,36 @@ export class AgentSupervisor {
       );
     }
 
-    const parentId = options.parentId;
-    const epoch = this.prepareSpawn(parentId);
+    const epoch = this.prepareSpawn(options.parentId);
     if (options.launchEpoch !== epoch)
       throw new AgentRequestError("operation_failed", "Delegation was interrupted");
+    const launch: SubagentLaunch =
+      options.runtimeConfig.kind === "native"
+        ? { kind: "native", config: options.runtimeConfig }
+        : { kind: "claude-code", config: options.runtimeConfig };
+    const record = this.register(options, launch);
+    this.startRun(record, options.prompt, "subagent_spawned");
+    return this.read(record.id);
+  }
+
+  private register(
+    options: RegisterOptions,
+    launch: SubagentLaunch,
+    saved?: SubagentStateSnapshot,
+  ): SubagentRecord {
+    const parentId = options.parentId;
     const parent = parentId === this.mainAgentId ? undefined : this.requireRecord(parentId);
     const depth = (parent?.depth ?? 0) + 1;
-    const workingDirectory = options.runtimeConfig.workingDirectory.trim();
+    const workingDirectory = launch.config.workingDirectory.trim();
     if (!workingDirectory) {
       throw new AgentRequestError(
         "invalid_arguments",
         "Subagent workingDirectory must not be blank.",
       );
     }
+    launch.config = { ...launch.config, workingDirectory };
 
-    const id = randomUUID();
-    const runtimeConfig = { ...options.runtimeConfig, workingDirectory };
+    const id = saved?.id ?? randomUUID();
     const delegation =
       depth < MAX_DELEGATION_DEPTH
         ? AVAILABLE
@@ -239,9 +265,9 @@ export class AgentSupervisor {
       ancestorId = this.requireRecord(ancestorId).parentId;
     }
     sessionIds.unshift(this.mainAgentId);
-    const createdAt = this.deps.clock.now();
+    const createdAt = saved?.createdAt ?? this.deps.clock.now();
     const openHistory = this.options.openHistory;
-    const runtime = createSubagentRuntime(runtimeConfig, {
+    const runtime = createSubagentRuntime(launch, {
       ...options,
       id,
       sessionIds,
@@ -262,7 +288,7 @@ export class AgentSupervisor {
       launchEpoch: 0,
       notifyOnCompletion: options.notifyOnCompletion,
       interruptedByMain: false,
-      canDelegate: runtimeConfig.kind === "native" && delegation.available,
+      canDelegate: launch.kind === "native" && delegation.available,
       subtreeStops: 0,
       kind: "delegated",
       title: options.title,
@@ -270,35 +296,105 @@ export class AgentSupervisor {
       workingDirectory,
       createdAt,
       originHistoryEntryId: parent?.originHistoryEntryId ?? options.originHistoryEntryId,
+      ...(saved?.claudeCodeSessionId ? { claudeCodeSessionId: saved.claudeCodeSessionId } : {}),
       personaId: options.personaId,
       runtime,
-      run: {
-        revision: 1,
-        status: "running",
-        startedAt: createdAt,
-        interruptRequested: false,
-      },
-      costTotal: 0,
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        contextWindowUsageTokens: 0,
-        contextWindow: runtime.contextWindow,
-      },
+      run: saved
+        ? structuredClone(saved.run)
+        : { revision: 1, status: "running", startedAt: createdAt, interruptRequested: false },
+      costTotal: saved?.costTotal ?? 0,
+      usage: saved
+        ? { ...saved.usage }
+        : {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            contextWindowUsageTokens: 0,
+            contextWindow: runtime.contextWindow,
+          },
       completion: Promise.resolve(),
-      trace: new AgentTrace(),
       pending: [],
     };
     this.records.set(id, record);
-    record.trace.append({
-      kind: "input",
-      mode: "initial",
-      content: [{ type: "text", text: options.prompt }],
-    });
-    this.startRun(record, options.prompt, "subagent_spawned");
-    return this.read(record.id);
+    return record;
+  }
+
+  /**
+   * Reopens the saved workers of a recovered session as idle workers, parents first.
+   * Returns the workers it reopened; the others have no saved conversation. A worker whose
+   * configuration cannot be rebuilt fails the reopen.
+   */
+  async restore(
+    agents: AgentsPackageOptions,
+    saved: readonly SubagentStateSnapshot[],
+    options: { notifyOnCompletion: boolean },
+  ): Promise<SubagentStateSnapshot[]> {
+    const restored: SubagentStateSnapshot[] = [];
+    for (const state of saved.toSorted((a, b) => a.depth - b.depth)) {
+      if (state.parentId !== this.mainAgentId && !this.records.has(state.parentId)) continue;
+      const launch = await this.savedLaunch(agents, state);
+      if (!launch) continue;
+      const record = this.register(
+        {
+          ...agents,
+          agents,
+          parentId: state.parentId,
+          title: state.title,
+          originHistoryEntryId: state.originHistoryEntryId,
+          notifyOnCompletion: state.parentId === this.mainAgentId && options.notifyOnCompletion,
+          personaId: agents.persona.id,
+        },
+        launch,
+        state,
+      );
+      if (record.run.status === "running")
+        this.finishInterrupted(record, "Subagent run was interrupted by a restart.");
+      restored.push(this.toSnapshot(record));
+    }
+    return restored;
+  }
+
+  private async savedLaunch(
+    agents: AgentsPackageOptions,
+    state: SubagentStateSnapshot,
+  ): Promise<SubagentLaunch | undefined> {
+    let config: SubagentRuntimeConfig;
+    try {
+      config = await resolveSavedSubagentConfig(agents, state);
+    } catch (error) {
+      // The conversation is intact, so the session must stay openable once this is fixed.
+      throw new Error(
+        `subagent ${state.id} could not be reopened: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
+    if (config.kind === "claude-code") {
+      if (!state.claudeCodeSessionId) return undefined;
+      return {
+        kind: "claude-code",
+        config,
+        restored: {
+          sessionId: state.claudeCodeSessionId,
+          usage: {
+            input: state.usage.input,
+            output: state.usage.output,
+            cacheRead: state.usage.cacheRead,
+            cacheWrite: state.usage.cacheWrite,
+          },
+          cost: state.costTotal,
+          contextTokens: state.usage.contextWindowUsageTokens,
+          contextSize: state.usage.contextWindow,
+        },
+      };
+    }
+    try {
+      const restored = await this.options.store.read(state.id);
+      return restored ? { kind: "native", config, restored } : undefined;
+    } catch (error) {
+      if (error instanceof InvalidSubagentStateError) return undefined;
+      throw error;
+    }
   }
 
   /** Only a direct child of main can notify, and only while it runs. */
@@ -335,11 +431,6 @@ export class AgentSupervisor {
       throw new AgentRequestError("operation_failed", "Subagent capacity reached");
     if (record.pending.length + record.runtime.pendingSteering >= 64)
       throw new AgentRequestError("operation_failed", "Subagent input queue is full");
-    record.trace.append({
-      kind: "input",
-      mode: options.mode,
-      content: [{ type: "text", text: options.prompt }],
-    });
     if (record.run.status === "running") {
       if (options.mode === "steer") record.runtime.steer(options.prompt);
       else record.pending.push({ prompt: options.prompt, mode: options.mode });
@@ -350,7 +441,6 @@ export class AgentSupervisor {
   }
 
   private beginFollowup(record: SubagentRecord, prompt: string): void {
-    record.lastAssistantSeq = undefined;
     record.run = {
       revision: record.run.revision + 1,
       status: "running",
@@ -398,9 +488,13 @@ export class AgentSupervisor {
     };
   }
 
-  getTrace(id: string): AgentTrace {
-    const record = this.requireRecord(id);
-    return record.trace;
+  /** Answers a read of the worker's conversation from the worker itself. */
+  readTrace<R extends TraceRequest>(
+    id: string,
+    request: R,
+    signal?: AbortSignal,
+  ): Promise<TraceAnswers[R["type"]]> {
+    return this.requireRecord(id).runtime.readTrace(request, signal);
   }
 
   async waitForAgents(ids: string[], signal?: AbortSignal): Promise<SubagentConversationState[]> {
@@ -447,15 +541,8 @@ export class AgentSupervisor {
       return this.read(id);
     }
     if (record.run.status === "running") {
-      if (record.pending.length || record.runtime.pendingSteering)
-        record.trace.append({
-          kind: "notice",
-          code: "input.discarded",
-          content: [{ type: "text", text: "Pending inputs discarded by interruption." }],
-        });
       record.pending = [];
       record.run.interruptRequested = true;
-      record.trace.append({ kind: "status", status: "stopping" });
       record.runtime.interrupt();
       await this.emit({ type: "subagent_interrupt_requested", state: this.toSnapshot(record) });
     }
@@ -463,16 +550,14 @@ export class AgentSupervisor {
     return this.read(id);
   }
 
-  getLastResponse(id: string): { seq: number; text: string; complete: boolean } | undefined {
+  /**
+   * The reply of the latest turn, read from the worker's conversation. Only a completed turn has
+   * one, because the conversation of a failed turn may not show where that turn began.
+   */
+  async getLastResponse(id: string, signal?: AbortSignal): Promise<string | undefined> {
     const record = this.requireRecord(id);
-    const seq = record.lastAssistantSeq;
-    if (record.run.status === "running" || seq === undefined) return undefined;
-    try {
-      return { seq, ...record.trace.readText(seq, Number.POSITIVE_INFINITY) };
-    } catch (error) {
-      if (!(error instanceof AgentRequestError) || error.code !== "expired_content") throw error;
-      return { seq, text: "", complete: false };
-    }
+    if (record.run.status !== "succeeded") return undefined;
+    return await record.runtime.readTrace({ type: "reply" }, signal);
   }
 
   getSnapshot(id: string): SubagentStateSnapshot | undefined {
@@ -485,7 +570,6 @@ export class AgentSupervisor {
     prompt: string,
     eventType: "subagent_spawned" | "subagent_run_started",
   ): void {
-    record.trace.append({ kind: "status", status: "working" });
     record.completion = (async () => {
       try {
         await this.emit({ type: eventType, state: this.toSnapshot(record) });
@@ -517,16 +601,6 @@ export class AgentSupervisor {
           this.beginFollowup(record, next.prompt);
           return await record.completion;
         }
-        record.trace.append({
-          kind: "status",
-          status: "idle",
-          reason:
-            record.run.status === "succeeded"
-              ? "completed"
-              : record.run.status === "interrupted"
-                ? "interrupted"
-                : "failed",
-        });
         const interruptedByMain = record.interruptedByMain && record.run.status === "interrupted";
         record.interruptedByMain = false;
         if (record.notifyOnCompletion && !interruptedByMain) {
@@ -548,14 +622,17 @@ export class AgentSupervisor {
     };
   }
 
-  private finishInterrupted(record: SubagentRecord): void {
+  private finishInterrupted(
+    record: SubagentRecord,
+    message = "Subagent run was interrupted.",
+  ): void {
     record.run = {
       revision: record.run.revision,
       status: "interrupted",
       startedAt: record.run.startedAt,
       finishedAt: this.deps.clock.now(),
       interruptRequested: true,
-      failure: { kind: "interrupted", message: "Subagent run was interrupted." },
+      failure: { kind: "interrupted", message },
     };
   }
 
@@ -563,11 +640,6 @@ export class AgentSupervisor {
     record: SubagentRecord,
     failure: Exclude<SubagentRunFailure, { kind: "interrupted" }>,
   ): void {
-    record.trace.append({
-      kind: "notice",
-      code: failure.kind,
-      content: [{ type: "text", text: failure.message }],
-    });
     record.run = {
       revision: record.run.revision,
       status: "failed",
@@ -581,9 +653,11 @@ export class AgentSupervisor {
   private async recordRuntimeEvent(id: string, event: SubagentRuntimeEvent): Promise<void> {
     const record = this.records.get(id);
     if (record?.kind !== "delegated") return;
-    if (event.type === "trace") {
-      const seq = record.trace.append(event.event);
-      if (event.event.kind === "assistant") record.lastAssistantSeq = seq;
+    if (event.type === "native_state") {
+      await this.options.store.save(id, event.state);
+    } else if (event.type === "claude_code_session") {
+      record.claudeCodeSessionId = event.id;
+      await this.emit({ type: "subagent_updated", state: this.toSnapshot(record) });
     } else if (event.type === "activity") {
       await this.emit({
         type: "subagent_activity",
@@ -640,6 +714,8 @@ export class AgentSupervisor {
       model: { ...record.model },
       workingDirectory: record.workingDirectory,
       createdAt: record.createdAt,
+      originHistoryEntryId: record.originHistoryEntryId,
+      ...(record.claudeCodeSessionId ? { claudeCodeSessionId: record.claudeCodeSessionId } : {}),
       run: structuredClone(record.run),
       costTotal: record.costTotal,
       usage: { ...record.usage },
@@ -694,16 +770,16 @@ export class ScopedAgentSupervisor {
     for (const id of ids) this.check(id);
     return this.supervisor.waitForAgents(ids, signal);
   }
-  getTrace(id: string) {
+  readTrace<R extends TraceRequest>(id: string, request: R, signal?: AbortSignal) {
     this.check(id);
-    return this.supervisor.getTrace(id);
+    return this.supervisor.readTrace(id, request, signal);
   }
   getSnapshot(id: string) {
     this.check(id);
     return this.supervisor.getSnapshot(id);
   }
-  getLastResponse(id: string) {
+  getLastResponse(id: string, signal?: AbortSignal) {
     this.check(id);
-    return this.supervisor.getLastResponse(id);
+    return this.supervisor.getLastResponse(id, signal);
   }
 }

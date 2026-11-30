@@ -9,14 +9,16 @@ import {
   type ClaudeCodeTokenUsage,
   claudeCodeEventSchema,
   claudeCodeInputSchema,
+  claudeCodeReadInputSchema,
 } from "./claude_code_protocol.js";
-import { runtimeFailure } from "./errors.js";
+import { AgentRequestError, runtimeFailure } from "./errors.js";
 import type { SubagentRuntimeEvent } from "./events.js";
 import type {
   SubagentRuntime,
   SubagentRuntimeOutcome,
   SubagentRuntimeSettlement,
 } from "./runtime.js";
+import { answerTraceRequest, type TraceAnswers, type TraceRequest } from "./trace.js";
 import type { ClaudeCodeSubagentConfig } from "./types.js";
 
 const MAX_EVENT_BYTES = 8 * 1024 * 1024;
@@ -29,7 +31,7 @@ const RUNNER_BOOTSTRAP = `
 (async () => {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
-  const { source, input } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const { source, entry, input } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   const fs = require("node:fs");
   const directory = fs.mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "tau-claude-"));
   const cleanup = () => fs.rmSync(directory, { recursive: true, force: true });
@@ -39,8 +41,8 @@ const RUNNER_BOOTSTRAP = `
   try {
     const path = require("node:path").join(directory, "runner.mjs");
     fs.writeFileSync(path, source, { mode: 0o600 });
-    const { runClaudeCode } = await import(require("node:url").pathToFileURL(path).href);
-    await runClaudeCode(input, emit, directory);
+    const runner = await import(require("node:url").pathToFileURL(path).href);
+    await runner[entry](input, emit, directory);
   } catch (error) {
     emit({ type: "error", message: String(error.message ?? error).slice(0, 8192) });
     process.exitCode = 1;
@@ -50,6 +52,19 @@ const RUNNER_BOOTSTRAP = `
   }
 })().catch(() => { process.stderr.write("failed to start Claude Code runner\\n"); process.exitCode = 1; });
 `;
+
+/** What a reopened worker needs to resume its Claude Code session and keep counting usage. */
+export type ClaudeCodeRestore = {
+  sessionId: string;
+  usage: ClaudeCodeTokenUsage;
+  cost: number;
+  contextTokens: number;
+  contextSize: number;
+};
+
+function runnerSource(): string {
+  return readFileSync(new URL("./claude_code_runner.mjs", import.meta.url), "utf8");
+}
 
 export class ClaudeCodeRuntime implements SubagentRuntime {
   private pending: { prompt: string }[] = [];
@@ -69,12 +84,75 @@ export class ClaudeCodeRuntime implements SubagentRuntime {
   constructor(
     private readonly options: {
       config: ClaudeCodeSubagentConfig;
+      restored?: ClaudeCodeRestore;
       backend: ToolExecutionBackend;
       onEvent: (event: SubagentRuntimeEvent) => Promise<void>;
       now: () => number;
       history?: HistoryRecordSink;
     },
-  ) {}
+  ) {
+    if (options.restored) {
+      const { sessionId, usage, cost, contextTokens, contextSize } = options.restored;
+      this.sessionId = sessionId;
+      this.usage = { ...usage };
+      this.cost = cost;
+      this.contextTokens = contextTokens;
+      this.contextSize = contextSize;
+    }
+  }
+
+  async readTrace<R extends TraceRequest>(
+    request: R,
+    signal?: AbortSignal,
+  ): Promise<TraceAnswers[R["type"]]> {
+    if (!this.sessionId) return answerTraceRequest([], request);
+    const input = claudeCodeReadInputSchema.parse({
+      cwd: this.options.config.workingDirectory,
+      sessionId: this.sessionId,
+      request,
+    });
+    let reply: Extract<ClaudeCodeEvent, { type: "trace_answer" | "trace_error" }> | undefined;
+    let error: string | undefined;
+    let buffer = "";
+    const decoder = new StringDecoder("utf8");
+    const accept = (line: string) => {
+      if (!line.startsWith(EVENT_PREFIX)) return;
+      const event = claudeCodeEventSchema.parse(JSON.parse(line.slice(EVENT_PREFIX.length)));
+      if (event.type === "trace_answer" || event.type === "trace_error") reply = event;
+      else if (event.type === "error") error = event.message;
+    };
+    const result = await this.options.backend.runNodeScript(RUNNER_BOOTSTRAP, [], {
+      cwd: this.options.config.workingDirectory,
+      stdin: Buffer.from(
+        JSON.stringify({ source: runnerSource(), entry: "readClaudeCodeConversation", input }),
+      ),
+      timeoutMs: 60_000,
+      maxCaptureBytes: 8192,
+      ...(signal ? { signal } : {}),
+      onOutput: (chunk) => {
+        if (error) return;
+        try {
+          buffer += decoder.write(chunk);
+          let newline = buffer.indexOf("\n");
+          while (newline >= 0) {
+            if (Buffer.byteLength(buffer.slice(0, newline)) > MAX_EVENT_BYTES)
+              throw new Error("Claude Code event exceeds the output limit");
+            accept(buffer.slice(0, newline));
+            buffer = buffer.slice(newline + 1);
+            newline = buffer.indexOf("\n");
+          }
+        } catch (cause) {
+          error = cause instanceof Error ? cause.message : String(cause);
+        }
+      },
+    });
+    signal?.throwIfAborted();
+    if (error) throw new Error(error);
+    if (result.exitCode !== 0 || result.timedOut || result.aborted || !reply)
+      throw new Error(`Claude Code conversation could not be read. ${result.stderr.slice(-2048)}`);
+    if (reply.type === "trace_error") throw new AgentRequestError(reply.code, reply.message);
+    return reply.answer as TraceAnswers[R["type"]];
+  }
 
   private async deliverInput(message: string): Promise<boolean> {
     if (!this.controlPath || !this.controller || this.controller.signal.aborted) return false;
@@ -141,19 +219,6 @@ export class ClaudeCodeRuntime implements SubagentRuntime {
           const index = this.pending.indexOf(input);
           if (index >= 0) this.pending.splice(index, 1);
           this.controller?.abort();
-          await this.options.onEvent({
-            type: "trace",
-            event: {
-              kind: "notice",
-              code: "input.discarded",
-              content: [
-                {
-                  type: "text",
-                  text: "Steering input discarded because delivery could not be confirmed.",
-                },
-              ],
-            },
-          });
           return;
         }
         const index = this.pending.indexOf(input);
@@ -223,7 +288,6 @@ export class ClaudeCodeRuntime implements SubagentRuntime {
       relay: config.relay,
       sessionId: this.sessionId,
     });
-    const source = readFileSync(new URL("./claude_code_runner.mjs", import.meta.url), "utf8");
     const controller = new AbortController();
     this.controller = controller;
     let buffer = "";
@@ -240,7 +304,6 @@ export class ClaudeCodeRuntime implements SubagentRuntime {
         throw new Error("Claude Code event backlog exceeds the limit");
       const event = claudeCodeEventSchema.parse(JSON.parse(line.slice(EVENT_PREFIX.length)));
       if (event.type === "control") this.controlPath = event.path;
-      if (event.type === "session") this.sessionId = event.id;
       if (event.type === "result") finalResult = event;
       queuedEventBytes += bytes;
       events = events
@@ -280,7 +343,9 @@ export class ClaudeCodeRuntime implements SubagentRuntime {
     try {
       const result = await this.options.backend.runNodeScript(RUNNER_BOOTSTRAP, [], {
         cwd: config.workingDirectory,
-        stdin: Buffer.from(JSON.stringify({ source, input })),
+        stdin: Buffer.from(
+          JSON.stringify({ source: runnerSource(), entry: "runClaudeCode", input }),
+        ),
         signal: controller.signal,
         maxCaptureBytes: 8192,
         onOutput,
@@ -308,6 +373,10 @@ export class ClaudeCodeRuntime implements SubagentRuntime {
     }
   }
   private async recordEvent(event: ClaudeCodeEvent): Promise<void> {
+    if (event.type === "session" && this.sessionId !== event.id) {
+      this.sessionId = event.id;
+      await this.options.onEvent({ type: "claude_code_session", id: event.id });
+    }
     if (event.type === "error") throw new Error(event.message);
     if (event.type === "history") {
       const history = event.event;
@@ -320,7 +389,6 @@ export class ClaudeCodeRuntime implements SubagentRuntime {
         await this.options.history?.({ ...history, timestamp: this.options.now() });
       else await this.options.history?.(history);
     }
-    if (event.type === "trace") await this.options.onEvent(event);
     if (event.type === "control") this.deliverSteering();
     if (event.type === "unconsumed_input" && !this.interrupted)
       this.pending.push({ prompt: event.message });

@@ -1,3 +1,5 @@
+import { z } from "zod";
+import type { AgentState } from "../core/agent/agent_runtime.js";
 import { getEffectiveAutoCompactThresholdTokens } from "../core/session/auto_compaction_threshold.js";
 import {
   normalizeSpeechToTextKeywords,
@@ -6,12 +8,14 @@ import {
 import { formatTauHiddenSystemBlock } from "../core/utils/user_metadata.js";
 import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
 import {
+  modelMessageSchema,
   projectSessionProtocolNoticePresentation,
+  sessionProtocolAgentStateSnapshotSchema,
   validateSessionProtocolResult,
 } from "../protocol/session_protocol.js";
 
 export const STORED_SESSION_DOCUMENT_FORMAT = "tau-session" as const;
-export const STORED_SESSION_DOCUMENT_VERSION = 17 as const;
+export const STORED_SESSION_DOCUMENT_VERSION = 18 as const;
 export const LEGACY_SESSION_MODEL_CONTEXT_KEY = "legacy-v3";
 
 export type StoredSessionDocument = {
@@ -40,6 +44,7 @@ const storedSessionMigrations = new Map<number, StoredSessionMigration>([
   [14, migrateStoredSessionV14ToV15],
   [15, migrateStoredSessionV15ToV16],
   [16, migrateStoredSessionV16ToV17],
+  [17, migrateStoredSessionV17ToV18],
 ]);
 
 export class UnsupportedStoredSessionVersionError extends Error {
@@ -105,6 +110,36 @@ function decodeStoredSessionDocument(value: unknown): {
   return {
     version: value.version as number,
     snapshot: value.snapshot,
+  };
+}
+
+function migrateStoredSessionV17ToV18(value: unknown): unknown {
+  if (
+    !isRecord(value) ||
+    !isRecord(value.facets) ||
+    !isRecord(value.timeline) ||
+    !Array.isArray(value.timeline.items)
+  )
+    return value;
+  const isAgentSubject = (subject: unknown) => isRecord(subject) && subject.type === "agent";
+  return {
+    ...value,
+    agents: {},
+    facets: Object.fromEntries(
+      Object.entries(value.facets).filter(
+        ([, facet]) => !isRecord(facet) || !isAgentSubject(facet.subject),
+      ),
+    ),
+    timeline: {
+      ...value.timeline,
+      items: value.timeline.items.filter(
+        (item) =>
+          !isRecord(item) ||
+          item.type !== "notice" ||
+          !isRecord(item.notice) ||
+          !isAgentSubject(item.notice.subject),
+      ),
+    },
   };
 }
 
@@ -883,4 +918,23 @@ function migrateStoredSessionV14ToV15(value: unknown): unknown {
     }
   }
   return snapshot;
+}
+
+const subagentStateDocumentSchema = z.object({
+  version: z.literal(1),
+  state: sessionProtocolAgentStateSnapshotSchema.extend({
+    agentId: z.string().min(1),
+    historyEntries: z.array(z.object({ id: z.string().min(1), message: modelMessageSchema })),
+  }),
+});
+
+/** A native subagent's conversation, saved beside its parent session. */
+export function createSubagentStateDocument(state: AgentState) {
+  return { version: 1, state };
+}
+
+export function parseSubagentStateDocument(value: unknown): AgentState {
+  const version = z.object({ version: z.number().int() }).parse(value).version;
+  if (version !== 1) throw new UnsupportedStoredSessionVersionError(version);
+  return subagentStateDocumentSchema.parse(value).state as AgentState;
 }

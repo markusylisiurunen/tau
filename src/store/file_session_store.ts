@@ -15,10 +15,16 @@ import {
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
+import {
+  InvalidSubagentStateError,
+  type SubagentStateStore,
+} from "../core/subagents/state_store.js";
 import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
 import {
   createStoredSessionDocument,
+  createSubagentStateDocument,
   parseStoredSessionDocument,
+  parseSubagentStateDocument,
   UnsupportedStoredSessionVersionError,
 } from "./session_snapshot_migrations.js";
 import {
@@ -59,6 +65,43 @@ export class FileSessionStore implements SessionStore {
 
   constructor(options: FileSessionStoreOptions) {
     this.directory = options.directory;
+  }
+
+  subagentStates(sessionId: string): SubagentStateStore {
+    const directory = `${this.snapshotPath(sessionId)}.subagents`;
+    const pathFor = (id: string) => join(directory, snapshotFilename(id));
+    return {
+      read: async (id) => {
+        let raw: string;
+        try {
+          raw = await readFile(pathFor(id), "utf8");
+        } catch (error) {
+          if (isNotFound(error)) return undefined;
+          throw error;
+        }
+        try {
+          return parseSubagentStateDocument(JSON.parse(raw));
+        } catch (cause) {
+          if (cause instanceof UnsupportedStoredSessionVersionError) throw cause;
+          throw new InvalidSubagentStateError(`invalid subagent state: ${id}`, { cause });
+        }
+      },
+      save: async (id, state) => {
+        await mkdir(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
+        const path = pathFor(id),
+          temp = `${path}.${randomUUID()}.tmp`;
+        try {
+          await writeFile(temp, JSON.stringify(createSubagentStateDocument(state)), {
+            mode: PRIVATE_FILE_MODE,
+            flag: "wx",
+          });
+          await rename(temp, path);
+        } finally {
+          await rm(temp, { force: true });
+        }
+      },
+      remove: (id) => rm(pathFor(id), { force: true }),
+    };
   }
 
   async acquireSession(sessionId: string): Promise<() => Promise<void>> {

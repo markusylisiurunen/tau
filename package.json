@@ -56,11 +56,11 @@
     "@cloudflare/workers-types": "^5.20261129.1",
     "@types/node": "^26.6.11",
     "@types/ws": "^8.18.2",
-    "miniflare": "5.20261127.0-beta",
+    "miniflare": "5.20261127.1-beta",
     "prettier": "^3.10.1",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2",
-    "wrangler": "^4.169.0"
+    "wrangler": "^4.169.1"
   },
   "engines": {
     "node": ">=26.0.0"

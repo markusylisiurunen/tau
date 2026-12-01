@@ -11,7 +11,7 @@ Cowork provides the triggers, sessions, and workspaces. The repository decides w
   scripts/                        workspace hooks
 ```
 
-Every Markdown definition is UTF-8, at most 32 KiB, and starts with YAML frontmatter on its first line. Unknown frontmatter fields are invalid, and conversation and workflow files need a non-empty body. A missing file turns its feature off for the repository: a tagged issue or PR comment fails with a short diagnostic, and hosted diffs do not start.
+Every Markdown definition is UTF-8, at most 32 KiB, and starts with YAML frontmatter on its first line. Unknown frontmatter fields are invalid, and conversation and workflow files need a non-empty body. A missing definition disables its feature.
 
 ## Session settings
 
@@ -47,7 +47,7 @@ reasoning: medium
 ---
 ```
 
-With the file present, Cowork hosts a diff for every eligible PR head, and `/diff` creates a fresh one. Submitted feedback runs in the PR conversation.
+With a valid file, Cowork hosts a diff for every eligible PR head, and `/diff` creates a fresh one. Submitted feedback runs in the PR conversation. A missing file skips automatic diffs, but `/diff` on an open PR gets a failure comment. An invalid file still starts diffs, which then fail with a comment on the PR.
 
 ## Workflows
 
@@ -82,11 +82,11 @@ List each trigger once. Issue workflows must use exactly `[command]`, repository
 
 Event triggers fire only for non-draft PRs without the `<!-- cowork:skip-auto -->` marker whose author is in Cowork's user allowlist or is the Cowork bot account itself. For event runs, the wrapper gives the base and head commits, and the previous head after a push.
 
-Every run gets a fresh session and workspace and has its own queue for each issue or PR, so different workflows can run on the same PR at once. Do not start two workflows that push to the same branch in parallel. A queued event run is replaced by a newer event run of the same workflow on the same PR. Command runs are never replaced. Definitions are read from the default branch when a run starts.
+Every run gets a fresh session and workspace and has its own queue for each issue or PR, so different workflows can run on the same PR at once. Do not start two workflows that push to the same branch in parallel. A queued event run is replaced by a newer event run of the same workflow on the same PR. Command runs are never replaced. Cowork matches PR event triggers before queueing and loads the current definition from the default branch when the run starts. Removing an event trigger does not cancel already queued runs.
 
 A run remembers nothing from earlier runs. A workflow that maintains one piece of output across runs, such as an explanation comment rewritten after each push, must find its earlier output on GitHub itself, for example through a hidden marker in the comment.
 
-How Cowork reports a broken definition depends on the trigger. A command fails with a short diagnostic comment. For PR events, Cowork skips an invalid workflow file and still runs the other matching workflows. An invalid schedule disables only that schedule. In both of these cases, the problem appears only in the service logs, so a broken event or scheduled workflow stops running without any message on GitHub. Check these files carefully before merging them.
+Cowork logs and skips invalid definitions when matching PR events or discovering schedules. If a command or queued PR run cannot load a valid definition at startup, Cowork posts a diagnostic comment.
 
 Cowork treats the end of an agent turn as the end of the run. It therefore creates new sessions with Tau notifications turned off, so a subagent that finishes does not wake the main agent or start a new turn. When a conversation or workflow delegates work, it must have the agent wait for its subagents and finish within the same turn. Work still running when the turn ends is not reported by that run.
 
@@ -134,4 +134,4 @@ State the allowed actions and any expected output explicitly in the body, becaus
 
 `schedule` is a five-field cron expression, and `timezone` is an IANA name such as `UTC`. To pause a schedule, delete its file. An invalid file disables only its own schedule.
 
-Discovery requires an explicit service-side `COWORK_REPOSITORIES` allowlist. Cowork reads the trusted default branch at startup and polls every 12 minutes. Each occurrence pins its definition and settings and starts in a fresh workspace. Missed occurrences are not backfilled. A schedule may have only one pending or running occurrence at a time, so overlapping occurrences are skipped. A schedule does not run until the repository is in that allowlist.
+Discovery requires an explicit service-side `COWORK_REPOSITORIES` allowlist. Cowork reads the trusted default branch at startup and polls every 12 minutes, keeping the previous schedules if the repository or directory lookup fails. Each occurrence pins its definition and settings when it is queued and starts in a fresh workspace, so editing or deleting the file does not affect it. Missed occurrences are not backfilled. A schedule may have only one pending or running occurrence at a time, so overlapping occurrences are skipped. A schedule does not run until the repository is in that allowlist.

@@ -18,5 +18,3 @@ if (existsSync(targetDir)) {
 
 mkdirSync(targetDir, { recursive: true });
 cpSync(sourceDir, targetDir, { recursive: true });
-
-console.log("copied diff tool app to dist/diff_tool/app/dist");

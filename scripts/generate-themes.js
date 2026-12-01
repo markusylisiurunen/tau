@@ -207,4 +207,3 @@ const output = [
 
 writeFileSync(outputPath, output);
 execFileSync("npx", ["biome", "format", "--write", outputPath], { stdio: "inherit" });
-console.log(`generated themes: ${themes.length}`);

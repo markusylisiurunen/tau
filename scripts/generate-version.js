@@ -18,4 +18,3 @@ const versionTs = [
 ].join("\n");
 
 writeFileSync(versionFile, versionTs);
-console.log(`generated versions: tau ${packageJson.version}, pi-ai ${piAiVersion}`);

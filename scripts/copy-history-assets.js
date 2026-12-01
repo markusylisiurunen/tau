@@ -12,5 +12,3 @@ cpSync(sourceDir, targetDir, { recursive: true });
 for (const name of ["viewer.css", "viewer.js"]) {
   copyFileSync(join(sourceDir, "..", name), join(targetDir, "..", name));
 }
-
-console.log("copied history Worker assets to dist/history/worker");

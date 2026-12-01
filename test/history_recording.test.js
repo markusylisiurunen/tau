@@ -143,15 +143,19 @@ describe("background history recording", () => {
         await gate;
       });
       const manager = new HistoryManager(store, { requireCompleteRecording: true });
+      vi.useFakeTimers();
       try {
         manager.openSession(session).append([entry("unrecorded")]);
-        await Promise.all([
+        const rejected = Promise.all([
           expect(manager.flush()).rejects.toThrow(),
           expect(manager.settleSession(session.sessionId)).rejects.toThrow(),
         ]);
+        if (failure === "flush timeout") await vi.runAllTimersAsync();
+        await rejected;
       } finally {
         release();
         manager.close();
+        vi.useRealTimers();
       }
     },
   );

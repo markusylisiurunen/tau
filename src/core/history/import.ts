@@ -72,6 +72,30 @@ with remote history configured, new entries are queued for replication. an empty
 array retries pending uploads. a successful import confirms the local write.
 --require-remote fails before writing if remote history is not configured.`;
 
+export function parseHistoryImport(input: string): z.infer<typeof historyImportSchema> {
+  let data: unknown;
+  try {
+    data = JSON.parse(input);
+  } catch {
+    throw new Error("history import input is not valid JSON");
+  }
+  const parsed = historyImportSchema.safeParse(data);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]!;
+    throw new Error(
+      `invalid history import at ${issue.path.join(".") || "stdin"}: ${issue.message}`,
+    );
+  }
+  const ids = new Set<string>();
+  for (const { session, entries } of parsed.data) {
+    if (ids.has(session.sessionId)) throw new Error("duplicate session ID in history import");
+    ids.add(session.sessionId);
+    if (new Set(entries.map(({ id }) => id)).size !== entries.length)
+      throw new Error("duplicate entry ID in history import");
+  }
+  return parsed.data;
+}
+
 export async function runHistoryImportCommand(
   argv: string[],
   options: { env?: NodeJS.ProcessEnv; stdout: (text: string) => void },
@@ -97,26 +121,7 @@ export async function runHistoryImportCommand(
   let input = "";
   process.stdin.setEncoding("utf8");
   for await (const chunk of process.stdin) input += chunk;
-  let data: unknown;
-  try {
-    data = JSON.parse(input);
-  } catch {
-    throw new Error("history import input is not valid JSON");
-  }
-  const parsed = historyImportSchema.safeParse(data);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0]!;
-    throw new Error(
-      `invalid history import at ${issue.path.join(".") || "stdin"}: ${issue.message}`,
-    );
-  }
-  const ids = new Set<string>();
-  for (const { session, entries } of parsed.data) {
-    if (ids.has(session.sessionId)) throw new Error("duplicate session ID in history import");
-    ids.add(session.sessionId);
-    if (new Set(entries.map(({ id }) => id)).size !== entries.length)
-      throw new Error("duplicate entry ID in history import");
-  }
+  const transcripts = parseHistoryImport(input);
 
   const deps = createDefaultConfigDeps();
   const target = resolveHistoryRemoteTarget(loadHostConfig(process.cwd(), deps), options.env);
@@ -133,7 +138,7 @@ export async function runHistoryImportCommand(
   let appended = 0;
   try {
     if (target) {
-      for (const { session, entries } of parsed.data) {
+      for (const { session, entries } of transcripts) {
         for (const entry of entries) {
           if (
             Buffer.byteLength(JSON.stringify(entry)) > HISTORY_REMOTE_ENTRY_MAX_BYTES &&
@@ -148,7 +153,7 @@ export async function runHistoryImportCommand(
         }
       }
     }
-    for (const { session, entries } of parsed.data) {
+    for (const { session, entries } of transcripts) {
       store.createSession(session, target);
       // Keep each SQLite statement below its parameter limit.
       for (let index = 0; index < entries.length; index += 250) {
@@ -167,7 +172,7 @@ export async function runHistoryImportCommand(
         }
       }
     }
-    options.stdout(JSON.stringify({ sessions: parsed.data.length, appended }));
+    options.stdout(JSON.stringify({ sessions: transcripts.length, appended }));
   } finally {
     manager.close();
   }

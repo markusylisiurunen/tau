@@ -79,7 +79,12 @@ function createScribeTranscriptionFetchMock(transcript, cleanup = "Cleaned trans
           ? createJsonResponse({}, 503)
           : createJsonResponse({
               status: "completed",
-              output: [{ type: "message", content: [{ type: "output_text", text: cleanup }] }],
+              output: [
+                {
+                  type: "message",
+                  content: [{ type: "output_text", text: JSON.stringify({ transcript: cleanup }) }],
+                },
+              ],
             });
       }
       return createJsonResponse({
@@ -1508,6 +1513,44 @@ describe("telegram adapter", () => {
       expect(splitTauUserText(text).displayText).toBe("use these files");
       expect(splitTauUserText(text).hiddenSystemBlocks).toHaveLength(10);
       expect(text).toContain('caption: "make an explainer"');
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("does not submit a voice note when cleanup removes the entire transcript", async () => {
+    const chat = { id: 205, type: "private" };
+    const apiHarness = createApiHarness([
+      [
+        {
+          update_id: 1,
+          message: { chat, voice: { file_id: "voice", duration: 1 } },
+        },
+      ],
+    ]);
+    const managerHarness = createSessionManagerHarness(
+      [createManagedSession({ id: "s-voice", state: "waiting-input" })],
+      { defaultOwnerId: ownerIdForChat(chat.id) },
+    );
+    const fetchImpl = createScribeTranscriptionFetchMock("So, like, um…", "");
+    const adapter = await startAdapter({
+      sessionManager: managerHarness.manager,
+      api: apiHarness.api,
+      elevenLabsApiKey: "eleven-key",
+      openAIApiKey: "openai-key",
+      speechCleanupStyle: "default",
+      fetchImpl,
+    });
+    try {
+      await waitFor(() => apiHarness.api.getUpdates.mock.calls.length > 1);
+      expect(
+        fetchImpl.mock.calls.some(
+          ([, options]) =>
+            typeof options.body === "string" && JSON.parse(options.body).model === "gpt-6.1-terra",
+        ),
+      ).toBe(true);
+      expect(managerHarness.manager.sendMessage).not.toHaveBeenCalled();
+      expect(apiHarness.sendMessages).toEqual([]);
     } finally {
       await adapter.close();
     }

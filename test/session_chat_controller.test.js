@@ -3069,7 +3069,12 @@ describe("SessionChatController", () => {
     const cleanedResponse = (text) =>
       Response.json({
         status: "completed",
-        output: [{ type: "message", content: [{ type: "output_text", text }] }],
+        output: [
+          {
+            type: "message",
+            content: [{ type: "output_text", text: JSON.stringify({ transcript: text }) }],
+          },
+        ],
       });
 
     it("cycles the style with Tab only while recording and applies it on stop", async () => {

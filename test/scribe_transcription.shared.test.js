@@ -231,7 +231,15 @@ describe("speech cleanup", () => {
         status: "completed",
         output: [
           { type: "reasoning" },
-          { type: "message", content: [{ type: "output_text", text: "Korjaa Tau. Use 5 tests." }] },
+          {
+            type: "message",
+            content: [
+              {
+                type: "output_text",
+                text: JSON.stringify({ transcript: "Korjaa Tau. Use 5 tests." }),
+              },
+            ],
+          },
         ],
       }),
     );
@@ -253,6 +261,30 @@ describe("speech cleanup", () => {
       context: "user: We are fixing Tau.",
     });
     expect(body.store).toBe(false);
+    expect(body.text.format).toMatchObject({
+      type: "json_schema",
+      strict: true,
+      schema: { required: ["transcript"], properties: { transcript: { type: "string" } } },
+    });
+  });
+
+  it.each([
+    { content: [] },
+    { content: [{ type: "output_text", text: "{}" }] },
+    { content: [{ type: "output_text", text: "not JSON" }] },
+  ])("rejects missing or malformed cleanup output (%j)", async ({ content }) => {
+    const fetchImpl = vi.fn(async () =>
+      json({ status: "completed", output: [{ type: "message", content }] }),
+    );
+    await expect(
+      cleanupSpeechTranscript({
+        transcript: "um",
+        style: "default",
+        apiKey: "key",
+        vocabulary: [],
+        fetchImpl,
+      }),
+    ).rejects.toThrow();
   });
 });
 
@@ -311,7 +343,12 @@ describe("prepared speech cleanup", () => {
       type: "response.completed",
       response: {
         status: "completed",
-        output: [{ type: "message", content: [{ type: "output_text", text: "Cleaned." }] }],
+        output: [
+          {
+            type: "message",
+            content: [{ type: "output_text", text: JSON.stringify({ transcript: "Cleaned." }) }],
+          },
+        ],
       },
     });
     await expect(result).resolves.toBe("Cleaned.");

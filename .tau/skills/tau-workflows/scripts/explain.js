@@ -228,38 +228,36 @@ function writerPrompt({ destination, output }) {
     ? `Write the explanation to Inko document \`${destination.id}\` (${destination.location}) using the Inko MCP server. Read the Inko MCP server's instructions and tool descriptions before writing so you follow its Markdown, revision, and widget rules. Work read-only outside of this document.`
     : `Write the explanation to \`${destination.location}\`. Work read-only outside of that file.`;
 
-  return `Explain the committed change from base ${base} to head ${head} to a teammate who is about to review or work with it. Inspect the change with \`git diff ${base} ${head}\`. The head commit is checked out, so you can read the surrounding code as it is now. Describe the net change from base to head as one coherent whole, as if nothing happened in between, without narrating intermediate commits or how the branch evolved.
+  return `Explain the committed change from base ${base} to head ${head}. Inspect the change with \`git diff ${base} ${head}\`. The head commit is checked out, so you can read the surrounding code as it is now. Describe the net change from base to head as one coherent whole, as if nothing happened in between, without narrating intermediate commits or how the branch evolved.
 
 ${targetInstruction}
 
 Use skill \`clear-writing\`.
 
-## The reader and goal
+## Who reads this and why
 
-The reader is a capable engineer who knows the project, but not this change. The explanation sits between a pull request description and the raw diff. A pull request description leaves the reader reverse-engineering how the change works, while an over-detailed explanation reads like a specification and makes them read the diff twice. Aim for the middle: give them a clear mental model of why the change exists, what behaves differently, and how the main parts fit together, so the diff confirms what they expect and shows them where to look closely.
+Agents write most of the code here, and AI review catches most bugs. The person reading your explanation has a different job: deciding whether the change is the right one. Did it do what was meant, including the decisions it made where the request left room? Does it leave the system in a good shape? Write as the change's author handing it over to that person, who may have asked for the change or may be a teammate working on the same system. They decide from your explanation and open the diff only to confirm details.
 
-## How to work
+## What to give them
 
-Before writing, study the diff and relevant surrounding code, decide the few ideas the reader actually needs, and plan a clean top-to-bottom structure.
+Give the reader what they need to judge, concretely enough to judge it:
 
-Order the explanation by explanatory dependency:
+- **What behaves differently,** shown as before and after, or as a small case from the change worked through.
+- **The parts others depend on,** such as stored data, external data contracts, interfaces and abstractions, data passed between components, configuration, prompts or user-facing text, and UI states. Show their real shape with real names, for example the columns of a new table, a signature, a request and response, or the changed passage of a prompt, and what they were before when they changed. For a new mechanism, show what it covers and where it stops.
+- **The choices the change made** that the reader could disagree with or would not expect, such as an interpretation of external data, input that is now rejected, a value fixed in code, or what a partial failure leaves behind. Only choices this change makes. Notice them while you read the diff, because they often sit in a constant, a default, a condition that rejects input, or a retry or failure path, and are easy to lose once the rest is written.
+- **Consequences that are easy to miss,** such as where a guarantee no longer holds, a case that can now repeat or wait without end, or an assumption the change leaves fixed that a reader would expect it to handle. Name one only after confirming it in the code, and leave out what you could not confirm. A small change often has none.
 
-- Open with a \`#\` title in plain words, followed by one or two short paragraphs giving the problem, the central idea, and what becomes true after the change.
-- Add sections only for distinct ideas that matter to understanding the change, establishing behavior before the contracts, lifecycle, or design choices that produce it.
+Leave out what tests and an AI reviewer would catch if it were wrong, such as how queries are built, how values are mapped, input checks, helper refactors, and test details. Mention such code only where it decides something the reader would not otherwise predict. A general description of a part, such as "adds validation" or "updates the schema", leaves the reader unable to judge it. A full inventory of every rule, limit, and status code buries what matters. Show the shape and the rules a reader would weigh, and leave the rest to the diff.
 
-## Style and level
+## Length
 
-Write like a sharp teammate explaining the change at a whiteboard: clear, natural, slightly narrative prose that is easy to read, balanced with structure (headings, short lists, tables, and formatting) where it makes the document easier to scan while reading the diff.
+Every sentence costs the reader time, and the most common failure is writing more than they need. Fit the length to how much the change gives the reader to judge, whatever the size of the diff. As a guide, a small fix or a prompt tweak often needs under 200 words, a typical feature or migration 300 to 600, and even a large change rarely more than about 1000. Take examples from the change itself, and invent one only when the change offers none that shows the point. Say each fact once. Before finishing, cut every sentence that would not change the reader's judgment or their picture of the system.
 
-Explain in plain concepts, behavior, and cause. Name a public interface, mode, or entry point only when that name is itself part of what the reader needs to know, and leave internal functions, file paths, exact formulas, validation checks, routine plumbing, and documentation or test updates to the diff. Mention a lower-level detail, limit, or unchanged behavior only when leaving it out would actively mislead the reader.
+## Form
 
-Keep it short. Technical explanations take real effort to absorb, much slower than light reading, because the reader is building a mental model rather than skimming. Most changes need only a few hundred words, and even a large change should take at most about five minutes to read and understand. Stop as soon as the mental model is complete instead of trying to cover every component or edge case.
-
-Spare the reader from simulating behavior in their head. When a small concrete example communicates faster or more precisely than prose, such as a before-and-after data shape, API surface, configuration, prompt excerpt, or a short illustrative case with realistic values, show it. Keep examples small, make sure they accurately reflect the behavior at head, mark any omitted parts clearly, and add a brief sentence on what to notice.
-
-Distinguish what the code does, which you can check, from why it does it, which comes from the caller's context or your own inference. Mark inferences clearly instead of stating them as fact. This is an explanation, not a review, so do not grade the change or list findings.
+Open with a \`#\` title in plain words and a short paragraph: the problem, what changes, and the central idea. Then cover behavior and parts in the order the system uses them, with just enough flow to connect them. End with a short list of the choices and consequences, or leave it out when there are none. Use tables and short lists for parallel facts and short prose for reasons and flow. Say when an example uses made-up values. Mark reasons you infer, as distinct from what the code shows. Do not grade the change or propose alternatives.
 ${isInko ? inkoSection() : fileSection()}${destination.updating ? updateSection(destination) : ""}
-Caller context (empty if none): ${JSON.stringify(context ?? "")}
+Caller context, which may explain why the change exists. It can be partial, so base the explanation on the diff and use the context where it explains a choice (empty if none): ${JSON.stringify(context ?? "")}
 
 ${responseFormat(output)}`;
 }

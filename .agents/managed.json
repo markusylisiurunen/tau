@@ -343,7 +343,7 @@
     },
     ".tau/skills/tau-workflows/scripts/explain.js": {
       "type": "file",
-      "hash": "bdc9a70f5aead12ded083601e6d546766ace94d15f8f1db0f521830179e41efe"
+      "hash": "4276e63c77614a8724e610eb81ce6039e0f4434a327ee6e157a28ef9d262f7b8"
     },
     ".tau/skills/tau-workflows/scripts/find-sessions.js": {
       "type": "file",
@@ -395,7 +395,7 @@
     },
     ".tau/skills/tau-workflows/SKILL.md": {
       "type": "file",
-      "hash": "be3a2bf01aeb401609b955099c76a3e3029e97578091eacf2de9998c47f7ebf2"
+      "hash": "eb171e700b9fd0134e268551b11cbcd2f567d4bcf9f37880c467580daac55ad0"
     },
     "AGENTS.md": {
       "type": "section",

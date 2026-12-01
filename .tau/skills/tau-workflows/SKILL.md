@@ -112,7 +112,7 @@ Pass `target`, a description of the text to rewrite, such as file paths, "the RE
 
 ### Explain
 
-`scripts/explain.js` explains a committed change to someone about to review or work with it, sitting between a pull request description and the raw diff. The workflow ensures the destination exists, creating an empty Markdown file or empty Inko document when needed, then hands that explicit target to a single Sol agent. The agent studies the change, plans a top-to-bottom structure around the ideas the reader needs, and writes or updates the destination directly in plain narrative prose, using small concrete examples where they communicate faster than prose and leaving low-level mechanics to the diff.
+`scripts/explain.js` explains a committed change to someone who has to judge whether it is right or work with it, such as the person who asked for it or a teammate. The workflow ensures the destination exists, creating an empty Markdown file or empty Inko document when needed, then hands that explicit target to a single Sol agent. Writing as the change's author, the agent shows concretely what behaves differently and the parts that others depend on, such as stored data, interfaces, configuration, and prompts, and closes with the choices and easy-to-miss consequences a reader could disagree with or would not expect. Code that only carries these out stays in the diff, and the length follows how much the change gives the reader to judge. The explanation is based on the diff, and `context` adds the reasons behind it where the caller has them.
 
 Pass `output` as one of these:
 

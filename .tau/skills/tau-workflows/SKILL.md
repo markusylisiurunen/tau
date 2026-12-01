@@ -7,7 +7,7 @@ Each workflow is a script in `scripts/`. Its header comment lists its steps, and
 
 Run a script as a background code job, with its absolute path as `file` and its inputs in `input`. The script collects its workers' results and suppresses their completion notifications. Wait with `wait_for_code_jobs` at its maximum timeout of `300000` milliseconds, and repeat until the job finishes. A wait timeout leaves the job running, but the default foreground deadline can stop a workflow while its agents keep working.
 
-The output is a timestamped log, with each step's duration, cost, running total, and key results such as finding titles, followed by any warnings and the final result. It is normally enough. Each step's prompt and results are also saved in the run folder printed at the start. Read them only when the output is not enough, or to continue after a failure, because rerunning a script starts from the beginning. The log and agent IDs do not survive a Tau restart.
+The output is a timestamped log, with each step's duration, cost, running total, and key results such as finding titles, followed by any warnings and the final result. It is normally enough. Each step's prompt and results are also saved in the run folder printed at the start. Read them only when the output is not enough, or to continue after a failure, because rerunning a script starts from the beginning. Tau does not recover the code job or its log after a restart. Subagents whose conversations are still available come back idle under the same IDs when the parent session reopens. A turn cut off by the restart ends as interrupted.
 
 The workflows start subagents and call models, so they fail when your instructions list either as unavailable. Each script fixes the models it uses, and the workflows that work on committed changes share theirs by role in `scripts/lib/review.js`. The subagent launch allowlist must include them. A failed model call fails the step, and no other model is tried.
 
@@ -54,7 +54,7 @@ For workflows that take `context`, the agents read the diff and the repository t
 - `Read issue #123 for context. We chose to drop the v1 config format, so code that reads it can go.`
 - `This is the first version of the setup guide, for people who have never used the CLI.`
 
-Review requires authorization to delegate, Explain to delegate and write its output, and the other workflows to delegate and edit. Edits are left uncommitted. If a workflow is interrupted, inspect the printed agent IDs, the run folder, and the working tree before retrying.
+Review requires authorization to delegate, Explain to delegate and write its output, and the other workflows to delegate and edit. Edits are left uncommitted. If a workflow is interrupted, inspect the printed agent IDs, the run folder, and the working tree before retrying. If Tau restored a subagent, use its printed ID to read its trace or send it a follow-up.
 
 ### Review and improve
 

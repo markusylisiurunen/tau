@@ -527,34 +527,47 @@ it.each([32, 33])("enforces the concurrent bridge budget at %s requests", async 
 });
 
 it("includes imported module evaluation in the deadline and cancels its package calls", async () => {
-  let requestSignal;
+  const started = Promise.withResolvers();
+  const controller = new AbortController();
   const main = vi.fn();
-  const result = await runTauCodeMode({
-    packages: [
-      {
-        name: "test",
-        documentation: "# test",
-        api: {
-          pause: async (_args, context) => {
-            requestSignal = context.signal;
-            await new Promise((_, reject) =>
-              context.signal.addEventListener("abort", () => reject(context.signal.reason), {
-                once: true,
-              }),
-            );
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const run = runTauCodeMode({
+      packages: [
+        {
+          name: "test",
+          documentation: "# test",
+          api: {
+            pause: async (_args, context) => {
+              started.resolve(context.signal);
+              await new Promise((_, reject) =>
+                context.signal.addEventListener("abort", () => reject(context.signal.reason), {
+                  once: true,
+                }),
+              );
+            },
+            main,
           },
-          main,
         },
+      ],
+      sources: {
+        cwd: "/workspace",
+        read: async () => 'import { pause } from "test"; await pause();',
       },
-    ],
-    sources: {
-      cwd: "/workspace",
-      read: async () => 'import { pause } from "test"; await pause();',
-    },
-    code: 'import "./slow.js"; import { main } from "test"; await main();',
-    timeoutMs: 3000,
-  });
-  expect(result.status).toBe("timed-out");
-  expect(requestSignal.aborted).toBe(true);
-  expect(main).not.toHaveBeenCalled();
+      code: 'import "./slow.js"; import { main } from "test"; await main();',
+      timeoutMs: 3000,
+      signal: controller.signal,
+    });
+    const requestSignal = await Promise.race([started.promise, run.then(() => undefined)]);
+    expect(requestSignal).toBeDefined();
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(requestSignal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await run).status).toBe("timed-out");
+    expect(requestSignal.aborted).toBe(true);
+    expect(main).not.toHaveBeenCalled();
+  } finally {
+    controller.abort();
+    vi.useRealTimers();
+  }
 });

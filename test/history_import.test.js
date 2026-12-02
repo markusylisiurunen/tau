@@ -5,11 +5,40 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
+import { parseHistoryImport } from "../dist/core/history/import.js";
 
 const cli = fileURLToPath(new URL("../dist/main.js", import.meta.url));
 const session = { sessionId: "external:example", attributes: { source: "example" }, createdAt: 1 };
 const first = { type: "user", id: "1", sourceIds: ["1"], timestamp: 1, content: "hello" };
 const second = { type: "assistant", id: "2", sourceIds: ["2"], timestamp: 2, content: "hi" };
+
+it("rejects malformed transcript records before opening history storage", () => {
+  const parse = (session, entries = [first]) =>
+    parseHistoryImport(JSON.stringify([{ session, entries }]));
+  for (const sessionId of [" ", " example", "example\n"]) {
+    expect(() => parse({ ...session, sessionId })).toThrow(
+      "session IDs cannot start or end with whitespace",
+    );
+  }
+  const protoRecord = { ["__proto__"]: "example" };
+  const tool = {
+    id: first.id,
+    sourceIds: first.sourceIds,
+    timestamp: first.timestamp,
+    type: "tool",
+    name: "example",
+    arguments: {},
+    result: {},
+    outcome: "succeeded",
+  };
+  expect(() => parse({ ...session, attributes: protoRecord })).toThrow("__proto__ is not allowed");
+  for (const field of ["arguments", "result"]) {
+    expect(() => parse(session, [{ ...tool, [field]: protoRecord }])).toThrow(
+      "__proto__ is not allowed",
+    );
+  }
+  expect(() => parse(session, [first, first])).toThrow("duplicate entry ID");
+});
 
 it("imports before an upload is possible, retries its outbox, and appends on resume without duplicates", async () => {
   const home = await mkdtemp(join(tmpdir(), "tau-history-import-"));
@@ -47,29 +76,6 @@ it("imports before an upload is possible, retries its outbox, and appends on res
     await expect(ingest([{ session, entries: [first] }])).rejects.toThrow(
       "remote history is not configured",
     );
-    for (const sessionId of [" ", " example", "example\n"]) {
-      await expect(
-        run(["import"], [{ session: { ...session, sessionId }, entries: [first] }]),
-      ).rejects.toThrow();
-    }
-    const protoRecord = { ["__proto__"]: "example" };
-    const tool = {
-      id: first.id,
-      sourceIds: first.sourceIds,
-      timestamp: first.timestamp,
-      type: "tool",
-      name: "example",
-      arguments: {},
-      result: {},
-      outcome: "succeeded",
-    };
-    for (const invalid of [
-      { session: { ...session, attributes: protoRecord }, entries: [first] },
-      { session, entries: [{ ...tool, arguments: protoRecord }] },
-      { session, entries: [{ ...tool, result: protoRecord }] },
-    ]) {
-      await expect(run(["import"], [invalid])).rejects.toThrow();
-    }
     const oversized = { ...first, sourceIds: Array(2100).fill("x".repeat(512)) };
     const localSession = { ...session, sessionId: "external:local" };
     expect(
@@ -86,9 +92,6 @@ it("imports before an upload is possible, retries its outbox, and appends on res
       }),
     );
 
-    await expect(ingest([{ session, entries: [first, first] }])).rejects.toThrow(
-      "duplicate entry ID",
-    );
     await expect(ingest([{ session, entries: [oversized] }])).rejects.toThrow(
       "cannot fit the remote entry limit",
     );

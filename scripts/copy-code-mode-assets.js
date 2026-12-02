@@ -16,5 +16,3 @@ if (existsSync(targetDir)) {
 
 mkdirSync(targetDir, { recursive: true });
 cpSync(sourceDir, targetDir, { recursive: true });
-
-console.log("copied code-mode assets to dist/core/static/code_mode");

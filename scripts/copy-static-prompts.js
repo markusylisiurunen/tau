@@ -16,5 +16,3 @@ if (existsSync(targetDir)) {
 
 mkdirSync(targetDir, { recursive: true });
 cpSync(sourceDir, targetDir, { recursive: true });
-
-console.log("copied static prompts to dist/core/static/prompts");

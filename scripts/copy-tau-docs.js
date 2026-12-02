@@ -74,5 +74,3 @@ cpSync(manifestPath, join(targetDir, "manifest.json"));
 for (const file of files) {
   cpSync(join(sourceDir, file), join(targetDir, file));
 }
-
-console.log("copied Tau documentation to dist/core/static/tau_docs");

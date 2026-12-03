@@ -51,7 +51,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.334",
+    "@anthropic-ai/claude-agent-sdk": "0.3.335",
     "@biomejs/biome": "2.6.9",
     "@cloudflare/workers-types": "^5.20261201.1",
     "@types/node": "^26.6.11",

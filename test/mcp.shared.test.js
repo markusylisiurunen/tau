@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { McpClient, McpConnectionClosedError } from "@earendil-works/pi-mcp";
+import { McpClient, McpConnectionClosedError, McpTimeoutError } from "@earendil-works/pi-mcp";
 import { describe, expect, it, vi } from "vitest";
 import { createMcpPackage } from "../dist/core/code_mode/mcp.js";
 import { McpManager } from "../dist/core/mcp/manager.js";
@@ -290,6 +290,74 @@ describe("host-owned MCP connections", () => {
       );
     } finally {
       await client.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+describe("stateless MCP execution deadlines", () => {
+  it.each(["tools/call", "resources/read"])("bounds all rounds of %s together", async (method) => {
+    let rounds = 0;
+    const server = createServer(async (request, response) => {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const message = JSON.parse(body);
+      const reply = (status, payload) => {
+        response.writeHead(status, { "content-type": "application/json" });
+        response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...payload }));
+      };
+      switch (message.method) {
+        case "initialize":
+          reply(400, {
+            error: {
+              code: -32022,
+              message: "Unsupported protocol version",
+              data: { supported: ["2026-07-28"] },
+            },
+          });
+          break;
+        case "server/discover":
+          reply(200, {
+            result: {
+              supportedVersions: ["2026-07-28"],
+              capabilities: { tools: {}, resources: {} },
+            },
+          });
+          break;
+        case "tools/list":
+          reply(200, { result: { tools: [{ name: "echo", inputSchema: { type: "object" } }] } });
+          break;
+        case method: {
+          rounds++;
+          const result = message.params.requestState
+            ? {
+                resultType: "complete",
+                ...(method === "tools/call" ? { content: [] } : { contents: [] }),
+              }
+            : { resultType: "input_required", requestState: "next" };
+          const timer = setTimeout(() => reply(200, { result }), 300);
+          response.once("close", () => clearTimeout(timer));
+          break;
+        }
+        default:
+          response.writeHead(405).end();
+      }
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const client = new McpManager({
+      test: { type: "http", url: `http://127.0.0.1:${server.address().port}/mcp`, timeoutMs: 500 },
+    });
+    try {
+      await client.listTools("test", signal());
+      const execution =
+        method === "tools/call"
+          ? echo(client)
+          : client.readResource("test", "docs://test", signal());
+      await expect(execution).rejects.toBeInstanceOf(McpTimeoutError);
+      expect(rounds).toBe(2);
+    } finally {
+      await client.close();
+      server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
     }
   });

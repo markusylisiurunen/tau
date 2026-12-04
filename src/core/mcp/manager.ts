@@ -1,9 +1,12 @@
 import {
   type ContentBlock,
+  McpAbortError,
   McpAuthRequiredError,
   McpClient,
   type McpFetch,
+  type McpRequestOptions,
   McpSessionExpiredError,
+  McpTimeoutError,
   StdioTransport,
   StreamableHttpTransport,
   type Tool,
@@ -95,11 +98,8 @@ export class McpManager {
     }
     signal.throwIfAborted();
     const client = await waitForConnection(this.getConnection(server).ready, signal);
-    const result = await this.request(server, client, () =>
-      client.callTool(name, args, {
-        signal,
-        timeoutMs: this.servers[server]!.timeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS,
-      }),
+    const result = await this.execute(server, client, signal, (options) =>
+      client.callTool(name, args, options),
     );
     return {
       content: result.content.map(stripContentMetadata),
@@ -129,11 +129,8 @@ export class McpManager {
   async readResource(server: string, uri: string, signal: AbortSignal) {
     signal.throwIfAborted();
     const client = await waitForConnection(this.getConnection(server).ready, signal);
-    const result = await this.request(server, client, () =>
-      client.readResource(uri, {
-        signal,
-        timeoutMs: this.servers[server]!.timeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS,
-      }),
+    const result = await this.execute(server, client, signal, (options) =>
+      client.readResource(uri, options),
     );
     return {
       contents: result.contents.map(({ _meta, ...content }) => content),
@@ -160,6 +157,32 @@ export class McpManager {
     const cleanups = await Promise.allSettled(this.cleanups);
     if ([...results, ...cleanups].some((result) => result.status === "rejected")) {
       throw new Error("failed to close MCP connections");
+    }
+  }
+
+  private async execute<T>(
+    server: string,
+    client: McpClient,
+    signal: AbortSignal,
+    run: (options: McpRequestOptions) => Promise<T>,
+  ): Promise<T> {
+    const timeoutMs = this.servers[server]!.timeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS;
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const executionSignal = AbortSignal.any([signal, deadline]);
+    try {
+      // Pi's per-request timer would restart on each stateless round.
+      return await this.request(server, client, () =>
+        run({ signal: executionSignal, timeoutMs: Infinity }),
+      );
+    } catch (error) {
+      if (
+        error instanceof McpAbortError &&
+        deadline.aborted &&
+        executionSignal.reason === deadline.reason
+      ) {
+        throw new McpTimeoutError(timeoutMs);
+      }
+      throw error;
     }
   }
 

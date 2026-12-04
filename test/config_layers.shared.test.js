@@ -79,7 +79,7 @@ describe("config paths", () => {
           },
           modelSystemNotices: {
             "openai/gpt-5.4": "global codex notice",
-            "anthropic/claude-sonnet-4-5": "global anthropic notice",
+            "anthropic/claude-sonnet-4-6": "global anthropic notice",
           },
         }),
       );
@@ -140,7 +140,7 @@ describe("config paths", () => {
       });
       expect(config.modelSystemNotices).toEqual({
         "openai/gpt-5.4": "repo codex notice",
-        "anthropic/claude-sonnet-4-5": "global anthropic notice",
+        "anthropic/claude-sonnet-4-6": "global anthropic notice",
       });
     } finally {
       fx.cleanup();

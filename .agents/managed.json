@@ -267,7 +267,7 @@
     },
     ".tau/prompts/explain-branch.md": {
       "type": "file",
-      "hash": "f61dcc0ab8db73040aa2f3ed2b02e27ca3a77ea3526765f3edf2a86704ed2d40"
+      "hash": "c5b45cf119ca9e7df5c81e2897354f1af04808b9df1fd0280810e16d5ff8c648"
     },
     ".tau/prompts/finalize-ui.md": {
       "type": "file",
@@ -343,7 +343,7 @@
     },
     ".tau/skills/tau-workflows/scripts/explain.js": {
       "type": "file",
-      "hash": "4276e63c77614a8724e610eb81ce6039e0f4434a327ee6e157a28ef9d262f7b8"
+      "hash": "4511dd29278b564b45c06a4f4554f7d97d3c7175538fa1d3f954c25638d2ad9d"
     },
     ".tau/skills/tau-workflows/scripts/find-sessions.js": {
       "type": "file",
@@ -395,7 +395,7 @@
     },
     ".tau/skills/tau-workflows/SKILL.md": {
       "type": "file",
-      "hash": "eb171e700b9fd0134e268551b11cbcd2f567d4bcf9f37880c467580daac55ad0"
+      "hash": "4e17b0dc406ec3c56b2f40a1b3c0219b1baf5fc8dba2ffbc9d66fbcdb980ef48"
     },
     "AGENTS.md": {
       "type": "section",

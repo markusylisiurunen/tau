@@ -1,12 +1,12 @@
 // Explain a committed change to someone about to review or work with it, in a
-// Markdown file or an Inko document, and refresh an existing explanation in
+// Markdown file or an Artifacts document, and refresh an existing explanation in
 // place when the change has moved on.
 //
 // 1. The workflow ensures the destination exists: an existing or newly created
-//    empty Markdown file, or an existing or newly created empty Inko document.
+//    empty Markdown file, or an existing or newly created empty Artifacts document.
 // 2. A single writer agent studies the change, plans the explanation, and
 //    writes or updates the destination directly (with optional widgets when
-//    targeting Inko).
+//    targeting Artifacts).
 
 import { input } from "@tau/core";
 import * as files from "@tau/files";
@@ -27,9 +27,9 @@ import {
   ensureHead,
 } from "./lib/review.js";
 
-const INKO = "inko";
-const INKO_DOCUMENT =
-  /^https:\/\/[^/]+\/d\/([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])\/?$/;
+const ARTIFACTS = "artifacts";
+const ARTIFACTS_DOCUMENT =
+  /^https:\/\/artifacts\.markusy\.dev\/docs\/([a-z2-7]{26})\/?$/;
 
 const WIDGETS = {
   type: "array",
@@ -43,7 +43,7 @@ const WIDGETS = {
   }),
 };
 
-function resultOutput(updating, isInko) {
+function resultOutput(updating, isArtifacts) {
   const updates = {
     type: "array",
     items: { type: "string" },
@@ -58,12 +58,12 @@ function resultOutput(updating, isInko) {
           "What the change is and does, as the explanation presents it, in two or three plain sentences for the caller.",
       },
       ...(updating ? { updates } : {}),
-      ...(isInko ? { widgets: WIDGETS } : {}),
+      ...(isArtifacts ? { widgets: WIDGETS } : {}),
     }),
     summary: ({ updates = [], widgets = [] }) => {
       const parts = [];
       if (updating) parts.push(`updates=${updates.length}`);
-      if (isInko) parts.push(`widgets=${widgets.length}`);
+      if (isArtifacts) parts.push(`widgets=${widgets.length}`);
       return [
         parts.join(" ") || "done",
         ...widgets.map(({ id, teaches }) => `- ${id}: ${teaches}`),
@@ -74,7 +74,7 @@ function resultOutput(updating, isInko) {
         summary,
         updating &&
           `## Updates\n\n${updates.map((item) => `- ${item}`).join("\n") || "No changes needed."}`,
-        isInko && `## Widgets\n\n${formatWidgets(widgets)}`,
+        isArtifacts && `## Widgets\n\n${formatWidgets(widgets)}`,
       ]
         .filter(Boolean)
         .join("\n\n"),
@@ -99,22 +99,23 @@ const { base, head, context, workingDirectory, output, model } = readInputs(
 );
 ensure(
   typeof output === "string" && output.trim(),
-  'output must be a Markdown file path, "inko" for a new Inko document, or an Inko document URL',
+  'output must be a Markdown file path, "artifacts" for a new Artifacts document, or an Artifacts document URL',
 );
 ensure(
   model === undefined || (typeof model === "string" && model.trim()),
   "model must be a non-empty provider/model:effort string",
 );
 const explainModel = model?.trim() ?? MODELS.explain;
+const docId = ARTIFACTS_DOCUMENT.exec(output)?.[1];
 const target =
-  output === INKO
-    ? { kind: "inko" }
-    : INKO_DOCUMENT.test(output)
-      ? { kind: "inko", url: output, id: INKO_DOCUMENT.exec(output)[1] }
+  output === ARTIFACTS
+    ? { kind: "artifacts" }
+    : docId
+      ? { kind: "artifacts", id: docId }
       : { kind: "file", path: output };
 ensure(
-  target.kind === "inko" || target.path.endsWith(".md"),
-  'output must be a Markdown file path ending in .md, "inko", or an Inko document URL',
+  target.kind === "artifacts" || target.path.endsWith(".md"),
+  'output must be a Markdown file path ending in .md, "artifacts", or an Artifacts document URL',
 );
 
 // ── Workflow ────────────────────────────────────────────────────────────
@@ -134,7 +135,7 @@ if (destination.updating) {
 
 const stepOutput = resultOutput(
   destination.updating,
-  destination.kind === "inko",
+  destination.kind === "artifacts",
 );
 const result = await run.step({
   name: "explain",
@@ -143,7 +144,9 @@ const result = await run.step({
   output: stepOutput,
 });
 
-run.finish(`**Explanation:** ${destination.location}\n\n${stepOutput.format(result)}`);
+run.finish(
+  `**Explanation:** ${destination.location}\n\n${stepOutput.format(result)}`,
+);
 
 // ── Target preparation ──────────────────────────────────────────────────
 
@@ -183,27 +186,31 @@ async function prepareTarget() {
   }
 
   if (!target.id) {
-    const created = await inko("create_document", {});
-    log(`Created empty Inko document ${created.url}`);
+    const created = await artifacts("create_doc", {
+      title: "Change explanation",
+    });
+    log(`Created empty Artifacts document ${created.url}`);
     return {
-      kind: "inko",
-      id: created.document_id,
+      kind: "artifacts",
+      id: created.doc_id,
       location: created.url,
+      created: true,
       updating: false,
     };
   }
 
-  const document = await inko("read_document", { document_id: target.id });
+  const document = await artifacts("read_doc", { doc_id: target.id });
   return {
-    kind: "inko",
+    kind: "artifacts",
     id: target.id,
-    location: target.url,
+    location: document.url,
+    created: false,
     updating: Boolean(document.markdown.trim()),
   };
 }
 
-async function inko(tool, args) {
-  const result = await callTool(INKO, tool, args);
+async function artifacts(tool, args) {
+  const result = await callTool(ARTIFACTS, tool, args);
   const value =
     result.structuredContent ??
     JSON.parse(
@@ -211,7 +218,7 @@ async function inko(tool, args) {
     );
   ensure(
     !result.isError,
-    `Inko ${tool} failed: ${JSON.stringify(value?.error ?? value).slice(0, 1024)}`,
+    `Artifacts ${tool} failed: ${JSON.stringify(value?.error ?? value).slice(0, 1024)}`,
   );
   return value;
 }
@@ -223,9 +230,12 @@ function quote(text) {
 // ── Prompts ─────────────────────────────────────────────────────────────
 
 function writerPrompt({ destination, output }) {
-  const isInko = destination.kind === "inko";
-  const targetInstruction = isInko
-    ? `Write the explanation to Inko document \`${destination.id}\` (${destination.location}) using the Inko MCP server. Read the Inko MCP server's instructions and tool descriptions before writing so you follow its Markdown, revision, and widget rules. Work read-only outside of this document.`
+  const isArtifacts = destination.kind === "artifacts";
+  const titleInstruction = destination.created
+    ? " After writing, use `rename_doc` to set the document title to the text of the opening Markdown heading."
+    : " Keep the existing document title.";
+  const targetInstruction = isArtifacts
+    ? `Write the explanation to Artifacts document \`${destination.id}\` (${destination.location}) using the Artifacts MCP server. Read the Artifacts MCP server's instructions and tool descriptions before writing so you follow its Markdown, revision, and widget rules. Work read-only outside of this document.${titleInstruction}`
     : `Write the explanation to \`${destination.location}\`. Work read-only outside of that file.`;
 
   return `Explain the committed change from base ${base} to head ${head}. Inspect the change with \`git diff ${base} ${head}\`. The head commit is checked out, so you can read the surrounding code as it is now. Describe the net change from base to head as one coherent whole, as if nothing happened in between, without narrating intermediate commits or how the branch evolved.
@@ -256,7 +266,7 @@ Every sentence costs the reader time, and the most common failure is writing mor
 ## Form
 
 Open with a \`#\` title in plain words and a short paragraph: the problem, what changes, and the central idea. Then cover behavior and parts in the order the system uses them, with just enough flow to connect them. End with a short list of the choices and consequences, or leave it out when there are none. Use tables and short lists for parallel facts and short prose for reasons and flow. Say when an example uses made-up values. Mark reasons you infer, as distinct from what the code shows. Do not grade the change or propose alternatives.
-${isInko ? inkoSection() : fileSection()}${destination.updating ? updateSection(destination) : ""}
+${isArtifacts ? artifactsSection() : fileSection()}${destination.updating ? updateSection(destination) : ""}
 Caller context, which may explain why the change exists. It can be partial, so base the explanation on the diff and use the context where it explains a choice (empty if none): ${JSON.stringify(context ?? "")}
 
 ${responseFormat(output)}`;
@@ -270,20 +280,20 @@ The output is a plain Markdown file. Use standard Markdown only (prose, lists, t
 `;
 }
 
-function inkoSection() {
+function artifactsSection() {
   return `
 ## Widgets
 
-Because the explanation lives in Inko, you can embed HTML widgets for visualisations when seeing a structure, flow, state lifecycle, or before-and-after layout makes an idea much clearer than prose or text diagrams alone. Most changes need no widget. Keep each widget focused on one idea, make sure it accurately reflects the code at head, and keep the core explanation in the prose so the document still makes sense on its own.
+Because the explanation lives in Artifacts, you can embed HTML widgets for visualisations when seeing a structure, flow, state lifecycle, or before-and-after layout makes an idea much clearer than prose or text diagrams alone. Most changes need no widget. Keep each widget focused on one idea, make sure it accurately reflects the code at head, and keep the core explanation in the prose so the document still makes sense on its own.
 `;
 }
 
 function updateSection(destination) {
-  const isInko = destination.kind === "inko";
-  const existing = isInko
-    ? `Inko document \`${destination.id}\` already holds an earlier explanation, which people may have read, commented on, or edited. Read the document and any existing widgets through the Inko MCP server, and compare them against the full current diff from ${base} to ${head}.`
+  const isArtifacts = destination.kind === "artifacts";
+  const existing = isArtifacts
+    ? `Artifacts document \`${destination.id}\` already holds an earlier explanation, which people may have read, commented on, or edited. Read the document and any existing widgets through the Artifacts MCP server, and compare them against the full current diff from ${base} to ${head}.`
     : `\`${destination.location}\` already holds an earlier explanation, which people may have read or edited. Read it and compare it against the full current diff from ${base} to ${head}.`;
-  const editsNote = isInko
+  const editsNote = isArtifacts
     ? ", and prefer targeted edits when only parts changed"
     : "";
 
@@ -292,6 +302,6 @@ function updateSection(destination) {
 
 ${existing}
 
-The goal is to avoid unnecessary churn while keeping the explanation fully aligned with the current change. Keep structure and wording that are still accurate so returning readers and any comments stay anchored${editsNote}. Update what the current change makes wrong, incomplete, or obsolete, remove anything that no longer applies${isInko ? " (including widgets)" : ""}, and restructure only if the change has shifted so much that the old structure no longer fits. If the existing explanation is already accurate, leave it untouched. Do not add a changelog, a "what changed" section, or revision notes.
+The goal is to avoid unnecessary churn while keeping the explanation fully aligned with the current change. Keep structure and wording that are still accurate so returning readers and any comments stay anchored${editsNote}. Update what the current change makes wrong, incomplete, or obsolete, remove anything that no longer applies${isArtifacts ? " (including widgets)" : ""}, and restructure only if the change has shifted so much that the old structure no longer fits. If the existing explanation is already accurate, leave it untouched. Do not add a changelog, a "what changed" section, or revision notes.
 `;
 }

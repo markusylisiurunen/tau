@@ -20,6 +20,8 @@ export async function compileModules({ code, cwd, entryPath, packages, readSourc
   const { outputFiles } = await build({
     entryPoints: [wrapper],
     bundle: true,
+    // Omit source-path comments, which SES can mistake for import expressions.
+    minifyWhitespace: true,
     write: false,
     format: "esm",
     platform: "neutral",

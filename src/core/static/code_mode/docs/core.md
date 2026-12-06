@@ -7,8 +7,8 @@ import { printText } from "@tau/core";
 import * as bash from "@tau/bash";
 
 const [branch, status] = await Promise.all([
-  bash.text("git branch --show-current"),
-  bash.text("git status --short"),
+  bash.text("git branch --show-current", { timeout: 5000 }),
+  bash.text("git status --short", { timeout: 5000 }),
 ]);
 printText(`${branch.trim()}\n${status || "clean"}`);
 ```
@@ -41,7 +41,7 @@ import * as bash from "@tau/bash";
 import { input, printText } from "@tau/core";
 import { formatFindings } from "./lib/format.js";
 
-const output = await bash.text("npm audit --json || true", { workingDirectory: input.project });
+const output = await bash.text("npm audit --json || true", { workingDirectory: input.project, timeout: 60_000 });
 printText(formatFindings(JSON.parse(output), input.limit));
 ```
 

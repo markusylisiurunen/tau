@@ -33,7 +33,7 @@ import * as files from "@tau/files";
 
 await files.edit("src/date.js", [{ oldText: "getYear()", newText: "getFullYear()" }]);
 const result = await bash.run("npm test -- date 2>&1", { timeout: 300_000 });
-printText(await bash.text("git diff -- src/date.js"));
+printText(await bash.text("git diff -- src/date.js", { timeout: 5000 }));
 printText(result.exitCode === 0 ? "tests pass" : truncate(result.stdout, { maxLines: 60, keep: "tail" }));
 ```
 
@@ -46,7 +46,7 @@ import * as bash from "@tau/bash";
 import { input, printText, truncate } from "@tau/core";
 import { chat } from "@tau/models";
 
-const log = await bash.text(`gh run view ${Number(input.runId)} --log-failed`);
+const log = await bash.text(`gh run view ${Number(input.runId)} --log-failed`, { timeout: 30_000 });
 const { status, answer } = await chat(
   `Why did this CI run fail?\n\n${truncate(log, { maxLines: 400, keep: "tail" })}`,
   {
@@ -123,7 +123,7 @@ import { discover, fetch } from "@tau/web";
 
 const { markdown } = await discover(input.url);
 const text = markdown.length
-  ? await bash.text('curl -fsSL -H "Accept: text/markdown" "$(cat)"', { stdin: markdown[0].url })
+  ? await bash.text('curl -fsSL -H "Accept: text/markdown" "$(cat)"', { stdin: markdown[0].url, timeout: 30_000 })
   : (await fetch(input.url, { text: true })).results[0]?.text ?? "";
 printText(truncate(text, { maxChars: 6_000 }));
 ```

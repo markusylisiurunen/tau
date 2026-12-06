@@ -9,7 +9,6 @@ import { buildToolRunPresentation, formatToolDurationMs } from "./presentation.j
 import { type AgentTool, createTextToolOutcome, executeTool } from "./registry.js";
 
 export const MAX_JOBS = 64;
-export const JOB_WAIT_DEFAULT_MS = 60_000;
 export const JOB_WAIT_MAX_MS = 300_000;
 
 export async function waitForJobs(
@@ -114,7 +113,7 @@ export function createJobToolDefinitions(
     }),
   );
   const outputTokensSchema = z.number().int().min(1).max(65536).optional();
-  return [
+  const definitions = [
     {
       name: `list_${kind}_jobs`,
       description: `List your ${label} jobs and their status, without output. Tau keeps up to 64 records and drops older completed jobs when it needs room.`,
@@ -156,19 +155,17 @@ export function createJobToolDefinitions(
     },
     {
       name: `wait_for_${kind}_jobs`,
-      description: `Wait until any requested ${label} job finishes. Returns after 60 seconds by default, and after at most 5 minutes. A timeout or interruption ends only the wait, and the jobs keep running. Completed results remain readable.`,
+      description: `Wait until any requested ${label} job finishes. A timeout or interruption ends only the wait, and the jobs keep running. Completed results remain readable.`,
       parameters: Type.Object(
         {
           includeOutput,
           maxOutputTokens,
           ids: Type.Array(id, { minItems: 1, maxItems: MAX_JOBS }),
-          timeout: Type.Optional(
-            Type.Integer({
-              minimum: 1,
-              maximum: JOB_WAIT_MAX_MS,
-              description: `Wait timeout in milliseconds. Defaults to 60000. Omit it when you need the job result, because the wait returns as soon as a requested job finishes. Set it only if you need control back by a specific time. To check progress, use read_${kind}_job instead of repeated short waits.`,
-            }),
-          ),
+          timeout: Type.Integer({
+            minimum: 1,
+            maximum: JOB_WAIT_MAX_MS,
+            description: `Maximum wait in milliseconds, up to 5 minutes. To check progress, use read_${kind}_job instead of repeated short waits.`,
+          }),
         },
         { additionalProperties: false },
       ),
@@ -177,11 +174,12 @@ export function createJobToolDefinitions(
           includeOutput: z.boolean().optional(),
           maxOutputTokens: outputTokensSchema,
           ids: z.array(idSchema).min(1).max(MAX_JOBS),
-          timeout: z.number().int().positive().max(JOB_WAIT_MAX_MS).optional(),
+          timeout: z.number().int().positive().max(JOB_WAIT_MAX_MS),
         })
         .strict(),
     },
-  ].map(
+  ] as const;
+  return definitions.map(
     ({ parser, ...schema }): AgentTool => ({
       schema,
       describe: (call) => {
@@ -216,11 +214,7 @@ export function createJobToolDefinitions(
             context.signal.throwIfAborted();
             let timedOut = false;
             if ("ids" in args)
-              timedOut = await jobs.waitJobs(
-                args.ids,
-                args.timeout ?? JOB_WAIT_DEFAULT_MS,
-                context.signal,
-              );
+              timedOut = await jobs.waitJobs(args.ids, args.timeout, context.signal);
             else if ("id" in args && schema.name === `stop_${kind}_job`)
               await jobs.stopJob(args.id);
             const result = await jobs.inspect(
@@ -228,8 +222,8 @@ export function createJobToolDefinitions(
               "id" in args || "ids" in args ? (args.includeOutput ?? true) : false,
               "maxOutputTokens" in args ? args.maxOutputTokens : undefined,
             );
-            if (timedOut) {
-              const note = `Wait timed out after ${"timeout" in args ? (args.timeout ?? JOB_WAIT_DEFAULT_MS) : JOB_WAIT_DEFAULT_MS}ms; jobs are still running.\n\n`;
+            if ("ids" in args && timedOut) {
+              const note = `Wait timed out after ${args.timeout}ms; jobs are still running.\n\n`;
               result.text = note + result.text;
               if (result.content) result.content.unshift({ type: "text", text: note });
             }

@@ -28,7 +28,10 @@ function context(overrides = {}) {
   };
 }
 function execute(tool, code, executionContext = context()) {
-  return tool.execute({ id: "code-call", name: "code", arguments: { code } }, executionContext);
+  return tool.execute(
+    { id: "code-call", name: "code", arguments: { code, timeout: 10_000 } },
+    executionContext,
+  );
 }
 function text(result) {
   return result.content
@@ -45,7 +48,7 @@ function chatReply() {
 }
 
 describe("code composition", () => {
-  it.each([3_600_001])(
+  it.each([undefined, 3_600_001])(
     "rejects an invalid program timeout %s before execution",
     async (timeout) => {
       const history = { search: vi.fn() };
@@ -101,18 +104,14 @@ describe("code composition", () => {
   it("forwards bounded foreground Bash timeouts and rejects invalid ones before launch", async () => {
     const runBash = vi.fn(async () => ({}));
     const pkg = createBashPackage({ runBash }, process.cwd(), new BashJobRegistry());
-    await pkg.api.run(["true"], context());
-    expect(runBash).toHaveBeenLastCalledWith(
-      "true",
-      expect.objectContaining({ timeoutMs: 60_000 }),
-    );
     await pkg.api.run(["true", { timeout: 3_600_000 }], context());
     expect(runBash).toHaveBeenLastCalledWith(
       "true",
       expect.objectContaining({ timeoutMs: 3_600_000 }),
     );
     runBash.mockClear();
-    for (const timeout of [0, -1, "60000", null, Infinity]) {
+    await expect(pkg.api.run(["true"], context())).rejects.toThrow();
+    for (const timeout of [undefined, 0, -1, "60000", null, Infinity]) {
       await expect(pkg.api.run(["true", { timeout }], context())).rejects.toThrow();
     }
     expect(runBash).not.toHaveBeenCalled();
@@ -193,13 +192,13 @@ describe("code composition", () => {
       "x".repeat(SESSION_PROTOCOL_MAX_EXEC_STDIN_BYTES + 1),
       "é".repeat(SESSION_PROTOCOL_MAX_EXEC_STDIN_BYTES / 2 + 1),
     ]) {
-      await expect(pkg.api.run(["cat", { stdin }], context())).rejects.toThrow();
+      await expect(pkg.api.run(["cat", { stdin, timeout: 5000 }], context())).rejects.toThrow();
     }
     await expect(pkg.api.start(["cat", { stdin: "data" }], context())).rejects.toThrow();
     expect(runBash).not.toHaveBeenCalled();
     expect(start).not.toHaveBeenCalled();
     await pkg.api.run(
-      ["cat", { stdin: "é".repeat(SESSION_PROTOCOL_MAX_EXEC_STDIN_BYTES / 2) }],
+      ["cat", { stdin: "é".repeat(SESSION_PROTOCOL_MAX_EXEC_STDIN_BYTES / 2), timeout: 5000 }],
       context(),
     );
     expect(runBash).toHaveBeenCalledOnce();

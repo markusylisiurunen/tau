@@ -26,7 +26,7 @@ const echo = (client, message = "hello") => client.callTool("test", "echo", { me
 async function runTool(tool, code, abortSignal = signal()) {
   const activities = [];
   const result = await tool.execute(
-    { id: "mcp-call", name: "mcp", arguments: { code } },
+    { id: "mcp-call", name: "mcp", arguments: { code, timeout: 10_000 } },
     {
       agentId: "mcp-test-agent",
       turnId: "turn",

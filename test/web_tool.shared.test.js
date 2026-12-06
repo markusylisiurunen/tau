@@ -42,7 +42,7 @@ function createWebTool(backend, deps, config = { apiKeys: { exa: "exa-key" } }) 
 }
 
 async function runTool(tool, arguments_, signal = new AbortController().signal) {
-  const call = { id: "web-1", name: "web", arguments: arguments_ };
+  const call = { id: "web-1", name: "web", arguments: { timeout: 10_000, ...arguments_ } };
   const activities = [];
   const outcome = await tool.execute(call, {
     agentId: "test-agent",

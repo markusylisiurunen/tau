@@ -250,6 +250,7 @@ describe("MCP OAuth", () => {
           id: "oauth",
           name: "mcp",
           arguments: {
+            timeout: 10_000,
             code: 'import * as mcp from "@tau/mcp"; await mcp.callTool("cloudflare", "dns", {})',
           },
         },

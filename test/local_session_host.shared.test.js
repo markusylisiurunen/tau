@@ -796,6 +796,7 @@ describe("LocalSessionHost", () => {
           id: "subscribe",
           name: "code",
           arguments: {
+            timeout: 10_000,
             code: 'import { spawn } from "@tau/agents"; import { printText } from "@tau/core"; try { await spawn("task", { title: "t", notifyOnCompletion: true }); } catch (error) { printText(error.code); }',
           },
         },
@@ -1735,7 +1736,11 @@ describe("LocalSessionHost", () => {
         executionEnvironment: { kind: "local", cwd },
         attributes: { source: "test" },
       });
-      const toolCall = fauxToolCall("bash", { command: "printf once" }, { id: "retry-tool" });
+      const toolCall = fauxToolCall(
+        "bash",
+        { command: "printf once", timeout: 5000 },
+        { id: "retry-tool" },
+      );
       const toolMessage = fauxAssistantMessage([toolCall], { stopReason: "toolUse" });
       const interruptedMessage = fauxAssistantMessage("interrupted", { stopReason: "aborted" });
       const completedMessage = fauxAssistantMessage("continued");
@@ -1984,6 +1989,7 @@ describe("LocalSessionHost", () => {
         const call = fauxToolCall(
           "code",
           {
+            timeout: 10_000,
             code: `import * as models from "@tau/models"; import { printText } from "@tau/core"; const result = await models.chat("sample", { model: "openai/gpt-6-luna" }); printText(JSON.stringify(result.usage)); ${ending === "failure" ? 'throw new Error("later failure")' : ""}`,
           },
           { id: "sampling-call" },
@@ -2700,7 +2706,11 @@ describe("LocalSessionHost", () => {
     const hostedSession = await host.createSession(localCreateInput);
     await hostedSession.snapshot();
 
-    const bashCall = fauxToolCall("bash", { command: "printf never" }, { id: "failure-bash" });
+    const bashCall = fauxToolCall(
+      "bash",
+      { command: "printf never", timeout: 5000 },
+      { id: "failure-bash" },
+    );
     const toolMessage = fauxAssistantMessage([bashCall], {
       stopReason: "toolUse",
     });
@@ -2784,8 +2794,16 @@ describe("LocalSessionHost", () => {
         executionEnvironment: { kind: "local", cwd },
         attributes: { source: "test" },
       });
-      const firstCall = fauxToolCall("bash", { command: "first" }, { id: "first-call" });
-      const secondCall = fauxToolCall("bash", { command: "second" }, { id: "second-call" });
+      const firstCall = fauxToolCall(
+        "bash",
+        { command: "first", timeout: 5000 },
+        { id: "first-call" },
+      );
+      const secondCall = fauxToolCall(
+        "bash",
+        { command: "second", timeout: 5000 },
+        { id: "second-call" },
+      );
       const toolMessage = fauxAssistantMessage(
         [{ type: "text", text: "running commands" }, firstCall, secondCall],
         { stopReason: "toolUse" },
@@ -3194,7 +3212,9 @@ describe("LocalSessionHost", () => {
             : undefined;
         const response =
           last.role === "user" && code
-            ? fauxAssistantMessage([fauxToolCall("code", { code })], { stopReason: "toolUse" })
+            ? fauxAssistantMessage([fauxToolCall("code", { timeout: 10_000, code })], {
+                stopReason: "toolUse",
+              })
             : fauxAssistantMessage("done");
         return {
           async *[Symbol.asyncIterator]() {
@@ -3762,6 +3782,7 @@ describe("LocalSessionHost", () => {
           id: "spawn-call",
           name: "spawn_agent",
           arguments: {
+            timeout: 10_000,
             code: 'import * as agents from "@tau/agents"; await agents.spawn("inspect the changes", { title: "independent task" });',
           },
         },
@@ -5440,6 +5461,7 @@ describe("session-owned MCP tools", () => {
         .mockReturnValue({ id: "worker", status: "working" });
       const result = await session.runtime.agent.spec.tools.get("code").execute(
         fauxToolCall("code", {
+          timeout: 10_000,
           code: 'import * as agents from "@tau/agents"; import { printText } from "@tau/core"; printText(typeof mcp); await agents.spawn("work", { title: "remote" });',
         }),
         {
@@ -5508,6 +5530,7 @@ describe("session-owned MCP tools", () => {
       });
       const spawned = await session.runtime.agent.spec.tools.get("code").execute(
         fauxToolCall("code", {
+          timeout: 10_000,
           code: 'import * as agents from "@tau/agents"; await agents.spawn("use the service", { title: "service task" });',
         }),
         {
@@ -5529,6 +5552,7 @@ describe("session-owned MCP tools", () => {
       const call = fauxToolCall(
         "code",
         {
+          timeout: 10_000,
           code: `
         import * as mcp from "@tau/mcp";
         import { printText, printImage } from "@tau/core";

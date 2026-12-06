@@ -27,7 +27,11 @@ async function withTool(test) {
   });
   const run = (code, options = {}) =>
     tool.execute(
-      { id: "call", name: "code", arguments: code === undefined ? options : { code, ...options } },
+      {
+        id: "call",
+        name: "code",
+        arguments: code === undefined ? options : { code, timeout: 10_000, ...options },
+      },
       {
         agentId: "agent",
         assistantMessageId: "message",
@@ -158,17 +162,17 @@ it("preserves foreground results, stops overflowing commands, and waits for eith
     const result = await run(`
       import * as bash from "@tau/bash";
       import { printText } from "@tau/core";
-      const text = await bash.text("printf out; printf warn >&2");
-      const failed = await bash.run("printf out; printf err >&2; exit 7");
+      const text = await bash.text("printf out; printf warn >&2", { timeout: 5000 });
+      const failed = await bash.run("printf out; printf err >&2; exit 7", { timeout: 5000 });
       let exit, overflow;
-      try { await bash.text("exit 8"); } catch (error) { exit = [error.code, error.exitCode]; }
+      try { await bash.text("exit 8", { timeout: 5000 }); } catch (error) { exit = [error.code, error.exitCode]; }
       try {
-        await bash.run("head -c 25165825 /dev/zero; sleep 4; touch overflow-completed");
+        await bash.run("head -c 25165825 /dev/zero; sleep 4; touch overflow-completed", { timeout: 5000 });
       } catch (error) { overflow = error.code; }
       const slow = await bash.start("sleep 10");
       const fast = await bash.start("exit 9");
-      const winner = await bash.wait([slow.id, fast.id]);
-      const same = await bash.wait(fast.id);
+      const winner = await bash.wait([slow.id, fast.id], { timeout: 5000 });
+      const same = await bash.wait(fast.id, { timeout: 5000 });
       let timeout;
       try { await bash.wait(slow.id, { timeout: 1 }); } catch (error) { timeout = error.code; }
       const beforeStop = await bash.read(slow.id);

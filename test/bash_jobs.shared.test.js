@@ -133,7 +133,7 @@ it("survives turn cancellation, waits without killing, and stops independently",
   }
 });
 
-it("defaults waits to 60 seconds, validates the cap, and retains a running job on expiry", async () => {
+it("requires a wait timeout, validates the cap, and retains a running job on expiry", async () => {
   const jobs = new BashJobRegistry();
   const backend = createPendingBackend();
   const id = await jobs.start(backend, "server", process.cwd(), context().signal);
@@ -141,7 +141,7 @@ it("defaults waits to 60 seconds, validates the cap, and retains a running job o
     const tool = createJobToolDefinitions(jobs, "bash").find(
       (tool) => tool.schema.name === "wait_for_bash_jobs",
     );
-    for (const timeout of [0, -1, 0.5, 300001]) {
+    for (const timeout of [undefined, 0, -1, 0.5, 300001]) {
       expect((await tool.execute({ arguments: { ids: [id], timeout } }, context())).outcome).toBe(
         "blocked",
       );
@@ -149,7 +149,7 @@ it("defaults waits to 60 seconds, validates the cap, and retains a running job o
     vi.useFakeTimers();
     const events = [];
     const waiting = tool.execute(
-      { arguments: { ids: [id], includeOutput: false } },
+      { arguments: { ids: [id], includeOutput: false, timeout: 60_000 } },
       {
         ...context(),
         emitActivity: async (event) => events.push(event),
@@ -226,7 +226,7 @@ it("marks model-tail truncation across multiple jobs without counting hidden out
         {
           id: "wait",
           name: tool.schema.name,
-          arguments: { ids, includeOutput },
+          arguments: { ids, includeOutput, timeout: 5000 },
         },
         { ...context(), emitActivity: async (event) => events.push(event) },
       );

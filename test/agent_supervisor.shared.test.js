@@ -283,6 +283,7 @@ describe("AgentSupervisor", () => {
           id: "mcp-call",
           name: "code",
           arguments: {
+            timeout: 10_000,
             code: "import * as mcp from '@tau/mcp'; import { printText } from '@tau/core'; printText(JSON.stringify(await mcp.listServers()))",
           },
         },
@@ -357,6 +358,7 @@ describe("AgentSupervisor", () => {
           id: "spawn-call",
           name: "spawn_agent",
           arguments: {
+            timeout: 10_000,
             code: 'import * as agents from "@tau/agents"; await agents.spawn("do work", { title: "child" });',
           },
         },
@@ -951,6 +953,7 @@ describe("nested supervision", () => {
           id: "list",
           name: "code",
           arguments: {
+            timeout: 10_000,
             code: 'import { list } from "@tau/agents"; import { printText } from "@tau/core"; try { await list(); } catch (error) { printText(error.code); }',
           },
         },

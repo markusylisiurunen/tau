@@ -42,7 +42,6 @@ import { buildToolRunPresentation } from "./presentation.js";
 import { type AgentTool, createTextToolOutcome, executeTool } from "./registry.js";
 import { TOOL_NAME_CODE } from "./tool_names.js";
 
-const CODE_DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 const CODE_MAX_TIMEOUT_MS = 60 * 60 * 1000;
 const CODE_MAX_INPUT_BYTES = 16 * 1024;
 const commonArgs = {
@@ -147,7 +146,7 @@ export function createCodeTool(options: {
         timeout: Type.Optional(
           Type.Integer({
             description:
-              "Program timeout in milliseconds for foreground programs. Defaults to 300000 (5 minutes). Extend only when the work needs it, up to 3600000 (60 minutes). The deadline covers the whole program, including API calls. Cannot be combined with background: true.",
+              "Required for foreground programs. Set a timeout in milliseconds, up to 60 minutes. The deadline covers the whole program, including API calls. Omit for background jobs.",
             minimum: 1,
             maximum: CODE_MAX_TIMEOUT_MS,
           }),
@@ -208,8 +207,19 @@ export function createCodeTool(options: {
       const args = parsed.data;
       const subject = "file" in args ? args.file : args.code;
       const source = "file" in args ? args.file : "inline code";
+      const timeoutMs = args.timeout;
+      if (timeoutMs === undefined && !args.background) {
+        return executeTool(
+          context,
+          presentCodeProgramBlocked(
+            call,
+            subject,
+            "Invalid arguments: timeout is required for foreground programs.",
+            "blocked",
+          ),
+        );
+      }
       let run: CodeProgramRun;
-      let jobId: string | undefined;
       try {
         context.signal.throwIfAborted();
         const program = await loadCodeProgram({
@@ -224,33 +234,31 @@ export function createCodeTool(options: {
           packages: options.packagesFor(context.assistantMessageId),
           input: args.input,
         };
-        if (args.background)
-          jobId = options.codeJobs.start({ source, backend: options.backend, run });
+        if (timeoutMs === undefined) {
+          const jobId = options.codeJobs.start({ source, backend: options.backend, run });
+          const text = `Started background code job ${jobId} from ${JSON.stringify(source)} in ${JSON.stringify(options.cwd)}. Use read_code_job to check progress or wait_for_code_jobs to wait for completion.`;
+          return executeTool(context, () => ({
+            ...createTextToolOutcome(text, "succeeded"),
+            uiEvent: {
+              type: "code_mode_finished",
+              toolCallId: call.id,
+              toolName: TOOL_NAME_CODE,
+              status: "success",
+              presentation: buildToolRunPresentation({
+                toolName: TOOL_NAME_CODE,
+                operation: "background",
+                subject,
+                details: [{ text }],
+                actionOverrides: { succeeded: "started" },
+              }),
+            },
+          }));
+        }
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         const outcome = context.signal.aborted ? "cancelled" : "failed";
         return executeTool(context, presentCodeProgramBlocked(call, subject, reason, outcome));
       }
-      if (jobId !== undefined) {
-        const text = `Started background code job ${jobId} from ${JSON.stringify(source)} in ${JSON.stringify(options.cwd)}. Use read_code_job to check progress or wait_for_code_jobs to wait for completion.`;
-        return executeTool(context, () => ({
-          ...createTextToolOutcome(text, "succeeded"),
-          uiEvent: {
-            type: "code_mode_finished",
-            toolCallId: call.id,
-            toolName: TOOL_NAME_CODE,
-            status: "success",
-            presentation: buildToolRunPresentation({
-              toolName: TOOL_NAME_CODE,
-              operation: "background",
-              subject,
-              details: [{ text }],
-              actionOverrides: { succeeded: "started" },
-            }),
-          },
-        }));
-      }
-      const timeoutMs = args.timeout ?? CODE_DEFAULT_TIMEOUT_MS;
       return executeTool(
         context,
         async () => {

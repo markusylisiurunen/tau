@@ -75,9 +75,9 @@ it("loads saved JavaScript once through the backend and exposes JSON input witho
       ),
     ).toBe("null");
     for (const args of [
-      {},
-      { code: "1", file: "script.js" },
-      { file: "script.ts" },
+      { timeout: 10_000 },
+      { code: "1", file: "script.js", timeout: 10_000 },
+      { file: "script.ts", timeout: 10_000 },
       { code: "1", background: true, timeout: 5 },
       { code: "1", background: true, maxOutputTokens: 5 },
       { code: "1", timeout: 10_000, input: "x".repeat(16 * 1024) },

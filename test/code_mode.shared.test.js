@@ -526,6 +526,18 @@ it.each([32, 33])("enforces the concurrent bridge budget at %s requests", async 
   if (count === 32) expect(ping).toHaveBeenCalledTimes(32);
 });
 
+it("runs a saved program named import.js", async () => {
+  const run = await runTauCodeMode({
+    packages: [],
+    sources: { cwd: "/workspace", entryPath: "/workspace/import.js", read: vi.fn() },
+    timeoutMs: null,
+    code: 'import { printText } from "@tau/core"; printText("hello");',
+  });
+
+  expect(run.status).toBe("succeeded");
+  expect(getTextContent(run.result)).toBe("hello");
+});
+
 it("includes imported module evaluation in the deadline and cancels its package calls", async () => {
   const started = Promise.withResolvers();
   const controller = new AbortController();

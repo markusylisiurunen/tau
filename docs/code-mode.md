@@ -8,7 +8,7 @@ Every program can import `@tau/core`, which holds the program's input, output, a
 import * as bash from "@tau/bash";
 import { printText } from "@tau/core";
 
-const status = await bash.text("git status --short");
+const status = await bash.text("git status --short", { timeout: 5000 });
 printText(status || "Working tree is clean.");
 ```
 
@@ -29,6 +29,7 @@ printText(report(input.project, input.limit));
 ```js
 code({
   file: ".agents/skills/audit/audit.js",
+  timeout: 60_000,
   input: { project: "checkout", limit: 100 },
 });
 ```

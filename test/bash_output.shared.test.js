@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createBashToolDefinition,
   getBashOutputPolicy,
@@ -81,6 +81,18 @@ describe("bash output policy", () => {
     ]);
   });
 
+  it("rejects a foreground call without a timeout before launching it", async () => {
+    const runBash = vi.fn();
+    const tool = createBashToolDefinition({ ...backend, runBash }, "/project");
+    const result = await runTool(tool, {
+      id: "missing-timeout",
+      name: "bash",
+      arguments: { command: "pwd" },
+    });
+    expect(result.toolResult.outcome).toBe("blocked");
+    expect(runBash).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["cancellation", { aborted: true }, {}, "cancelled", "Command was cancelled."],
     [
@@ -122,7 +134,7 @@ describe("bash output policy", () => {
       const result = await runTool(tool, {
         id: "bash-terminated",
         name: "bash",
-        arguments: { command: "worker", ...args },
+        arguments: { command: "worker", timeout: 5000, ...args },
       });
 
       expect(result.toolResult.outcome).toBe(outcome);
@@ -146,7 +158,7 @@ describe("bash output policy", () => {
     const result = await runTool(tool, {
       id: "bash-execution-failed",
       name: "bash",
-      arguments: { command: "pwd" },
+      arguments: { command: "pwd", timeout: 5000 },
     });
 
     expect([result.toolResult.outcome, result.toolResult.content[0].text]).toEqual([

@@ -15,18 +15,18 @@ printText(result.exitCode === 0
 ## API
 
 ```ts
-function text(command: string, options?: RunOptions): Promise<string>;
-function run(command: string, options?: RunOptions): Promise<CommandResult>;
+function text(command: string, options: RunOptions): Promise<string>;
+function run(command: string, options: RunOptions): Promise<CommandResult>;
 function start(command: string, options?: { workingDirectory?: string }): Promise<{ id: string }>;
 function list(): Promise<Job[]>;
 function read(id: string): Promise<JobWithLog>;
-function wait(ids: string | string[], options?: { timeout?: number }): Promise<JobWithLog>;
+function wait(ids: string | string[], options: { timeout: number }): Promise<JobWithLog>;
 function stop(id: string): Promise<JobWithLog>;
 
 type RunOptions = {
   workingDirectory?: string; // relative to the working directory
   stdin?: string; // UTF-8, up to 16 MiB
-  timeout?: number; // milliseconds, default 60000
+  timeout: number; // milliseconds
 };
 
 type CommandResult = {
@@ -61,7 +61,7 @@ type JobWithLog = Job & {
 
 ## Jobs
 
-`start` returns at once, and the job keeps running after the program ends. These are the same jobs the Bash job tools manage. `wait` returns the first listed job that has finished, waiting 60 seconds by default and at most 300000 ms, for up to 64 IDs. A timeout leaves the jobs running. `stop` stops the job and its child processes and returns its final state.
+`start` returns at once, and the job keeps running after the program ends. These are the same jobs the Bash job tools manage. `wait` returns the first listed job that has finished, waiting up to the supplied `timeout` (at most 300000 ms), for up to 64 IDs. A timeout leaves the jobs running. `stop` stops the job and its child processes and returns its final state.
 
 ## Errors
 

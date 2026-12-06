@@ -1,5 +1,4 @@
 import {
-  BASH_DEFAULT_TIMEOUT_MS,
   buildBashPresentation,
   formatBashUserMessageText,
   getBashOutputPolicy,
@@ -9,6 +8,8 @@ import {
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import { TOOL_CARD_MAX_LINE_CHARS, type ToolRunPresentation } from "../tools/presentation.js";
 import { TOOL_NAME_BASH } from "../tools/tool_names.js";
+
+const DIRECT_BASH_TIMEOUT_MS = 60_000;
 
 export type DirectBashExecutionResult = {
   exitCode: number | null;
@@ -41,14 +42,14 @@ export async function runDirectBashCommand(
     closeSignal,
   } = await options.backend.runBash(options.command, {
     signal: options.signal,
-    timeoutMs: BASH_DEFAULT_TIMEOUT_MS,
+    timeoutMs: DIRECT_BASH_TIMEOUT_MS,
   });
   const durationMs = Math.max(0, now() - startedAt);
   const terminationNotice = getBashTerminationNotice({
     aborted,
     timedOut,
     closeSignal,
-    timeoutMs: BASH_DEFAULT_TIMEOUT_MS,
+    timeoutMs: DIRECT_BASH_TIMEOUT_MS,
   });
   const truncationInfo = await prepareBashOutput(
     output,

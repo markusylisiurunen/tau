@@ -83,6 +83,7 @@ describe("ChatRuntime", () => {
           id: "spawn",
           name: "code",
           arguments: {
+            timeout: 10_000,
             code: 'import * as agents from "@tau/agents"; await agents.spawn("work", { title: "child" });',
           },
         },

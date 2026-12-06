@@ -55,7 +55,7 @@ it("loads saved JavaScript once through the backend and exposes JSON input witho
       'import { input, printText } from "@tau/core"; printText(JSON.stringify({ input, node: typeof process, imports: typeof require, network: typeof fetch }));',
     );
     const input = { nested: [false, null, "日本語", 42], __protoText: "value" };
-    const result = await call(tool, { file: "script.js", input });
+    const result = await call(tool, { file: "script.js", input, timeout: 10_000 });
     expect(result.outcome).toBe("succeeded");
     expect(JSON.parse(text(result))).toEqual({
       input,
@@ -69,6 +69,7 @@ it("loads saved JavaScript once through the backend and exposes JSON input witho
     expect(
       text(
         await call(tool, {
+          timeout: 10_000,
           code: 'import { input, printText } from "@tau/core"; printText(JSON.stringify(input))',
         }),
       ),
@@ -79,14 +80,14 @@ it("loads saved JavaScript once through the backend and exposes JSON input witho
       { file: "script.ts" },
       { code: "1", background: true, timeout: 5 },
       { code: "1", background: true, maxOutputTokens: 5 },
-      { code: "1", input: "x".repeat(16 * 1024) },
+      { code: "1", timeout: 10_000, input: "x".repeat(16 * 1024) },
     ]) {
       expect((await call(tool, args)).outcome).toBe("blocked");
     }
     expect(read).toHaveBeenCalledTimes(1);
-    expect((await call(tool, { file: "missing.js" })).outcome).toBe("failed");
+    expect((await call(tool, { file: "missing.js", timeout: 10_000 })).outcome).toBe("failed");
     await writeFile(join(directory, "large.js"), " ".repeat(1024 * 1024 + 1));
-    expect((await call(tool, { file: "large.js" })).outcome).toBe("failed");
+    expect((await call(tool, { file: "large.js", timeout: 10_000 })).outcome).toBe("failed");
   } finally {
     await jobs.dispose();
     await rm(directory, { recursive: true, force: true });
@@ -121,7 +122,8 @@ it.each([false, true])(
       const source = background
         ? { code: files["/remote/workflow.js"] }
         : { file: "/remote/workflow.js" };
-      const success = await call(tool, { ...source, background, input: "result" });
+      const mode = background ? { background: true } : { timeout: 10_000 };
+      const success = await call(tool, { ...source, ...mode, input: "result" });
       expect(success.outcome).toBe("succeeded");
       if (background) await jobs.waitForIdle();
       expect(background ? (await jobs.inspect()).text : text(success)).toContain(
@@ -129,7 +131,7 @@ it.each([false, true])(
       );
       files["/remote/lib/helpers.js"] =
         'export const format = null; throw new Error("module failure");';
-      const result = await call(tool, { file: "workflow.js", background });
+      const result = await call(tool, { file: "workflow.js", ...mode });
       if (background) await jobs.waitForIdle();
       else expect(result.outcome).toBe("failed");
       const output = background ? (await jobs.inspect()).text : text(result);
@@ -220,7 +222,7 @@ it("retains ordered images, failure output and a log independent of the shared r
     await jobs.waitForIdle();
     const tools = createJobToolDefinitions(jobs, "code");
     const wait = tools.find((tool) => tool.schema.name === "wait_for_code_jobs");
-    const result = await call(wait, { ids, maxOutputTokens: 1000 });
+    const result = await call(wait, { ids, timeout: 5000, maxOutputTokens: 1000 });
     expect(result.outcome).toBe("succeeded");
     expect(text(result).length).toBeLessThan(10000);
     expect(result.content.filter((part) => part.type === "image")).toHaveLength(2);
@@ -240,12 +242,14 @@ it("retains ordered images, failure output and a log independent of the shared r
     expect(full.content.map((part) => part.type)).toEqual(["text", "text", "image", "text"]);
     expect(full.content[1].text).toContain("start ");
     expect(full.content[3].text).toContain("end");
-    const hidden = await call(wait, { ids, includeOutput: false });
+    const hidden = await call(wait, { ids, timeout: 5000, includeOutput: false });
     expect(text(hidden)).toContain("status: failed");
     expect(text(hidden)).not.toContain("diagnostic");
     expect(hidden.content.every((part) => part.type === "text")).toBe(true);
-    expect((await call(wait, { ids: ["unknown"] })).outcome).toBe("failed");
-    expect((await call(wait, { ids, maxOutputTokens: 65537 })).outcome).toBe("blocked");
+    expect((await call(wait, { ids: ["unknown"], timeout: 5000 })).outcome).toBe("failed");
+    expect((await call(wait, { ids, timeout: 5000, maxOutputTokens: 65537 })).outcome).toBe(
+      "blocked",
+    );
   } finally {
     await jobs.dispose();
   }
@@ -325,6 +329,7 @@ it("bounds serialized UTF-8 input before reading a source file or starting a job
   expect(Buffer.byteLength(JSON.stringify(input))).toBe(16 * 1024);
   try {
     const result = await call(tool, {
+      timeout: 10_000,
       code: "import { printText, input } from '@tau/core'; printText(input.length.toString())",
       input,
     });
@@ -335,7 +340,8 @@ it("bounds serialized UTF-8 input before reading a source file or starting a job
       { file: "workflow.js" },
     ]) {
       for (const background of [false, true]) {
-        expect((await call(tool, { ...source, input: `${input}a`, background })).outcome).toBe(
+        const mode = background ? { background: true } : { timeout: 10_000 };
+        expect((await call(tool, { ...source, ...mode, input: `${input}a` })).outcome).toBe(
           "blocked",
         );
       }

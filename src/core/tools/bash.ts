@@ -78,8 +78,6 @@ export function getBashOutputPolicy(args: {
   return BASH_MODEL_DEFAULT_POLICY;
 }
 
-export const BASH_DEFAULT_TIMEOUT_MS = 60_000;
-
 const BASH_DESCRIPTION = [
   "Run a command in a fresh non-interactive login Bash shell in the current working directory and return its output. There is no terminal or stdin, so commands that prompt for input or open an editor hang or fail.",
   "Run a command in the foreground, with a timeout that fits it, when you would only wait for it to finish. Use background: true when you can make useful progress while it runs, for example reading code while a test suite runs, and to keep a service running or let work continue across turns and interruptions. Starting several independent background jobs and then waiting for them runs them in parallel. Use background mode instead of tmux or shell &. A background run returns a job ID right away, and the Bash job tools read, wait for, or stop the job. Jobs survive turns and interruptions, but their IDs and logs are lost when the session restarts. If a job ID you were given is unknown, the command may still have run or still be running, so check the process and output state before you start it again.",
@@ -94,7 +92,7 @@ const BASH_WORKING_DIRECTORY_DESCRIPTION =
   "Single-line working directory for the command. Defaults to the current working directory. Use this instead of `cd` in the command.";
 
 const BASH_TIMEOUT_DESCRIPTION =
-  "Timeout in milliseconds for a foreground command. Defaults to 60 seconds. Give known slow operations, such as builds or large clones, a longer timeout. Cannot be combined with background: true.";
+  "Required for foreground commands. Set a positive timeout in milliseconds that fits the command. Omit for background jobs.";
 
 const BASH_MAX_OUTPUT_TOKENS_DESCRIPTION = [
   `Maximum output tokens to return, for foreground commands only. Background jobs take this setting when you read or wait for them. Defaults to ${BASH_MODEL_DEFAULT_MAX_TOKENS}. Longer output returns a ${BASH_MODEL_DEFAULT_PREVIEW_TOKENS}-token preview with a notice and saves the full output to a file.`,
@@ -124,6 +122,7 @@ export const BASH_TOOL: Tool = {
       timeout: Type.Optional(
         Type.Number({
           description: BASH_TIMEOUT_DESCRIPTION,
+          exclusiveMinimum: 0,
         }),
       ),
       maxOutputTokens: Type.Optional(
@@ -357,14 +356,12 @@ function parseBashArgs(raw: unknown):
   | {
       ok: true;
       data: {
-        background?: boolean;
         command: string;
         workingDirectory?: string;
-        timeout?: number;
         maxOutputTokens?: number;
         hasMaxOutputTokens: boolean;
         commandForDisplay: string;
-      };
+      } & ({ background: true } | { background: false; timeout: number });
     }
   | { ok: false; error: string; commandForDisplay: string } {
   const rawRecord =
@@ -437,18 +434,18 @@ function parseBashArgs(raw: unknown):
     };
   }
 
-  return {
-    ok: true,
-    data: {
-      command,
-      background: parsed.data.background,
-      workingDirectory,
-      timeout: parsed.data.timeout,
-      maxOutputTokens: clampOutputTokens(parsed.data.maxOutputTokens),
-      hasMaxOutputTokens,
-      commandForDisplay: command,
-    },
+  const data = {
+    command,
+    workingDirectory,
+    maxOutputTokens: clampOutputTokens(parsed.data.maxOutputTokens),
+    hasMaxOutputTokens,
+    commandForDisplay: command,
   };
+  if (parsed.data.background) return { ok: true, data: { ...data, background: true } };
+  if (parsed.data.timeout === undefined) {
+    return { ok: false, error: "timeout is required for foreground commands.", commandForDisplay };
+  }
+  return { ok: true, data: { ...data, background: false, timeout: parsed.data.timeout } };
 }
 
 function getBashSubject(raw: unknown): string {
@@ -517,7 +514,7 @@ export function createBashToolDefinition(
         return executeTool(context, () => blocked(`Invalid arguments: ${parsedArgs.error}`));
       }
 
-      const { command, timeout, maxOutputTokens, hasMaxOutputTokens } = parsedArgs.data;
+      const { command, maxOutputTokens, hasMaxOutputTokens } = parsedArgs.data;
 
       return executeTool(
         context,
@@ -548,7 +545,7 @@ export function createBashToolDefinition(
               return { ...outcome, uiEvent };
             }
             const startedAt = Date.now();
-            const effectiveTimeoutMs = timeout ?? BASH_DEFAULT_TIMEOUT_MS;
+            const { timeout } = parsedArgs.data;
             const {
               output,
               exitCode,
@@ -558,7 +555,7 @@ export function createBashToolDefinition(
               closeSignal,
             } = await backend.runBash(command, {
               signal,
-              timeoutMs: effectiveTimeoutMs,
+              timeoutMs: timeout,
               maxCaptureBytes: MAX_COMMAND_CAPTURE_BYTES,
               cwd: effectiveWorkingDirectory,
             });
@@ -567,7 +564,7 @@ export function createBashToolDefinition(
               aborted,
               timedOut,
               closeSignal,
-              timeoutMs: effectiveTimeoutMs,
+              timeoutMs: timeout,
             });
 
             const outputPolicy = getBashOutputPolicy({

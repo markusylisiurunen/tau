@@ -132,6 +132,7 @@ describe("ToolCatalog", () => {
     });
     await execute(registry, "view_image", { path: "image.png" });
     await execute(registry, "code", {
+      timeout: 10_000,
       code: "import * as web from '@tau/web'; import { printText } from '@tau/core'; printText(JSON.stringify(await web.discover('https://example.com/docs')))",
     });
 

@@ -6,7 +6,6 @@ import { describe, expect, it, vi } from "vitest";
 import { captureDiffReviewSnapshot } from "../dist/core/diff_review/snapshot.js";
 import { runDirectBashCommand } from "../dist/core/session/direct_bash.js";
 import { runModelSubturn, SequentialToolCallRunner } from "../dist/core/session/runner.js";
-import { BASH_DEFAULT_TIMEOUT_MS } from "../dist/core/tools/bash.js";
 import { scopeToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
 import { buildToolRunPresentation } from "../dist/core/tools/presentation.js";
 import { ToolRegistry } from "../dist/core/tools/registry.js";
@@ -818,7 +817,7 @@ describe("session execution backend plumbing", () => {
     expect(received).toEqual([
       {
         command: "echo hello",
-        options: { signal, timeoutMs: BASH_DEFAULT_TIMEOUT_MS },
+        options: { signal, timeoutMs: 60_000 },
       },
     ]);
     expect(addUserText).toHaveBeenCalledWith("Bash command output:\n$ echo hello\nhello");
@@ -845,10 +844,10 @@ describe("session execution backend plumbing", () => {
       addUserText,
     });
     expect(addUserText).toHaveBeenLastCalledWith(
-      `Bash command output:\n$ sleep 60\npartial output\n\n[Command timed out after ${BASH_DEFAULT_TIMEOUT_MS}ms.]`,
+      "Bash command output:\n$ sleep 60\npartial output\n\n[Command timed out after 60000ms.]",
     );
     expect(terminated.presentation.details.at(-1)).toEqual({
-      text: `[Command timed out after ${BASH_DEFAULT_TIMEOUT_MS}ms.]`,
+      text: "[Command timed out after 60000ms.]",
       wrap: "word",
     });
     expect(terminated.presentation.metadata).not.toContain("exit ?");

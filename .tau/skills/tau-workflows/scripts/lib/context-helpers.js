@@ -147,7 +147,7 @@ function createHelpers({ history, run, decisions }) {
     try {
       const turn = pace.gate.then(async () => {
         const wait = pace.lastStart + PACE_MS - Date.now();
-        if (wait > 0) await run(`sleep ${wait / 1000}`);
+        if (wait > 0) await run(`sleep ${wait / 1000}`, { timeout: 5000 });
         pace.lastStart = Date.now();
       });
       pace.gate = turn.catch(() => {});
@@ -623,6 +623,7 @@ function createHelpers({ history, run, decisions }) {
     try {
       await run(`cat >> '${STATS_PATH}'`, {
         stdin: `${JSON.stringify({ ...stats, endedAt: Date.now() })}\n`,
+        timeout: 5000,
       });
     } catch {}
   }

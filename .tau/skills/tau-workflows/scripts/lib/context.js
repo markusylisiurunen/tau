@@ -317,6 +317,7 @@ async function saveFile(folder, file, text) {
   const result = await runCommand(`cat > "${file}"`, {
     stdin: text,
     workingDirectory: folder,
+    timeout: 60000,
   });
   ensure(result.exitCode === 0, `could not write ${file}: ${result.stderr}`);
 }

@@ -359,11 +359,11 @@
     },
     ".tau/skills/tau-workflows/scripts/lib/context-helpers.js": {
       "type": "file",
-      "hash": "fd06f9a8d61df402d61681ca76349608bb56ff98c6b80b5bd89fb841b543373b"
+      "hash": "9f0f2d5a9c5eb45c8b776b6137c66325107245188da62c73e2d4f4b576a96ae6"
     },
     ".tau/skills/tau-workflows/scripts/lib/context.js": {
       "type": "file",
-      "hash": "ad44f5119c98a2e07befdfe4861df2650acf96179cd0ecb05a0dae8b264065a4"
+      "hash": "80358c0297244bd51ad38f30d881c5ad879de02c85beeb50a7f9b24da90b9443"
     },
     ".tau/skills/tau-workflows/scripts/lib/history.js": {
       "type": "file",
@@ -375,7 +375,7 @@
     },
     ".tau/skills/tau-workflows/scripts/lib/workflow.js": {
       "type": "file",
-      "hash": "9399ef1ace0839717f0138e4ccfdd7672213a8103ab81d20490aa1128d3bc771"
+      "hash": "4a4590e268529482ac954527b93b3182570d6777ba35a2d9482e3ac4622fd668"
     },
     ".tau/skills/tau-workflows/scripts/prune.js": {
       "type": "file",
@@ -395,7 +395,7 @@
     },
     ".tau/skills/tau-workflows/SKILL.md": {
       "type": "file",
-      "hash": "4e17b0dc406ec3c56b2f40a1b3c0219b1baf5fc8dba2ffbc9d66fbcdb980ef48"
+      "hash": "39dd2ca70cca8b6ce9cb23bbf2b922eb0a9eed698c3e3dac981e43832735d4f8"
     },
     "AGENTS.md": {
       "type": "section",

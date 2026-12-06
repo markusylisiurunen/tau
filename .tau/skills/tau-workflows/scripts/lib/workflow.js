@@ -267,7 +267,7 @@ export async function inParallel(items, fn, concurrency = PARALLEL_REQUESTS) {
 }
 
 export async function bash(command, workingDirectory) {
-  const result = await runCommand(command, { workingDirectory });
+  const result = await runCommand(command, { workingDirectory, timeout: 60000 });
   ensure(result.exitCode === 0, `Command failed: ${command}\n${result.stderr}`);
   return result.stdout;
 }
@@ -276,6 +276,7 @@ async function save(folder, file, text) {
   const result = await runCommand(`cat > ${file}`, {
     stdin: text,
     workingDirectory: folder,
+    timeout: 60000,
   });
   ensure(result.exitCode === 0, `Could not save ${file}: ${result.stderr}`);
 }

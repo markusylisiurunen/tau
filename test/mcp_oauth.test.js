@@ -10,6 +10,7 @@ import { McpManager } from "../dist/core/mcp/manager.js";
 import {
   createMcpAuthProvider,
   McpAuthorizationError,
+  McpOAuthRefreshError,
   McpOAuthStorage,
   mcpOAuthFetch,
 } from "../dist/core/mcp/oauth.js";
@@ -18,7 +19,12 @@ import { createPackageTool } from "./helpers/code_mode.js";
 
 const signal = () => new AbortController().signal;
 
-async function fixture({ challengeOnly = false, scopedTools = false, metadataScopes = true } = {}) {
+async function fixture({
+  challengeOnly = false,
+  scopedTools = false,
+  metadataScopes = true,
+  scopeChallengeStatus = 403,
+} = {}) {
   const directory = mkdtempSync(join(tmpdir(), "tau-mcp-oauth-"));
   const authPath = join(directory, "auth.json");
   const registrations = [];
@@ -115,7 +121,7 @@ async function fixture({ challengeOnly = false, scopedTools = false, metadataSco
       }
       const message = JSON.parse(text);
       if (message.method === "tools/call" && !scopes.split(" ").includes("dns.write")) {
-        response.writeHead(403, {
+        response.writeHead(scopeChallengeStatus, {
           "www-authenticate": 'Bearer error="insufficient_scope", scope="dns.write"',
         });
         return response.end();
@@ -236,12 +242,14 @@ describe("MCP OAuth", () => {
       expect(JSON.parse(discovery.errors[0].error)).toMatchObject({
         code: "mcp_authorization_required",
         server: "cloudflare",
+        reason: { kind: "no_saved_authorization" },
         scopes: [],
       });
       await fx.login();
       expect(fx.authorizations[0].searchParams.get("scope")).toBe("account.read");
       await expect(client.callTool("cloudflare", "dns", {}, signal())).rejects.toMatchObject({
         code: "mcp_authorization_required",
+        reason: { kind: "insufficient_scope" },
         scopes: ["dns.write"],
       });
       const tool = createPackageTool({}, createMcpPackage(client));
@@ -290,6 +298,61 @@ describe("MCP OAuth", () => {
         McpAuthorizationError,
       );
     } finally {
+      await fx.close();
+    }
+  });
+
+  it("keeps the scopes requested when a tool rejects a refreshed token", async () => {
+    const fx = await fixture({ scopeChallengeStatus: 401 });
+    try {
+      await fx.login();
+      const client = fx.manager();
+      await client.listTools("cloudflare", signal());
+      const grant = fx.storage.read(fx.url);
+      fx.storage.save(fx.url, { ...grant, tokens: { ...grant.tokens, access_token: "expired" } });
+      await expect(client.callTool("cloudflare", "dns", {}, signal())).rejects.toMatchObject({
+        reason: { kind: "insufficient_scope" },
+        scopes: ["dns.write"],
+        command: "tau mcp login cloudflare --scope 'dns.write'",
+      });
+      expect(fx.refreshes).toBe(1);
+      expect(fx.calls).toBe(0);
+    } finally {
+      await fx.close();
+    }
+  });
+
+  it("distinguishes rejected refresh credentials from a token endpoint outage during discovery", async () => {
+    const fx = await fixture();
+    const realFetch = globalThis.fetch;
+    let spy;
+    try {
+      await fx.login();
+      const grant = fx.storage.read(fx.url);
+      fx.storage.save(fx.url, {
+        ...grant,
+        tokensExpireAt: 0,
+        tokens: { ...grant.tokens, refresh_token: "unknown" },
+      });
+      const discover = async () =>
+        (await searchMcpTools(fx.manager(), "dns", { limit: 1 }, signal())).errors[0].error;
+      expect(JSON.parse(await discover())).toMatchObject({
+        reason: { kind: "refresh_rejected", oauthCode: "invalid_grant" },
+        command: "tau mcp login cloudflare",
+      });
+      spy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation((input, init) =>
+          new URL(input).pathname === "/token"
+            ? Promise.resolve(Response.json({ error: "private-provider-data" }, { status: 503 }))
+            : realFetch(input, init),
+        );
+      const failure = await discover();
+      expect(failure).toContain("503");
+      expect(failure).not.toContain("private-provider-data");
+      expect(failure).not.toContain("tau mcp login");
+    } finally {
+      spy?.mockRestore();
       await fx.close();
     }
   });
@@ -557,9 +620,24 @@ describe("MCP OAuth", () => {
         authorizationServerUrl: "https://old.example",
         tokensExpireAt: 0,
       });
-      await expect(fx.manager().listTools("cloudflare", signal())).rejects.toBeInstanceOf(
-        McpAuthorizationError,
-      );
+      await expect(fx.manager().listTools("cloudflare", signal())).rejects.toMatchObject({
+        reason: { kind: "authorization_server_changed" },
+      });
+      const realFetch = globalThis.fetch;
+      const spy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation((input, init) =>
+          new URL(input).pathname.startsWith("/.well-known/oauth-protected-resource")
+            ? Promise.resolve(new Response(null, { status: 503 }))
+            : realFetch(input, init),
+        );
+      try {
+        await expect(fx.manager().listTools("cloudflare", signal())).rejects.toBeInstanceOf(
+          McpOAuthRefreshError,
+        );
+      } finally {
+        spy.mockRestore();
+      }
       expect(fx.refreshes).toBe(0);
       expect(fx.storage.read(fx.url).tokens).toEqual(before.tokens);
     } finally {

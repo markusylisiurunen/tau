@@ -92,13 +92,25 @@ Read a resource by a listed URI, by a template expanded with known values, or by
 
 ## Authorization
 
-A server that needs authorization fails with `mcp_authorization_required`, the server name, the required `scopes`, and a login `command`. `searchTools` reports this in the server's error string. When authorization is needed to continue the task, explain why and ask the user to run the command, such as:
+When a call throws with `error.code === "mcp_authorization_required"`, parse `error.message` as JSON to read `server`, `reason`, `scopes`, and the login `command`. `searchTools` returns the same JSON in `errors[i].error` for a server that needs authorization. Other discovery errors are plain text.
+
+```ts
+type Reason =
+  | { kind: "no_saved_authorization" | "no_refresh_token" | "authorization_server_changed" }
+  | { kind: "insufficient_scope" } // the server asked for more scopes
+  | { kind: "refresh_rejected"; oauthCode: "invalid_grant" | "invalid_client" | "unauthorized_client" }
+  | { kind: "unauthorized_after_refresh" }; // the server still refused a freshly refreshed authorization
+```
+
+`refresh_rejected` means the service refused the saved authorization. Its `oauthCode` does not say whether the grant expired or was revoked, so do not guess which. When authorization is needed to continue the task, tell the user the reason and ask them to run the command, such as:
 
 ```sh
 tau mcp login taskboard --scope tasks.write
 ```
 
 Repeat `--scope` for each scope, or use `tau mcp login <server>` when none is reported. Never run login through Bash, ask for credentials, or recommend `--all` in place of the scopes the task needs. Retry after the user confirms, and check the outcome before repeating a mutation.
+
+A refresh that fails for another reason, such as a timeout or a server error, throws without a `code` and can succeed later. Logging in again does not fix it.
 
 ## Errors
 

@@ -16,7 +16,12 @@ import { Value } from "typebox/value";
 import { getAuthPath } from "../auth/auth_paths.js";
 import type { McpServerConfig, McpServersConfig } from "../config/mcp.js";
 import { APP_VERSION } from "../version.js";
-import { createMcpAuthProvider, McpAuthorizationError, McpOAuthStorage } from "./oauth.js";
+import {
+  authorizationErrorAfterRefresh,
+  createMcpAuthProvider,
+  McpAuthError,
+  McpOAuthStorage,
+} from "./oauth.js";
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 30_000;
 const DEFAULT_EXECUTION_TIMEOUT_MS = 300_000;
@@ -190,7 +195,8 @@ export class McpManager {
     try {
       return await run();
     } catch (error) {
-      if (error instanceof McpAuthRequiredError) throw new McpAuthorizationError(server);
+      if (error instanceof McpAuthRequiredError)
+        throw authorizationErrorAfterRefresh(server, error.wwwAuthenticate);
       if (error instanceof McpSessionExpiredError) await this.closeClient(client);
       throw error;
     }
@@ -260,8 +266,9 @@ export class McpManager {
           return client;
         },
         (error) => {
-          if (error instanceof McpAuthorizationError) throw error;
-          if (error instanceof McpAuthRequiredError) throw new McpAuthorizationError(name);
+          if (error instanceof McpAuthError) throw error;
+          if (error instanceof McpAuthRequiredError)
+            throw authorizationErrorAfterRefresh(name, error.wwwAuthenticate);
           throw new Error(
             `failed to connect MCP server '${name}'; check its configuration and authentication`,
           );

@@ -2,6 +2,7 @@ import type { AuthProvider, McpFetch } from "@earendil-works/pi-mcp";
 import {
   discoverOAuthServerInfo,
   OAuthError,
+  type OAuthTokens,
   parseWwwAuthenticate,
   refreshAuthorization,
   selectResource,
@@ -48,20 +49,57 @@ export function parseScopes(scope: string | undefined): string[] {
   return scopes;
 }
 
-export class McpAuthorizationError extends Error {
+type AuthorizationReason =
+  | { kind: "no_saved_authorization" }
+  | { kind: "no_refresh_token" }
+  | { kind: "authorization_server_changed" }
+  | { kind: "insufficient_scope" }
+  | {
+      kind: "refresh_rejected";
+      oauthCode: "invalid_grant" | "invalid_client" | "unauthorized_client";
+    }
+  | { kind: "unauthorized_after_refresh" };
+
+export class McpAuthError extends Error {}
+
+export class McpOAuthRefreshError extends McpAuthError {
+  constructor(
+    server: string,
+    { detail, retryable }: { detail?: string; retryable?: boolean } = {},
+  ) {
+    super(
+      `failed to refresh MCP authorization for '${server}'${detail ? ` (${detail})` : ""}.${retryable ? " try again later." : ""}`,
+    );
+    this.name = "McpOAuthRefreshError";
+  }
+}
+
+export class McpAuthorizationError extends McpAuthError {
   readonly code = "mcp_authorization_required";
   readonly command: string;
 
   constructor(
     readonly server: string,
+    readonly reason: AuthorizationReason,
     readonly scopes: string[] = [],
   ) {
     const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
     const command = `tau mcp login ${server}${scopes.map((scope) => ` --scope ${quote(scope)}`).join("")}`;
-    super(JSON.stringify({ code: "mcp_authorization_required", server, scopes, command }));
+    super(JSON.stringify({ code: "mcp_authorization_required", server, reason, scopes, command }));
     this.name = "McpAuthorizationError";
     this.command = command;
   }
+}
+
+export function insufficientScopeError(server: string, scope: string | undefined) {
+  return new McpAuthorizationError(server, { kind: "insufficient_scope" }, parseScopes(scope));
+}
+
+export function authorizationErrorAfterRefresh(server: string, header: string | null) {
+  const challenge = parseWwwAuthenticate(header);
+  return challenge.error === "insufficient_scope"
+    ? insufficientScopeError(server, challenge.scope)
+    : new McpAuthorizationError(server, { kind: "unauthorized_after_refresh" });
 }
 
 export class McpOAuthStorage {
@@ -105,71 +143,107 @@ export function createMcpAuthProvider(
     force: boolean,
     resourceMetadataUrl?: URL,
   ) => {
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
-    return await storage.lock(
-      url,
-      async () => {
-        const current = storage.read(url);
-        if (!current) throw new McpAuthorizationError(server);
-        if (force && current.tokens.access_token !== rejectedToken)
-          return current.tokens.access_token;
+    const deadline = AbortSignal.timeout(30_000);
+    const refreshSignal = AbortSignal.any([signal, deadline]);
+    const refreshLocked = async () => {
+      const current = storage.read(url);
+      if (!current) throw new McpAuthorizationError(server, { kind: "no_saved_authorization" });
+      if (force && current.tokens.access_token !== rejectedToken)
+        return current.tokens.access_token;
+      if (
+        !force &&
+        (current.tokensExpireAt === undefined || current.tokensExpireAt > Date.now() + 30_000)
+      ) {
+        return current.tokens.access_token;
+      }
+      if (!current.tokens.refresh_token)
+        throw new McpAuthorizationError(server, { kind: "no_refresh_token" });
+      const metadataUrl =
+        resourceMetadataUrl ??
+        (current.resourceMetadataUrl ? new URL(current.resourceMetadataUrl) : undefined);
+      let tokenStatus: number | undefined;
+      let tokens: OAuthTokens;
+      try {
+        const discovered = await discoverOAuthServerInfo(url, {
+          resourceMetadataUrl: metadataUrl,
+          fetch: mcpOAuthFetch,
+          signal: refreshSignal,
+        });
+        if (discovered.authorizationServerUrl !== current.authorizationServerUrl) {
+          if (!discovered.resourceMetadata?.authorization_servers?.length)
+            throw new McpOAuthRefreshError(server);
+          throw new McpAuthorizationError(server, { kind: "authorization_server_changed" });
+        }
+        tokens = await refreshAuthorization(discovered.authorizationServerUrl, {
+          metadata: discovered.authorizationServerMetadata,
+          clientInformation: current.clientInformation,
+          resource: selectResource(url, discovered.resourceMetadata),
+          refreshToken: current.tokens.refresh_token,
+          fetch: async (input, init) => {
+            const response = await mcpOAuthFetch(input, init);
+            if (!response.ok) tokenStatus = response.status;
+            return response;
+          },
+          signal: refreshSignal,
+        });
+      } catch (error) {
+        refreshSignal.throwIfAborted();
+        if (error instanceof McpAuthError) throw error;
         if (
-          !force &&
-          (current.tokensExpireAt === undefined || current.tokensExpireAt > Date.now() + 30_000)
+          error instanceof OAuthError &&
+          (error.code === "invalid_grant" ||
+            error.code === "invalid_client" ||
+            error.code === "unauthorized_client")
         ) {
-          return current.tokens.access_token;
+          throw new McpAuthorizationError(server, {
+            kind: "refresh_rejected",
+            oauthCode: error.code,
+          });
         }
-        if (!current.tokens.refresh_token) throw new McpAuthorizationError(server);
-        try {
-          const metadataUrl =
-            resourceMetadataUrl ??
-            (current.resourceMetadataUrl ? new URL(current.resourceMetadataUrl) : undefined);
-          const discovered = await discoverOAuthServerInfo(url, {
-            resourceMetadataUrl: metadataUrl,
-            fetch: mcpOAuthFetch,
-            signal: deadline,
-          });
-          if (discovered.authorizationServerUrl !== current.authorizationServerUrl) {
-            throw new McpAuthorizationError(server);
-          }
-          const tokens = await refreshAuthorization(discovered.authorizationServerUrl, {
-            metadata: discovered.authorizationServerMetadata,
-            clientInformation: current.clientInformation,
-            resource: selectResource(url, discovered.resourceMetadata),
-            refreshToken: current.tokens.refresh_token,
-            fetch: mcpOAuthFetch,
-            signal: deadline,
-          });
-          storage.save(url, {
-            grantId: current.grantId,
-            ...(metadataUrl ? { resourceMetadataUrl: metadataUrl.href } : {}),
-            authorizationServerUrl: current.authorizationServerUrl,
-            redirectUrl: current.redirectUrl,
-            clientInformation: current.clientInformation,
-            tokens: {
-              ...tokens,
-              scope: tokens.scope ?? current.tokens.scope,
-              refresh_token: tokens.refresh_token ?? current.tokens.refresh_token,
-            },
-            ...(tokens.expires_in === undefined
-              ? {}
-              : { tokensExpireAt: Date.now() + tokens.expires_in * 1000 }),
-          });
-          return tokens.access_token;
-        } catch (error) {
-          deadline.throwIfAborted();
-          if (error instanceof McpAuthorizationError) throw error;
-          if (
-            error instanceof OAuthError &&
-            ["invalid_grant", "invalid_client", "unauthorized_client"].includes(error.code)
-          ) {
-            throw new McpAuthorizationError(server);
-          }
-          throw new Error(`failed to refresh MCP authorization for '${server}'`);
+        throw new McpOAuthRefreshError(server, {
+          ...(tokenStatus === undefined ? {} : { detail: `HTTP ${tokenStatus}` }),
+          retryable:
+            (error instanceof OAuthError && error.code === "temporarily_unavailable") ||
+            tokenStatus === 408 ||
+            tokenStatus === 429 ||
+            (tokenStatus !== undefined && tokenStatus >= 500),
+        });
+      }
+      refreshSignal.throwIfAborted();
+      storage.save(url, {
+        grantId: current.grantId,
+        ...(metadataUrl ? { resourceMetadataUrl: metadataUrl.href } : {}),
+        authorizationServerUrl: current.authorizationServerUrl,
+        redirectUrl: current.redirectUrl,
+        clientInformation: current.clientInformation,
+        tokens: {
+          ...tokens,
+          scope: tokens.scope ?? current.tokens.scope,
+          refresh_token: tokens.refresh_token ?? current.tokens.refresh_token,
+        },
+        ...(tokens.expires_in === undefined
+          ? {}
+          : { tokensExpireAt: Date.now() + tokens.expires_in * 1000 }),
+      });
+      return tokens.access_token;
+    };
+    try {
+      return await storage.lock(url, refreshLocked, refreshSignal);
+    } catch (error) {
+      if (
+        refreshSignal.aborted &&
+        (error === refreshSignal.reason ||
+          (error instanceof Error &&
+            error.name === "AbortError" &&
+            error.cause === refreshSignal.reason))
+      ) {
+        if (deadline.aborted && refreshSignal.reason === deadline.reason) {
+          throw new McpOAuthRefreshError(server, { detail: "timed out", retryable: true });
         }
-      },
-      deadline,
-    );
+        throw refreshSignal.reason;
+      }
+      throw error;
+    }
   };
   return {
     async token() {
@@ -188,9 +262,8 @@ export function createMcpAuthProvider(
         throw new Error(
           `MCP server '${server}' rejected its configured Authorization header; update or remove that header before using OAuth login.`,
         );
-      if (challenge.error === "insufficient_scope") {
-        throw new McpAuthorizationError(server, parseScopes(challenge.scope));
-      }
+      if (challenge.error === "insufficient_scope")
+        throw insufficientScopeError(server, challenge.scope);
       await refresh(context.token, true, challenge.resourceMetadataUrl);
     },
   };

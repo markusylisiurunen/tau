@@ -1,6 +1,6 @@
 import { rankBm25 } from "../utils/bm25.js";
 import type { McpManager } from "./manager.js";
-import { McpAuthorizationError } from "./oauth.js";
+import { McpAuthError } from "./oauth.js";
 
 function schemaText(schema: unknown, parts: string[]): void {
   if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return;
@@ -47,8 +47,7 @@ export async function searchMcpTools(
           signal.throwIfAborted();
           failures[index] = {
             server,
-            error:
-              error instanceof McpAuthorizationError ? error.message : "failed to discover tools",
+            error: error instanceof McpAuthError ? error.message : "failed to discover tools",
           };
         }
       }

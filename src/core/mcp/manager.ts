@@ -11,6 +11,7 @@ import {
   StreamableHttpTransport,
   type Tool,
 } from "@earendil-works/pi-mcp";
+import { parseWwwAuthenticate } from "@earendil-works/pi-mcp/oauth";
 import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
 import { getAuthPath } from "../auth/auth_paths.js";
@@ -19,6 +20,7 @@ import { APP_VERSION } from "../version.js";
 import {
   authorizationErrorAfterRefresh,
   createMcpAuthProvider,
+  insufficientScopeError,
   McpAuthError,
   McpOAuthStorage,
 } from "./oauth.js";
@@ -298,6 +300,9 @@ export class McpManager {
         ]),
       );
     if (server.type === "http") {
+      const staticAuthorization = Object.keys(server.headers ?? {}).some(
+        (key) => key.toLowerCase() === "authorization",
+      );
       return new StreamableHttpTransport({
         url: server.url,
         headers: expand(server.headers),
@@ -306,9 +311,11 @@ export class McpManager {
           new URL(server.url).href,
           new McpOAuthStorage(this.authPath),
           this.authorization.signal,
-          Object.keys(server.headers ?? {}).some((key) => key.toLowerCase() === "authorization"),
+          staticAuthorization,
         ),
         fetch: boundedFetch(
+          name,
+          staticAuthorization,
           Math.max(
             server.timeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS,
             server.discoveryTimeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS,
@@ -342,13 +349,21 @@ function stripContentMetadata(block: ContentBlock): ContentBlock {
   return { ...content, resource };
 }
 
-function boundedFetch(timeoutMs: number): McpFetch {
+function boundedFetch(server: string, staticAuthorization: boolean, timeoutMs: number): McpFetch {
   return async (input, init) => {
     const signal =
       init?.method === "GET"
         ? init.signal
         : AbortSignal.any([...(init?.signal ? [init.signal] : []), AbortSignal.timeout(timeoutMs)]);
     const response = await fetch(input, { ...init, signal });
+    // Pi drops the challenge from a 403 after its authorization retry.
+    if (!staticAuthorization && init?.method !== "DELETE" && response.status === 403) {
+      const challenge = parseWwwAuthenticate(response.headers.get("www-authenticate"));
+      if (challenge.error === "insufficient_scope") {
+        await response.body?.cancel().catch(() => {});
+        throw insufficientScopeError(server, challenge.scope);
+      }
+    }
     if (
       !response.body ||
       response.headers.get("content-type")?.split(";")[0]?.trim() === "text/event-stream"

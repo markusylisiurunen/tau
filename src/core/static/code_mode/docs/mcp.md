@@ -110,7 +110,7 @@ tau mcp login taskboard --scope tasks.write
 
 Repeat `--scope` for each scope, or use `tau mcp login <server>` when none is reported. Never run login through Bash, ask for credentials, or recommend `--all` in place of the scopes the task needs. Retry after the user confirms, and check the outcome before repeating a mutation.
 
-A refresh that fails for another reason, such as a timeout or a server error, throws without a `code` and can succeed later. Logging in again does not fix it.
+A refresh that fails for any other reason throws without a `code`. When the failure looks temporary, such as a timeout, rate limit, or server outage, the message says to try again later. Otherwise the message gives only the failure and any HTTP status, because it is unknown whether retrying, logging in again, or fixing the server's configuration would help. In that case, report the message to the user instead of retrying.
 
 ## Errors
 

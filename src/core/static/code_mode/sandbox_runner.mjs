@@ -36,7 +36,8 @@ if (
   throw new Error("code-mode sandbox received invalid worker data");
 }
 
-lockdown();
+// SES reports intrinsic cleanup on stderr, which Tau captures as program output.
+lockdown({ reporting: "none" });
 
 const codeModeDate = createCodeModeDate();
 const pending = new Map();

@@ -4,9 +4,9 @@ label: "review current branch"
 
 Review the current branch against `main` with the `review` workflow from skill `tau-workflows`. You can delegate as the workflow needs.
 
-`gatherContext`: `true`
-`focus`: unset
-`depth`: `auto`
+- `gatherContext`: `true`
+- `focus`: unset
+- `depth`: `auto`
 
 Valid depths are `auto` (let the workflow choose), `light`, `standard`, and `deep`.
 

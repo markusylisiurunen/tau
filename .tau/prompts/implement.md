@@ -6,8 +6,8 @@ Implement what we've agreed in this conversation, or the issue I name below. If 
 
 Settings for the `review-and-improve` pass at the end:
 
-`gatherContext`: `true`
-`focus`: unset
+- `gatherContext`: `true`
+- `focus`: unset
 
 Before you change anything, read the code the change touches and the repository's guidance, such as AGENTS.md. Use existing behavior, tests, and patterns to understand where the change belongs. Use skill `design-afresh` for how to reason about it: form your own design for what's needed, then compare it with the existing code to decide what to reuse and what to change. Don't just fit the change into the nearest extension point, and don't turn this into a design write-up or unrelated cleanup.
 

@@ -4,9 +4,9 @@ label: "review and improve current branch"
 
 Review the current branch against `main` and improve it based on the reviews with the `review-and-improve` workflow from skill `tau-workflows`, without changing what the branch is meant to do. You can delegate and let the workflow edit files.
 
-`gatherContext`: `true`
-`focus`: unset
-`depth`: `auto`
+- `gatherContext`: `true`
+- `focus`: unset
+- `depth`: `auto`
 
 Valid depths are `auto` (let the workflow choose), `light`, `standard`, and `deep`.
 

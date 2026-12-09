@@ -267,7 +267,7 @@
     },
     ".tau/prompts/explain-branch.md": {
       "type": "file",
-      "hash": "85bb565a0e1e0e34f0b8883f006797cc22c3d5ce7cb124dd298ab3bb5a7ed061"
+      "hash": "9a5069f88684da8cbca0bcaf24c6f261ba6430b0133fb3a94fb591deb67c77e3"
     },
     ".tau/prompts/finalize-ui.md": {
       "type": "file",
@@ -283,11 +283,11 @@
     },
     ".tau/prompts/implement.md": {
       "type": "file",
-      "hash": "d0dd8782f4751bf1ca67eab2287a51ebac45315d210ea195791d0b3c33f98888"
+      "hash": "51343245de448e9ed9ee916d06ec73fec0e592883bc3292961790c149d21dbbb"
     },
     ".tau/prompts/improve-branch.md": {
       "type": "file",
-      "hash": "31010102b5c796e91132ccd78f4d79f4ee44643295277219abcacdc5e83c2e4f"
+      "hash": "6bf514432c4b29af04f525f386b4fb36fe6c807c2fa664a3eb8d2339ee321226"
     },
     ".tau/prompts/iterate-ui.md": {
       "type": "file",
@@ -307,11 +307,11 @@
     },
     ".tau/prompts/review-and-improve-branch.md": {
       "type": "file",
-      "hash": "3b574c94b539c47f3020ae49e7887699a29c7c24479a1a49148a6249bf644a5a"
+      "hash": "4ba50e6bcbd2dae89db28378df2ba51af7019b18c3968e25535d6ccd78178e78"
     },
     ".tau/prompts/review-branch.md": {
       "type": "file",
-      "hash": "4966f87f89d318299a81e322d3be8dce2ace95856cde6219b1b529144b6e099a"
+      "hash": "f8a20fdd7201f05e19874da795ddc07487b17dbe5d9c39394f3d8554e6d0a1fe"
     },
     ".tau/prompts/rewrite-branch.md": {
       "type": "file",

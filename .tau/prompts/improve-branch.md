@@ -4,8 +4,8 @@ label: "improve current branch"
 
 Improve the design of the current branch against `main` with the `improve` workflow from skill `tau-workflows`, without changing what the branch is meant to do. You can delegate and let the workflow edit files.
 
-`gatherContext`: `true`
-`focus`: unset
+- `gatherContext`: `true`
+- `focus`: unset
 
 Use these settings unless I override them below. Leave `focus` out when it's unset. The workflow handles context gathering from my Tau history and GitHub itself, so don't look for context or pass any.
 

@@ -4,9 +4,9 @@ label: "explain current branch"
 
 Explain the current branch against `main` with the `explain` workflow from skill `tau-workflows`. You can delegate and write the explanation to its destination.
 
-`output`: `"artifacts"`
-`context`: unset
-`model`: unset
+- `output`: `"artifacts"`
+- `context`: unset
+- `model`: unset
 
 Valid outputs are `"artifacts"` (a new Artifacts document), a Markdown file path, and an existing Artifacts document URL.
 

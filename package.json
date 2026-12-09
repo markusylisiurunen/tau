@@ -56,11 +56,11 @@
     "@cloudflare/workers-types": "^5.20261207.1",
     "@types/node": "^26.6.11",
     "@types/ws": "^8.18.2",
-    "miniflare": "5.20261203.0-beta",
+    "miniflare": "5.20261207.1",
     "prettier": "^3.10.2",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2",
-    "wrangler": "^4.171.1"
+    "wrangler": "^4.172.1"
   },
   "engines": {
     "node": ">=26.0.0"
@@ -69,6 +69,6 @@
     "esbuild@0.28.2": true,
     "protobufjs@7.6.6": false,
     "fsevents@2.3.3": true,
-    "workerd@1.20261203.1": true
+    "workerd@1.20261207.1": true
   }
 }

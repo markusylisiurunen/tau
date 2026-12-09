@@ -87,7 +87,7 @@
     },
     ".claude/commands/workflows/address-review-comments.md": {
       "type": "file",
-      "hash": "1d529c48b4eef4b73722013cf6513da7fe4c7e9b8eff11f79af712fa47b5fa49"
+      "hash": "4b45304216b7f9fb14d0670133101c35a87a437a050fa5489a8fe2a0f6ae5ae2"
     },
     ".claude/commands/workflows/code-review-changes.md": {
       "type": "file",
@@ -127,7 +127,7 @@
     },
     ".claude/commands/workflows/monthly-report.md": {
       "type": "file",
-      "hash": "ed1b3316bcbe22a726c3b42d5dfd371245ce1044b31f76117863a5465bb7d137"
+      "hash": "b3f4777baf72e66fd56d34c8ea6de999684b7ac29c450e6a7af2acf93a4d1861"
     },
     ".claude/commands/workflows/plan.md": {
       "type": "file",
@@ -135,7 +135,7 @@
     },
     ".claude/commands/workflows/prune-branch.md": {
       "type": "file",
-      "hash": "a0fe988c23dfef7b8bb28eaf7b2ae29ad4fd864441741607e06c0674ae94af99"
+      "hash": "508648e2f1cfcabd755c6016afc1bc93653aec37988655520589d1fb64e942a2"
     },
     ".claude/commands/workflows/review-and-improve-branch.md": {
       "type": "file",
@@ -147,7 +147,7 @@
     },
     ".claude/commands/workflows/rewrite-branch.md": {
       "type": "file",
-      "hash": "7c580955d80954f6c19dad8bbb08a63dc2d5dc6bd1a23e592352d464b494b3da"
+      "hash": "37460e9545c892a4d9f34cb6960bb53401afaaa941e4329125552aceb06bf22b"
     },
     ".claude/commands/workflows/rewrite.md": {
       "type": "file",
@@ -251,7 +251,7 @@
     },
     ".tau/prompts/address-review-comments.md": {
       "type": "file",
-      "hash": "a8c15ba6af57c2b824c0c2b4c3feecffef954a9136170f2615c2bcabb2d0eff8"
+      "hash": "2e84ef149d675f3bb87935b297abecb2c22b191d8460a5abedce474701485519"
     },
     ".tau/prompts/code-review-changes.md": {
       "type": "file",
@@ -267,7 +267,7 @@
     },
     ".tau/prompts/explain-branch.md": {
       "type": "file",
-      "hash": "c5b45cf119ca9e7df5c81e2897354f1af04808b9df1fd0280810e16d5ff8c648"
+      "hash": "85bb565a0e1e0e34f0b8883f006797cc22c3d5ce7cb124dd298ab3bb5a7ed061"
     },
     ".tau/prompts/finalize-ui.md": {
       "type": "file",
@@ -283,11 +283,11 @@
     },
     ".tau/prompts/implement.md": {
       "type": "file",
-      "hash": "24619df963574ae097f23128682f2d790bb108f9e26f83619d722f7ac065e800"
+      "hash": "d0dd8782f4751bf1ca67eab2287a51ebac45315d210ea195791d0b3c33f98888"
     },
     ".tau/prompts/improve-branch.md": {
       "type": "file",
-      "hash": "0657d0dbb1966b1f2050b697727fa3c6c5b208ab9837309450dd723d11f22517"
+      "hash": "31010102b5c796e91132ccd78f4d79f4ee44643295277219abcacdc5e83c2e4f"
     },
     ".tau/prompts/iterate-ui.md": {
       "type": "file",
@@ -295,7 +295,7 @@
     },
     ".tau/prompts/monthly-report.md": {
       "type": "file",
-      "hash": "b56246ae86258571136f13ec8ece80a13b7143090be9c2ccf44dd2357e242f30"
+      "hash": "f53f33965796a6ce1f185dd57fb0d29b65cdf996f992dbac892db64955ce8dc3"
     },
     ".tau/prompts/plan.md": {
       "type": "file",
@@ -303,19 +303,19 @@
     },
     ".tau/prompts/prune-branch.md": {
       "type": "file",
-      "hash": "0f7f1bd4021f4f8c09cfe3d5ff77063b24bae6544c7e1e87520862b03d5f5f22"
+      "hash": "bcd24da590c2faa869e5849228355d6f5fb9fc8f920f6486ce3705e721687621"
     },
     ".tau/prompts/review-and-improve-branch.md": {
       "type": "file",
-      "hash": "aadf7e8ba25d548e37eaf607ae3074c099889bb3d166a04f789d2c07dd9d314e"
+      "hash": "3b574c94b539c47f3020ae49e7887699a29c7c24479a1a49148a6249bf644a5a"
     },
     ".tau/prompts/review-branch.md": {
       "type": "file",
-      "hash": "baab6aae5468f36909467cad0123698d10b22178db4b864eea18e325d13a60e6"
+      "hash": "4966f87f89d318299a81e322d3be8dce2ace95856cde6219b1b529144b6e099a"
     },
     ".tau/prompts/rewrite-branch.md": {
       "type": "file",
-      "hash": "2190aa066b71beb7248d6906021f4fe189ca712989dc96e2a08cd2a454c30b2b"
+      "hash": "c9fbb9ceb1f90153b80dde2c8155234035341f97a32bb05d01e7f93c98ac06b5"
     },
     ".tau/prompts/rewrite.md": {
       "type": "file",

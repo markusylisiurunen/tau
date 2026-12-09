@@ -3,7 +3,11 @@ description: "rewrite text in current branch"
 disable-model-invocation: true
 ---
 
-Rewrite the text that the current branch changes against `main`, and text elsewhere in the repository that the branch should have changed but didn't, so it serves its readers. Text means anything written for a reader, such as docs, agent instructions, prompts and tool descriptions in code, and interface copy. If I name a narrower target below, rewrite only that.
+Rewrite the text in the current branch so it serves its readers. Text means anything written for a reader, such as docs, agent instructions, prompts and tool descriptions in code, and interface copy.
+
+Target: the text the branch changes against `main`, and text elsewhere in the repository that the branch should have changed but didn't
+
+If I name a narrower target below, rewrite only that.
 
 Start from what each text is for and who reads it, then from its source material, such as the code it describes. Follow the repository's writing guidance in AGENTS.md, and use skill `clear-writing`, including its part on writing for AI models when the reader is a model. You may change what a text asks its reader to do when that serves its purpose better, but keep the facts and the rules that protect something. This is a pass over the text, and you can change code where the text needs it.
 

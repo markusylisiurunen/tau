@@ -3,7 +3,11 @@ description: "write a monthly report"
 disable-model-invocation: true
 ---
 
-Write a concise monthly report of my work in this repository. Cover the current calendar month up to today, unless I name another month.
+Write a concise monthly report of my work in this repository.
+
+Month: the current calendar month, up to today
+
+Cover this month unless I name another one.
 
 Write for readers who want to know what I built and why it matters, and who will not read the code. Include the work that is interesting to them. Describe it so that the full scope and value of the work come through, and do not make it sound smaller than it was. Do not exaggerate either.
 

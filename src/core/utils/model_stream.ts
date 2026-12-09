@@ -20,10 +20,12 @@ import {
   normalizeContext,
 } from "@earendil-works/pi-ai";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
+import { googleAiUltraProvider } from "@earendil-works/pi-ai/providers/google-ai-ultra";
 import { formatCodexAuthError } from "../auth/auth_messages.js";
 import type { AuthStorage } from "../auth/auth_storage.js";
 import { TauCredentialStore } from "../auth/credential_store.js";
-import type { ApiKeysConfig } from "../config/schema.js";
+import { GOOGLE_AI_ULTRA_PROVIDER_ID } from "../auth/providers/google_ai_ultra.js";
+import type { ApiKeysConfig, GoogleAiUltraConfig } from "../config/schema.js";
 import type { ReasoningEffort, ServiceTier } from "../types.js";
 import type { TauStreamOptions } from "./streaming_settings.js";
 
@@ -42,6 +44,7 @@ type ModelRuntimeOptions = {
   authStorage?: AuthStorage;
   getConfig?: () => ApiKeysConfig;
   authPath?: string;
+  googleAiUltra?: GoogleAiUltraConfig;
   env?: NodeJS.ProcessEnv;
 };
 
@@ -71,22 +74,27 @@ function formatModelCodexAuthError(authPath: string | undefined, detail?: string
 export class ModelRuntime {
   readonly models: MutableModels;
   private readonly authPath?: string;
+  private readonly googleAiUltra?: GoogleAiUltraConfig;
   private readonly credentialStore?: TauCredentialStore;
 
   constructor(options: ModelRuntimeOptions = {}) {
     this.authPath = options.authPath;
+    this.googleAiUltra = options.googleAiUltra;
     this.credentialStore =
       options.authStorage && options.getConfig
         ? new TauCredentialStore({
             authStorage: options.authStorage,
             getConfig: options.getConfig,
             env: options.env,
+            googleAiUltraClientId: this.googleAiUltra?.clientId,
           })
         : undefined;
     this.models = builtinModels({
       ...(this.credentialStore ? { credentials: this.credentialStore } : {}),
       ...(options.env ? { authContext: createModelAuthContext(options.env) } : {}),
     });
+
+    if (this.googleAiUltra) this.models.setProvider(googleAiUltraProvider(this.googleAiUltra));
 
     for (const provider of registeredRuntimeProviders.values()) {
       this.models.setProvider(provider);
@@ -156,6 +164,27 @@ export class ModelRuntime {
             ...(auth.env ? { env: { ...auth.env, ...options.env } } : {}),
           } as ApiStreamOptions<"openai-codex-responses">,
         );
+      });
+    }
+    if (model.provider === GOOGLE_AI_ULTRA_PROVIDER_ID) {
+      const config = this.googleAiUltra;
+      if (!config) {
+        return lazyStream(model, async () => {
+          throw new Error(
+            'configure googleAiUltra in Tau\'s global config.json, then run "tau auth login google-ai-ultra"',
+          );
+        });
+      }
+      const registeredModel = this.resolveModel(model.provider, model.id);
+      if (!registeredModel) {
+        return lazyStream(model, async () => {
+          throw new Error(`unknown Google AI Ultra model '${model.id}'`);
+        });
+      }
+      return this.models.streamSimple(registeredModel, context, {
+        ...resolveSimpleStreamOptions(options),
+        headers: undefined,
+        identity: { userAgent: { custom: `${config.appName}/${config.appVersion}` } },
       });
     }
     return this.streamModelWithOptions(model, context, options);

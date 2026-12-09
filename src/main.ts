@@ -106,6 +106,7 @@ function printAuthHelp(): void {
       "",
       "providers:",
       "  codex  OpenAI Codex (ChatGPT Plus/Pro)",
+      "  google-ai-ultra  Google AI Ultra plan",
       "",
       "examples:",
       "  tau auth login codex",
@@ -451,7 +452,7 @@ async function createLocalSessionHost(options: {
         executionEnvironment,
         remoteCatalog,
         recovering,
-        hostApiKeys: options.config.apiKeys,
+        hostProviders: options.config,
         personaRequest: {
           persona: options.cli.personaId,
           reasoning: options.cli.reasoningOverride,
@@ -552,6 +553,7 @@ if (argv[0] === "auth") {
         authStorage,
         authPath,
         prompt,
+        googleAiUltra: loadHostConfig(cwd, configDeps).googleAiUltra,
       });
     } else if (command.type === "logout") {
       await runLogoutCommand({

@@ -8,7 +8,8 @@ import { defaultProviderAuthContext } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ApiKeysConfig } from "../config/schema.js";
 import { getApiKeyForProvider } from "../config/schema.js";
-import type { AuthStorage } from "./auth_storage.js";
+import { type AuthStorage, dpopKeySchema } from "./auth_storage.js";
+import { GOOGLE_AI_ULTRA_PROVIDER_ID } from "./providers/google_ai_ultra.js";
 import type { StoredAccount, StoredOAuthAccount } from "./types.js";
 
 const OPENAI_CODEX_PROVIDER_ID = "openai-codex";
@@ -17,6 +18,7 @@ type CredentialStoreOptions = {
   authStorage: AuthStorage;
   getConfig: () => ApiKeysConfig;
   env?: NodeJS.ProcessEnv;
+  googleAiUltraClientId?: string;
 };
 
 export class TauCredentialStore implements CredentialStore {
@@ -34,6 +36,10 @@ export class TauCredentialStore implements CredentialStore {
 
   async read(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
     options?.signal?.throwIfAborted();
+    if (providerId === GOOGLE_AI_ULTRA_PROVIDER_ID) {
+      const stored = this.readStoredCredential(providerId)?.credential;
+      return stored?.type === "oauth" ? stored : undefined;
+    }
     if (providerId !== OPENAI_CODEX_PROVIDER_ID) {
       const base = defaultProviderAuthContext();
       const env = this.options.env ?? process.env;
@@ -171,6 +177,13 @@ export class TauCredentialStore implements CredentialStore {
     }
     if (providerId === OPENAI_CODEX_PROVIDER_ID && account.type !== "oauth")
       throwMissingActiveAccount();
+    if (
+      providerId === GOOGLE_AI_ULTRA_PROVIDER_ID &&
+      (!this.options.googleAiUltraClientId ||
+        account.type !== "oauth" ||
+        account.oauthClientId !== this.options.googleAiUltraClientId)
+    )
+      return undefined;
 
     return {
       credential: credentialFromStoredAccount(account),
@@ -198,6 +211,8 @@ function credentialFromStoredAccount(account: StoredAccount): Credential {
     ...(account.providerAccountId ? { accountId: account.providerAccountId } : {}),
     ...(account.enterpriseUrl ? { enterpriseUrl: account.enterpriseUrl } : {}),
     ...(account.projectId ? { projectId: account.projectId } : {}),
+    ...(account.dpopKey ? { dpopKey: account.dpopKey } : {}),
+    ...(account.dpopNonce ? { dpopNonce: account.dpopNonce } : {}),
   };
 }
 
@@ -217,7 +232,12 @@ function hasSameStoredCredentialGeneration(a: StoredAccount, b: StoredAccount): 
     a.refresh === b.refresh &&
     a.expires === b.expires &&
     a.enterpriseUrl === b.enterpriseUrl &&
-    a.projectId === b.projectId
+    a.projectId === b.projectId &&
+    a.oauthClientId === b.oauthClientId &&
+    a.dpopKey?.x === b.dpopKey?.x &&
+    a.dpopKey?.y === b.dpopKey?.y &&
+    a.dpopKey?.d === b.dpopKey?.d &&
+    a.dpopNonce === b.dpopNonce
   );
 }
 
@@ -250,6 +270,9 @@ function storedAccountFromCredential(
     expires: credential.expires,
     enterpriseUrl: stringValue(credential.enterpriseUrl) ?? stored?.enterpriseUrl,
     projectId: stringValue(credential.projectId) ?? stored?.projectId,
+    dpopKey:
+      credential.dpopKey === undefined ? stored?.dpopKey : dpopKeySchema.parse(credential.dpopKey),
+    dpopNonce: stringValue(credential.dpopNonce) ?? stored?.dpopNonce,
   } satisfies StoredOAuthAccount;
 }
 

@@ -1,8 +1,10 @@
 import type { AuthPrompt, OAuthCredential, ProviderAuthInteraction } from "@earendil-works/pi-ai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { Chalk } from "chalk";
+import type { GoogleAiUltraConfig } from "../config/schema.js";
 import { AuthManager } from "./auth_manager.js";
 import type { AuthStorage } from "./auth_storage.js";
+import { GOOGLE_AI_ULTRA_PROVIDER_ID, googleAiUltraOAuth } from "./providers/google_ai_ultra.js";
 
 export type AuthLog = (message: string) => void;
 export type AuthPromptFn = (prompt: AuthPrompt) => Promise<string>;
@@ -23,6 +25,11 @@ export type AuthCliCommand =
 
 export const SUPPORTED_OAUTH_PROVIDERS: OAuthProviderSpec[] = [
   { id: "openai-codex", cliId: "codex", label: "OpenAI Codex (ChatGPT Plus/Pro)" },
+  {
+    id: GOOGLE_AI_ULTRA_PROVIDER_ID,
+    cliId: GOOGLE_AI_ULTRA_PROVIDER_ID,
+    label: "Google AI Ultra plan",
+  },
 ];
 
 const openaiCodexOAuth = openaiCodexProvider().auth.oauth;
@@ -178,6 +185,7 @@ export async function runLoginCommand(options: {
   log?: AuthLog;
   providers?: OAuthProviderSpec[];
   loginHandlers?: Partial<Record<string, AuthLoginHandler>>;
+  googleAiUltra?: GoogleAiUltraConfig;
 }): Promise<void> {
   const log = options.log ?? console.log;
   const providers = options.providers ?? SUPPORTED_OAUTH_PROVIDERS;
@@ -188,7 +196,12 @@ export async function runLoginCommand(options: {
   }
 
   const handlers = { ...DEFAULT_LOGIN_HANDLERS, ...options.loginHandlers };
-  const handler = handlers[provider];
+  const googleConfig = provider === GOOGLE_AI_ULTRA_PROVIDER_ID ? options.googleAiUltra : undefined;
+  if (provider === GOOGLE_AI_ULTRA_PROVIDER_ID && !googleConfig) {
+    throw new Error("configure googleAiUltra in Tau's global config.json before signing in");
+  }
+  const handler =
+    handlers[provider] ?? (googleConfig ? googleAiUltraOAuth(googleConfig).login : undefined);
 
   if (!handler) {
     const available = providers.map((entry) => entry.id).join(", ");
@@ -227,7 +240,10 @@ export async function runLoginCommand(options: {
   });
 
   const authManager = new AuthManager(options.authStorage);
-  authManager.addOAuthAccount(provider, credentials);
+  authManager.addOAuthAccount(
+    provider,
+    googleConfig ? { ...credentials, oauthClientId: googleConfig.clientId } : credentials,
+  );
   log(`credentials saved to ${options.authPath}`);
 }
 
@@ -292,7 +308,11 @@ export async function runListCommand(options: {
     if (providerIndex > 0) log("");
     log(`${provider.providerLabel} (${provider.providerId})`);
     const selectedId = provider.selectedAccountId;
-    if (!selectedId) log('  no active account; run "tau auth use codex --account <email-or-id>".');
+    const cliId =
+      SUPPORTED_OAUTH_PROVIDERS.find(({ id }) => id === provider.providerId)?.cliId ??
+      provider.providerId;
+    if (!selectedId)
+      log(`  no active account; run "tau auth use ${cliId} --account <email-or-id>".`);
     for (const [accountIndex, account] of provider.accounts.entries()) {
       const isSelected = selectedId === account.accountId;
       const marker = isSelected ? chalk.yellow("*") : " ";
@@ -305,7 +325,7 @@ export async function runListCommand(options: {
         log(
           chalk.red(
             account.credentialExpired
-              ? '    credentials expired; refresh failed, run "tau auth login codex" to re-authenticate'
+              ? `    credentials expired; refresh failed, run "tau auth login ${cliId}" to re-authenticate`
               : "    credential refresh failed; stored credentials have not expired",
           ),
         );

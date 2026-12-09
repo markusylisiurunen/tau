@@ -84,7 +84,7 @@ export class ChatRuntime {
   private readonly autoCompactDefaults: AutoCompactDefaults | undefined;
   private autoCompactOverride: number | null = null;
   private currentConfig: SessionRuntimeSettings;
-  private readonly hostApiKeys: SessionRuntimeSettings["apiKeys"];
+  private readonly hostProviderConfig: Pick<SessionRuntimeSettings, "apiKeys" | "googleAiUltra">;
   private currentModelResolver: ModelResolver;
   private currentPromptContext: ChatRuntimePromptContext;
   private readonly sessionIdValue: string;
@@ -123,7 +123,10 @@ export class ChatRuntime {
     this.notifications = options.notifications ? new NotificationInbox() : undefined;
     this.autoCompactDefaults = structuredClone(options.autoCompactDefaults);
     this.currentConfig = options.config;
-    this.hostApiKeys = structuredClone(options.config.apiKeys);
+    this.hostProviderConfig = structuredClone({
+      apiKeys: options.config.apiKeys,
+      googleAiUltra: options.config.googleAiUltra,
+    });
     this.currentModelResolver = options.modelResolver;
     this.currentPromptContext = { ...options.promptContext };
     this.sessionIdValue = options.sessionId;
@@ -198,7 +201,7 @@ export class ChatRuntime {
   }
 
   get config(): SessionRuntimeSettings {
-    return structuredClone({ ...this.currentConfig, apiKeys: this.hostApiKeys });
+    return structuredClone({ ...this.currentConfig, ...this.hostProviderConfig });
   }
 
   get persona(): Persona {

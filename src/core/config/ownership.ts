@@ -11,6 +11,7 @@ type ConfigOwner = "process" | "host" | "client" | "session";
 // must never decide session behavior, so adding a field requires choosing its owner here.
 const CONFIG_FIELD_OWNERS = {
   apiKeys: "process",
+  googleAiUltra: "host",
   history: "host",
   flySprites: "host",
   defaultTheme: "client",
@@ -53,14 +54,16 @@ export type ClientConfig = OwnedFields<"process" | "client"> & {
   speech: ClientSpeechConfig;
 };
 
-export type SessionConfig = Omit<OwnedFields<"session">, "mcpServers"> & {
-  /** Host credentials added by session bootstrap. Configuration on the target never supplies them. */
-  apiKeys?: Config["apiKeys"];
-  mcpServers: McpServersConfig;
-  speechVocabulary: string[];
-};
+/** Host credentials added by session bootstrap. Configuration on the target never supplies them. */
+export type HostProviderConfig = Pick<HostConfig, "apiKeys" | "googleAiUltra">;
 
-export type SessionRuntimeSettings = Pick<SessionConfig, "apiKeys" | "modelSystemNotices">;
+export type SessionConfig = Omit<OwnedFields<"session">, "mcpServers"> &
+  HostProviderConfig & {
+    mcpServers: McpServersConfig;
+    speechVocabulary: string[];
+  };
+
+export type SessionRuntimeSettings = HostProviderConfig & Pick<SessionConfig, "modelSystemNotices">;
 
 function pickOwnedFields<Owner extends ConfigOwner>(
   config: Config,

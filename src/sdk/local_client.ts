@@ -109,7 +109,7 @@ async function createInProcessSdkHost(
         executionEnvironment,
         remoteCatalog,
         recovering,
-        hostApiKeys: config.apiKeys,
+        hostProviders: config,
         personaRequest: runtimeOptions.initialPersonaSelection
           ? { selection: runtimeOptions.initialPersonaSelection }
           : { persona: options.persona, reasoning: options.reasoning },

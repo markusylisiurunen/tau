@@ -22,6 +22,14 @@ const invalidAuthStorageFormatReason =
 
 const nonEmptyStringSchema = z.string().refine((value) => value.trim().length > 0);
 const finiteNumberSchema = z.number().finite();
+const p256CoordinateSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
+export const dpopKeySchema = z.strictObject({
+  kty: z.literal("EC"),
+  crv: z.literal("P-256"),
+  x: p256CoordinateSchema,
+  y: p256CoordinateSchema,
+  d: p256CoordinateSchema,
+});
 
 const authStorageDataSchema = z
   .object({
@@ -68,6 +76,9 @@ const authStorageDataSchema = z
                   expires: finiteNumberSchema,
                   enterpriseUrl: nonEmptyStringSchema.optional(),
                   projectId: nonEmptyStringSchema.optional(),
+                  oauthClientId: nonEmptyStringSchema.optional(),
+                  dpopKey: dpopKeySchema.optional(),
+                  dpopNonce: nonEmptyStringSchema.optional(),
                   usage: z
                     .object({
                       windows: z.array(

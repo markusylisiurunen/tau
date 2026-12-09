@@ -36,7 +36,18 @@ export const autoCompactThresholdTokensSchema = z
   .int()
   .min(MIN_AUTO_COMPACT_THRESHOLD_TOKENS);
 
+const httpProductToken = z.string().regex(/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/u);
+const googleAiUltraSchema = z.strictObject({
+  clientId: z.string().trim().min(1),
+  clientSecret: z.string().trim().min(1),
+  appName: httpProductToken,
+  appVersion: httpProductToken,
+});
+
+export type GoogleAiUltraConfig = z.infer<typeof googleAiUltraSchema>;
+
 export interface Config {
+  googleAiUltra?: GoogleAiUltraConfig;
   apiKeys?: Record<string, string>;
   markdownExport?: MarkdownExportConfig;
   speech?: {
@@ -321,6 +332,19 @@ function validateConfigData(
   } else {
     const apiKeysResult = parseApiKeysConfig(data.apiKeys, sourceLabel);
     assignParsedConfigValue(config, errors, "apiKeys", apiKeysResult.config, apiKeysResult.errors);
+  }
+
+  if (data.googleAiUltra !== undefined) {
+    if (options.scope !== "global") {
+      errors.push(`${sourceLabel}: 'googleAiUltra' may only be configured in the global config.`);
+    } else {
+      const parsed = googleAiUltraSchema.safeParse(data.googleAiUltra);
+      if (parsed.success) config.googleAiUltra = parsed.data;
+      else
+        errors.push(
+          `${sourceLabel}: 'googleAiUltra' must specify clientId, clientSecret, appName, and appVersion (HTTP product tokens for appName and appVersion).`,
+        );
+    }
   }
 
   if (data.markdownExport !== undefined) {
@@ -707,6 +731,7 @@ function mergeConfigLevels(levels: ConfigLevel[], configs: Config[], home: strin
     const config = configs[i] ?? {};
 
     apiKeys = mergeOptionalObject(apiKeys, config.apiKeys);
+    if (config.googleAiUltra !== undefined) merged.googleAiUltra = config.googleAiUltra;
     if (config.markdownExport !== undefined) {
       merged.markdownExport = { ...config.markdownExport };
     }

@@ -44,6 +44,25 @@ tau auth logout codex --account developer@example.com
 
 At most one account is active. The first login activates it, and later logins add an account without switching. Logging out the active account leaves none active. Tau never switches accounts by itself, including when one runs out of usage. A change applies to later requests without a restart.
 
+## Google AI Ultra plan
+
+If Google has approved your app for AI Ultra access, configure that app in the Tau host's global `config.json`:
+
+```json
+{
+  "googleAiUltra": {
+    "clientId": "your-client-id.apps.googleusercontent.com",
+    "clientSecret": "your-client-secret",
+    "appName": "YourApp",
+    "appVersion": "1.0.0"
+  }
+}
+```
+
+Tau sends `appName/appVersion` as the `User-Agent` for Ultra requests. Run `tau auth login google-ai-ultra` on the host, then use a persona with a model such as `google-ai-ultra:gemini-4-hydrogen`. Run the login command again when Google's grant expires or if you change the OAuth client. `tau auth logout google-ai-ultra --account default` removes the saved sign-in.
+
+The plan uses a shared monthly allowance. Tau won't fall back to a paid Gemini API key. See [Google's eligibility guide](https://ai.dev/connect) and [Unpaid Services terms](https://ai.google.dev/gemini-api/terms#unpaid-services).
+
 ## Other credentials
 
 - MCP servers: see [MCP](mcp.md).

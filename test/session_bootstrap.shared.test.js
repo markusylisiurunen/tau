@@ -69,7 +69,7 @@ async function bootstrap(fx, cwd, options = {}) {
     executionEnvironment: fx.environment(cwd),
     remoteCatalog: new Map(),
     recovering: false,
-    hostApiKeys: { openai: "host-key" },
+    hostProviders: { apiKeys: { openai: "host-key" } },
     ...options,
   });
 }
@@ -99,6 +99,36 @@ describe("config ownership", () => {
       expect(session).not.toHaveProperty("speech");
       expect(Object.keys(session.mcpServers).sort()).toEqual(["daemon", "shared"]);
       expect(session.speechVocabulary).toEqual(["Daemon", "Personal"]);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("takes the Ultra app identity from global host config only", async () => {
+    const fx = createFixture();
+    try {
+      const googleAiUltra = {
+        clientId: "host-id",
+        clientSecret: "host-secret",
+        appName: "ExampleApp",
+        appVersion: "1.0",
+      };
+      const project = join(fx.home, "project");
+      fx.write(join(fx.home, ".config", "tau"), { googleAiUltra });
+      fx.write(join(project, ".tau"), {
+        googleAiUltra: { ...googleAiUltra, clientId: "project-id" },
+      });
+      const deps = fx.deps(project);
+      const host = loadHostConfig(project, deps);
+      expect(host.googleAiUltra).toEqual(googleAiUltra);
+      expect(loadClientConfig(project, deps)).not.toHaveProperty("googleAiUltra");
+      expect(loadSessionConfig(project, deps)).not.toHaveProperty("googleAiUltra");
+      expect((await bootstrap(fx, project, { hostProviders: host })).config.googleAiUltra).toEqual(
+        googleAiUltra,
+      );
+      expect(
+        (await bootstrap(fx, project, { hostProviders: {} })).config.googleAiUltra,
+      ).toBeUndefined();
     } finally {
       fx.cleanup();
     }
@@ -143,7 +173,7 @@ describe("resolveSessionBootstrap", () => {
     const fx = createFixture();
     try {
       const { project } = writeConflictingProjects(fx);
-      const { config } = await bootstrap(fx, project, { hostApiKeys: undefined });
+      const { config } = await bootstrap(fx, project, { hostProviders: {} });
       expect(config.apiKeys).toBeUndefined();
       expect(JSON.stringify(config)).not.toContain("global-key");
     } finally {

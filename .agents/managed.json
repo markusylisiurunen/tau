@@ -359,7 +359,7 @@
     },
     ".tau/skills/tau-workflows/scripts/lib/context-helpers.js": {
       "type": "file",
-      "hash": "9f0f2d5a9c5eb45c8b776b6137c66325107245188da62c73e2d4f4b576a96ae6"
+      "hash": "0115d00350d964b13ef39e671144bd2e3d6ab62184cb579de34ba49aa7247d8f"
     },
     ".tau/skills/tau-workflows/scripts/lib/context.js": {
       "type": "file",
@@ -395,7 +395,7 @@
     },
     ".tau/skills/tau-workflows/SKILL.md": {
       "type": "file",
-      "hash": "39dd2ca70cca8b6ce9cb23bbf2b922eb0a9eed698c3e3dac981e43832735d4f8"
+      "hash": "ef5e7a1b9553904204619183ada66cabcee1e4be83e5190aa1985cfd0bd8e175"
     },
     "AGENTS.md": {
       "type": "section",

@@ -46,6 +46,7 @@ const SESSION_FIELDS =
 const SESSION_SCOPES = [
   { source: "tui" },
   { source: "claude-code" },
+  { source: "antigravity-cli" },
   ...[
     "alfred",
     "bob",

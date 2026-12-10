@@ -52,6 +52,10 @@ type AcpPromptResult = {
 
 type AcpUpdate = Record<string, unknown> & { sessionUpdate?: string };
 
+const MAX_ACP_LINE_BYTES = 64 * 1024 * 1024;
+const CLOSE_GRACE_MS = 2_000;
+const KILL_WAIT_MS = 500;
+
 const STRIPPED_ENV_KEYS = new Set([
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
@@ -103,6 +107,16 @@ class RpcError extends Error {
   ) {
     super(message);
   }
+}
+
+function isPreConsumptionRejection(error: RpcError): boolean {
+  if (error.code === -32600 || error.code === -32602) return true;
+  if (error.code === -32603) {
+    return /can't add this prompt|cannot add this prompt|session is busy|already running|waiting for a permission|waiting for .* answer/i.test(
+      error.message,
+    );
+  }
+  return false;
 }
 
 function formatAcpError(error: unknown): Error {
@@ -160,36 +174,101 @@ function acpTextFromContent(raw: unknown): string {
     .join("");
 }
 
-function extractToolContent(update: AcpUpdate): ContentBlock[] {
+function extractExplicitContentBlocks(update: AcpUpdate): ContentBlock[] | undefined {
+  if (!Array.isArray(update.content)) return undefined;
   const blocks: ContentBlock[] = [];
-  if (Array.isArray(update.content)) {
-    for (const item of update.content) {
-      if (!item || typeof item !== "object") continue;
-      const entry = item as Record<string, unknown>;
-      if (entry.type === "content" && entry.content !== undefined) {
-        blocks.push(acpContentBlock(entry.content));
-      } else if (entry.type === "diff") {
-        blocks.push({
-          type: "json",
-          value: JSON.parse(
-            JSON.stringify({
-              path: entry.path ?? null,
-              oldText: entry.oldText ?? null,
-              newText: entry.newText ?? null,
-            }),
-          ),
-        });
-      } else if (entry.type === "text" && typeof entry.text === "string") {
-        blocks.push({ type: "text", text: entry.text });
-      }
+  for (const item of update.content) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as Record<string, unknown>;
+    if (entry.type === "content" && entry.content !== undefined) {
+      blocks.push(acpContentBlock(entry.content));
+    } else if (entry.type === "diff") {
+      blocks.push({
+        type: "json",
+        value: JSON.parse(
+          JSON.stringify({
+            path: entry.path ?? null,
+            oldText: entry.oldText ?? null,
+            newText: entry.newText ?? null,
+          }),
+        ),
+      });
+    } else if (entry.type === "text" && typeof entry.text === "string") {
+      blocks.push({ type: "text", text: entry.text });
     }
   }
-  if (blocks.length > 0) return blocks;
-  if (update.rawOutput !== undefined && update.rawOutput !== null) {
-    if (typeof update.rawOutput === "string") return [{ type: "text", text: update.rawOutput }];
-    return [{ type: "json", value: JSON.parse(JSON.stringify(update.rawOutput)) }];
+  return blocks.length > 0 ? blocks : undefined;
+}
+
+type JsonValue = Extract<ContentBlock, { type: "json" }>["value"];
+
+type AccumulatedToolCall = {
+  callId: string;
+  name: string;
+  subject: string;
+  argumentsValue: JsonValue;
+  contentBlocks?: ContentBlock[];
+  rawOutput?: unknown;
+  hasRawOutput: boolean;
+  status?: string;
+};
+
+class ToolCallAccumulator {
+  private readonly calls = new Map<string, AccumulatedToolCall>();
+
+  apply(update: AcpUpdate): AccumulatedToolCall | undefined {
+    const callId = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
+    if (!callId) return undefined;
+    const existing = this.calls.get(callId);
+    const name =
+      typeof update.name === "string" && update.name ? update.name : (existing?.name ?? "tool");
+    const subject =
+      typeof update.title === "string" && update.title ? update.title : (existing?.subject ?? name);
+    const call: AccumulatedToolCall = existing ?? {
+      callId,
+      name: name.slice(0, 256),
+      subject: subject.slice(0, 1024),
+      argumentsValue: null,
+      hasRawOutput: false,
+    };
+    call.name = name.slice(0, 256);
+    call.subject = subject.slice(0, 1024);
+    if (update.rawInput !== undefined) {
+      call.argumentsValue = JSON.parse(JSON.stringify(update.rawInput)) as JsonValue;
+    } else if (update.args !== undefined) {
+      call.argumentsValue = JSON.parse(JSON.stringify(update.args)) as JsonValue;
+    }
+    const contentBlocks = extractExplicitContentBlocks(update);
+    if (contentBlocks) {
+      call.contentBlocks = boundedTraceBlocks(contentBlocks);
+    }
+    if (update.rawOutput !== undefined && update.rawOutput !== null) {
+      call.rawOutput = update.rawOutput;
+      call.hasRawOutput = true;
+    }
+    if (typeof update.status === "string") {
+      call.status = update.status;
+    }
+    this.calls.set(callId, call);
+    return call;
   }
-  return [];
+
+  resolveOutput(call: AccumulatedToolCall): ContentBlock[] {
+    if (call.contentBlocks && call.contentBlocks.length > 0) return call.contentBlocks;
+    if (call.hasRawOutput) {
+      if (typeof call.rawOutput === "string") {
+        return boundedTraceBlocks([{ type: "text", text: call.rawOutput }]);
+      }
+      return boundedTraceBlocks([
+        { type: "json", value: JSON.parse(JSON.stringify(call.rawOutput)) },
+      ]);
+    }
+    return [];
+  }
+
+  values(): IterableIterator<AccumulatedToolCall> {
+    return this.calls.values();
+  }
 }
 
 function pickPermissionOption(
@@ -208,17 +287,40 @@ function pickPermissionOption(
   return { outcome: { outcome: "cancelled" } };
 }
 
+function signalProcessGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (pid) {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {}
+  }
+  try {
+    child.kill(signal);
+  } catch {}
+}
+
+function delayUnref(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref();
+  });
+}
+
 class AcpClient {
   private readonly child: ChildProcessWithoutNullStreams;
+  private readonly exitPromise: Promise<void>;
   private nextId = 1;
   private readonly pending = new Map<
     number,
     { resolve: (result: unknown) => void; reject: (error: Error) => void }
   >();
   private buffer = "";
+  private bufferBytes = 0;
   private readonly decoder = new StringDecoder("utf8");
   private stderrTail = "";
   private closed = false;
+  private exited = false;
   private onUpdate: (update: AcpUpdate) => void = () => {};
 
   constructor(cwd: string) {
@@ -226,23 +328,30 @@ class AcpClient {
     this.child = spawn(executable, ["acp", "--stdio", "--dangerously-skip-permissions"], {
       cwd,
       env: sanitizedAgyEnv(),
+      detached: true,
       stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.exitPromise = new Promise<void>((resolve) => {
+      this.child.once("close", (code, signal) => {
+        this.exited = true;
+        this.closed = true;
+        const suffix = this.stderrTail.trim() ? ` ${this.stderrTail.trim()}` : "";
+        this.failAll(
+          new Error(
+            `Antigravity ACP server exited unexpectedly (${code ?? signal ?? "unknown"}).${suffix}`,
+          ),
+        );
+        resolve();
+      });
     });
     this.child.stdout.on("data", (chunk: Buffer) => this.handleStdout(chunk));
     this.child.stderr.on("data", (chunk: Buffer) => {
       this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-4096);
     });
     this.child.on("error", (error) => {
-      this.failAll(new Error(`Failed to start Antigravity ACP server: ${error.message}`));
-    });
-    this.child.on("close", (code, signal) => {
+      this.exited = true;
       this.closed = true;
-      const suffix = this.stderrTail.trim() ? ` ${this.stderrTail.trim()}` : "";
-      this.failAll(
-        new Error(
-          `Antigravity ACP server exited unexpectedly (${code ?? signal ?? "unknown"}).${suffix}`,
-        ),
-      );
+      this.failAll(new Error(`Failed to start Antigravity ACP server: ${error.message}`));
     });
   }
 
@@ -263,14 +372,26 @@ class AcpClient {
   }
 
   private handleStdout(chunk: Buffer): void {
+    if (this.closed) return;
+    this.bufferBytes += chunk.byteLength;
+    if (this.bufferBytes > MAX_ACP_LINE_BYTES) {
+      const error = new Error(
+        `Antigravity ACP message exceeds the ${MAX_ACP_LINE_BYTES / (1024 * 1024)} MiB limit.`,
+      );
+      this.failAll(error);
+      this.closeSync();
+      return;
+    }
     this.buffer += this.decoder.write(chunk);
     let newline = this.buffer.indexOf("\n");
     while (newline >= 0) {
       const line = this.buffer.slice(0, newline).trim();
       this.buffer = this.buffer.slice(newline + 1);
       if (line) this.handleLine(line);
+      if (this.closed) return;
       newline = this.buffer.indexOf("\n");
     }
+    this.bufferBytes = Buffer.byteLength(this.buffer, "utf8");
   }
 
   private handleLine(line: string): void {
@@ -337,14 +458,41 @@ class AcpClient {
     } catch {}
   }
 
-  close(): void {
-    if (this.closed) return;
+  closeSync(): void {
+    this.closed = true;
+    try {
+      this.child.stdin.destroy();
+    } catch {}
+    try {
+      this.child.stdout.destroy();
+    } catch {}
+    try {
+      this.child.stderr.destroy();
+    } catch {}
+    if (!this.exited) signalProcessGroup(this.child, "SIGTERM");
+  }
+
+  async close(): Promise<void> {
     this.closed = true;
     try {
       this.child.stdin.end();
     } catch {}
+    if (!this.exited) {
+      signalProcessGroup(this.child, "SIGTERM");
+      await Promise.race([this.exitPromise, delayUnref(CLOSE_GRACE_MS)]);
+      if (!this.exited) {
+        signalProcessGroup(this.child, "SIGKILL");
+        await Promise.race([this.exitPromise, delayUnref(KILL_WAIT_MS)]);
+      }
+    }
     try {
-      this.child.kill("SIGTERM");
+      this.child.stdin.destroy();
+    } catch {}
+    try {
+      this.child.stdout.destroy();
+    } catch {}
+    try {
+      this.child.stderr.destroy();
     } catch {}
   }
 }
@@ -387,12 +535,10 @@ export async function runAntigravity(
   let contextWindow = 0;
   let lastAssistantText = "";
   let currentAssistant: { id: string; text: string } | undefined;
-  let assistantSeq = 0;
   let promptSeq = 0;
-  const calls = new Map<
-    string,
-    { name: string; subject: string; emittedCall: boolean; emittedResult: boolean }
-  >();
+  const toolCalls = new ToolCallAccumulator();
+  const emittedCalls = new Set<string>();
+  const emittedResults = new Set<string>();
 
   type TrackedPrompt = {
     seq: number;
@@ -401,29 +547,13 @@ export async function runAntigravity(
     isInitial: boolean;
     recorded: boolean;
     settled: boolean;
+    requeued: boolean;
   };
   const prompts: TrackedPrompt[] = [];
   const inFlight = new Set<number>();
   let wakeAllDone: (() => void) | undefined;
   let fatalError: Error | undefined;
   let lastStopReason: string | undefined;
-
-  const recordPromptInput = (entry: TrackedPrompt) => {
-    if (entry.recorded) return;
-    entry.recorded = true;
-    emit({
-      type: "history",
-      event: {
-        type: "message",
-        entry: {
-          id: entry.uuid,
-          sourceIds: [entry.uuid],
-          type: "user",
-          content: entry.text,
-        },
-      },
-    });
-  };
 
   const flushAssistant = () => {
     if (!currentAssistant) return;
@@ -446,60 +576,69 @@ export async function runAntigravity(
     emit({ type: "assistant", text: text.slice(0, 8192) });
   };
 
+  const recordPromptInput = (entry: TrackedPrompt) => {
+    if (entry.recorded) return;
+    flushAssistant();
+    entry.recorded = true;
+    emit({
+      type: "history",
+      event: {
+        type: "message",
+        entry: {
+          id: entry.uuid,
+          sourceIds: [entry.uuid],
+          type: "user",
+          content: entry.text,
+        },
+      },
+    });
+  };
+
   const markWorkObserved = () => {
     const oldestActive = prompts.find((entry) => !entry.settled);
     if (oldestActive) recordPromptInput(oldestActive);
   };
 
+  const emitToolCallHistory = (call: AccumulatedToolCall) => {
+    if (emittedCalls.has(call.callId)) return;
+    emittedCalls.add(call.callId);
+    emit({
+      type: "history",
+      event: {
+        type: "toolCall",
+        callId: call.callId,
+        sourceId: call.callId,
+        name: call.name,
+        arguments: boundedHistoryValue(call.argumentsValue),
+      },
+    });
+  };
+
+  const flushUnfinishedToolCalls = () => {
+    for (const call of toolCalls.values()) {
+      if (!emittedCalls.has(call.callId)) emitToolCallHistory(call);
+    }
+  };
+
   const handleToolUpdate = (update: AcpUpdate) => {
-    const callId = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
-    if (!callId) return;
+    const call = toolCalls.apply(update);
+    if (!call) return;
     flushAssistant();
     markWorkObserved();
-    const existing = calls.get(callId);
-    const name =
-      typeof update.name === "string" && update.name ? update.name : (existing?.name ?? "tool");
-    const subject =
-      typeof update.title === "string" && update.title ? update.title : (existing?.subject ?? name);
-    const call = existing ?? {
-      name: name.slice(0, 256),
-      subject: subject.slice(0, 1024),
-      emittedCall: false,
-      emittedResult: false,
-    };
-    call.name = name.slice(0, 256);
-    call.subject = subject.slice(0, 1024);
-    calls.set(callId, call);
-    if (!call.emittedCall) {
-      call.emittedCall = true;
-      const rawArgs =
-        update.rawInput !== undefined
-          ? update.rawInput
-          : update.args !== undefined
-            ? update.args
-            : null;
-      emit({
-        type: "history",
-        event: {
-          type: "toolCall",
-          callId,
-          sourceId: callId,
-          name: call.name,
-          arguments: boundedHistoryValue(JSON.parse(JSON.stringify(rawArgs))),
-        },
-      });
-    }
-    const status = update.status;
-    if ((status === "completed" || status === "failed") && !call.emittedResult) {
-      call.emittedResult = true;
-      const failed = status === "failed";
+    if (
+      (call.status === "completed" || call.status === "failed") &&
+      !emittedResults.has(call.callId)
+    ) {
+      emittedResults.add(call.callId);
+      emitToolCallHistory(call);
+      const failed = call.status === "failed";
       emit({
         type: "history",
         event: {
           type: "toolResult",
-          callId,
-          sourceId: `${callId}:result`,
-          result: boundedTraceBlocks(extractToolContent(update)),
+          callId: call.callId,
+          sourceId: `${call.callId}:result`,
+          result: toolCalls.resolveOutput(call),
           outcome: failed ? "failed" : "succeeded",
         },
       });
@@ -528,7 +667,7 @@ export async function runAntigravity(
       const messageId =
         typeof update.messageId === "string" && update.messageId
           ? update.messageId
-          : (currentAssistant?.id ?? `assistant-${++assistantSeq}`);
+          : (currentAssistant?.id ?? `assistant-${randomUUID()}`);
       if (currentAssistant && currentAssistant.id !== messageId) flushAssistant();
       if (!currentAssistant) currentAssistant = { id: messageId, text };
       else currentAssistant.text += text;
@@ -547,10 +686,11 @@ export async function runAntigravity(
       isInitial,
       recorded: false,
       settled: false,
+      requeued: false,
     };
     prompts.push(entry);
     inFlight.add(entry.seq);
-    const task = (async () => {
+    return (async () => {
       try {
         const result = await client.call<AcpPromptResult>("session/prompt", {
           sessionId: sessionId!,
@@ -561,6 +701,7 @@ export async function runAntigravity(
         lastStopReason = result?.stopReason;
         const rawUsage = result?.usage;
         if (rawUsage) {
+          // agy acp reports per-prompt token usage on each PromptResponse, not cumulative totals.
           emit({
             type: "usage",
             usage: {
@@ -576,9 +717,15 @@ export async function runAntigravity(
       } catch (error) {
         entry.settled = true;
         if (cancelled) return;
-        // A steered prompt rejected before consumption (for example during a turn-end race
-        // or elicitation) is returned unconsumed so AgentSupervisor runs it next.
-        if (!entry.isInitial && !entry.recorded && error instanceof RpcError) {
+        // Return a steer as unconsumed only when agy acp explicitly rejects it before consumption.
+        if (
+          !entry.isInitial &&
+          !entry.recorded &&
+          !entry.requeued &&
+          error instanceof RpcError &&
+          isPreConsumptionRejection(error)
+        ) {
+          entry.requeued = true;
           emit({ type: "unconsumed_input", message: entry.text });
           return;
         }
@@ -588,7 +735,6 @@ export async function runAntigravity(
         if (inFlight.size === 0) wakeAllDone?.();
       }
     })();
-    return task;
   };
 
   const socketPath = join(directory, "input.sock");
@@ -627,7 +773,7 @@ export async function runAntigravity(
     cancelled = true;
     closing = true;
     if (sessionId) client.notify("session/cancel", { sessionId });
-    client.close();
+    client.closeSync();
   };
   process.prependOnceListener("SIGTERM", onSigterm);
 
@@ -677,15 +823,9 @@ export async function runAntigravity(
     }
     closing = true;
     flushAssistant();
+    flushUnfinishedToolCalls();
     if (cancelled) return;
-    if (fatalError) {
-      for (const entry of prompts) {
-        if (!entry.isInitial && !entry.recorded) {
-          emit({ type: "unconsumed_input", message: entry.text });
-        }
-      }
-      throw fatalError;
-    }
+    if (fatalError) throw fatalError;
     const failed =
       lastStopReason !== undefined &&
       lastStopReason !== "end_turn" &&
@@ -703,7 +843,7 @@ export async function runAntigravity(
     closing = true;
     process.removeListener("SIGTERM", onSigterm);
     server.close();
-    client.close();
+    await client.close();
   }
 }
 
@@ -714,9 +854,10 @@ export async function readAntigravityConversation(
 ): Promise<void> {
   const input = antigravityReadInputSchema.parse(raw);
   const client = new AcpClient(input.cwd);
-  const updates: AcpUpdate[] = [];
+  const replyOnly = input.request.type === "reply";
+  const builder = createReplayTraceBuilder({ replyOnly });
   client.setUpdateHandler((update) => {
-    updates.push(update);
+    builder.push(update);
   });
   try {
     await client.call("initialize", { protocolVersion: 1, clientCapabilities: {} });
@@ -731,7 +872,7 @@ export async function readAntigravityConversation(
         `Antigravity session ${input.sessionId} could not be loaded: ${formatAcpError(error).message}`,
       );
     }
-    const items = antigravityTraceItems(updates);
+    const items = builder.finish();
     let answer: unknown;
     try {
       answer = answerTraceRequest(items, input.request);
@@ -743,100 +884,138 @@ export async function readAntigravityConversation(
     type Answer = Extract<AntigravityEvent, { type: "trace_answer" }>["answer"];
     emit({ type: "trace_answer", ...(answer === undefined ? {} : { answer: answer as Answer }) });
   } finally {
-    client.close();
+    await client.close();
   }
 }
 
-export function antigravityTraceItems(updates: readonly AcpUpdate[]): TraceItem[] {
+export function antigravityTraceItems(
+  updates: readonly AcpUpdate[],
+  options?: { replyOnly?: boolean },
+): TraceItem[] {
+  const builder = createReplayTraceBuilder(options);
+  for (const update of updates) builder.push(update);
+  return builder.finish();
+}
+
+function createReplayTraceBuilder(options?: { replyOnly?: boolean }) {
+  const replyOnly = options?.replyOnly === true;
   const items: TraceItem[] = [];
-  const toolCallKeys = new Set<string>();
+  const toolCalls = new ToolCallAccumulator();
+  const toolCallItems = new Map<string, Extract<TraceItem, { kind: "tool_call" }>>();
   const toolResultKeys = new Set<string>();
-  const toolNames = new Map<string, string>();
   let assistantMessageId: string | undefined;
   let seq = 0;
 
-  for (const update of updates) {
-    const kind = update.sessionUpdate;
-    if (kind === "user_message_chunk") {
-      assistantMessageId = undefined;
-      const blocks = acpContentBlocks(update.content);
-      if (!blocks.length) continue;
-      const last = items.at(-1);
-      if (last?.kind === "input") {
-        last.content.push(...blocks);
-      } else {
-        items.push({ key: `input:${++seq}`, kind: "input", content: blocks });
-      }
-      continue;
-    }
-    if (kind === "agent_message_chunk") {
-      const blocks = acpContentBlocks(update.content);
-      if (!blocks.length) continue;
-      const messageId =
-        typeof update.messageId === "string" && update.messageId ? update.messageId : undefined;
-      const last = items.at(-1);
-      if (
-        last?.kind === "assistant" &&
-        ((messageId && assistantMessageId === messageId) || (!messageId && !assistantMessageId))
-      ) {
-        mergeContentBlocks(last.content, blocks);
-      } else {
-        items.push({
-          key: messageId ? `assistant:${messageId}` : `assistant:${++seq}`,
-          kind: "assistant",
-          content: blocks,
-        });
-      }
-      assistantMessageId = messageId;
-      continue;
-    }
-    if (kind === "tool_call" || kind === "tool_call_update") {
-      assistantMessageId = undefined;
-      const callId = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
-      if (!callId) continue;
-      const name =
-        typeof update.name === "string" && update.name
-          ? update.name
-          : (toolNames.get(callId) ?? "tool");
-      toolNames.set(callId, name);
-      if (!toolCallKeys.has(callId)) {
-        toolCallKeys.add(callId);
-        const rawArgs =
-          update.rawInput !== undefined
-            ? update.rawInput
-            : update.args !== undefined
-              ? update.args
-              : null;
-        items.push({
-          key: `call:${callId}`,
-          kind: "tool_call",
-          callId,
-          toolName: name,
-          arguments: [{ type: "json", value: JSON.parse(JSON.stringify(rawArgs)) }],
-        });
-      }
-      if (
-        (update.status === "completed" || update.status === "failed") &&
-        !toolResultKeys.has(callId)
-      ) {
-        toolResultKeys.add(callId);
-        items.push({
-          key: `result:${callId}`,
-          kind: "tool_result",
-          callId,
-          toolName: name,
-          outcome: update.status === "failed" ? "failed" : "succeeded",
-          content: extractToolContent(update),
-        });
-      }
-    }
-  }
+  const boundTail = () => {
+    const last = items.at(-1);
+    if (!last) return;
+    if ("content" in last) last.content = boundedTraceBlocks(last.content);
+    else last.arguments = boundedTraceBlocks(last.arguments);
+  };
 
-  for (const item of items) {
-    if ("content" in item) item.content = boundedTraceBlocks(item.content);
-    else item.arguments = boundedTraceBlocks(item.arguments);
-  }
-  return items;
+  const replaceWithSingle = (item: TraceItem) => {
+    items.length = 0;
+    items.push(item);
+  };
+
+  return {
+    push(update: AcpUpdate): void {
+      const kind = update.sessionUpdate;
+      if (kind === "user_message_chunk") {
+        assistantMessageId = undefined;
+        const blocks = acpContentBlocks(update.content);
+        if (!blocks.length) return;
+        if (replyOnly) {
+          replaceWithSingle({ key: `input:${++seq}`, kind: "input", content: [] });
+          return;
+        }
+        const last = items.at(-1);
+        if (last?.kind === "input") {
+          last.content = boundedTraceBlocks([...last.content, ...blocks]);
+        } else {
+          boundTail();
+          items.push({ key: `input:${++seq}`, kind: "input", content: boundedTraceBlocks(blocks) });
+        }
+        return;
+      }
+      if (kind === "agent_message_chunk") {
+        const blocks = acpContentBlocks(update.content);
+        if (!blocks.length) return;
+        const messageId =
+          typeof update.messageId === "string" && update.messageId ? update.messageId : undefined;
+        const last = items.at(-1);
+        if (
+          last?.kind === "assistant" &&
+          ((messageId && assistantMessageId === messageId) || (!messageId && !assistantMessageId))
+        ) {
+          mergeContentBlocks(last.content, blocks);
+          last.content = boundedTraceBlocks(last.content);
+        } else {
+          boundTail();
+          const item: TraceItem = {
+            key: messageId ? `assistant:${messageId}` : `assistant:${++seq}`,
+            kind: "assistant",
+            content: boundedTraceBlocks(blocks),
+          };
+          if (replyOnly) replaceWithSingle(item);
+          else items.push(item);
+        }
+        assistantMessageId = messageId;
+        return;
+      }
+      if (kind === "tool_call" || kind === "tool_call_update") {
+        assistantMessageId = undefined;
+        const call = toolCalls.apply(update);
+        if (!call) return;
+        if (replyOnly) {
+          replaceWithSingle({
+            key: `call:${call.callId}`,
+            kind: "tool_call",
+            callId: call.callId,
+            toolName: call.name,
+            arguments: [],
+          });
+          return;
+        }
+        let callItem = toolCallItems.get(call.callId);
+        const argsBlock = boundedTraceBlocks([{ type: "json", value: call.argumentsValue }]);
+        if (!callItem) {
+          boundTail();
+          callItem = {
+            key: `call:${call.callId}`,
+            kind: "tool_call",
+            callId: call.callId,
+            toolName: call.name,
+            arguments: argsBlock,
+          };
+          toolCallItems.set(call.callId, callItem);
+          items.push(callItem);
+        } else {
+          callItem.toolName = call.name;
+          callItem.arguments = argsBlock;
+        }
+        if (
+          (call.status === "completed" || call.status === "failed") &&
+          !toolResultKeys.has(call.callId)
+        ) {
+          toolResultKeys.add(call.callId);
+          boundTail();
+          items.push({
+            key: `result:${call.callId}`,
+            kind: "tool_result",
+            callId: call.callId,
+            toolName: call.name,
+            outcome: call.status === "failed" ? "failed" : "succeeded",
+            content: toolCalls.resolveOutput(call),
+          });
+        }
+      }
+    },
+    finish(): TraceItem[] {
+      boundTail();
+      return items;
+    },
+  };
 }
 
 function mergeContentBlocks(target: ContentBlock[], incoming: ContentBlock[]): void {
@@ -849,3 +1028,5 @@ function mergeContentBlocks(target: ContentBlock[], incoming: ContentBlock[]): v
     }
   }
 }
+
+export const _internal = { isPreConsumptionRejection, MAX_ACP_LINE_BYTES };

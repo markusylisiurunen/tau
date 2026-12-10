@@ -9,6 +9,7 @@ import { HistoryRecorder } from "../dist/core/history/recorder.js";
 import { resolveModel } from "../dist/core/models/catalog.js";
 import { personas } from "../dist/core/personas.js";
 import { AgentSupervisor } from "../dist/core/subagents/agent_supervisor.js";
+import { antigravityTraceItems } from "../dist/core/subagents/antigravity_runner.js";
 import { AntigravityRuntime } from "../dist/core/subagents/antigravity_runtime.js";
 import { parseSubagentLaunchModel } from "../dist/core/subagents/launch_model.js";
 import { resolveSubagentEffectiveSettings } from "../dist/core/subagents/registry.js";
@@ -100,12 +101,19 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (msg.method === "session/prompt") {
     const sid = msg.params.sessionId;
     const text = msg.params.prompt?.[0]?.text ?? "";
-    if (mode === "steer" || mode === "steer-reject") {
+    if (mode === "steer" || mode === "steer-reject" || mode === "steer-crash" || mode === "steer-flush") {
       if (activePromptId === null) {
         activePromptId = msg.id;
         send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 100, size: 1048576 } } });
-        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "call-slow", name: "run_command", title: "sleep 1", status: "in_progress", rawInput: { CommandLine: "sleep 1" } } } });
+        if (mode === "steer-flush") {
+          send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "step-p1", content: { type: "text", text: "before steer" } } } });
+        } else {
+          send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "call-slow", name: "run_command", title: "sleep 1", status: "in_progress", rawInput: { CommandLine: "sleep 1" } } } });
+        }
         return;
+      }
+      if (mode === "steer-crash") {
+        process.exit(1);
       }
       if (mode === "steer-reject") {
         send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "Can't add this prompt to session" } });
@@ -122,11 +130,21 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       activePromptId = msg.id;
       send({ jsonrpc: "2.0", id: firstId, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0 } } });
       setTimeout(() => {
-        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "call-slow", name: "run_command", title: "sleep 1", status: "completed", content: [{ type: "content", content: { type: "text", text: "ok" } }] } } });
+        if (mode !== "steer-flush") {
+          send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "call-slow", name: "run_command", title: "sleep 1", status: "completed", content: [{ type: "content", content: { type: "text", text: "ok" } }] } } });
+        }
         send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "step-steered", content: { type: "text", text: "steered: " + text } } } });
         send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 220, size: 1048576 } } });
         send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 8, cachedReadTokens: 5, cachedWriteTokens: 0 } } });
       }, 20);
+      return;
+    }
+    if (mode === "partial-and-no-id") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "call-p", name: "run_command", status: "in_progress" } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "call-p", rawInput: { CommandLine: "echo partial" }, content: [{ type: "content", content: { type: "text", text: "partial-out" } }], status: "in_progress" } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "call-p", status: "completed" } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "no-id: " + text } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0 } } });
       return;
     }
     if (mode === "hang") {
@@ -379,6 +397,135 @@ describe("Antigravity ACP runner and runtime", () => {
       const settlement2 = await promise2;
       expect(settlement2.outcome).toEqual({ status: "succeeded", response: "first done" });
       expect(settlement2.unconsumed).toEqual(["deferred steer"]);
+
+      // An ambiguous crash after steering fails without requeuing the steer.
+      writeFakeAgy(dir, "steer-crash");
+      const runtime3 = new AntigravityRuntime({
+        config: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        backend,
+        onEvent: async () => {},
+        now: () => 1,
+      });
+      const promise3 = runtime3.submit("start slow work");
+      await setTimeout(120);
+      runtime3.steer("ambiguous steer");
+      const settlement3 = await promise3;
+      expect(settlement3.outcome.status).toBe("failed");
+      expect(settlement3.unconsumed).toEqual([]);
+
+      // Steering flushes buffered assistant text from P1 before recording P2 in history.
+      writeFakeAgy(dir, "steer-flush");
+      const flushHistory = [];
+      const runtime4 = new AntigravityRuntime({
+        config: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        backend,
+        onEvent: async () => {},
+        now: () => 1,
+        history: async (event) => {
+          if (event.type === "message")
+            flushHistory.push(`${event.entry.type}:${event.entry.content}`);
+        },
+      });
+      const promise4 = runtime4.submit("p1");
+      await setTimeout(120);
+      runtime4.steer("p2");
+      const settlement4 = await promise4;
+      expect(settlement4.outcome).toEqual({ status: "succeeded", response: "steered: p2" });
+      expect(flushHistory).toEqual([
+        "user:p1",
+        "assistant:before steer",
+        "user:p2",
+        "assistant:steered: p2",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accumulates partial tool updates in live history and trace replay, and gives missing messageIds unique IDs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tau-agy-partial-"));
+    try {
+      writeFakeAgy(dir, "partial-and-no-id");
+      const backend = makeBackend(dir);
+      const launchModel = parseSubagentLaunchModel("antigravity/gemini-4-neon:medium", {
+        resolveModel,
+      }).launchModel;
+      const recorded = [];
+      const runtime = new AntigravityRuntime({
+        config: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        backend,
+        onEvent: async () => {},
+        now: () => 1,
+        history: async (event) => recorded.push(event),
+      });
+      await runtime.submit("turn 1");
+      await runtime.submit("turn 2");
+
+      const toolCall = recorded.find((e) => e.type === "toolCall");
+      const toolResult = recorded.find((e) => e.type === "toolResult");
+      expect(toolCall.arguments).toEqual({ CommandLine: "echo partial" });
+      expect(toolResult.result).toEqual([{ type: "text", text: "partial-out" }]);
+
+      const assistantIds = recorded
+        .filter((e) => e.type === "message" && e.entry.type === "assistant")
+        .map((e) => e.entry.id);
+      expect(assistantIds).toHaveLength(2);
+      expect(new Set(assistantIds).size).toBe(2);
+
+      const updates = [
+        { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hi" } },
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "c1",
+          name: "run_command",
+          status: "in_progress",
+        },
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "c1",
+          rawInput: { CommandLine: "echo ok" },
+          content: [{ type: "content", content: { type: "text", text: "ok" } }],
+          status: "in_progress",
+        },
+        { sessionUpdate: "tool_call_update", toolCallId: "c1", status: "completed" },
+        {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m1",
+          content: { type: "text", text: "final reply" },
+        },
+      ];
+      const traceItems = antigravityTraceItems(updates);
+      expect(traceItems.find((i) => i.kind === "tool_call").arguments).toEqual([
+        { type: "json", value: { CommandLine: "echo ok" } },
+      ]);
+      expect(traceItems.find((i) => i.kind === "tool_result").content).toEqual([
+        { type: "text", text: "ok" },
+      ]);
+
+      const replyItems = antigravityTraceItems(updates, { replyOnly: true });
+      expect(replyItems).toHaveLength(1);
+      expect(replyItems[0]).toMatchObject({
+        kind: "assistant",
+        content: [{ type: "text", text: "final reply" }],
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

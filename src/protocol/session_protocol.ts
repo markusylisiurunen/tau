@@ -1056,6 +1056,8 @@ export type SessionProtocolAgentRun = {
   originHistoryEntryId: string;
   /** The Claude Code session a Claude Code subagent resumes, once Claude Code reports it. */
   claudeCodeSessionId?: string;
+  /** The Antigravity session an Antigravity subagent resumes, once Antigravity reports it. */
+  antigravitySessionId?: string;
   run: SessionProtocolAgentRunState;
   costTotal: number;
   usage: {
@@ -2560,6 +2562,7 @@ const sessionProtocolAgentRunSchema = z
     createdAt: z.number().finite(),
     originHistoryEntryId: nonEmptyStringSchema,
     claudeCodeSessionId: z.string().uuid().optional(),
+    antigravitySessionId: nonEmptyStringSchema.optional(),
     run: sessionProtocolAgentRunStateSchema,
     costTotal: z.number().finite(),
     usage: sessionProtocolAgentUsageSchema,

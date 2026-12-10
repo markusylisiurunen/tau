@@ -1,0 +1,490 @@
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { setTimeout } from "node:timers/promises";
+import { describe, expect, it, vi } from "vitest";
+import { loadAllContent } from "../dist/core/config/content_loader.js";
+import { createDefaultConfigDeps } from "../dist/core/config/deps.js";
+import { HistoryRecorder } from "../dist/core/history/recorder.js";
+import { resolveModel } from "../dist/core/models/catalog.js";
+import { personas } from "../dist/core/personas.js";
+import { AgentSupervisor } from "../dist/core/subagents/agent_supervisor.js";
+import { AntigravityRuntime } from "../dist/core/subagents/antigravity_runtime.js";
+import { parseSubagentLaunchModel } from "../dist/core/subagents/launch_model.js";
+import { resolveSubagentEffectiveSettings } from "../dist/core/subagents/registry.js";
+import { createMemorySubagentStateStore } from "../dist/core/subagents/state_store.js";
+import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
+import {
+  createSessionProtocolDeltaMessage,
+  parseSessionProtocolOutgoingLine,
+} from "../dist/protocol/session_protocol.js";
+
+function writeFakeAgy(directory, mode = "normal") {
+  const logPath = join(directory, "acp-log.json");
+  const scriptPath = join(directory, "agy");
+  writeFileSync(
+    scriptPath,
+    `#!${process.execPath}
+const readline = require("node:readline");
+const fs = require("node:fs");
+const mode = ${JSON.stringify(mode)};
+const logPath = ${JSON.stringify(logPath)};
+const calls = [];
+const writeLog = () => fs.writeFileSync(logPath, JSON.stringify({ calls, args: process.argv.slice(2), envHasGeminiKey: "GEMINI_API_KEY" in process.env }));
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+const sessionId = "f394bb70-07c3-4d70-936b-d670ba2e766d";
+let config = { model: "gemini-4-neon", thought_level: "medium" };
+let activePromptId = null;
+const configOptions = () => [
+  {
+    id: "model",
+    category: "model",
+    type: "select",
+    currentValue: config.model,
+    options: [
+      { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+      { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+    ],
+  },
+  {
+    id: "thought_level",
+    category: "thought_level",
+    type: "select",
+    currentValue: config.thought_level,
+    options: config.model === "gemini-4-carbon"
+      ? [{ value: "low" }, { value: "medium" }, { value: "high" }]
+      : [{ value: "low" }, { value: "medium" }, { value: "high" }, { value: "xhigh" }],
+  },
+];
+
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  calls.push({ method: msg.method, params: msg.params });
+  writeLog();
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    return;
+  }
+  if (msg.method === "session/new" || msg.method === "session/resume") {
+    if (mode === "auth-error") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params?.sessionId ?? sessionId, configOptions: configOptions() } });
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    config[msg.params.configId] = msg.params.value;
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: configOptions() } });
+    return;
+  }
+  if (msg.method === "session/load") {
+    const sid = msg.params.sessionId;
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "first task" } } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: {
+      sessionUpdate: "tool_call", toolCallId: "call-1", name: "run_command", title: "echo hi",
+      status: "completed", rawInput: { CommandLine: "echo hi" },
+      content: [{ type: "content", content: { type: "text", text: "hi" } }],
+    } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "step-2", content: { type: "text", text: "all " } } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "step-2", content: { type: "text", text: "done" } } } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid, configOptions: configOptions() } });
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    writeLog();
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    if (mode === "steer" || mode === "steer-reject") {
+      if (activePromptId === null) {
+        activePromptId = msg.id;
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 100, size: 1048576 } } });
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "call-slow", name: "run_command", title: "sleep 1", status: "in_progress", rawInput: { CommandLine: "sleep 1" } } } });
+        return;
+      }
+      if (mode === "steer-reject") {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "Can't add this prompt to session" } });
+        setTimeout(() => {
+          send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "call-slow", name: "run_command", title: "sleep 1", status: "completed", content: [{ type: "content", content: { type: "text", text: "ok" } }] } } });
+          send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "step-p1", content: { type: "text", text: "first done" } } } });
+          send({ jsonrpc: "2.0", id: activePromptId, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0 } } });
+          activePromptId = null;
+        }, 20);
+        return;
+      }
+      // Simulate real agy acp v1.5+ mid-turn steering: P1 resolves immediately, P2 continues to finish.
+      const firstId = activePromptId;
+      activePromptId = msg.id;
+      send({ jsonrpc: "2.0", id: firstId, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0 } } });
+      setTimeout(() => {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "call-slow", name: "run_command", title: "sleep 1", status: "completed", content: [{ type: "content", content: { type: "text", text: "ok" } }] } } });
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "step-steered", content: { type: "text", text: "steered: " + text } } } });
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 220, size: 1048576 } } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 8, cachedReadTokens: 5, cachedWriteTokens: 0 } } });
+      }, 20);
+      return;
+    }
+    if (mode === "hang") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "call-hung", name: "run_command", title: "sleep 99", status: "in_progress", rawInput: { CommandLine: "sleep 99" } } } });
+      return;
+    }
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 120, size: 1048576 } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "call-1", name: "run_command", title: "echo hi", status: "in_progress", rawInput: { CommandLine: "echo hi" } } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "call-1", name: "run_command", title: "echo hi", status: "completed", content: [{ type: "content", content: { type: "text", text: "hi" } }] } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "step-1", content: { type: "text", text: "reply: " } } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "step-1", content: { type: "text", text: text } } } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 30, outputTokens: 12, cachedReadTokens: 4, cachedWriteTokens: 0 } } });
+  }
+});
+`,
+    "utf8",
+  );
+  chmodSync(scriptPath, 0o755);
+  return { logPath };
+}
+
+function makeBackend(dir) {
+  return createLocalToolExecutionBackend({
+    env: {
+      cwd: () => dir,
+      env: () => ({
+        ...process.env,
+        PATH: `${dir}${delimiter}${process.env.PATH ?? ""}`,
+        GEMINI_API_KEY: "should-be-stripped",
+      }),
+    },
+  });
+}
+
+describe("Antigravity launch models and presets", () => {
+  it("parses supported Gemini 4 models and enforces per-model effort limits", () => {
+    for (const spec of [
+      "antigravity/gemini-4-hydrogen:low",
+      "antigravity/gemini-4-hydrogen:xhigh",
+      "antigravity/gemini-4-neon:medium",
+      "antigravity/gemini-4-neon:xhigh",
+      "antigravity/gemini-4-carbon:high",
+    ]) {
+      const parsed = parseSubagentLaunchModel(spec, { resolveModel });
+      expect(parsed.error).toBeUndefined();
+      expect(parsed.launchModel?.kind).toBe("antigravity");
+      expect(parsed.launchModel?.normalized).toBe(spec);
+    }
+
+    expect(
+      parseSubagentLaunchModel("antigravity/gemini-4-carbon:xhigh", { resolveModel }).error,
+    ).toBeDefined();
+    expect(
+      parseSubagentLaunchModel("antigravity/gemini-4-neon:none", { resolveModel }).error,
+    ).toBeDefined();
+    expect(
+      parseSubagentLaunchModel("antigravity/unknown-model:medium", { resolveModel }).error,
+    ).toBeDefined();
+  });
+
+  it("exposes Neon relay personas only when their launch model is allowed", async () => {
+    const virtualBundle = { personas, prompts: [], skills: [], themes: [] };
+    const options = {
+      deps: createDefaultConfigDeps(),
+      levels: [],
+      modelResolver: resolveModel,
+      virtualBundle,
+    };
+    const withoutAllowlist = await loadAllContent({}, options);
+    expect(
+      withoutAllowlist.personas.some((p) => p.id.startsWith("antigravity-gemini-4-neon-")),
+    ).toBe(false);
+
+    const withAllowlist = await loadAllContent(
+      { subagents: { launchModels: ["antigravity/gemini-4-neon:high"] } },
+      options,
+    );
+    const highPreset = withAllowlist.personas.find(
+      (p) => p.id === "antigravity-gemini-4-neon-high",
+    );
+    expect(highPreset).toBeDefined();
+    expect(withAllowlist.personas.some((p) => p.id === "antigravity-gemini-4-neon-low")).toBe(
+      false,
+    );
+
+    const parsed = parseSubagentLaunchModel("antigravity/gemini-4-neon:high", { resolveModel });
+    const effective = resolveSubagentEffectiveSettings({
+      persona: highPreset,
+      launchModel: parsed.launchModel,
+    });
+    expect(effective).toMatchObject({ kind: "antigravity", relay: true, effort: "high" });
+  });
+});
+
+describe("Antigravity ACP runner and runtime", () => {
+  it("runs a turn, strips API keys, records history and usage, resumes, and reads trace via session/load", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tau-agy-run-"));
+    try {
+      const { logPath } = writeFakeAgy(dir, "normal");
+      const backend = makeBackend(dir);
+      const events = [];
+      const historyEvents = [];
+      const history = new HistoryRecorder({
+        append: (entries) => {
+          historyEvents.push(...entries);
+        },
+        truncateFromSources: () => {},
+      });
+      const recordUsage = vi.fn();
+      const supervisor = new AgentSupervisor({
+        store: createMemorySubagentStateStore(),
+        mainAgentId: "main",
+        onEvent: (event) => events.push(event),
+        onCompletion: vi.fn(),
+        recordUsage,
+        openHistory: () => (event) => history.record(event),
+      });
+      const launchModel = parseSubagentLaunchModel("antigravity/gemini-4-hydrogen:low", {
+        resolveModel,
+      }).launchModel;
+      const spawned = supervisor.spawn({
+        parentId: "main",
+        launchEpoch: supervisor.prepareSpawn("main"),
+        runtimeConfig: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        prompt: "first task",
+        title: "agy worker",
+        originHistoryEntryId: "origin-1",
+        config: {},
+        backend,
+      });
+      const waited = await supervisor.waitForAgents([spawned.id]);
+      expect(waited[0].status).toBe("idle");
+      expect(waited[0].reason).toBe("completed");
+      const finished = events.findLast((e) => e.type === "subagent_finished");
+      expect(finished.state.run.response).toBe("reply: first task");
+
+      const log = JSON.parse(readFileSync(logPath, "utf8"));
+      expect(log.envHasGeminiKey).toBe(false);
+      expect(log.args).toContain("--dangerously-skip-permissions");
+      expect(log.calls.some((c) => c.method === "session/new")).toBe(true);
+      expect(
+        log.calls.find((c) => c.method === "session/new").params._meta.antigravity.systemPrompt
+          .append,
+      ).toContain("headless subagent");
+
+      expect(finished.state.antigravitySessionId).toBe("f394bb70-07c3-4d70-936b-d670ba2e766d");
+      expect(finished.state.usage).toMatchObject({
+        input: 30,
+        output: 12,
+        cacheRead: 4,
+        contextWindowUsageTokens: 120,
+        contextWindow: 1_048_576,
+      });
+      expect(recordUsage).toHaveBeenCalledTimes(1);
+      expect(
+        historyEvents.some(
+          (e) => e.type === "tool" && e.name === "run_command" && e.outcome === "succeeded",
+        ),
+      ).toBe(true);
+
+      // Reopen in a fresh supervisor to test snapshot recovery and session/resume + session/load.
+      const restoredEvents = [];
+      const restoredSupervisor = new AgentSupervisor({
+        store: createMemorySubagentStateStore(),
+        mainAgentId: "main",
+        onEvent: (event) => restoredEvents.push(event),
+        onCompletion: vi.fn(),
+      });
+      const agents = { persona: personas[0], modelResolver: resolveModel, backend };
+      const reopened = await restoredSupervisor.restore(agents, [finished.state], {
+        notifyOnCompletion: true,
+      });
+      expect(reopened).toHaveLength(1);
+      expect(reopened[0].antigravitySessionId).toBe("f394bb70-07c3-4d70-936b-d670ba2e766d");
+
+      const reply = await restoredSupervisor.readTrace(spawned.id, { type: "reply" });
+      expect(reply).toBe("all done");
+      const trace = await restoredSupervisor.readTrace(spawned.id, { type: "trace", options: {} });
+      expect(trace.entries.map((entry) => entry.kind)).toEqual([
+        "input",
+        "tool_call",
+        "tool_result",
+        "assistant",
+      ]);
+
+      restoredSupervisor.sendInput({ id: spawned.id, prompt: "follow up", mode: "queue" });
+      await restoredSupervisor.waitForAgents([spawned.id]);
+      const secondFinished = restoredEvents.findLast((e) => e.type === "subagent_finished");
+      expect(secondFinished.state.run.response).toBe("reply: follow up");
+      const resumeLog = JSON.parse(readFileSync(logPath, "utf8"));
+      expect(resumeLog.calls.some((c) => c.method === "session/resume")).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("delivers mid-turn steering via concurrent session/prompt and falls back to unconsumed on rejection", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tau-agy-steer-"));
+    try {
+      writeFakeAgy(dir, "steer");
+      const backend = makeBackend(dir);
+      const launchModel = parseSubagentLaunchModel("antigravity/gemini-4-neon:medium", {
+        resolveModel,
+      }).launchModel;
+      const runtime = new AntigravityRuntime({
+        config: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        backend,
+        onEvent: async () => {},
+        now: () => 1,
+      });
+      const promise = runtime.submit("start slow work");
+      await setTimeout(120);
+      runtime.steer("redirect work");
+      const settlement = await promise;
+      expect(settlement.outcome).toEqual({
+        status: "succeeded",
+        response: "steered: redirect work",
+      });
+      expect(settlement.unconsumed).toEqual([]);
+
+      // If ACP rejects a concurrent steer, it is returned unconsumed so supervisor runs it next.
+      writeFakeAgy(dir, "steer-reject");
+      const runtime2 = new AntigravityRuntime({
+        config: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        backend,
+        onEvent: async () => {},
+        now: () => 1,
+      });
+      const promise2 = runtime2.submit("start slow work");
+      await setTimeout(120);
+      runtime2.steer("deferred steer");
+      const settlement2 = await promise2;
+      expect(settlement2.outcome).toEqual({ status: "succeeded", response: "first done" });
+      expect(settlement2.unconsumed).toEqual(["deferred steer"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports auth errors clearly and interrupts active runs without inventing tool results", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tau-agy-err-"));
+    try {
+      const backend = makeBackend(dir);
+      const launchModel = parseSubagentLaunchModel("antigravity/gemini-4-neon:medium", {
+        resolveModel,
+      }).launchModel;
+
+      writeFakeAgy(dir, "auth-error");
+      const authRuntime = new AntigravityRuntime({
+        config: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        backend,
+        onEvent: async () => {},
+        now: () => 1,
+      });
+      const authResult = await authRuntime.submit("hello");
+      expect(authResult.outcome.status).toBe("failed");
+      expect(authResult.outcome.failure.message).toContain("agy login");
+
+      writeFakeAgy(dir, "hang");
+      const historyEvents = [];
+      const hangRuntime = new AntigravityRuntime({
+        config: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        backend,
+        onEvent: async () => {},
+        now: () => 1,
+        history: async (event) => {
+          historyEvents.push(event);
+        },
+      });
+      const pending = hangRuntime.submit("hang");
+      await setTimeout(150);
+      hangRuntime.interrupt();
+      const interrupted = await pending;
+      expect(interrupted.outcome).toEqual({ status: "interrupted" });
+      expect(historyEvents.some((e) => e.type === "toolResult")).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves antigravitySessionId in protocol agent deltas", () => {
+    const message = createSessionProtocolDeltaMessage({
+      sessionId: "sess-1",
+      fromRevision: 1,
+      toRevision: 2,
+      cause: { type: "agent-run" },
+      delta: {
+        type: "snapshot.patch",
+        changes: [
+          {
+            type: "agent.set",
+            agent: {
+              id: "sub-1",
+              parentId: "main",
+              depth: 1,
+              title: "agy",
+              availability: "idle",
+              model: { provider: "antigravity", id: "gemini-4-neon", reasoning: "medium" },
+              workingDirectory: "/tmp",
+              createdAt: 1,
+              originHistoryEntryId: "entry-1",
+              antigravitySessionId: "f394bb70-07c3-4d70-936b-d670ba2e766d",
+              run: {
+                revision: 1,
+                status: "succeeded",
+                startedAt: 1,
+                finishedAt: 2,
+                interruptRequested: false,
+                response: "ok",
+              },
+              costTotal: 0,
+              usage: {
+                input: 1,
+                output: 1,
+                cacheRead: 0,
+                cacheWrite: 0,
+                contextWindowUsageTokens: 2,
+                contextWindow: 1048576,
+              },
+            },
+          },
+        ],
+      },
+    });
+    const parsed = parseSessionProtocolOutgoingLine(JSON.stringify(message));
+    expect(parsed.ok).toBe(true);
+    expect(parsed.message.delta.changes[0].agent.antigravitySessionId).toBe(
+      "f394bb70-07c3-4d70-936b-d670ba2e766d",
+    );
+  });
+});

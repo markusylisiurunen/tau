@@ -9,11 +9,13 @@ import type { CoreDeps } from "../runtime/deps.js";
 import type { AgentJobRegistry } from "../tools/agent_jobs.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import type { AgentSupervisor } from "./agent_supervisor.js";
+import { type AntigravityRestore, AntigravityRuntime } from "./antigravity_runtime.js";
 import { type ClaudeCodeRestore, ClaudeCodeRuntime } from "./claude_code_runtime.js";
 import type { SubagentRuntimeEvent } from "./events.js";
 import { NativeSubagentRuntime } from "./native_subagent_runtime.js";
 import type { TraceAnswers, TraceRequest } from "./trace.js";
 import type {
+  AntigravitySubagentConfig,
   ClaudeCodeSubagentConfig,
   NativeSubagentConfig,
   SubagentRunFailure,
@@ -67,20 +69,32 @@ export type SubagentRuntimeOptions = {
 /** A reopened worker continues from its saved conversation. */
 export type SubagentLaunch =
   | { kind: "native"; config: NativeSubagentConfig; restored?: AgentState }
-  | { kind: "claude-code"; config: ClaudeCodeSubagentConfig; restored?: ClaudeCodeRestore };
+  | { kind: "claude-code"; config: ClaudeCodeSubagentConfig; restored?: ClaudeCodeRestore }
+  | { kind: "antigravity"; config: AntigravitySubagentConfig; restored?: AntigravityRestore };
 
 export function createSubagentRuntime(
   launch: SubagentLaunch,
   options: SubagentRuntimeOptions,
 ): SubagentRuntime {
-  return launch.kind === "native"
-    ? new NativeSubagentRuntime(launch.config, options, launch.restored)
-    : new ClaudeCodeRuntime({
-        config: launch.config,
-        restored: launch.restored,
-        history: options.openHistory?.(),
-        backend: options.backend,
-        onEvent: options.onEvent,
-        now: () => options.deps.clock.now(),
-      });
+  if (launch.kind === "native") {
+    return new NativeSubagentRuntime(launch.config, options, launch.restored);
+  }
+  if (launch.kind === "antigravity") {
+    return new AntigravityRuntime({
+      config: launch.config,
+      restored: launch.restored,
+      history: options.openHistory?.(),
+      backend: options.backend,
+      onEvent: options.onEvent,
+      now: () => options.deps.clock.now(),
+    });
+  }
+  return new ClaudeCodeRuntime({
+    config: launch.config,
+    restored: launch.restored,
+    history: options.openHistory?.(),
+    backend: options.backend,
+    onEvent: options.onEvent,
+    now: () => options.deps.clock.now(),
+  });
 }

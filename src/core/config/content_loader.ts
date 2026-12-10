@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { ModelResolver } from "../models/catalog.js";
 import { parseModelId } from "../models/model_id.js";
 import type { PromptTemplate } from "../prompts.js";
-import { opusPreset } from "../subagents/claude_code_models.js";
+import { relayPreset } from "../subagents/relay_presets.js";
 import type { Persona, Skill } from "../types.js";
 import { ReasoningEffortSchema, ServiceTierSchema } from "../types.js";
 import { formatZodError } from "../utils/zod.js";
@@ -389,7 +389,7 @@ export async function loadAllContent(
     const launchModels = config?.subagents?.launchModels;
     const personas = mergeById(
       virtualBundle.personas.filter((persona) => {
-        const preset = opusPreset(persona);
+        const preset = relayPreset(persona);
         return !preset || launchModels?.includes(preset.launchModel);
       }),
       userPersonasResult.personas,

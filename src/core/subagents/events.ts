@@ -36,6 +36,7 @@ export type TraceItem = z.infer<typeof traceItemSchema>;
 export type SubagentRuntimeEvent =
   | { type: "activity"; activity: SubagentActivity }
   | { type: "claude_code_session"; id: string }
+  | { type: "antigravity_session"; id: string }
   | { type: "native_state"; state: AgentState }
   | {
       type: "usage";

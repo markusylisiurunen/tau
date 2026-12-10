@@ -11,13 +11,13 @@ import type { McpManager } from "../mcp/manager.js";
 import type { ModelResolver } from "../models/catalog.js";
 import { getEffectiveAutoCompactThresholdTokens } from "../session/auto_compaction_threshold.js";
 import type { AgentSupervisor } from "../subagents/agent_supervisor.js";
-import { opusPreset } from "../subagents/claude_code_models.js";
 import { AgentRequestError } from "../subagents/errors.js";
 import { parseSubagentLaunchModel } from "../subagents/launch_model.js";
 import {
   describeSubagentLaunchChoices,
   resolveSubagentEffectiveSettings,
 } from "../subagents/registry.js";
+import { relayPreset } from "../subagents/relay_presets.js";
 import type {
   ResolveSubagentPrompt,
   SubagentLaunchModel,
@@ -82,7 +82,8 @@ async function resolveSubagentConfig(
   cwd: string,
 ): Promise<SubagentRuntimeConfig> {
   const settings = resolveSubagentEffectiveSettings({ persona: options.persona, launchModel });
-  if (settings.kind === "claude-code") return { ...settings, workingDirectory: cwd };
+  if (settings.kind === "claude-code" || settings.kind === "antigravity")
+    return { ...settings, workingDirectory: cwd };
   const systemPrompt =
     cwd === resolve(options.cwd)
       ? options.subagentSystemPrompt
@@ -156,7 +157,7 @@ export function createAgentsPackage(
 ): CodeModePackage {
   const supervisor = options.supervisor.scope(options.callerId);
   const notifications = capabilities.completionNotifications;
-  const message = opusPreset(options.persona)
+  const message = relayPreset(options.persona)
     ? z
         .string()
         .max(256 * 1024)

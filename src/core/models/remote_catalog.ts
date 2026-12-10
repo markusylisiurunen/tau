@@ -10,14 +10,11 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import {
-  getBuiltinModelDataGeneratedAt,
-  getBuiltinModels,
-  getBuiltinProviders,
-} from "@earendil-works/pi-ai/providers/all";
+import { getBuiltinModelDataGeneratedAt } from "@earendil-works/pi-ai/providers/all";
 import { z } from "zod";
 import { GOOGLE_AI_ULTRA_PROVIDER_ID } from "../auth/providers/google_ai_ultra.js";
 import { PI_AI_VERSION } from "../version.js";
+import { listProviders } from "./catalog.js";
 
 const CACHE_VERSION = 1;
 const REFRESH_INTERVAL_MS = 4 * 60 * 60 * 1000;
@@ -284,12 +281,6 @@ function createSnapshot(
   return snapshot;
 }
 
-function getDefaultProviderIds(): string[] {
-  return getBuiltinProviders().filter(
-    (provider) => provider !== GOOGLE_AI_ULTRA_PROVIDER_ID && getBuiltinModels(provider).length > 0,
-  );
-}
-
 function getUserAgent(): string {
   return `pi/${PI_AI_VERSION} (${process.platform}; node/${process.version}; ${process.arch})`;
 }
@@ -344,7 +335,8 @@ export class RemoteModelCatalog {
     this.store = new FileRemoteModelCatalogStore(options.path);
     this.fetch = options.fetch ?? fetch;
     this.now = options.now ?? Date.now;
-    this.providerIds = options.providerIds ?? getDefaultProviderIds();
+    this.providerIds =
+      options.providerIds ?? listProviders().filter((id) => id !== GOOGLE_AI_ULTRA_PROVIDER_ID);
     const builtinGeneratedAt = options.builtinGeneratedAt ?? getBuiltinModelDataGeneratedAt();
     if (builtinGeneratedAt === undefined) {
       throw new Error("pi-ai built-in model catalog is missing its generation timestamp");

@@ -1,5 +1,9 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
+import {
+  builtinProviders,
+  getBuiltinModels,
+  getBuiltinProviders,
+} from "@earendil-works/pi-ai/providers/all";
 import { GOOGLE_AI_ULTRA_PROVIDER_ID } from "../auth/providers/google_ai_ultra.js";
 import type { RemoteModelCatalogSnapshot } from "./remote_catalog.js";
 import { supplementalModels } from "./supplemental_models.js";
@@ -50,8 +54,10 @@ function registerModel(args: {
 
 function createCatalogState(remoteCatalog?: RemoteModelCatalogSnapshot): CatalogState {
   const providers = new Map<string, Map<string, Model<Api>>>();
+  const registeredIds = new Set(builtinProviders().map((provider) => provider.id));
 
   for (const provider of getBuiltinProviders()) {
+    if (provider !== GOOGLE_AI_ULTRA_PROVIDER_ID && !registeredIds.has(provider)) continue;
     for (const model of getBuiltinModels(provider)) {
       registerModel({
         providers,

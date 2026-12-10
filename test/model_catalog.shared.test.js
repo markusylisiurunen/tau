@@ -1,8 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { loadModelResolver, resolveModel } from "../dist/core/models/catalog.js";
+import { listProviders, loadModelResolver, resolveModel } from "../dist/core/models/catalog.js";
 import { createBuiltinPersonas } from "../dist/core/personas.js";
+import { ModelRuntime } from "../dist/core/utils/model_stream.js";
 
 describe("model catalog", () => {
+  it("lists built-in providers and Google AI Ultra for registered apps", () => {
+    const { models } = new ModelRuntime();
+    const providers = listProviders();
+
+    expect(providers).toContain("openai");
+    expect(providers.filter((provider) => !models.getProvider(provider))).toEqual([
+      "google-ai-ultra",
+    ]);
+  });
+
   it("uses remote pi models as the base catalog", () => {
     const bundled = resolveModel("openai", "gpt-5.4");
     const remote = {

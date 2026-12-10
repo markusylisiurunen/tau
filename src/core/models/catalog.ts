@@ -1,5 +1,6 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
+import { GOOGLE_AI_ULTRA_PROVIDER_ID } from "../auth/providers/google_ai_ultra.js";
 import type { RemoteModelCatalogSnapshot } from "./remote_catalog.js";
 import { supplementalModels } from "./supplemental_models.js";
 
@@ -62,6 +63,7 @@ function createCatalogState(remoteCatalog?: RemoteModelCatalogSnapshot): Catalog
   }
 
   for (const [provider, models] of remoteCatalog ?? []) {
+    if (provider === GOOGLE_AI_ULTRA_PROVIDER_ID) continue;
     const providerModels = providers.get(provider);
     if (!providerModels) continue;
     for (const model of models) {
@@ -183,6 +185,7 @@ export function loadModelResolver(
       return existing;
     }
 
+    if (provider === GOOGLE_AI_ULTRA_PROVIDER_ID) return undefined;
     const synthetic = createSyntheticModel(provider, modelId, providerTemplates);
     if (!synthetic) {
       return undefined;

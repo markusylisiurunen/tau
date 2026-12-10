@@ -6,6 +6,8 @@ export type StoredApiKeyAccount = {
   key: string;
 };
 
+export type StoredDpopKey = { kty: "EC"; crv: "P-256"; x: string; y: string; d: string };
+
 export type StoredOAuthAccount = {
   type: "oauth";
   accountId: string;
@@ -15,6 +17,9 @@ export type StoredOAuthAccount = {
   expires: number;
   enterpriseUrl?: string;
   projectId?: string;
+  oauthClientId?: string;
+  dpopKey?: StoredDpopKey;
+  dpopNonce?: string;
   usage?: AuthAccountUsage;
 };
 
@@ -57,7 +62,7 @@ export type AuthAccountInfo = {
   email?: string;
   plan?: string;
   credentialExpired: boolean;
-  credentialRefreshStatus: "succeeded" | "failed";
+  credentialRefreshStatus?: "succeeded" | "failed";
   usage?: AuthAccountUsage;
-  usageRefreshStatus: "succeeded" | "failed";
+  usageRefreshStatus?: "succeeded" | "failed";
 };

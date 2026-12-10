@@ -1,7 +1,6 @@
 import { parsePersonaString } from "../core/cli.js";
-import type { SessionConfig } from "../core/config/ownership.js";
+import type { HostProviderConfig, SessionConfig } from "../core/config/ownership.js";
 import type { SessionRuntimeConfigResult } from "../core/config/runtime.js";
-import type { ApiKeysConfig } from "../core/config/schema.js";
 import type { ModelResolver } from "../core/models/catalog.js";
 import type { RemoteModelCatalogSnapshot } from "../core/models/remote_catalog.js";
 import { resolvePersonaSelection } from "../core/persona_selection.js";
@@ -41,7 +40,7 @@ export async function resolveSessionBootstrap(options: {
   executionEnvironment: Pick<ExecutionEnvironment, "resolveRuntimeConfig" | "snapshot">;
   remoteCatalog: RemoteModelCatalogSnapshot;
   recovering: boolean;
-  hostApiKeys: ApiKeysConfig["apiKeys"];
+  hostProviders: HostProviderConfig;
   personaRequest?: SessionPersonaRequest;
   onDiagnostic?: (diagnostic: SessionConfigWarningsDiagnostic) => void;
 }): Promise<SessionBootstrap> {
@@ -86,7 +85,11 @@ export async function resolveSessionBootstrap(options: {
     personas: runtime.personas.map((persona) => structuredClone(persona)),
     prompts: promptReferences(runtime.prompts),
     modelResolver: runtime.bootstrap.modelResolver.resolveModel,
-    config: { ...runtime.config, apiKeys: options.hostApiKeys },
+    config: {
+      ...runtime.config,
+      apiKeys: options.hostProviders.apiKeys,
+      googleAiUltra: options.hostProviders.googleAiUltra,
+    },
   };
 }
 

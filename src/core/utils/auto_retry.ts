@@ -1,5 +1,7 @@
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import { isContextOverflow } from "@earendil-works/pi-ai";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
+import { GOOGLE_AI_ULTRA_PROVIDER_ID } from "../auth/providers/google_ai_ultra.js";
 
 export type AutoRetryContext = {
   model: Model<Api>;
@@ -40,5 +42,6 @@ export function shouldAutoRetry({ model, error }: AutoRetryContext): boolean {
     return false;
   }
 
+  if (model.provider === GOOGLE_AI_ULTRA_PROVIDER_ID) return isRetryableAssistantError(message);
   return RETRYABLE_ERROR_REGEX.test(message.errorMessage);
 }

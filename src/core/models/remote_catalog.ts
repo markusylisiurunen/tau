@@ -16,6 +16,7 @@ import {
   getBuiltinProviders,
 } from "@earendil-works/pi-ai/providers/all";
 import { z } from "zod";
+import { GOOGLE_AI_ULTRA_PROVIDER_ID } from "../auth/providers/google_ai_ultra.js";
 import { PI_AI_VERSION } from "../version.js";
 
 const CACHE_VERSION = 1;
@@ -284,7 +285,9 @@ function createSnapshot(
 }
 
 function getDefaultProviderIds(): string[] {
-  return getBuiltinProviders().filter((provider) => getBuiltinModels(provider).length > 0);
+  return getBuiltinProviders().filter(
+    (provider) => provider !== GOOGLE_AI_ULTRA_PROVIDER_ID && getBuiltinModels(provider).length > 0,
+  );
 }
 
 function getUserAgent(): string {

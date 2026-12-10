@@ -28,6 +28,7 @@ export function resolveAgentModel(
     authStorage: new AuthStorage(authPath),
     getConfig: () => resolvedConfig,
     authPath,
+    googleAiUltra: resolvedConfig.googleAiUltra,
     env: resolvedDeps.env.env(),
   });
   const streamOptions = parseStreamingSettings({ ...persona.settings });

@@ -59,7 +59,7 @@ If Google has approved your app for AI Ultra access, configure that app in the T
 }
 ```
 
-Tau sends `appName/appVersion` as the `User-Agent` for Ultra requests. Run `tau auth login google-ai-ultra` on the host, then use a persona with `ultra` in its ID, such as `gemini-4-hydrogen-ultra-coder`. A custom persona with provider `google-ai-ultra` can use only the models bundled with your Tau version, and `tau models refresh` cannot add to them. Run the login command again when Google's grant expires or if you change the OAuth client. `tau auth logout google-ai-ultra --account default` removes the saved sign-in.
+Tau sends `appName/appVersion (platform; node/version; architecture)` as the `User-Agent` for Ultra generation requests, using the host's runtime details. Run `tau auth login google-ai-ultra` on the host, then use a persona with `ultra` in its ID, such as `gemini-4-hydrogen-ultra-coder`. A custom persona with provider `google-ai-ultra` can use only the models bundled with your Tau version, and `tau models refresh` cannot add to them. Run the login command again when Google's grant expires or if you change the OAuth client. `tau auth logout google-ai-ultra --account default` removes the saved sign-in.
 
 The plan uses a shared monthly allowance. Tau won't fall back to a paid Gemini API key. See [Google's eligibility guide](https://ai.dev/connect) and [Unpaid Services terms](https://ai.google.dev/gemini-api/terms#unpaid-services).
 

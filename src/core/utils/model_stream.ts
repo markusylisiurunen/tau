@@ -181,10 +181,11 @@ export class ModelRuntime {
           throw new Error(`unknown Google AI Ultra model '${model.id}'`);
         });
       }
+      const userAgent = `${config.appName}/${config.appVersion} (${process.platform}; node/${process.version}; ${process.arch})`;
       return this.models.streamSimple(registeredModel, context, {
         ...resolveSimpleStreamOptions(options),
         headers: undefined,
-        identity: { userAgent: { custom: `${config.appName}/${config.appVersion}` } },
+        identity: { userAgent: { custom: userAgent } },
       });
     }
     return this.streamModelWithOptions(model, context, options);

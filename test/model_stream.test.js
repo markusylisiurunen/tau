@@ -567,7 +567,9 @@ test("refreshes the saved Google AI Ultra grant and streams using the configured
         "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
       );
       const headers = new Headers(init.headers);
-      expect(headers.get("User-Agent")).toBe("ExampleApp/1.2.3");
+      expect(headers.get("User-Agent")).toBe(
+        `ExampleApp/1.2.3 (${process.platform}; node/${process.version}; ${process.arch})`,
+      );
       expect(headers.get("Authorization")).toBe("Bearer fresh-access");
       const frames = [
         {

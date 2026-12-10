@@ -1,3 +1,4 @@
+import { GOOGLE_AI_ULTRA_PROVIDER_ID } from "./auth/providers/google_ai_ultra.js";
 import { type ModelResolver, resolveModel } from "./models/catalog.js";
 import { OPUS_PRESETS } from "./subagents/claude_code_models.js";
 import type { Persona } from "./types.js";
@@ -137,33 +138,27 @@ const PERSONA_SPECS: PersonaSpec[] = [
     allowedReasoningLevels: ["low", "medium", "high", "xhigh", "max"],
     settings: { reasoning: "medium" },
   },
-  {
-    id: "gemini-4-carbon",
-    description: "Gemini 4 Carbon",
-    provider: "google",
-    modelId: "gemini-4-carbon",
-    catalogOnly: true,
-    allowedReasoningLevels: ["low", "medium", "high"],
-    settings: { reasoning: "medium" },
-  },
-  {
-    id: "gemini-4-hydrogen",
-    description: "Gemini 4 Hydrogen",
-    provider: "google",
-    modelId: "gemini-4-hydrogen",
-    catalogOnly: true,
-    allowedReasoningLevels: ["low", "medium", "high"],
-    settings: { reasoning: "medium" },
-  },
-  {
-    id: "gemini-4-neon",
-    description: "Gemini 4 Neon",
-    provider: "google",
-    modelId: "gemini-4-neon",
-    catalogOnly: true,
-    allowedReasoningLevels: ["low", "medium", "high"],
-    settings: { reasoning: "medium" },
-  },
+  ...["Carbon", "Hydrogen", "Neon"].flatMap((name): PersonaSpec[] => {
+    const modelId = `gemini-4-${name.toLowerCase()}`;
+    const google: PersonaSpec = {
+      id: modelId,
+      description: `Gemini 4 ${name}`,
+      provider: "google",
+      modelId,
+      catalogOnly: true,
+      allowedReasoningLevels: ["low", "medium", "high"],
+      settings: { reasoning: "medium" },
+    };
+    return [
+      google,
+      {
+        ...google,
+        id: `${modelId}-ultra`,
+        description: `${google.description} (Google AI Ultra)`,
+        provider: GOOGLE_AI_ULTRA_PROVIDER_ID,
+      },
+    ];
+  }),
   {
     id: "gpt-6-luna",
     description: "GPT-6 Luna",

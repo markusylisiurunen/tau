@@ -637,3 +637,74 @@ test("refreshes the saved Google AI Ultra grant and streams using the configured
     fx.cleanup();
   }
 });
+
+test.each(["test-client", "other-client"])(
+  "discards an Ultra refresh when a new sign-in replaces the grant (client %s)",
+  async (replacementClientId) => {
+    const fx = createTempAuthPath();
+    const googleAiUltra = {
+      clientId: "test-client",
+      clientSecret: "test-client-secret",
+      appName: "ExampleApp",
+      appVersion: "1.2.3",
+    };
+    const refreshStarted = deferred();
+    const refreshResponse = deferred();
+    try {
+      const { privateKey } = await crypto.subtle.generateKey(
+        { name: "ECDSA", namedCurve: "P-256" },
+        true,
+        ["sign"],
+      );
+      const { kty, crv, x, y, d } = await crypto.subtle.exportKey("jwk", privateKey);
+      const authStorage = new AuthStorage(fx.authPath);
+      const auth = new AuthManager(authStorage);
+      const provider = "google-ai-ultra";
+      const grant = {
+        type: "oauth",
+        access: "expired-access",
+        refresh: "saved-refresh",
+        expires: 0,
+        oauthClientId: googleAiUltra.clientId,
+        dpopKey: { kty, crv, x, y, d },
+      };
+      auth.addOAuthAccount(provider, grant);
+      const fetch = vi.fn(async () => {
+        refreshStarted.resolve();
+        return refreshResponse.promise;
+      });
+      vi.stubGlobal("fetch", fetch);
+      const runtime = new ModelRuntime({ authStorage, googleAiUltra, getConfig: () => ({}) });
+      const model = runtime.resolveModel(provider, "gemini-4-hydrogen");
+      const context = { messages: [{ role: "user", content: "Hi", timestamp: 0 }] };
+      const request = runtime.streamModel(model, context, { maxRetries: 0 }).result();
+      await Promise.race([refreshStarted.promise, request]);
+      auth.addOAuthAccount(provider, {
+        ...grant,
+        access: "replacement-access",
+        refresh: "replacement-refresh",
+        expires: Number.MAX_SAFE_INTEGER,
+        oauthClientId: replacementClientId,
+      });
+      refreshResponse.resolve(Response.json({ access_token: "fresh-access", expires_in: 3600 }));
+      expect((await request).stopReason).toBe("error");
+      expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+        "https://oauth2.googleapis.com/token",
+      ]);
+      const saved = new AuthStorage(fx.authPath).getData().providers[provider].accounts[0];
+      expect(saved).toMatchObject({
+        access: "replacement-access",
+        oauthClientId: replacementClientId,
+      });
+      const laterAuth = await runtime.getAuth(model);
+      if (replacementClientId === googleAiUltra.clientId) {
+        expect(laterAuth?.auth.headers?.Authorization).toBe("Bearer replacement-access");
+      } else {
+        expect(laterAuth).toBeUndefined();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      fx.cleanup();
+    }
+  },
+);

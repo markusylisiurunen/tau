@@ -118,7 +118,7 @@ export class TauCredentialStore implements CredentialStore {
               return undefined;
             }
             if (!hasSameStoredCredentialGeneration(existing, expected)) {
-              return existing;
+              return providerId === GOOGLE_AI_ULTRA_PROVIDER_ID ? undefined : existing;
             }
           } else if (existing) {
             return existing;

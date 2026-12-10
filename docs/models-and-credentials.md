@@ -59,7 +59,7 @@ If Google has approved your app for AI Ultra access, configure that app in the T
 }
 ```
 
-Tau sends `appName/appVersion` as the `User-Agent` for Ultra requests. Run `tau auth login google-ai-ultra` on the host, then use a persona with a model such as `google-ai-ultra:gemini-4-hydrogen`. Run the login command again when Google's grant expires or if you change the OAuth client. `tau auth logout google-ai-ultra --account default` removes the saved sign-in.
+Tau sends `appName/appVersion` as the `User-Agent` for Ultra requests. Run `tau auth login google-ai-ultra` on the host, then use a persona with `ultra` in its ID, such as `gemini-4-hydrogen-ultra-coder`. A custom persona with provider `google-ai-ultra` can use only the models bundled with your Tau version, and `tau models refresh` cannot add to them. Run the login command again when Google's grant expires or if you change the OAuth client. `tau auth logout google-ai-ultra --account default` removes the saved sign-in.
 
 The plan uses a shared monthly allowance. Tau won't fall back to a paid Gemini API key. See [Google's eligibility guide](https://ai.dev/connect) and [Unpaid Services terms](https://ai.google.dev/gemini-api/terms#unpaid-services).
 
@@ -79,7 +79,7 @@ tau models refresh
 
 A session keeps its catalog until `/reload`. A catalog record can change a model's endpoint and headers, so treat this refresh like a software update channel. Set `TAU_OFFLINE` to skip automatic checks.
 
-A persona or launch allowlist can name a model ID missing from the catalog if the provider is known. Tau then uses the provider's default template, so its limits and prices may be wrong.
+A persona or launch allowlist can name a model ID missing from the catalog if the provider is known and is not `google-ai-ultra`. Tau then uses the provider's default template, so its limits and prices may be wrong.
 
 ## Verifying
 

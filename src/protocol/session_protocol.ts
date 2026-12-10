@@ -1614,7 +1614,7 @@ const modelAssistantMessageSchema = z
     provider: nonEmptyStringSchema,
     model: nonEmptyStringSchema,
     responseModel: nonEmptyStringSchema.optional(),
-    responseId: nonEmptyStringSchema.optional(),
+    responseId: z.string().optional(),
     providerThinkingLevel: z.string().optional(),
     diagnostics: z.array(modelDiagnosticSchema).optional(),
     usage: modelUsageSchema,

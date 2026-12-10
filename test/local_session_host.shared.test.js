@@ -4196,6 +4196,7 @@ describe("LocalSessionHost", () => {
       provider: persona.model.provider,
       model: persona.model.id,
       stopReason: "stop",
+      responseId: "",
       content: [{ type: "text", text: "near the context limit" }],
       usage: {
         input: 89,
@@ -4214,10 +4215,15 @@ describe("LocalSessionHost", () => {
     });
 
     await originalSession.record({ text: "first request" });
-    await originalSession.runTurn();
+    await expect(originalSession.runTurn()).resolves.toMatchObject({ status: "completed" });
     const storedSnapshot = await originalSession.snapshot();
     expect(storedSnapshot.agentState.revision).not.toBe(storedSnapshot.revision);
     expect(storedSnapshot.agentState.usageCheckpoint).toMatchObject({ tokens: 91 });
+    expect(
+      storedSnapshot.messages.find(
+        (entry) => entry.id === storedSnapshot.agentState.usageCheckpoint.historyEntryId,
+      ),
+    ).toMatchObject({ state: "committed", modelVisible: true, message: { responseId: "" } });
     await originalHost.shutdown();
 
     const recoveredHost = createHost(store, { persona, personas: [persona] });

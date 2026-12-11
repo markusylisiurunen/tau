@@ -13,14 +13,14 @@ export const MODELS = {
   focusedReview: "openai-codex/gpt-6.1-terra:medium",
   designReview: "claude-code/claude-opus-5-5:medium",
   designReviewPeer: "openai-codex/gpt-6.3-astra:medium",
-  chooseFindings: "openai-codex/gpt-6.2-sol:high",
+  chooseFindings: "openai-codex/gpt-6.3-astra:medium",
   gather: "openai-codex/gpt-6.2-sol:medium",
   implement: "openai-codex/gpt-6.3-astra:medium",
   find: "openai-codex/gpt-6.1-terra:medium",
   prune: "claude-code/claude-opus-5-5:medium",
   write: "claude-code/claude-opus-5-5:medium",
   readText: "claude-code/claude-opus-5-5:low",
-  explain: "openai-codex/gpt-6.2-sol:medium",
+  explain: "openai-codex/gpt-6.3-astra:medium",
 };
 
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;

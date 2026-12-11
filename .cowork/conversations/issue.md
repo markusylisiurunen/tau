@@ -1,5 +1,5 @@
 ---
-persona: gpt-6.2-sol-chatgpt-coder
+persona: gpt-6.3-astra-chatgpt-coder
 reasoning: medium
 ---
 

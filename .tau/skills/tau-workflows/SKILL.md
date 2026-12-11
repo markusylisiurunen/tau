@@ -113,7 +113,7 @@ Pass `target`, a description of the text to rewrite, such as file paths, "the RE
 
 ### Explain
 
-`scripts/explain.js` explains a committed change to someone who has to judge whether it is right or work with it, such as the person who asked for it or a teammate. The workflow ensures the destination exists, creating an empty Markdown file or empty Artifacts document when needed, then hands that explicit target to a single Sol agent. Writing as the change's author, the agent shows concretely what behaves differently and the parts that others depend on, such as stored data, interfaces, configuration, and prompts, and closes with the choices and easy-to-miss consequences a reader could disagree with or would not expect. Code that only carries these out stays in the diff, and the length follows how much the change gives the reader to judge. The explanation is based on the diff, and `context` adds the reasons behind it where the caller has them.
+`scripts/explain.js` explains a committed change to someone who has to judge whether it is right or work with it, such as the person who asked for it or a teammate. The workflow ensures the destination exists, creating an empty Markdown file or empty Artifacts document when needed, then hands that explicit target to a single Astra agent. Writing as the change's author, the agent shows concretely what behaves differently and the parts that others depend on, such as stored data, interfaces, configuration, and prompts, and closes with the choices and easy-to-miss consequences a reader could disagree with or would not expect. Code that only carries these out stays in the diff, and the length follows how much the change gives the reader to judge. The explanation is based on the diff, and `context` adds the reasons behind it where the caller has them.
 
 Pass `output` as one of these:
 
@@ -121,6 +121,6 @@ Pass `output` as one of these:
 - `"artifacts"`, to create a new Artifacts document and give it the title of the explanation's opening heading. Artifacts explanations can optionally embed HTML visualisation widgets when seeing a structure, flow, state lifecycle, or before-and-after layout makes an idea clearer than prose or text diagrams alone. Requires the Artifacts MCP server.
 - An Artifacts document URL, to write into or refresh that document in place while preserving its title.
 
-Pass `model` (a `provider/model:effort` string from the session's allowed subagent models) only when the caller explicitly asks for a different model; otherwise omit it to use the default (Sol at medium effort).
+Pass `model` (a `provider/model:effort` string from the session's allowed subagent models) only when the caller explicitly asks for a different model; otherwise omit it to use the default (Astra at medium effort).
 
 When the target already holds an explanation, the agent compares it against the full current `base..head` change (so it works across force-pushes and rebases) and updates only what is now wrong, incomplete, or obsolete, keeping accurate structure and wording intact for returning readers and Artifacts comments. Leaving the document unchanged is a valid outcome when it is already accurate.

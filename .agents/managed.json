@@ -23,7 +23,7 @@
     },
     ".agents/skills/cowork/references/configuration.md": {
       "type": "file",
-      "hash": "90a4abebc182cc45e36c2ca82b4cf28a63391a7102cf6579107a2c10bc4313a6"
+      "hash": "6454b59143a27bf377d265175bc84800a3ac8d133a01f0a816cf407ba3931ff0"
     },
     ".agents/skills/cowork/SKILL.md": {
       "type": "file",
@@ -207,15 +207,15 @@
     },
     ".cowork/conversations/issue.md": {
       "type": "file",
-      "hash": "0db9397f9c678a014233ea37447648cf7707e3c99bc25bb97a6c1dada061e73e"
+      "hash": "eb3cbf950755f769a23f9bc7cac3b2571c25fa605ee0adac40681c74919fc06f"
     },
     ".cowork/conversations/pull-request.md": {
       "type": "file",
-      "hash": "c4cb17c2e1c579ba3b14286f6a4636a31905fdd6c5cef4370c119f480d94a148"
+      "hash": "d2168ea5acc45b52f0ca20444d664f9f27cbf989f0cd5e6360a83cbb84f95c3a"
     },
     ".cowork/diff.md": {
       "type": "file",
-      "hash": "81c1560c9f5f30666d204c1bb9fd423bd081fdaa0abab7dd296684d38933c10a"
+      "hash": "7656ddff3a6e48861fc8526fc1ca635b2f060e189f9ac1e22af39783360c791c"
     },
     ".cowork/workflows/explain.md": {
       "type": "file",
@@ -247,7 +247,7 @@
     },
     ".tau/config.json": {
       "type": "file",
-      "hash": "7ee07a094bcaf716f64a861c83ac0baec977417a2f36946b2e4a7f4ffe49fa16"
+      "hash": "c0de89fa98293537f72f4e1674a9af9073be04e89fcaad6e632de942ef3eb8fb"
     },
     ".tau/prompts/address-review-comments.md": {
       "type": "file",
@@ -371,7 +371,7 @@
     },
     ".tau/skills/tau-workflows/scripts/lib/review.js": {
       "type": "file",
-      "hash": "d844df4e68141563b9479ae23acca2075a2053a43dbc4141f146f4a51d4a3656"
+      "hash": "a1182a0187508820ba4d196cef2891ab691a3cca9e5e17d785701dafc05cbd8e"
     },
     ".tau/skills/tau-workflows/scripts/lib/workflow.js": {
       "type": "file",
@@ -395,7 +395,7 @@
     },
     ".tau/skills/tau-workflows/SKILL.md": {
       "type": "file",
-      "hash": "ef5e7a1b9553904204619183ada66cabcee1e4be83e5190aa1985cfd0bd8e175"
+      "hash": "96026a1af67f80e19141c44c0092cba275158d4473b2df81c27180f71f5c82f1"
     },
     "AGENTS.md": {
       "type": "section",

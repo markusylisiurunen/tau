@@ -11,9 +11,10 @@ import {
   antigravityReadInputSchema,
 } from "./antigravity_protocol.js";
 import type { SubagentRuntimeEvent } from "./events.js";
-import { ExternalSubagentRuntime, forwardExternalHistory } from "./external_subagent_runtime.js";
-import type { SubagentRuntime, SubagentRuntimeSettlement } from "./runtime.js";
-import type { TraceAnswers, TraceRequest } from "./trace.js";
+import {
+  type ExternalProviderEvent,
+  ExternalSubagentRuntime,
+} from "./external_subagent_runtime.js";
 import type { AntigravitySubagentConfig } from "./types.js";
 
 /** What a reopened worker needs to resume its Antigravity session and keep counting usage. */
@@ -28,32 +29,24 @@ function runnerSource(): string {
   return readFileSync(new URL("./antigravity_runner.mjs", import.meta.url), "utf8");
 }
 
-export class AntigravityRuntime implements SubagentRuntime {
-  private readonly runner: ExternalSubagentRuntime<AntigravityEvent, AntigravityResult>;
+export class AntigravityRuntime extends ExternalSubagentRuntime<
+  ExternalProviderEvent<AntigravityEvent>,
+  AntigravityResult
+> {
   private usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   private contextTokens = 0;
   private contextSize = 0;
-  private sessionId?: string;
 
-  constructor(
-    private readonly options: {
-      config: AntigravitySubagentConfig;
-      restored?: AntigravityRestore;
-      backend: ToolExecutionBackend;
-      onEvent: (event: SubagentRuntimeEvent) => Promise<void>;
-      now: () => number;
-      history?: HistoryRecordSink;
-    },
-  ) {
-    if (options.restored) {
-      const { sessionId, usage, contextTokens, contextSize } = options.restored;
-      this.sessionId = sessionId;
-      this.usage = { ...usage };
-      this.contextTokens = contextTokens;
-      this.contextSize = contextSize;
-    }
+  constructor(options: {
+    config: AntigravitySubagentConfig;
+    restored?: AntigravityRestore;
+    backend: ToolExecutionBackend;
+    onEvent: (event: SubagentRuntimeEvent) => Promise<void>;
+    now: () => number;
+    history?: HistoryRecordSink;
+  }) {
     const { model, effort, workingDirectory, relay } = options.config;
-    this.runner = new ExternalSubagentRuntime({
+    super({
       label: "Antigravity",
       eventPrefix: "tau-antigravity:",
       tmpPrefix: "tau-agy-",
@@ -61,75 +54,38 @@ export class AntigravityRuntime implements SubagentRuntime {
       readEntry: "readAntigravityConversation",
       cwd: workingDirectory,
       model: { provider: model.provider, id: model.id, reasoning: effort },
+      initialSessionId: options.restored?.sessionId,
       backend: options.backend,
+      onRuntimeEvent: options.onEvent,
+      now: options.now,
       history: options.history,
       runnerSource,
       parseEvent: (raw) => antigravityEventSchema.parse(raw),
-      buildRunInput: (prompt) =>
+      buildRunInput: (prompt, sessionId) =>
         antigravityInputSchema.parse({
           prompt,
           cwd: workingDirectory,
           model: model.id,
           effort,
           relay,
-          sessionId: this.sessionId,
+          sessionId,
         }),
-      buildReadInput: (request) =>
-        this.sessionId
-          ? antigravityReadInputSchema.parse({
-              cwd: workingDirectory,
-              sessionId: this.sessionId,
-              request,
-            })
-          : undefined,
+      buildReadInput: (request, sessionId) =>
+        antigravityReadInputSchema.parse({
+          cwd: workingDirectory,
+          sessionId,
+          request,
+        }),
       isResult: (event): event is AntigravityResult => event.type === "result",
-      onEvent: (event) => this.recordEvent(event),
     });
-  }
-
-  get model() {
-    return this.runner.model;
-  }
-
-  get contextWindow(): number {
-    return this.runner.contextWindow;
-  }
-
-  get pendingSteering(): number {
-    return this.runner.pendingSteering;
-  }
-
-  readTrace<R extends TraceRequest>(
-    request: R,
-    signal?: AbortSignal,
-  ): Promise<TraceAnswers[R["type"]]> {
-    return this.runner.readTrace(request, signal);
-  }
-
-  submit(prompt: string): Promise<SubagentRuntimeSettlement> {
-    return this.runner.submit(prompt);
-  }
-
-  steer(prompt: string): void {
-    this.runner.steer(prompt);
-  }
-
-  interrupt(): void {
-    this.runner.interrupt();
-  }
-
-  dispose(): void {
-    this.runner.dispose();
-  }
-
-  private async recordEvent(event: AntigravityEvent): Promise<void> {
-    if (event.type === "session" && this.sessionId !== event.id) {
-      this.sessionId = event.id;
-      await this.options.onEvent({ type: "antigravity_session", id: event.id });
+    if (options.restored) {
+      this.usage = { ...options.restored.usage };
+      this.contextTokens = options.restored.contextTokens;
+      this.contextSize = options.restored.contextSize;
     }
-    if (event.type === "history") {
-      await forwardExternalHistory(this.options.history, event.event, this.options.now);
-    }
+  }
+
+  protected async onProviderEvent(event: ExternalProviderEvent<AntigravityEvent>): Promise<void> {
     if (event.type === "usage") {
       const usage = getUsageTotals(event.usage);
       this.usage = {
@@ -144,10 +100,10 @@ export class AntigravityRuntime implements SubagentRuntime {
       if (event.contextWindow !== undefined && event.contextWindow > 0) {
         this.contextSize = event.contextWindow;
       }
-      await this.options.onEvent({
+      await this.emitRuntimeEvent({
         type: "usage",
         entry: {
-          timestamp: this.options.now(),
+          timestamp: this.now(),
           provider: this.model.provider,
           model: this.model.id,
           api: "antigravity-acp",
@@ -170,10 +126,10 @@ export class AntigravityRuntime implements SubagentRuntime {
       if (nextContextTokens !== this.contextTokens || nextContextSize !== this.contextSize) {
         this.contextTokens = nextContextTokens;
         this.contextSize = nextContextSize;
-        await this.options.onEvent({
+        await this.emitRuntimeEvent({
           type: "usage",
           entry: {
-            timestamp: this.options.now(),
+            timestamp: this.now(),
             provider: this.model.provider,
             model: this.model.id,
             api: "antigravity-acp",
@@ -185,27 +141,6 @@ export class AntigravityRuntime implements SubagentRuntime {
           contextWindow: this.contextSize,
         });
       }
-    } else if (event.type === "assistant") {
-      await this.options.onEvent({
-        type: "activity",
-        activity: { type: "assistant", text: event.text },
-      });
-    } else if (event.type === "tool") {
-      await this.options.onEvent({
-        type: "activity",
-        activity: {
-          type: "tool",
-          toolName: event.name,
-          outcome: event.failed ? "failed" : "succeeded",
-          presentation: {
-            action: event.failed ? "failed" : "completed",
-            subject: event.subject,
-            subjectWrap: "word",
-            details: [],
-            metadata: [],
-          },
-        },
-      });
     }
   }
 }

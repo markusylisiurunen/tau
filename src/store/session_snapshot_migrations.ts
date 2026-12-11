@@ -15,7 +15,7 @@ import {
 } from "../protocol/session_protocol.js";
 
 export const STORED_SESSION_DOCUMENT_FORMAT = "tau-session" as const;
-export const STORED_SESSION_DOCUMENT_VERSION = 18 as const;
+export const STORED_SESSION_DOCUMENT_VERSION = 19 as const;
 export const LEGACY_SESSION_MODEL_CONTEXT_KEY = "legacy-v3";
 
 export type StoredSessionDocument = {
@@ -45,6 +45,7 @@ const storedSessionMigrations = new Map<number, StoredSessionMigration>([
   [15, migrateStoredSessionV15ToV16],
   [16, migrateStoredSessionV16ToV17],
   [17, migrateStoredSessionV17ToV18],
+  [18, migrateStoredSessionV18ToV19],
 ]);
 
 export class UnsupportedStoredSessionVersionError extends Error {
@@ -111,6 +112,25 @@ function decodeStoredSessionDocument(value: unknown): {
     version: value.version as number,
     snapshot: value.snapshot,
   };
+}
+
+function migrateStoredSessionV18ToV19(value: unknown): unknown {
+  if (!isRecord(value) || !isRecord(value.agents)) return value;
+  let changed = false;
+  const agents: Record<string, unknown> = {};
+  for (const [id, agent] of Object.entries(value.agents)) {
+    if (isRecord(agent) && "claudeCodeSessionId" in agent) {
+      changed = true;
+      const { claudeCodeSessionId, ...rest } = agent;
+      agents[id] =
+        claudeCodeSessionId !== undefined && rest.externalSessionId === undefined
+          ? { ...rest, externalSessionId: claudeCodeSessionId }
+          : rest;
+    } else {
+      agents[id] = agent;
+    }
+  }
+  return changed ? { ...value, agents } : value;
 }
 
 function migrateStoredSessionV17ToV18(value: unknown): unknown {

@@ -333,7 +333,7 @@ describe("Antigravity ACP runner and runtime", () => {
           .append,
       ).toContain("headless subagent");
 
-      expect(finished.state.antigravitySessionId).toBe("f394bb70-07c3-4d70-936b-d670ba2e766d");
+      expect(finished.state.externalSessionId).toBe("f394bb70-07c3-4d70-936b-d670ba2e766d");
       expect(finished.state.usage).toMatchObject({
         input: 30,
         output: 12,
@@ -361,7 +361,7 @@ describe("Antigravity ACP runner and runtime", () => {
         notifyOnCompletion: true,
       });
       expect(reopened).toHaveLength(1);
-      expect(reopened[0].antigravitySessionId).toBe("f394bb70-07c3-4d70-936b-d670ba2e766d");
+      expect(reopened[0].externalSessionId).toBe("f394bb70-07c3-4d70-936b-d670ba2e766d");
 
       const reply = await restoredSupervisor.readTrace(spawned.id, { type: "reply" });
       expect(reply).toBe("all done");
@@ -806,7 +806,7 @@ describe("Antigravity ACP runner and runtime", () => {
     }
   }, 15_000);
 
-  it("preserves antigravitySessionId in protocol agent deltas", () => {
+  it("preserves externalSessionId in protocol agent deltas", () => {
     const message = createSessionProtocolDeltaMessage({
       sessionId: "sess-1",
       fromRevision: 1,
@@ -827,7 +827,7 @@ describe("Antigravity ACP runner and runtime", () => {
               workingDirectory: "/tmp",
               createdAt: 1,
               originHistoryEntryId: "entry-1",
-              antigravitySessionId: "f394bb70-07c3-4d70-936b-d670ba2e766d",
+              externalSessionId: "f394bb70-07c3-4d70-936b-d670ba2e766d",
               run: {
                 revision: 1,
                 status: "succeeded",
@@ -852,7 +852,7 @@ describe("Antigravity ACP runner and runtime", () => {
     });
     const parsed = parseSessionProtocolOutgoingLine(JSON.stringify(message));
     expect(parsed.ok).toBe(true);
-    expect(parsed.message.delta.changes[0].agent.antigravitySessionId).toBe(
+    expect(parsed.message.delta.changes[0].agent.externalSessionId).toBe(
       "f394bb70-07c3-4d70-936b-d670ba2e766d",
     );
   });

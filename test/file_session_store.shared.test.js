@@ -562,6 +562,50 @@ describe("FileSessionStore", () => {
     });
   });
 
+  it("migrates v18 claudeCodeSessionId on saved subagents to externalSessionId", async () => {
+    await withTempStore(async (store, directory) => {
+      const sessionId = "11111111-2222-4333-8444-555555555555";
+      const baseAgent = {
+        id: "agent-1",
+        parentId: "main",
+        depth: 1,
+        title: "claude worker",
+        model: { provider: "claude-code", id: "claude-opus-5-5", reasoning: "medium" },
+        workingDirectory: "/tmp/project",
+        availability: "idle",
+        createdAt: 1,
+        originHistoryEntryId: "entry-1",
+        run: {
+          revision: 1,
+          status: "succeeded",
+          startedAt: 1,
+          finishedAt: 2,
+          interruptRequested: false,
+          response: "done",
+        },
+        costTotal: 0,
+        usage: {
+          input: 10,
+          output: 5,
+          cacheRead: 0,
+          cacheWrite: 0,
+          contextWindowUsageTokens: 15,
+          contextWindow: 200_000,
+        },
+      };
+      const expected = createSnapshot("session-1", "hello");
+      expected.agents["agent-1"] = { ...baseAgent, externalSessionId: sessionId };
+      const legacy = createSnapshot("session-1", "hello");
+      legacy.agents["agent-1"] = { ...baseAgent, claudeCodeSessionId: sessionId };
+      await mkdir(directory, { recursive: true });
+      await writeFile(
+        join(directory, "c2Vzc2lvbi0x.json"),
+        JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 18, snapshot: legacy }),
+      );
+      await expect(store.loadSession("session-1")).resolves.toEqual(expected);
+    });
+  });
+
   it("rejects noncanonical current-version snapshots", async () => {
     await withTempStore(async (store, directory) => {
       const legacy = createVersionFiveSnapshot(createSnapshot("session-1", "hello"));

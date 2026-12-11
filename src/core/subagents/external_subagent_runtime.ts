@@ -2,6 +2,13 @@ import { StringDecoder } from "node:string_decoder";
 import type { HistoryRecordSink } from "../history/recorder.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import { AgentRequestError, runtimeFailure } from "./errors.js";
+import type { SubagentRuntimeEvent } from "./events.js";
+import type {
+  ExternalBaseEvent,
+  ExternalHistoryEvent,
+  ExternalResultEvent,
+  ExternalSessionEvent,
+} from "./external_subagent_protocol.js";
 import type {
   SubagentRuntime,
   SubagentRuntimeOutcome,
@@ -12,46 +19,6 @@ import type { SubagentStateSnapshot } from "./types.js";
 
 const MAX_EVENT_BYTES = 8 * 1024 * 1024;
 const MAX_BACKLOG_BYTES = 32 * 1024 * 1024;
-
-export type ExternalHistoryEvent =
-  | {
-      type: "message";
-      entry: {
-        id: string;
-        sourceIds: string[];
-        type: "user" | "assistant";
-        content: string;
-      };
-    }
-  | {
-      type: "toolCall";
-      callId: string;
-      sourceId: string;
-      name: string;
-      arguments: unknown;
-    }
-  | {
-      type: "toolResult";
-      callId: string;
-      sourceId: string;
-      result: unknown;
-      outcome: "succeeded" | "failed" | "blocked" | "cancelled";
-    }
-  | { type: "diagnostic"; message: string };
-
-export type ExternalBaseEvent =
-  | { type: "control"; path: string }
-  | { type: "unconsumed_input"; message: string }
-  | { type: "trace_answer"; answer?: unknown }
-  | { type: "trace_error"; code: string; message: string }
-  | { type: "error"; message: string };
-
-export type ExternalResultEvent = {
-  type: "result";
-  response: string;
-  failed: boolean;
-  interrupted?: boolean;
-};
 
 // The bundle is shipped with Tau, not read from the agent's workspace. Sending it
 // over stdin keeps the runner available on remote environments without installing it
@@ -84,7 +51,7 @@ function buildRunnerBootstrap(label: string, eventPrefix: string, tmpPrefix: str
 `;
 }
 
-export async function forwardExternalHistory(
+async function forwardExternalHistory(
   history: HistoryRecordSink | undefined,
   event: ExternalHistoryEvent,
   now: () => number,
@@ -99,9 +66,15 @@ export async function forwardExternalHistory(
   }
 }
 
+export type ExternalSharedEvent = ExternalBaseEvent | ExternalSessionEvent;
+
+export type ExternalProviderEvent<TEvent> = Exclude<TEvent, ExternalSharedEvent>;
+
+type ExternalProviderEventConstraint = { type: "usage" } | ExternalResultEvent;
+
 export type ExternalSubagentRuntimeOptions<
-  TEvent extends { type: string },
-  TResult extends ExternalResultEvent,
+  TProviderEvent extends ExternalProviderEventConstraint,
+  TResult extends ExternalResultEvent & TProviderEvent,
 > = {
   label: string;
   eventPrefix: string;
@@ -110,19 +83,21 @@ export type ExternalSubagentRuntimeOptions<
   readEntry: string;
   cwd: string;
   model: SubagentStateSnapshot["model"];
+  initialSessionId?: string;
   backend: ToolExecutionBackend;
+  onRuntimeEvent: (event: SubagentRuntimeEvent) => Promise<void>;
+  now: () => number;
   history?: HistoryRecordSink;
   runnerSource: () => string;
-  parseEvent: (raw: unknown) => TEvent;
-  buildRunInput: (prompt: string) => unknown;
-  buildReadInput: (request: TraceRequest) => unknown | undefined;
-  isResult: (event: TEvent) => event is TEvent & TResult;
-  onEvent: (event: TEvent) => Promise<void>;
+  parseEvent: (raw: unknown) => ExternalSharedEvent | TProviderEvent;
+  buildRunInput: (prompt: string, sessionId: string | undefined) => unknown;
+  buildReadInput: (request: TraceRequest, sessionId: string) => unknown;
+  isResult: (event: ExternalSharedEvent | TProviderEvent) => event is TResult;
 };
 
-export class ExternalSubagentRuntime<
-  TEvent extends { type: string },
-  TResult extends ExternalResultEvent,
+export abstract class ExternalSubagentRuntime<
+  TProviderEvent extends ExternalProviderEventConstraint,
+  TResult extends ExternalResultEvent & TProviderEvent,
 > implements SubagentRuntime
 {
   private readonly bootstrap: string;
@@ -133,13 +108,31 @@ export class ExternalSubagentRuntime<
   private controller?: AbortController;
   private disposed = false;
   private controlPath?: string;
+  private sessionId?: string;
 
-  constructor(private readonly options: ExternalSubagentRuntimeOptions<TEvent, TResult>) {
-    this.bootstrap = buildRunnerBootstrap(options.label, options.eventPrefix, options.tmpPrefix);
+  constructor(
+    private readonly runtimeOptions: ExternalSubagentRuntimeOptions<TProviderEvent, TResult>,
+  ) {
+    this.sessionId = runtimeOptions.initialSessionId;
+    this.bootstrap = buildRunnerBootstrap(
+      runtimeOptions.label,
+      runtimeOptions.eventPrefix,
+      runtimeOptions.tmpPrefix,
+    );
+  }
+
+  protected abstract onProviderEvent(event: TProviderEvent): Promise<void>;
+
+  protected emitRuntimeEvent(event: SubagentRuntimeEvent): Promise<void> {
+    return this.runtimeOptions.onRuntimeEvent(event);
+  }
+
+  protected now(): number {
+    return this.runtimeOptions.now();
   }
 
   get model(): SubagentStateSnapshot["model"] {
-    return this.options.model;
+    return this.runtimeOptions.model;
   }
 
   get contextWindow(): number {
@@ -154,29 +147,26 @@ export class ExternalSubagentRuntime<
     request: R,
     signal?: AbortSignal,
   ): Promise<TraceAnswers[R["type"]]> {
-    const input = this.options.buildReadInput(request);
-    if (input === undefined) return answerTraceRequest([], request);
-    let reply:
-      | { type: "trace_answer"; answer?: unknown }
-      | { type: "trace_error"; code: string; message: string }
-      | undefined;
+    if (!this.sessionId) return answerTraceRequest([], request);
+    const input = this.runtimeOptions.buildReadInput(request, this.sessionId);
+    let reply: Extract<ExternalBaseEvent, { type: "trace_answer" | "trace_error" }> | undefined;
     let error: string | undefined;
     let buffer = "";
     const decoder = new StringDecoder("utf8");
     const accept = (line: string) => {
-      if (!line.startsWith(this.options.eventPrefix)) return;
-      const event = this.options.parseEvent(
-        JSON.parse(line.slice(this.options.eventPrefix.length)),
-      ) as ExternalBaseEvent;
+      if (!line.startsWith(this.runtimeOptions.eventPrefix)) return;
+      const event = this.runtimeOptions.parseEvent(
+        JSON.parse(line.slice(this.runtimeOptions.eventPrefix.length)),
+      );
       if (event.type === "trace_answer" || event.type === "trace_error") reply = event;
       else if (event.type === "error") error = event.message;
     };
-    const result = await this.options.backend.runNodeScript(this.bootstrap, [], {
-      cwd: this.options.cwd,
+    const result = await this.runtimeOptions.backend.runNodeScript(this.bootstrap, [], {
+      cwd: this.runtimeOptions.cwd,
       stdin: Buffer.from(
         JSON.stringify({
-          source: this.options.runnerSource(),
-          entry: this.options.readEntry,
+          source: this.runtimeOptions.runnerSource(),
+          entry: this.runtimeOptions.readEntry,
           input,
         }),
       ),
@@ -190,7 +180,7 @@ export class ExternalSubagentRuntime<
           let newline = buffer.indexOf("\n");
           while (newline >= 0) {
             if (Buffer.byteLength(buffer.slice(0, newline)) > MAX_EVENT_BYTES)
-              throw new Error(`${this.options.label} event exceeds the output limit`);
+              throw new Error(`${this.runtimeOptions.label} event exceeds the output limit`);
             accept(buffer.slice(0, newline));
             buffer = buffer.slice(newline + 1);
             newline = buffer.indexOf("\n");
@@ -204,7 +194,7 @@ export class ExternalSubagentRuntime<
     if (error) throw new Error(error);
     if (result.exitCode !== 0 || result.timedOut || result.aborted || !reply)
       throw new Error(
-        `${this.options.label} conversation could not be read. ${result.stderr.slice(-2048)}`,
+        `${this.runtimeOptions.label} conversation could not be read. ${result.stderr.slice(-2048)}`,
       );
     if (reply.type === "trace_error") throw new AgentRequestError(reply.code, reply.message);
     return reply.answer as TraceAnswers[R["type"]];
@@ -212,7 +202,7 @@ export class ExternalSubagentRuntime<
 
   private async deliverInput(message: string): Promise<boolean> {
     if (!this.controlPath || !this.controller || this.controller.signal.aborted) return false;
-    const result = await this.options.backend.runNodeScript(
+    const result = await this.runtimeOptions.backend.runNodeScript(
       `
       (async () => {
         const chunks = [];
@@ -242,7 +232,7 @@ export class ExternalSubagentRuntime<
       !["accepted", "closed"].includes(result.stdout.trim())
     )
       throw new Error(
-        `${this.options.label} steering delivery could not be confirmed; the message was not retried.`,
+        `${this.runtimeOptions.label} steering delivery could not be confirmed; the message was not retried.`,
       );
     return result.stdout.trim() === "accepted";
   }
@@ -311,7 +301,7 @@ export class ExternalSubagentRuntime<
         this.deliveryFailure = error instanceof Error ? error : new Error(String(error));
       }
       this.steeringDelivery = Promise.resolve();
-      await this.options.history?.({ type: "endTurn" });
+      await this.runtimeOptions.history?.({ type: "endTurn" });
     }
     if (this.deliveryFailure) outcome = runtimeFailure(this.deliveryFailure);
     const unconsumed = this.interrupted ? [] : this.pending.map((input) => input.prompt);
@@ -322,9 +312,10 @@ export class ExternalSubagentRuntime<
   private async run(
     prompt: string,
   ): Promise<{ status: "interrupted" } | { status: "completed"; result: TResult }> {
-    if (this.disposed) throw new Error(`${this.options.label} subagent is disposed`);
-    if (this.controller) throw new Error(`${this.options.label} subagent is already running`);
-    const input = this.options.buildRunInput(prompt);
+    if (this.disposed) throw new Error(`${this.runtimeOptions.label} subagent is disposed`);
+    if (this.controller)
+      throw new Error(`${this.runtimeOptions.label} subagent is already running`);
+    const input = this.runtimeOptions.buildRunInput(prompt, this.sessionId);
     const controller = new AbortController();
     this.controller = controller;
     let buffer = "";
@@ -335,16 +326,15 @@ export class ExternalSubagentRuntime<
     let recordingFailed = false;
     let finalResult: TResult | undefined;
     const accept = (line: string) => {
-      if (!line.startsWith(this.options.eventPrefix)) return;
+      if (!line.startsWith(this.runtimeOptions.eventPrefix)) return;
       const bytes = Buffer.byteLength(line);
       if (bytes + queuedEventBytes > MAX_BACKLOG_BYTES)
-        throw new Error(`${this.options.label} event backlog exceeds the limit`);
-      const event = this.options.parseEvent(
-        JSON.parse(line.slice(this.options.eventPrefix.length)),
+        throw new Error(`${this.runtimeOptions.label} event backlog exceeds the limit`);
+      const event = this.runtimeOptions.parseEvent(
+        JSON.parse(line.slice(this.runtimeOptions.eventPrefix.length)),
       );
-      const base = event as unknown as ExternalBaseEvent;
-      if (base.type === "control") this.controlPath = base.path;
-      if (this.options.isResult(event)) finalResult = event;
+      if (event.type === "control") this.controlPath = event.path;
+      if (this.runtimeOptions.isResult(event)) finalResult = event;
       queuedEventBytes += bytes;
       events = events
         .then(async () => {
@@ -367,13 +357,13 @@ export class ExternalSubagentRuntime<
         let newline = buffer.indexOf("\n");
         while (newline >= 0) {
           if (Buffer.byteLength(buffer.slice(0, newline)) > MAX_EVENT_BYTES)
-            throw new Error(`${this.options.label} event exceeds the output limit`);
+            throw new Error(`${this.runtimeOptions.label} event exceeds the output limit`);
           accept(buffer.slice(0, newline));
           buffer = buffer.slice(newline + 1);
           newline = buffer.indexOf("\n");
         }
         if (Buffer.byteLength(buffer) > MAX_EVENT_BYTES)
-          throw new Error(`${this.options.label} event exceeds the output limit`);
+          throw new Error(`${this.runtimeOptions.label} event exceeds the output limit`);
       } catch (error) {
         failure = error instanceof Error ? error : new Error(String(error));
         controller.abort();
@@ -381,12 +371,12 @@ export class ExternalSubagentRuntime<
     };
     let completed = false;
     try {
-      const result = await this.options.backend.runNodeScript(this.bootstrap, [], {
-        cwd: this.options.cwd,
+      const result = await this.runtimeOptions.backend.runNodeScript(this.bootstrap, [], {
+        cwd: this.runtimeOptions.cwd,
         stdin: Buffer.from(
           JSON.stringify({
-            source: this.options.runnerSource(),
-            entry: this.options.runEntry,
+            source: this.runtimeOptions.runnerSource(),
+            entry: this.runtimeOptions.runEntry,
             input,
           }),
         ),
@@ -401,12 +391,12 @@ export class ExternalSubagentRuntime<
       }
       if (result.exitCode !== 0 || result.timedOut) {
         throw new Error(
-          `${this.options.label} process failed (exit ${result.exitCode ?? result.closeSignal ?? "unknown"}). ${result.stderr.slice(-2048)}`,
+          `${this.runtimeOptions.label} process failed (exit ${result.exitCode ?? result.closeSignal ?? "unknown"}). ${result.stderr.slice(-2048)}`,
         );
       }
       if (buffer.trim() || decoder.end())
-        throw new Error(`${this.options.label} stream ended with an incomplete event`);
-      if (!finalResult) throw new Error(`${this.options.label} completed without a result`);
+        throw new Error(`${this.runtimeOptions.label} stream ended with an incomplete event`);
+      if (!finalResult) throw new Error(`${this.runtimeOptions.label} completed without a result`);
       completed = true;
       return { status: "completed", result: finalResult };
     } finally {
@@ -417,13 +407,53 @@ export class ExternalSubagentRuntime<
     }
   }
 
-  private async handleEvent(event: TEvent): Promise<void> {
-    const base = event as unknown as ExternalBaseEvent;
-    if (base.type === "error") throw new Error(base.message);
-    if (base.type === "control") this.deliverSteering();
-    if (base.type === "unconsumed_input" && !this.interrupted) {
-      this.pending.push({ prompt: base.message });
+  private async handleEvent(event: ExternalSharedEvent | TProviderEvent): Promise<void> {
+    switch (event.type) {
+      case "error":
+        throw new Error(event.message);
+      case "control":
+        this.deliverSteering();
+        return;
+      case "unconsumed_input":
+        if (!this.interrupted) this.pending.push({ prompt: event.message });
+        return;
+      case "trace_answer":
+      case "trace_error":
+        return;
+      case "session":
+        if (this.sessionId !== event.id) {
+          this.sessionId = event.id;
+          await this.emitRuntimeEvent({ type: "external_session", id: event.id });
+        }
+        return;
+      case "history":
+        await forwardExternalHistory(this.runtimeOptions.history, event.event, () => this.now());
+        return;
+      case "assistant":
+        await this.emitRuntimeEvent({
+          type: "activity",
+          activity: { type: "assistant", text: event.text },
+        });
+        return;
+      case "tool":
+        await this.emitRuntimeEvent({
+          type: "activity",
+          activity: {
+            type: "tool",
+            toolName: event.name,
+            outcome: event.failed ? "failed" : "succeeded",
+            presentation: {
+              action: event.failed ? "failed" : "completed",
+              subject: event.subject,
+              subjectWrap: "word",
+              details: [],
+              metadata: [],
+            },
+          },
+        });
+        return;
+      default:
+        await this.onProviderEvent(event);
     }
-    await this.options.onEvent(event);
   }
 }

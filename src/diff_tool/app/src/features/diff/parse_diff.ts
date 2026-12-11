@@ -19,6 +19,11 @@ type ResolvedFileMetadata = {
   newRepoPath: string;
 };
 
+// Keep minified lines visible without creating a DOM span for every syntax token.
+const maxHighlightedLineLength = 16_384;
+const exceedsHighlightLimit = (line: string) =>
+  line.length > maxHighlightedLineLength;
+
 export function parseDiff(
   raw: string,
   snapshotFiles?: DiffReviewFile[],
@@ -35,6 +40,12 @@ export function parseDiff(
   return patches.flatMap((patch) =>
     patch.files.map((file) => {
       const fileMetadata = resolveFileMetadata(file, snapshotRepoPaths);
+      if (
+        file.additionLines.some(exceedsHighlightLimit) ||
+        file.deletionLines.some(exceedsHighlightLimit)
+      ) {
+        file.lang = "text";
+      }
 
       return {
         id: file.cacheKey ?? `${file.name}::${counter++}`,

@@ -23,10 +23,26 @@ describe("model catalog", () => {
   });
 
   it.each(["openai", "openai-codex"])(
-    "builds GPT-6.2 personas from the remote catalog for %s",
+    "builds Astra personas with 6.2 specs before the remote catalog lists 6.3 for %s",
+    (provider) => {
+      const resolver = loadModelResolver({ remoteCatalog: new Map() });
+      const model = {
+        ...resolveModel(provider, "gpt-6.2-astra"),
+        id: "gpt-6.3-astra",
+        name: "GPT-6.3 Astra",
+      };
+      expect(resolver.resolveConfiguredModel(provider, model.id)).toEqual(model);
+      const prefix = provider === "openai-codex" ? `${model.id}-chatgpt` : model.id;
+      const personas = createBuiltinPersonas(resolver.resolveConfiguredModel);
+      expect(personas.find((p) => p.id === `${prefix}-coder`)?.model).toEqual(model);
+    },
+  );
+
+  it.each(["openai", "openai-codex"])(
+    "builds Astra and Sol personas from the remote catalog for %s",
     (provider) => {
       const template = resolveModel(provider, "gpt-6-luna");
-      const models = ["gpt-6.2-astra", "gpt-6.2-sol"].map((id) => ({
+      const models = ["gpt-6.3-astra", "gpt-6.2-sol"].map((id) => ({
         ...template,
         id,
       }));

@@ -135,6 +135,7 @@ export type RunTauCodeModeOptions = {
   pages?: Record<string, string>;
   code: string;
   sources?: CodeModeSources;
+  /** Omit when the tool has no input field. Pass null when the user leaves that field empty. */
   input?: TauCodeModeJsonValue;
   maxOutputTokens?: number;
   /** `null` runs without a deadline. */
@@ -317,7 +318,7 @@ export async function runTauCodeMode(
         cwd: sources?.cwd ?? "/",
         entryPath: sources?.entryPath,
         sourceMethodId,
-        inputJson: JSON.stringify(options.input ?? null),
+        inputJson: options.input === undefined ? null : JSON.stringify(options.input),
         apis,
       },
       signal,

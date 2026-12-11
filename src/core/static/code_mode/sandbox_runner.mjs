@@ -15,7 +15,7 @@ if (
   typeof workerData.cwd !== "string" ||
   (workerData.entryPath !== undefined && typeof workerData.entryPath !== "string") ||
   !Number.isSafeInteger(workerData.sourceMethodId) ||
-  typeof workerData.inputJson !== "string" ||
+  (workerData.inputJson !== null && typeof workerData.inputJson !== "string") ||
   !Array.isArray(workerData.apis) ||
   workerData.apis.some(
     (api) =>
@@ -142,7 +142,7 @@ const compartment = new Compartment({
     _requestApi: harden(requestApi),
     _writeOutput: harden(writeOutput),
     _encodeValue: harden(encodeBridgeValue),
-    _inputJson: workerData.inputJson,
+    _inputJson: workerData.inputJson ?? "null",
   },
   __options__: true,
 });
@@ -212,6 +212,7 @@ const packages = compartment.evaluate(String.raw`
 })();
 `);
 
+let phase = "compile";
 try {
   const program = await compileModules({
     code: workerData.code,
@@ -220,10 +221,27 @@ try {
     packages,
     readSource: (path) => requestApi(workerData.sourceMethodId, encodeBridgeValue([path], false)),
   });
+  phase = "evaluate";
   const execute = compartment.evaluate("(async (__tauPackages) => {\n\"use strict\";\n" + program + "\n})");
+  phase = "run";
   await execute(packages);
 } catch (error) {
-  writeOutput(error instanceof Error ? error.stack || error.message : String(error));
+  const message = error instanceof Error ? error.message : String(error);
+  if (phase === "run") {
+    writeOutput(error instanceof Error ? error.stack || message : message);
+  } else if (phase === "evaluate" && error instanceof SyntaxError && message.endsWith("(SES_IMPORT_REJECTED)")) {
+    const dataHint = workerData.inputJson === null
+      ? "For data such as paths, read the value through an available package instead of writing it in the source."
+      : 'For data such as paths, pass the value in the tool call’s `input` field and read it with `import { input } from "@tau/core"`.';
+    writeOutput(
+      "The program did not start. The sandbox rejected text that looks like an import, even if it is in a string or comment. " +
+      "Use supported static imports to load modules, and remove or reword matching comments. " +
+      dataHint + "\n\n" + message,
+    );
+  } else {
+    const step = phase === "compile" ? "compiling the source" : "checking the compiled program";
+    writeOutput(`The program did not start. Failed while ${step}:\n${message}`);
+  }
   process.exitCode = 1;
 } finally {
   flushOutput(true);

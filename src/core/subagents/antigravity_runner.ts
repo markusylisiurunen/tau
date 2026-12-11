@@ -97,6 +97,7 @@ function findAgyExecutable(): string {
 function sanitizedAgyEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of STRIPPED_ENV_KEYS) delete env[key];
+  env.TAU_SUBAGENT = "1";
   return env;
 }
 

@@ -119,7 +119,7 @@ The `antigravity` provider runs an Antigravity CLI (`agy`) worker on your Antigr
 
 These workers differ from native subagents:
 
-- They use Antigravity's own prompt, tools, instructions, skills, hooks, and MCP configuration from the execution environment.
+- They use Antigravity's own prompt, tools, instructions, skills, hooks, and MCP configuration from the execution environment. Tau sets `TAU_SUBAGENT=1` in the worker environment so local hooks can distinguish these workers from interactive `agy` sessions.
 - They run with `--dangerously-skip-permissions` and without `--sandbox`, so review local Antigravity settings and hooks first.
 - They cannot use Tau's `code` capabilities, `tau_docs`, or MCP connections.
 - A follow-up resumes the same Antigravity session, also after a host restart, as long as Antigravity's saved session is still on the execution environment.

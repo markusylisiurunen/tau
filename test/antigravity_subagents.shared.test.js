@@ -31,7 +31,7 @@ const fs = require("node:fs");
 const mode = ${JSON.stringify(mode)};
 const logPath = ${JSON.stringify(logPath)};
 const calls = [];
-const writeLog = () => fs.writeFileSync(logPath, JSON.stringify({ calls, args: process.argv.slice(2), envHasGeminiKey: "GEMINI_API_KEY" in process.env }));
+const writeLog = () => fs.writeFileSync(logPath, JSON.stringify({ calls, args: process.argv.slice(2), envHasGeminiKey: "GEMINI_API_KEY" in process.env, tauSubagent: process.env.TAU_SUBAGENT ?? null }));
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
 const sessionId = "f394bb70-07c3-4d70-936b-d670ba2e766d";
 let config = { model: "gemini-4-neon", thought_level: "medium" };
@@ -325,6 +325,7 @@ describe("Antigravity ACP runner and runtime", () => {
 
       const log = JSON.parse(readFileSync(logPath, "utf8"));
       expect(log.envHasGeminiKey).toBe(false);
+      expect(log.tauSubagent).toBe("1");
       expect(log.args).toContain("--dangerously-skip-permissions");
       expect(log.calls.some((c) => c.method === "session/new")).toBe(true);
       expect(

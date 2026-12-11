@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { setTimeout } from "node:timers/promises";
@@ -757,8 +757,18 @@ describe("Antigravity ACP runner and runtime", () => {
       expect(noCtxRes.outcome).toEqual({ status: "succeeded", response: "ok" });
       expect(usageEvents.at(-1).contextTokens).toBe(5000);
       expect(usageEvents.at(-1).contextWindow).toBe(1048576);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
-      // Interrupting kills descendants ignoring SIGTERM via the backend's process-group SIGKILL.
+  it("kills stubborn descendants ignoring SIGTERM when interrupted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tau-agy-stubborn-"));
+    try {
+      const backend = makeBackend(dir);
+      const launchModel = parseSubagentLaunchModel("antigravity/gemini-4-neon:medium", {
+        resolveModel,
+      }).launchModel;
       writeFakeAgy(dir, "hang-stubborn-child");
       const stubbornRuntime = new AntigravityRuntime({
         config: {
@@ -773,8 +783,11 @@ describe("Antigravity ACP runner and runtime", () => {
         now: () => 1,
       });
       const stubbornPending = stubbornRuntime.submit("stubborn");
-      await setTimeout(250);
-      const childPid = Number(readFileSync(join(dir, "child.pid"), "utf8"));
+      const pidPath = join(dir, "child.pid");
+      for (let attempt = 0; attempt < 150 && !existsSync(pidPath); attempt++) {
+        await setTimeout(20);
+      }
+      const childPid = Number(readFileSync(pidPath, "utf8"));
       stubbornRuntime.interrupt();
       expect((await stubbornPending).outcome).toEqual({ status: "interrupted" });
       let alive = true;
@@ -790,7 +803,7 @@ describe("Antigravity ACP runner and runtime", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   it("preserves antigravitySessionId in protocol agent deltas", () => {
     const message = createSessionProtocolDeltaMessage({

@@ -76,7 +76,13 @@ describe("composeSessionPrompts", () => {
     expect(notes).toContain("gpt-6.2-sol");
     expect(baseSystemPrompt.endsWith(notes)).toBe(true);
     expect(subagentSystemPrompt).not.toContain(notes);
-    for (const id of ["gpt-6-astra", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-astra"])
+    for (const id of [
+      "gpt-6-astra",
+      "gpt-6-luna",
+      "gpt-6.1-terra",
+      "gpt-6.2-astra",
+      "gpt-6.3-astra",
+    ])
       expect(formatModelPromptNotes({ provider: "openai", id })).toContain(id);
     for (const model of [
       { provider: "openai", id: "gpt-5.6-sol" },

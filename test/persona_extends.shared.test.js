@@ -154,7 +154,7 @@ describe("custom personas", () => {
       const levels = resolveConfigLevels(deps, { cwd: fx.cwd });
       const resolveAvailableModel = (provider, modelId) =>
         [
-          "gpt-6.2-astra",
+          "gpt-6.3-astra",
           "gpt-6.2-sol",
           "gpt-6.1-terra",
           "gpt-6-luna",
@@ -177,22 +177,22 @@ describe("custom personas", () => {
       expect(personas.find((persona) => persona.id === "opus-5.5-coder")).toBeUndefined();
       expect(personas.find((persona) => persona.id === "sonnet-5.5-chat")).toBeUndefined();
       expect(personas.find((persona) => persona.id === "sonnet-5.5-coder")).toBeUndefined();
-      expect(personas.find((persona) => persona.id === "gpt-6.2-astra-chat")).toBeUndefined();
+      expect(personas.find((persona) => persona.id === "gpt-6.3-astra-chat")).toBeUndefined();
       expect(
         personas.some((persona) => /^gpt-(6\.2-sol|6\.1-terra|6-luna)-/.test(persona.id)),
       ).toBe(false);
-      expect(personas.find((persona) => persona.id === "gpt-6.2-astra-coder")).toBeUndefined();
+      expect(personas.find((persona) => persona.id === "gpt-6.3-astra-coder")).toBeUndefined();
       expect(
-        personas.find((persona) => persona.id === "gpt-6.2-astra-chatgpt-chat"),
+        personas.find((persona) => persona.id === "gpt-6.3-astra-chatgpt-chat"),
       ).toBeUndefined();
       expect(
-        personas.find((persona) => persona.id === "gpt-6.2-astra-chatgpt-coder"),
+        personas.find((persona) => persona.id === "gpt-6.3-astra-chatgpt-coder"),
       ).toBeUndefined();
       expect(
-        personas.find((persona) => persona.id === "gpt-6.2-astra-chatgpt-fast-chat"),
+        personas.find((persona) => persona.id === "gpt-6.3-astra-chatgpt-fast-chat"),
       ).toBeUndefined();
       expect(
-        personas.find((persona) => persona.id === "gpt-6.2-astra-chatgpt-fast-coder"),
+        personas.find((persona) => persona.id === "gpt-6.3-astra-chatgpt-fast-coder"),
       ).toBeUndefined();
     } finally {
       fx.cleanup();

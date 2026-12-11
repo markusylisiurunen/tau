@@ -27,6 +27,7 @@ const baseDiffOptions = {
   diffIndicators: "none",
   hunkSeparators: "line-info-basic",
   lineDiffType: "word-alt",
+  tokenizeMaxLineLength: 0,
   disableFileHeader: true,
   overflow: "wrap",
   unsafeCSS: [

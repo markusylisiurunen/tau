@@ -101,11 +101,11 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (msg.method === "session/prompt") {
     const sid = msg.params.sessionId;
     const text = msg.params.prompt?.[0]?.text ?? "";
-    if (mode === "steer" || mode === "steer-reject" || mode === "steer-crash" || mode === "steer-flush") {
+    if (mode === "steer" || mode === "steer-reject" || mode === "steer-crash" || mode === "steer-flush" || mode === "steer-single-chunk") {
       if (activePromptId === null) {
         activePromptId = msg.id;
         send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 100, size: 1048576 } } });
-        if (mode === "steer-flush") {
+        if (mode === "steer-flush" || mode === "steer-single-chunk") {
           send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "step-p1", content: { type: "text", text: "before steer" } } } });
         } else {
           send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "call-slow", name: "run_command", title: "sleep 1", status: "in_progress", rawInput: { CommandLine: "sleep 1" } } } });
@@ -128,6 +128,16 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       // Simulate real agy acp v1.5+ mid-turn steering: P1 resolves immediately, P2 continues to finish.
       const firstId = activePromptId;
       activePromptId = msg.id;
+      if (mode === "steer-single-chunk") {
+        process.stdout.write(
+          [
+            JSON.stringify({ jsonrpc: "2.0", id: firstId, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0 } } }),
+            JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "step-steered", content: { type: "text", text: "steered: " + text } } } }),
+            JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 8, cachedReadTokens: 5, cachedWriteTokens: 0 } } }),
+          ].join("\\n") + "\\n",
+        );
+        return;
+      }
       send({ jsonrpc: "2.0", id: firstId, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0 } } });
       setTimeout(() => {
         if (mode !== "steer-flush") {
@@ -137,6 +147,32 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 220, size: 1048576 } } });
         send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 8, cachedReadTokens: 5, cachedWriteTokens: 0 } } });
       }, 20);
+      return;
+    }
+    if (mode === "git-credentials-error") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "git failed: could not read credentials" } });
+      return;
+    }
+    if (mode === "cancelled-stop") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "m-c", content: { type: "text", text: "partial" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled", usage: { inputTokens: 5, outputTokens: 2, cachedReadTokens: 0, cachedWriteTokens: 0 } } });
+      return;
+    }
+    if (mode === "missing-stop") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "m-m", content: { type: "text", text: "partial" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { usage: { inputTokens: 5, outputTokens: 2, cachedReadTokens: 0, cachedWriteTokens: 0 } } });
+      return;
+    }
+    if (mode === "no-context-update") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "m-nc", content: { type: "text", text: "ok" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 7, outputTokens: 3, cachedReadTokens: 0, cachedWriteTokens: 0 } } });
+      return;
+    }
+    if (mode === "hang-stubborn-child") {
+      const { spawn } = require("node:child_process");
+      const child = spawn(process.execPath, ["-e", 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'], { stdio: "ignore" });
+      fs.writeFileSync(${JSON.stringify(join(directory, "child.pid"))}, String(child.pid));
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "call-hung", name: "run_command", title: "stubborn", status: "in_progress", rawInput: {} } } });
       return;
     }
     if (mode === "partial-and-no-id") {
@@ -449,6 +485,38 @@ describe("Antigravity ACP runner and runtime", () => {
         "user:p2",
         "assistant:steered: p2",
       ]);
+
+      // Single-chunk stdout write containing P1 result + P2 text + P2 result keeps P2 before its answer.
+      writeFakeAgy(dir, "steer-single-chunk");
+      const singleChunkHistory = [];
+      const runtime5 = new AntigravityRuntime({
+        config: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        backend,
+        onEvent: async () => {},
+        now: () => 1,
+        history: async (event) => {
+          if (event.type === "message") {
+            singleChunkHistory.push(`${event.entry.type}:${event.entry.content}`);
+          }
+        },
+      });
+      const promise5 = runtime5.submit("p1");
+      await setTimeout(120);
+      runtime5.steer("p2");
+      const settlement5 = await promise5;
+      expect(settlement5.outcome).toEqual({ status: "succeeded", response: "steered: p2" });
+      expect(singleChunkHistory).toEqual([
+        "user:p1",
+        "assistant:before steer",
+        "user:p2",
+        "assistant:steered: p2",
+      ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -526,6 +594,38 @@ describe("Antigravity ACP runner and runtime", () => {
         kind: "assistant",
         content: [{ type: "text", text: "final reply" }],
       });
+
+      // Distinct user messageIds stay separate, and content: [] clears preview so rawOutput is used.
+      const distinctAndCleared = antigravityTraceItems([
+        {
+          sessionUpdate: "user_message_chunk",
+          messageId: "u1",
+          content: { type: "text", text: "first instruction" },
+        },
+        {
+          sessionUpdate: "user_message_chunk",
+          messageId: "u2",
+          content: { type: "text", text: "follow-up steer" },
+        },
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "c2",
+          name: "run_command",
+          status: "in_progress",
+          content: [{ type: "content", content: { type: "text", text: "stale preview" } }],
+        },
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "c2",
+          status: "completed",
+          content: [],
+          rawOutput: "final raw output",
+        },
+      ]);
+      expect(distinctAndCleared.filter((i) => i.kind === "input")).toHaveLength(2);
+      expect(distinctAndCleared.find((i) => i.kind === "tool_result").content).toEqual([
+        { type: "text", text: "final raw output" },
+      ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -579,6 +679,114 @@ describe("Antigravity ACP runner and runtime", () => {
       const interrupted = await pending;
       expect(interrupted.outcome).toEqual({ status: "interrupted" });
       expect(historyEvents.some((e) => e.type === "toolResult")).toBe(false);
+
+      // Non-auth RPC error mentioning "credentials" passes through without agy login guidance.
+      writeFakeAgy(dir, "git-credentials-error");
+      const gitErrRuntime = new AntigravityRuntime({
+        config: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        backend,
+        onEvent: async () => {},
+        now: () => 1,
+      });
+      const gitErr = await gitErrRuntime.submit("push");
+      expect(gitErr.outcome.status).toBe("failed");
+      expect(gitErr.outcome.failure.message).toContain("could not read credentials");
+      expect(gitErr.outcome.failure.message).not.toContain("agy login");
+
+      // Unexpected cancelled stopReason settles as interrupted; missing stopReason fails.
+      writeFakeAgy(dir, "cancelled-stop");
+      const cancelStopRuntime = new AntigravityRuntime({
+        config: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        backend,
+        onEvent: async () => {},
+        now: () => 1,
+      });
+      expect((await cancelStopRuntime.submit("go")).outcome).toEqual({ status: "interrupted" });
+
+      writeFakeAgy(dir, "missing-stop");
+      const missingStopRuntime = new AntigravityRuntime({
+        config: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        backend,
+        onEvent: async () => {},
+        now: () => 1,
+      });
+      expect((await missingStopRuntime.submit("go")).outcome.status).toBe("failed");
+
+      // Follow-up without usage_update preserves previous contextTokens instead of resetting to 0.
+      writeFakeAgy(dir, "no-context-update");
+      const usageEvents = [];
+      const resumedRuntime = new AntigravityRuntime({
+        config: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        restored: {
+          sessionId: "f394bb70-07c3-4d70-936b-d670ba2e766d",
+          usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0 },
+          contextTokens: 5000,
+          contextSize: 1048576,
+        },
+        backend,
+        onEvent: async (event) => {
+          if (event.type === "usage") usageEvents.push(event);
+        },
+        now: () => 1,
+      });
+      const noCtxRes = await resumedRuntime.submit("follow up");
+      expect(noCtxRes.outcome).toEqual({ status: "succeeded", response: "ok" });
+      expect(usageEvents.at(-1).contextTokens).toBe(5000);
+      expect(usageEvents.at(-1).contextWindow).toBe(1048576);
+
+      // Interrupting kills descendants ignoring SIGTERM via the backend's process-group SIGKILL.
+      writeFakeAgy(dir, "hang-stubborn-child");
+      const stubbornRuntime = new AntigravityRuntime({
+        config: {
+          kind: "antigravity",
+          relay: false,
+          model: launchModel.model,
+          effort: launchModel.reasoning,
+          workingDirectory: dir,
+        },
+        backend,
+        onEvent: async () => {},
+        now: () => 1,
+      });
+      const stubbornPending = stubbornRuntime.submit("stubborn");
+      await setTimeout(250);
+      const childPid = Number(readFileSync(join(dir, "child.pid"), "utf8"));
+      stubbornRuntime.interrupt();
+      expect((await stubbornPending).outcome).toEqual({ status: "interrupted" });
+      let alive = true;
+      for (let attempt = 0; attempt < 25 && alive; attempt++) {
+        try {
+          process.kill(childPid, 0);
+          await setTimeout(20);
+        } catch {
+          alive = false;
+        }
+      }
+      expect(alive).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

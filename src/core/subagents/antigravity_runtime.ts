@@ -138,8 +138,12 @@ export class AntigravityRuntime implements SubagentRuntime {
         cacheRead: this.usage.cacheRead + usage.cacheRead,
         cacheWrite: this.usage.cacheWrite + usage.cacheWrite,
       };
-      this.contextTokens = event.contextWindowUsageTokens;
-      if (event.contextWindow > 0) this.contextSize = event.contextWindow;
+      if (event.contextWindowUsageTokens !== undefined) {
+        this.contextTokens = event.contextWindowUsageTokens;
+      }
+      if (event.contextWindow !== undefined && event.contextWindow > 0) {
+        this.contextSize = event.contextWindow;
+      }
       await this.options.onEvent({
         type: "usage",
         entry: {
@@ -155,12 +159,17 @@ export class AntigravityRuntime implements SubagentRuntime {
         contextWindow: this.contextSize,
       });
     } else if (event.type === "result") {
-      if (
-        event.contextWindowUsageTokens !== this.contextTokens ||
-        (event.contextWindow > 0 && event.contextWindow !== this.contextSize)
-      ) {
-        this.contextTokens = event.contextWindowUsageTokens;
-        if (event.contextWindow > 0) this.contextSize = event.contextWindow;
+      const nextContextTokens =
+        event.contextWindowUsageTokens !== undefined
+          ? event.contextWindowUsageTokens
+          : this.contextTokens;
+      const nextContextSize =
+        event.contextWindow !== undefined && event.contextWindow > 0
+          ? event.contextWindow
+          : this.contextSize;
+      if (nextContextTokens !== this.contextTokens || nextContextSize !== this.contextSize) {
+        this.contextTokens = nextContextTokens;
+        this.contextSize = nextContextSize;
         await this.options.onEvent({
           type: "usage",
           entry: {

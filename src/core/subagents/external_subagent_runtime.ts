@@ -50,6 +50,7 @@ export type ExternalResultEvent = {
   type: "result";
   response: string;
   failed: boolean;
+  interrupted?: boolean;
 };
 
 // The bundle is shipped with Tau, not read from the agent's workspace. Sending it
@@ -289,7 +290,7 @@ export class ExternalSubagentRuntime<
     try {
       const completion = await this.run(prompt);
       outcome =
-        completion.status === "interrupted"
+        completion.status === "interrupted" || completion.result.interrupted
           ? { status: "interrupted" }
           : completion.result.failed
             ? {

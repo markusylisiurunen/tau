@@ -72,8 +72,8 @@ export const antigravityEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("usage"),
     usage: tokenUsageSchema,
-    contextWindowUsageTokens: tokenCount,
-    contextWindow: tokenCount,
+    contextWindowUsageTokens: tokenCount.optional(),
+    contextWindow: tokenCount.optional(),
   }),
   z.object({
     type: z.literal("tool"),
@@ -85,8 +85,9 @@ export const antigravityEventSchema = z.discriminatedUnion("type", [
     type: z.literal("result"),
     response: z.string().max(4 * 1024 * 1024),
     failed: z.boolean(),
-    contextWindowUsageTokens: tokenCount,
-    contextWindow: tokenCount,
+    interrupted: z.boolean().optional(),
+    contextWindowUsageTokens: tokenCount.optional(),
+    contextWindow: tokenCount.optional(),
   }),
   z.object({ type: z.literal("error"), message: z.string().max(8192) }),
 ]);

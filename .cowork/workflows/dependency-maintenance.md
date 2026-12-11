@@ -1,6 +1,6 @@
 ---
 target: repository
-schedule: "15 5 * * *"
+schedule: "0 5 * * 1,4,6"
 timezone: Europe/Helsinki
 notify: true
 persona: gpt-6.3-astra-chatgpt-coder

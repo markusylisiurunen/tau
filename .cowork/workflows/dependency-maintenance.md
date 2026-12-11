@@ -2,6 +2,7 @@
 target: repository
 schedule: "15 5 * * *"
 timezone: Europe/Helsinki
+notify: true
 persona: gpt-6.3-astra-chatgpt-coder
 reasoning: medium
 ---

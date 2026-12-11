@@ -87,16 +87,12 @@ Leave formatting and import order to `check`.
 
 **Dependency upgrades.** Update both `package.json` files and both lockfiles, and review `npm audit`. Accept compatible transitive updates, but leave upstream-owned versions alone. Keep `@types/node` on Tau's supported Node LTS major. For `pi-ai` and `pi-tui`, read the changelog and API changes in the refreshed reference checkout, then check Tau's imports and behavior. For `ses`, check code mode and update version-coupled config such as the Biome schema and `allowScripts` keys.
 
-**Releases** happen only when the user asks. They need `main`, a clean worktree, and passing verification. Otherwise stop and ask instead of cleaning up or switching branches yourself. A published GitHub Release triggers the npm publish and, if enabled, a deployment of the shared history service, also for prereleases.
+**Releases** happen only when the user asks. They need `main`, a clean worktree, and the full verification suite above to pass. Otherwise stop and ask instead of cleaning up or switching branches yourself. A published GitHub Release publishes to npm's `latest` tag and deploys the shared history service if enabled.
+
+Use `YYYY.M.N`: take the year and month in UTC without a leading zero on the month. Start at `N = 0` each month and increment it for each subsequent release that month. For example:
 
 ```sh
-# patch, or minor
-npm version patch && git push --follow-tags && gh release create v$(node -p "require('./package.json').version") --generate-notes
-
-# alpha prerelease
-if node -p "require('./package.json').version.includes('-alpha.')"; then npm version prerelease --preid alpha; else npm version preminor --preid alpha; fi
-git push --follow-tags
-gh release create v$(node -p "require('./package.json').version") --generate-notes --prerelease
+npm version 2026.12.0 && git push --follow-tags && gh release create v2026.12.0 --generate-notes
 ```
 
 <!-- agents:testing:start -->

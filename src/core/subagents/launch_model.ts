@@ -2,6 +2,12 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { listProviders } from "../models/catalog.js";
 import { parseModelId } from "../models/model_id.js";
 import { REASONING_LEVELS, ReasoningEffortSchema } from "../types.js";
+import {
+  ANTIGRAVITY_PROVIDER,
+  type AntigravityEffort,
+  allowedAntigravityEfforts,
+  resolveAntigravityModel,
+} from "./antigravity_models.js";
 import { CLAUDE_CODE_PROVIDER, resolveClaudeCodeModel } from "./claude_code_models.js";
 import type { SubagentLaunchModel } from "./types.js";
 
@@ -13,7 +19,11 @@ function parseProvider(raw: string): string | undefined {
     return undefined;
   }
 
-  if (provider !== CLAUDE_CODE_PROVIDER && !listProviders().includes(provider)) {
+  if (
+    provider !== CLAUDE_CODE_PROVIDER &&
+    provider !== ANTIGRAVITY_PROVIDER &&
+    !listProviders().includes(provider)
+  ) {
     return undefined;
   }
 
@@ -72,6 +82,24 @@ export function parseSubagentLaunchModel(
         kind: "claude-code",
         model,
         reasoning: reasoning.data,
+        normalized: `${provider}/${model.id}:${reasoning.data}`,
+      },
+    };
+  }
+  if (provider === ANTIGRAVITY_PROVIDER) {
+    const model = resolveAntigravityModel(modelIdPart);
+    if (!model) return { error: `unknown model '${provider}/${modelIdPart}'` };
+    const allowed = allowedAntigravityEfforts(model.id);
+    if (!allowed.includes(reasoning.data as AntigravityEffort)) {
+      return {
+        error: `Antigravity model '${model.id}' requires ${allowed.join(", ")} effort`,
+      };
+    }
+    return {
+      launchModel: {
+        kind: "antigravity",
+        model,
+        reasoning: reasoning.data as AntigravityEffort,
         normalized: `${provider}/${model.id}:${reasoning.data}`,
       },
     };

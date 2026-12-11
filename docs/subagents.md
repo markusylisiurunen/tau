@@ -96,3 +96,30 @@ These workers differ from native subagents:
 - They run with permission checks bypassed and the Claude Code sandbox disabled, so review the local Claude settings first.
 - They cannot start subagents or use Tau's `code` capabilities, `tau_docs`, or MCP connections. Hooks and automatic memory are off.
 - A follow-up resumes the same Claude session, also after a host restart, as long as Claude Code's saved session is still on the execution environment.
+
+## Antigravity subagents
+
+The `antigravity` provider runs an Antigravity CLI (`agy`) worker on your Antigravity account via `agy acp`. Agents manage these workers with the same methods.
+
+1. Install Antigravity CLI on the execution environment, with `agy` on its login-shell `PATH`.
+2. Sign in there with `agy login`. A login on another machine does not reach it.
+3. Add the combinations to allow (`gemini-4-hydrogen` and `gemini-4-neon` allow `low`, `medium`, `high`, or `xhigh`; `gemini-4-carbon` allows `low`, `medium`, or `high`):
+
+```json
+{
+  "subagents": {
+    "launchModels": [
+      "antigravity/gemini-4-neon:medium",
+      "antigravity/gemini-4-hydrogen:low",
+      "antigravity/gemini-4-carbon:high"
+    ]
+  }
+}
+```
+
+These workers differ from native subagents:
+
+- They use Antigravity's own prompt, tools, instructions, skills, hooks, and MCP configuration from the execution environment. Tau sets `TAU_SUBAGENT=1` in the worker environment so local hooks can distinguish these workers from interactive `agy` sessions.
+- They run with `--dangerously-skip-permissions` and without `--sandbox`, so review local Antigravity settings and hooks first.
+- They cannot use Tau's `code` capabilities, `tau_docs`, or MCP connections.
+- A follow-up resumes the same Antigravity session, also after a host restart, as long as Antigravity's saved session is still on the execution environment.

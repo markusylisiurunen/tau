@@ -1054,8 +1054,8 @@ export type SessionProtocolAgentRun = {
   createdAt: number;
   /** The main-agent history entry whose turn started this subagent's tree. */
   originHistoryEntryId: string;
-  /** The Claude Code session a Claude Code subagent resumes, once Claude Code reports it. */
-  claudeCodeSessionId?: string;
+  /** The external CLI session an external subagent resumes, once reported. */
+  externalSessionId?: string;
   run: SessionProtocolAgentRunState;
   costTotal: number;
   usage: {
@@ -2559,7 +2559,7 @@ const sessionProtocolAgentRunSchema = z
     workingDirectory: nonEmptyStringSchema,
     createdAt: z.number().finite(),
     originHistoryEntryId: nonEmptyStringSchema,
-    claudeCodeSessionId: z.string().uuid().optional(),
+    externalSessionId: nonEmptyStringSchema.optional(),
     run: sessionProtocolAgentRunStateSchema,
     costTotal: z.number().finite(),
     usage: sessionProtocolAgentUsageSchema,

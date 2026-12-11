@@ -1,11 +1,13 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ToolCardLine, ToolCardWrap } from "../tools/presentation.js";
 import type { Persona, PersonaSettings, ReasoningEffort } from "../types.js";
+import type { AntigravityEffort, AntigravityModel } from "./antigravity_models.js";
 import type { ClaudeCodeEffort, ClaudeCodeModel } from "./claude_code_models.js";
 
 export type SubagentLaunchModel = (
   | { kind: "native"; model: Model<Api>; reasoning: ReasoningEffort }
   | { kind: "claude-code"; model: ClaudeCodeModel; reasoning: ClaudeCodeEffort }
+  | { kind: "antigravity"; model: AntigravityModel; reasoning: AntigravityEffort }
 ) & { normalized: string };
 
 export type SubagentUsageSnapshot = {
@@ -70,7 +72,7 @@ export type SubagentStateSnapshot = {
   workingDirectory: string;
   createdAt: number;
   originHistoryEntryId: string;
-  claudeCodeSessionId?: string;
+  externalSessionId?: string;
   run: SubagentRunSnapshot;
   costTotal: number;
   usage: SubagentUsageSnapshot;
@@ -135,7 +137,18 @@ export type ClaudeCodeSubagentConfig = {
   workingDirectory: string;
 };
 
-export type SubagentRuntimeConfig = NativeSubagentConfig | ClaudeCodeSubagentConfig;
+export type AntigravitySubagentConfig = {
+  kind: "antigravity";
+  model: AntigravityModel;
+  relay: boolean;
+  effort: AntigravityEffort;
+  workingDirectory: string;
+};
+
+export type SubagentRuntimeConfig =
+  | NativeSubagentConfig
+  | ClaudeCodeSubagentConfig
+  | AntigravitySubagentConfig;
 
 export type ResolveSubagentPrompt = (options: { cwd: string; persona: Persona }) => Promise<string>;
 

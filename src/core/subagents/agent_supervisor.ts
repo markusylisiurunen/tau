@@ -65,7 +65,7 @@ type SubagentRecord = {
   workingDirectory: string;
   createdAt: number;
   originHistoryEntryId: string;
-  claudeCodeSessionId?: string;
+  externalSessionId?: string;
   personaId?: string;
   runtime: SubagentRuntime;
   run: SubagentRunSnapshot;
@@ -230,7 +230,9 @@ export class AgentSupervisor {
     const launch: SubagentLaunch =
       options.runtimeConfig.kind === "native"
         ? { kind: "native", config: options.runtimeConfig }
-        : { kind: "claude-code", config: options.runtimeConfig };
+        : options.runtimeConfig.kind === "antigravity"
+          ? { kind: "antigravity", config: options.runtimeConfig }
+          : { kind: "claude-code", config: options.runtimeConfig };
     const record = this.register(options, launch);
     this.startRun(record, options.prompt, "subagent_spawned");
     return this.read(record.id);
@@ -296,7 +298,7 @@ export class AgentSupervisor {
       workingDirectory,
       createdAt,
       originHistoryEntryId: parent?.originHistoryEntryId ?? options.originHistoryEntryId,
-      ...(saved?.claudeCodeSessionId ? { claudeCodeSessionId: saved.claudeCodeSessionId } : {}),
+      ...(saved?.externalSessionId ? { externalSessionId: saved.externalSessionId } : {}),
       personaId: options.personaId,
       runtime,
       run: saved
@@ -370,12 +372,12 @@ export class AgentSupervisor {
       );
     }
     if (config.kind === "claude-code") {
-      if (!state.claudeCodeSessionId) return undefined;
+      if (!state.externalSessionId) return undefined;
       return {
         kind: "claude-code",
         config,
         restored: {
-          sessionId: state.claudeCodeSessionId,
+          sessionId: state.externalSessionId,
           usage: {
             input: state.usage.input,
             output: state.usage.output,
@@ -383,6 +385,24 @@ export class AgentSupervisor {
             cacheWrite: state.usage.cacheWrite,
           },
           cost: state.costTotal,
+          contextTokens: state.usage.contextWindowUsageTokens,
+          contextSize: state.usage.contextWindow,
+        },
+      };
+    }
+    if (config.kind === "antigravity") {
+      if (!state.externalSessionId) return undefined;
+      return {
+        kind: "antigravity",
+        config,
+        restored: {
+          sessionId: state.externalSessionId,
+          usage: {
+            input: state.usage.input,
+            output: state.usage.output,
+            cacheRead: state.usage.cacheRead,
+            cacheWrite: state.usage.cacheWrite,
+          },
           contextTokens: state.usage.contextWindowUsageTokens,
           contextSize: state.usage.contextWindow,
         },
@@ -655,8 +675,8 @@ export class AgentSupervisor {
     if (record?.kind !== "delegated") return;
     if (event.type === "native_state") {
       await this.options.store.save(id, event.state);
-    } else if (event.type === "claude_code_session") {
-      record.claudeCodeSessionId = event.id;
+    } else if (event.type === "external_session") {
+      record.externalSessionId = event.id;
       await this.emit({ type: "subagent_updated", state: this.toSnapshot(record) });
     } else if (event.type === "activity") {
       await this.emit({
@@ -715,7 +735,7 @@ export class AgentSupervisor {
       workingDirectory: record.workingDirectory,
       createdAt: record.createdAt,
       originHistoryEntryId: record.originHistoryEntryId,
-      ...(record.claudeCodeSessionId ? { claudeCodeSessionId: record.claudeCodeSessionId } : {}),
+      ...(record.externalSessionId ? { externalSessionId: record.externalSessionId } : {}),
       run: structuredClone(record.run),
       costTotal: record.costTotal,
       usage: { ...record.usage },

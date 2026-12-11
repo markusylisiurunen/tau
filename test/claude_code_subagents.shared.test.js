@@ -222,7 +222,7 @@ describe("Claude Code supervised lifecycle", () => {
     const { id } = first.spawn();
     await first.supervisor.waitForIdle();
     const saved = first.supervisor.getSnapshot(id);
-    expect(saved.claudeCodeSessionId).toBe(sessionId);
+    expect(saved.externalSessionId).toBe(sessionId);
     first.supervisor.dispose();
 
     const conversation = [

@@ -1,5 +1,3 @@
-import type { Persona } from "../types.js";
-
 export const CLAUDE_CODE_PROVIDER = "claude-code";
 
 export const CLAUDE_CODE_MODEL_IDS = [
@@ -24,9 +22,3 @@ export const OPUS_PRESETS = (["low", "medium", "high"] as const).map((effort) =>
   effort,
   launchModel: `claude-code/claude-opus-5-5:${effort}`,
 }));
-
-export function opusPreset(persona: Persona) {
-  return persona.source === "builtin"
-    ? OPUS_PRESETS.find((preset) => preset.id === persona.id)
-    : undefined;
-}

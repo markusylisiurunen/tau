@@ -43,7 +43,7 @@ export function runCodeProgram(
       entryPath: program.entryPath,
       read: (path, signal) => readCodeModule(backend, path, signal),
     },
-    input,
+    input: input ?? null,
     maxOutputTokens: options.maxOutputTokens,
     signal: options.signal,
     timeoutMs: options.timeoutMs,

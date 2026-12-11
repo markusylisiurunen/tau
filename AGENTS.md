@@ -256,7 +256,7 @@ For Claude subagents, prefer the Claude Code models, which use subscription limi
 - Luna: `openai-codex/gpt-6-luna`; allowed efforts: low, medium, high, xhigh; default: `medium`.
 - Terra: `openai-codex/gpt-6.1-terra`; allowed efforts: low, medium, high; default: `medium`.
 - Sol: `openai-codex/gpt-6.2-sol`; allowed efforts: low, medium, high; default: `medium`.
-- Astra: `openai-codex/gpt-6.2-astra`; allowed efforts: low, medium, high; default: `medium`.
+- Astra: `openai-codex/gpt-6.3-astra`; allowed efforts: low, medium, high; default: `medium`.
 - Hydrogen: `google/gemini-4-hydrogen`; allowed efforts: low, medium, high; default: `medium`.
 - Neon: `google/gemini-4-neon`; allowed efforts: low, medium, high; default: `medium`.
 - Antigravity Neon: `antigravity/gemini-4-neon`; allowed efforts: low, medium, high; default: `medium`.

@@ -223,7 +223,7 @@
     },
     ".cowork/workflows/implement.md": {
       "type": "file",
-      "hash": "d290d1f88ee00a733d7657162ebba5a87cc8b090fe613b03a674e7d69882002a"
+      "hash": "d82e08c19c4e5974a93a72532c2c7e7bf376e36d8bb73870b55a38e36d8a7d84"
     },
     ".cowork/workflows/improve.md": {
       "type": "file",
@@ -247,7 +247,7 @@
     },
     ".tau/config.json": {
       "type": "file",
-      "hash": "2b71071ec8ac5cf70b19f238d2e82dc012eea1d8d5a2cbc4fc39ef0b7f25567a"
+      "hash": "7ee07a094bcaf716f64a861c83ac0baec977417a2f36946b2e4a7f4ffe49fa16"
     },
     ".tau/prompts/address-review-comments.md": {
       "type": "file",
@@ -371,7 +371,7 @@
     },
     ".tau/skills/tau-workflows/scripts/lib/review.js": {
       "type": "file",
-      "hash": "227c58e89d94f27733da8572b89c43a4750e22ef8a534aee93566c6372e9a7c4"
+      "hash": "d844df4e68141563b9479ae23acca2075a2053a43dbc4141f146f4a51d4a3656"
     },
     ".tau/skills/tau-workflows/scripts/lib/workflow.js": {
       "type": "file",
@@ -407,7 +407,7 @@
           "hash": "25596144a8b11d99cc06dfee753b11121d5fb86dc9844872d135f8d812158ea2"
         },
         "subagents": {
-          "hash": "627b662fc31b18c48e4ea52ecc18387657a8f60317cac92ff33a1fda59016293"
+          "hash": "c7ef23b5b6290ad7cf285e5fc2b0bf0db63d07e64d4e4ac61fab1a60fdc52709"
         }
       }
     }

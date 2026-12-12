@@ -60,3 +60,16 @@ it("bounds retained source data and discards the oldest records", () => {
     inbox.list().every((entry) => entry.title.length < 1024 && entry.body.length < 16384),
   ).toBe(true);
 });
+
+it("limits explicit notifications per job, including concurrent sends", async () => {
+  const inbox = new NotificationInbox();
+  const sender = (id) => {
+    const { api } = createNotificationsPackage(inbox, id);
+    return () => api.notify([{ title: "event" }], { signal: new AbortController().signal });
+  };
+  const send = sender("first");
+  await Promise.all(Array.from({ length: 16 }, send));
+  await expect(send()).rejects.toMatchObject({ code: "notification_limit" });
+  await sender("second")();
+  expect(inbox.list()).toHaveLength(17);
+});

@@ -48,7 +48,7 @@ params: {
 result: { sessionId: string }
 ```
 
-With `notifications`, the main agent is told when a subagent it started finishes, and starts a turn on its own for that. Set it to `false` when the end of a turn means the work is done, as in automations. The agent then gets no notifications and waits for its subagents within the turn.
+With `notifications`, subagents and [background code jobs](code-mode.md#background-programs) can notify the main agent and start a turn if it is idle. Set it to `false` when the end of a turn means the work is done, as in automations. The agent then waits within the turn for results it needs.
 
 `session.create` does not observe a session. `session.observe` starts updates on this connection and returns three starting states: `snapshot`, `pendingUserMessages`, and `subagentActivities`. Install all three before processing later messages. Several connections can observe one session, and each can change it.
 

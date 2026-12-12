@@ -81,8 +81,11 @@ export function formatCapabilitiesForPrompt(capabilities: AgentCapabilities): st
     );
   }
   if (!completionNotifications.available) {
+    const subagents = delegation.available
+      ? " Subagents you start won't notify you when they finish. Use `wait_for_agents` or `waitUntilIdle` before relying on their results."
+      : "";
     lines.push(
-      `- Completion notifications: ${completionNotifications.reason}. Wait for any subagents and code jobs you depend on before ending your turn. Background programs cannot send notifications either.`,
+      `- Completion notifications: ${completionNotifications.reason}. Background code jobs can't send updates or notify you when they finish. If you need a job's result, use \`wait_for_code_jobs\` to wait for it within this turn.${subagents}`,
     );
   }
   if (!web.available) {

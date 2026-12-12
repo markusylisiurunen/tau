@@ -1,23 +1,20 @@
 # @tau/agents
 
-Start workers, steer and wait for them, and read what they did. You can manage the workers you started and the workers they started. Follow the delegation policy in your instructions. Workers keep running when a program ends or is cancelled.
+Start and steer workers and read what they did. You can manage the workers you started and the workers they started. Follow the delegation policy in your instructions. Workers keep running when a program ends or is cancelled.
 
 ```js
-import { readResponse, spawn, waitUntilIdle } from "@tau/agents";
+import { spawn } from "@tau/agents";
 import { printText } from "@tau/core";
 
-const areas = ["src/auth", "src/billing"];
-const workers = await Promise.all(areas.map((area) =>
-  spawn(`Review ${area} for unchecked errors. Report file, line, and problem.`, {
-    title: `Review ${area}`,
-  })));
-for (const [index, { id }] of workers.entries()) {
-  const worker = await waitUntilIdle(id);
-  printText(`## ${areas[index]}\n` + (worker.reason === "completed"
-    ? await readResponse(id)
-    : `worker ${id} ended: ${worker.reason}`));
-}
+const worker = await spawn("Review src/auth for unchecked errors. Report file, line, and problem.", {
+  title: "Review src/auth",
+});
+printText(`${worker.id}: notifyOnCompletion=${worker.notifyOnCompletion}`);
 ```
+
+Leave `notifyOnCompletion` at its default. When `spawn` returns `true` for that field, do independent work, then end your turn if the worker is still running. Its notification starts a new turn if you are idle. For a completed turn, use `readResponse(id)` to get the reply.
+
+When the field is `false`, wait for any result you need before ending your turn. If the user explicitly requests a same-turn wait or a program consumes the result directly, set `notifyOnCompletion: false` at launch to avoid a second delivery. Use `wait_for_agents` in the conversation or `waitUntilIdle(id)` in a program.
 
 ## API
 
@@ -107,7 +104,7 @@ The prompt must carry all the context a worker needs. A worker inherits your mod
 
 `sendInput` with `"queue"` starts a separate turn after current work, and `"steer"` delivers the message during the current turn as soon as possible. Either starts a turn when the worker is idle. `interrupt` stops the turn and drops pending input, and by default waits until the worker has stopped. `scope: "subtree"` includes the worker's descendants. Background jobs that workers started keep running.
 
-Completion notifications tell you when a worker you started finishes, so you can end your turn and continue when it does. When your instructions list them as unavailable, wait for workers before you rely on their results. `notifyOnCompletion: true` and `setCompletionNotification` then fail with `unavailable`.
+When your instructions list completion notifications as unavailable, `notifyOnCompletion: true` and `setCompletionNotification` fail with `unavailable`.
 
 `waitUntilIdle` returns once the worker has no active turn or pending input, also after a failed or interrupted turn. It does not wait for the worker's descendants or jobs, and cancelling the wait leaves the worker running.
 

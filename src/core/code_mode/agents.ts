@@ -119,7 +119,7 @@ export function resolveSavedSubagentConfig(
 }
 
 export const agentsPackageDescription =
-  "Start, steer, and wait for worker agents, and read what they did.";
+  "Start and steer workers, receive completion notifications, and read what they did.";
 
 const AGENTS_FUNCTIONS = [
   "launchOptions",

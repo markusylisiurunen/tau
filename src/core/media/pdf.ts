@@ -1,5 +1,4 @@
 import { basename, join } from "node:path";
-import sharp from "sharp";
 import { unavailableError } from "../agent/capabilities.js";
 import { getMistralApiKey } from "../config/schema.js";
 import { type MistralDocumentOcrPage, ocrMistralDocument } from "../utils/mistral_document_ocr.js";
@@ -170,6 +169,7 @@ export async function unpackPdf(
     }
     if (rendered.length !== ocr.pages.length)
       throw new Error("OCR and rendered page counts differ");
+    const { default: sharp } = await import("sharp");
     for (const [i, { patchPaths }] of pages.entries()) {
       ctx.signal.throwIfAborted();
       const name = formatPageName(i + 1);

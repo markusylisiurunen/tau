@@ -6,15 +6,17 @@ import type { AgentStateRecovery, AgentSubturnResult } from "../core/agent/agent
 import type { AgentEvent, AgentTurnFailure } from "../core/agent/events.js";
 import { parsePrompt } from "../core/config/content_loader.js";
 import type { SessionConfig } from "../core/config/index.js";
+import type { SessionRuntimeConfigResult } from "../core/config/runtime.js";
 import { AgentHistoryRecorder } from "../core/history/agent_history_recorder.js";
 import type { HistoryManager } from "../core/history/history_manager.js";
 import { HistoryRecorder } from "../core/history/recorder.js";
 import type { HistoryRemoteTarget } from "../core/history/types.js";
 import { McpManager } from "../core/mcp/manager.js";
-import type { RemoteModelCatalogSnapshot } from "../core/models/remote_catalog.js";
+import type { LoadedModelResolver } from "../core/models/catalog.js";
 import { resolvePersonaSelection } from "../core/persona_selection.js";
 import { ChatRuntime, type ChatRuntimeEnvironment } from "../core/runtime/chat_runtime.js";
 import type { CoreDeps } from "../core/runtime/deps.js";
+import { createRuntimePromptContext } from "../core/runtime/runtime_bootstrap.js";
 import {
   type AutoCompactDefaults,
   getEffectiveAutoCompactThresholdTokens,
@@ -37,6 +39,7 @@ import {
 import type {
   ExecutionEnvironment,
   ExecutionEnvironmentResolver,
+  ExecutionRuntimeContext,
 } from "../execution/execution_environment.js";
 import type {
   SessionProtocolAgentRun,
@@ -127,17 +130,17 @@ const HISTORY_UNAVAILABLE_NOTICE_ID = "notice-history-unavailable";
 export type LocalSessionResolvedBootstrap = SessionBootstrap;
 
 export type LocalSessionBootstrapResolver = (args: {
-  executionEnvironment: ExecutionEnvironment;
-  remoteCatalog: RemoteModelCatalogSnapshot;
+  cwd: string;
+  runtime: SessionRuntimeConfigResult;
   recovering: boolean;
-}) => Promise<LocalSessionResolvedBootstrap>;
+}) => LocalSessionResolvedBootstrap;
 
 export type LocalSessionHostSessionOptions = {
   autoCompactDefaults?: AutoCompactDefaults;
   executionEnvironmentResolver: ExecutionEnvironmentResolver;
   includeAgentContext: boolean;
   environment: ChatRuntimeEnvironment;
-  getRemoteModelCatalog: () => RemoteModelCatalogSnapshot;
+  getModelResolver: () => LoadedModelResolver;
   recordUsage?: UsageRecorder;
   deps?: CoreDeps;
 } & (
@@ -235,47 +238,12 @@ export class LocalSessionHost implements TauSessionHost {
     let lease: SessionLease | undefined;
     try {
       lease = await this.acquireSessionLease(sessionId);
-      const result = await executionEnvironment
-        .getToolExecutionBackend()
-        .runNodeScript('process.stdout.write(require("node:os").hostname())', [], {
-          timeoutMs: 30_000,
-          maxCaptureBytes: 4_096,
-        });
-      if (
-        result.exitCode !== 0 ||
-        result.truncated ||
-        result.timedOut ||
-        result.aborted ||
-        !result.stdout.trim()
-      ) {
-        const reason = result.timedOut
-          ? "probe timed out"
-          : result.aborted
-            ? "probe aborted"
-            : result.truncated
-              ? "probe exceeded the capture limit"
-              : result.exitCode !== 0
-                ? `probe exited with code ${result.exitCode}`
-                : "probe returned an empty hostname";
-        const output = result.output.trim();
-        throw new Error(
-          `failed to determine execution machine hostname: ${reason}${output ? `: ${output}` : ""}`,
-        );
-      }
-      const attributes = parseSessionAttributes({
-        ...input.attributes,
-        machine: result.stdout.trim(),
-        cwd: executionEnvironment.snapshot().cwd,
-      });
       hostedSession = await this.createLocalSessionHandle(
         sessionId,
         lease,
         executionEnvironment,
         undefined,
-        {
-          ...input,
-          attributes,
-        },
+        input,
       );
     } catch (error) {
       await lease?.release();
@@ -355,22 +323,36 @@ export class LocalSessionHost implements TauSessionHost {
     createParams?: SessionProtocolCreateParams,
     forceNextSnapshotRevision = false,
   ): Promise<LocalHostedSessionHandle> {
-    const remoteCatalog = this.sessionOptions.getRemoteModelCatalog();
-    const bootstrap = await this.resolveSessionBootstrap(
-      executionEnvironment,
-      remoteCatalog,
-      committedSnapshot !== undefined,
-    );
+    const runtimeContext = await executionEnvironment.inspectSession({
+      includeAgentContext: this.sessionOptions.includeAgentContext,
+      modelResolver: this.sessionOptions.getModelResolver(),
+    });
+    const cwd = executionEnvironment.snapshot().cwd;
+    if (createParams) {
+      createParams = {
+        ...createParams,
+        attributes: parseSessionAttributes({
+          ...createParams.attributes,
+          machine: runtimeContext.machine,
+          cwd,
+        }),
+      };
+    }
+    const resolver = this.sessionOptions.resolveSessionBootstrap;
+    const bootstrap = resolver
+      ? cloneResolvedBootstrap(
+          resolver({
+            cwd,
+            runtime: runtimeContext.runtime,
+            recovering: committedSnapshot !== undefined,
+          }),
+        )
+      : this.defaultSessionBootstrap();
     if (committedSnapshot) {
       this.applySnapshotSettingsToBootstrap(bootstrap, committedSnapshot);
     } else if (createParams) {
       this.applyCreateParamsToBootstrap(bootstrap, createParams);
     }
-    const runtimeContext = await executionEnvironment.resolveRuntimeContext({
-      cwd: executionEnvironment.snapshot().cwd,
-      discoveredSkills: bootstrap.discoveredSkills,
-      includeAgentContext: this.sessionOptions.includeAgentContext,
-    });
     const mcp = new McpManager(
       executionEnvironment.snapshot().kind === "local" ? bootstrap.config.mcpServers : {},
     );
@@ -403,7 +385,7 @@ export class LocalSessionHost implements TauSessionHost {
     sessionId: string,
     lease: SessionLease,
     executionEnvironment: ExecutionEnvironment,
-    runtimeContext: Awaited<ReturnType<ExecutionEnvironment["resolveRuntimeContext"]>>,
+    runtimeContext: ExecutionRuntimeContext,
     bootstrap: LocalSessionResolvedBootstrap,
     catalog: SessionProtocolContentCatalogSnapshot,
     mcp: McpManager,
@@ -435,7 +417,10 @@ export class LocalSessionHost implements TauSessionHost {
       clientTools: () => this.clientToolBroker.getToolDefinitions(sessionId),
       modelResolver: bootstrap.modelResolver,
       resolveSubagentPrompt,
-      promptContext: runtimeContext.promptBootstrap.promptContext,
+      promptContext: createRuntimePromptContext(
+        runtimeContext.promptBootstrap,
+        bootstrap.discoveredSkills,
+      ),
       eventSink: async (event) => await hostedSession.enqueueRuntimeEvent(event),
       subagentEventSink: async (event) => await hostedSession.recordSubagentEvent(event),
       history: this.history.query(this.historyRemote),
@@ -480,7 +465,7 @@ export class LocalSessionHost implements TauSessionHost {
       catalog,
       mcp,
       bootstrap,
-      this.sessionOptions.getRemoteModelCatalog,
+      this.sessionOptions.getModelResolver,
       this.sessionOptions.includeAgentContext,
       executionEnvironment,
       this.store,
@@ -528,20 +513,6 @@ export class LocalSessionHost implements TauSessionHost {
         await owned.settlement;
       },
     };
-  }
-
-  private async resolveSessionBootstrap(
-    executionEnvironment: ExecutionEnvironment,
-    remoteCatalog: RemoteModelCatalogSnapshot,
-    recovering: boolean,
-  ): Promise<LocalSessionResolvedBootstrap> {
-    const resolver = this.sessionOptions.resolveSessionBootstrap;
-    if (!resolver) {
-      return this.defaultSessionBootstrap();
-    }
-
-    const bootstrap = await resolver({ executionEnvironment, remoteCatalog, recovering });
-    return cloneResolvedBootstrap(bootstrap);
   }
 
   private applySnapshotSettingsToBootstrap(
@@ -994,7 +965,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     private catalog: SessionProtocolContentCatalogSnapshot,
     private readonly mcp: McpManager,
     private bootstrap: LocalSessionResolvedBootstrap,
-    private readonly getLatestRemoteModelCatalog: () => RemoteModelCatalogSnapshot,
+    private readonly getModelResolver: () => LoadedModelResolver,
     private readonly includeAgentContext: boolean,
     private readonly executionEnvironment: ExecutionEnvironment,
     private readonly store: SessionStore,
@@ -1649,22 +1620,16 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   async reload(): Promise<SessionProtocolReloadResult> {
     this.assertActive();
     return await this.trackActiveWork(async () => {
-      const remoteCatalog = this.getLatestRemoteModelCatalog();
-      const runtimeConfig = await this.executionEnvironment.resolveRuntimeConfig(
-        this.executionEnvironment.snapshot().cwd,
-        { remoteCatalog },
-      );
+      const runtimeContext = await this.executionEnvironment.inspectSession({
+        includeAgentContext: this.includeAgentContext,
+        modelResolver: this.getModelResolver(),
+      });
+      const runtimeConfig = runtimeContext.runtime;
       if (runtimeConfig.personas.length === 0) {
         throw new Error("reload failed: no personas available");
       }
 
       const personas = runtimeConfig.personas.map(clonePersona);
-      const runtimeContext = await this.executionEnvironment.resolveRuntimeContext({
-        cwd: this.executionEnvironment.snapshot().cwd,
-        discoveredSkills: runtimeConfig.skills,
-        includeAgentContext: this.includeAgentContext,
-      });
-
       return await this.enqueueConfigurationMutation(async () => {
         const currentPersonaId = this.runtime.persona.id.toLowerCase();
         const nextPersona = clonePersona(
@@ -1677,7 +1642,9 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           runtimeConfig.config,
           runtimeConfig.bootstrap.modelResolver.resolveModel,
         );
-        this.runtime.updatePromptContext(runtimeContext.promptBootstrap.promptContext);
+        this.runtime.updatePromptContext(
+          createRuntimePromptContext(runtimeContext.promptBootstrap, runtimeConfig.skills),
+        );
         this.runtime.setPersona(nextPersona);
         this.bootstrap = {
           persona: clonePersona(nextPersona),

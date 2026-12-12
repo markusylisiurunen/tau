@@ -3,6 +3,7 @@ import type { HostConfig } from "../core/config/ownership.js";
 import { resolveHistoryRemoteTarget } from "../core/history/config.js";
 import { HistoryManager } from "../core/history/history_manager.js";
 import { getDefaultHistoryDatabasePath } from "../core/history/local_history_store.js";
+import { type LoadedModelResolver, loadModelResolver } from "../core/models/catalog.js";
 import {
   getDefaultModelCatalogStorePath,
   RemoteModelCatalog,
@@ -12,6 +13,7 @@ import type { AutoCompactDefaults } from "../core/session/auto_compaction_thresh
 import { createLocalToolExecutionBackend } from "../core/tools/execution_backend.js";
 import { CompositeExecutionEnvironmentResolver } from "../execution/execution_environment.js";
 import { LocalExecutionEnvironmentResolver } from "../execution/local_execution_environment.js";
+import type { PreparedLocalSession } from "../execution/prepare_local_session.js";
 import { LocalSessionHost } from "../host/local_session_host.js";
 import { resolveSessionBootstrap } from "../host/session_bootstrap.js";
 import type { SessionProtocolPersonaOverrides } from "../protocol/session_protocol.js";
@@ -20,14 +22,17 @@ import { InProcessSessionProtocolTransport } from "../transport/in_process_sessi
 import { createTauSdkClientFromTransport, resolveTauSdkInitializeParams } from "./session.js";
 import type { TauSdkClient, TauSdkClientOptions } from "./types.js";
 
+type LocalRuntimeOptions = {
+  initialSession?: { local: PreparedLocalSession; modelResolver: LoadedModelResolver };
+  remoteModelCatalog?: RemoteModelCatalog;
+  autoCompactDefaults?: AutoCompactDefaults;
+  initialPersonaSelection?: { personaId: string | null } & SessionProtocolPersonaOverrides;
+};
+
 export async function createTauSdkClientWithHostConfig(
   options: TauSdkClientOptions,
   config: HostConfig,
-  runtimeOptions: {
-    remoteModelCatalog?: RemoteModelCatalog;
-    autoCompactDefaults?: AutoCompactDefaults;
-    initialPersonaSelection?: { personaId: string | null } & SessionProtocolPersonaOverrides;
-  } = {},
+  runtimeOptions: LocalRuntimeOptions = {},
 ): Promise<TauSdkClient> {
   resolveTauSdkInitializeParams(options.initialize, options.clientTools);
   const host = await createInProcessSdkHost(options, config, runtimeOptions);
@@ -41,11 +46,7 @@ export async function createTauSdkClientWithHostConfig(
 async function createInProcessSdkHost(
   options: TauSdkClientOptions,
   config: HostConfig,
-  runtimeOptions: {
-    remoteModelCatalog?: RemoteModelCatalog;
-    autoCompactDefaults?: AutoCompactDefaults;
-    initialPersonaSelection?: { personaId: string | null } & SessionProtocolPersonaOverrides;
-  },
+  runtimeOptions: LocalRuntimeOptions,
 ): Promise<LocalSessionHost> {
   const deps = createDefaultCoreDeps();
   const home = deps.env.home() || process.env.HOME || homedir();
@@ -58,6 +59,7 @@ async function createInProcessSdkHost(
   const localResolver = new LocalExecutionEnvironmentResolver({
     home,
     toolBackend,
+    initial: runtimeOptions.initialSession?.local,
   });
   const resolvers: ConstructorParameters<typeof CompositeExecutionEnvironmentResolver>[0] = {
     local: localResolver,
@@ -87,6 +89,8 @@ async function createInProcessSdkHost(
     };
   }
 
+  let initialResolver = runtimeOptions.initialSession?.modelResolver;
+  const initialPersonaSelection = runtimeOptions.initialPersonaSelection;
   const host = new LocalSessionHost({
     autoCompactDefaults: runtimeOptions.autoCompactDefaults,
     store: new FileSessionStore({ directory: getDefaultSessionStoreDirectory(home) }),
@@ -99,19 +103,22 @@ async function createInProcessSdkHost(
     ...(onShutdown ? { onShutdown } : {}),
     executionEnvironmentResolver,
     includeAgentContext: !options.noAgentContextFiles,
-    getRemoteModelCatalog: () => remoteModelCatalog.snapshot(),
+    getModelResolver: () => {
+      const resolver =
+        initialResolver ?? loadModelResolver({ remoteCatalog: remoteModelCatalog.snapshot() });
+      initialResolver = undefined;
+      return resolver;
+    },
     environment: {
       now: () => deps.clock.now(),
     },
     deps,
-    resolveSessionBootstrap: async ({ executionEnvironment, remoteCatalog, recovering }) =>
-      await resolveSessionBootstrap({
-        executionEnvironment,
-        remoteCatalog,
-        recovering,
+    resolveSessionBootstrap: (session) =>
+      resolveSessionBootstrap({
+        ...session,
         hostProviders: config,
-        personaRequest: runtimeOptions.initialPersonaSelection
-          ? { selection: runtimeOptions.initialPersonaSelection }
+        personaRequest: initialPersonaSelection
+          ? { selection: initialPersonaSelection }
           : { persona: options.persona, reasoning: options.reasoning },
         onDiagnostic: options.onDiagnostic,
       }),

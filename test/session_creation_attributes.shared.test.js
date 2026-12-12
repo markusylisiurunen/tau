@@ -25,7 +25,7 @@ describe("session creation attributes", () => {
       }
       createRepository(join(root, "repo-00-duplicate"), `${repositories[0]}.git`);
 
-      const attributes = createLocalTuiSessionAttributes(root);
+      const attributes = createLocalTuiSessionAttributes(root, {});
       const included = attributes.repository.split(",");
 
       expect(attributes.repository.length).toBeLessThanOrEqual(1_024);
@@ -36,13 +36,12 @@ describe("session creation attributes", () => {
   });
 
   it("omits an individually oversized repository reference", () => {
-    const root = mkdtempSync(join(tmpdir(), "tau-session-attributes-"));
-    try {
-      createRepository(root, `https://github.com/example/${"x".repeat(1_024)}.git`);
-
-      expect(createLocalTuiSessionAttributes(root)).toEqual({ source: "tui" });
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    const root = process.cwd();
+    expect(
+      createLocalTuiSessionAttributes(root, {
+        repoRoot: root,
+        repository: `github.com/example/${"x".repeat(1024)}`,
+      }),
+    ).toEqual({ source: "tui" });
   });
 });

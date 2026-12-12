@@ -1,5 +1,6 @@
 import { loadSkillsFromToolBackend } from "../core/config/runtime_config_snapshot.js";
 import type { McpServerSummary } from "../core/mcp/manager.js";
+import { createRuntimePromptContext } from "../core/runtime/runtime_bootstrap.js";
 import { composeSubagentSystemPrompt } from "../core/runtime/session_prompt_composer.js";
 import type { ResolveSubagentPrompt } from "../core/subagents/types.js";
 import type { ExecutionEnvironment } from "../execution/execution_environment.js";
@@ -44,8 +45,7 @@ export async function resolveDirectoryPromptContext(
   });
   const runtimeContext = await environment.resolveRuntimeContext({
     cwd,
-    discoveredSkills: skills,
     includeAgentContext,
   });
-  return runtimeContext.promptBootstrap.promptContext;
+  return createRuntimePromptContext(runtimeContext.promptBootstrap, skills);
 }

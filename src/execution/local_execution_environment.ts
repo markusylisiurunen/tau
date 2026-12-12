@@ -1,20 +1,24 @@
-import type { ToolExecutionBackend } from "../core/tools/execution_backend.js";
+import type { EnvironmentBackend } from "../core/tools/execution_backend.js";
 import type {
   SessionProtocolExecutionEnvironmentInput,
   SessionProtocolExecutionEnvironmentSnapshot,
   SessionProtocolLocalExecutionEnvironmentSnapshot,
 } from "../protocol/session_protocol.js";
 import type { ExecutionEnvironmentResolver } from "./execution_environment.js";
+import type { PreparedLocalSession } from "./prepare_local_session.js";
 import { ToolBackendExecutionEnvironment } from "./tool_backend_execution_environment.js";
 
 export class LocalExecutionEnvironment extends ToolBackendExecutionEnvironment<SessionProtocolLocalExecutionEnvironmentSnapshot> {
   readonly kind = "local" as const;
 
+  private initial?: PreparedLocalSession;
+
   constructor(options: {
+    initial?: PreparedLocalSession;
     cwd: string;
     home: string;
     env?: Record<string, string>;
-    backend: ToolExecutionBackend;
+    backend: EnvironmentBackend;
   }) {
     super({
       snapshot: {
@@ -26,19 +30,34 @@ export class LocalExecutionEnvironment extends ToolBackendExecutionEnvironment<S
       backend: options.backend,
       env: options.env,
     });
+    const { initial } = options;
+    if (initial && initial.cwd === this.cwd && initial.home === this.home && !options.env) {
+      this.initial = initial;
+    }
+  }
+
+  protected override async inspectFiles(includeAgentContext: boolean) {
+    const initial = this.initial;
+    this.initial = undefined;
+    return initial?.includeAgentContext === includeAgentContext
+      ? initial.files
+      : super.inspectFiles(includeAgentContext);
   }
 }
 
 export type LocalExecutionEnvironmentResolverOptions = {
   home: string;
-  toolBackend: ToolExecutionBackend;
+  toolBackend: EnvironmentBackend;
+  initial?: PreparedLocalSession;
 };
 
 export class LocalExecutionEnvironmentResolver implements ExecutionEnvironmentResolver {
+  private initial?: PreparedLocalSession;
   private readonly home: string;
-  private readonly toolBackend: ToolExecutionBackend;
+  private readonly toolBackend: EnvironmentBackend;
 
   constructor(options: LocalExecutionEnvironmentResolverOptions) {
+    this.initial = options.initial;
     this.home = options.home;
     this.toolBackend = options.toolBackend;
   }
@@ -47,7 +66,15 @@ export class LocalExecutionEnvironmentResolver implements ExecutionEnvironmentRe
     if (input.kind !== "local") {
       throw new Error(`unsupported execution environment kind '${input.kind}'`);
     }
-    return this.createLocalEnvironment(input.cwd, this.home, input.env ?? {});
+    const initial = this.initial;
+    this.initial = undefined;
+    return new LocalExecutionEnvironment({
+      cwd: input.cwd,
+      home: this.home,
+      env: input.env,
+      backend: this.toolBackend,
+      initial,
+    });
   }
 
   canRestore(snapshot: SessionProtocolExecutionEnvironmentSnapshot): boolean {
@@ -58,19 +85,6 @@ export class LocalExecutionEnvironmentResolver implements ExecutionEnvironmentRe
     if (snapshot.kind !== "local") {
       throw new Error(`unsupported execution environment kind '${snapshot.kind}'`);
     }
-    return this.createLocalEnvironment(snapshot.cwd, snapshot.home, snapshot.env ?? {});
-  }
-
-  private createLocalEnvironment(
-    cwd: string,
-    home: string,
-    env: Record<string, string>,
-  ): LocalExecutionEnvironment {
-    return new LocalExecutionEnvironment({
-      cwd,
-      home,
-      env,
-      backend: this.toolBackend,
-    });
+    return new LocalExecutionEnvironment({ ...snapshot, backend: this.toolBackend });
   }
 }

@@ -12,7 +12,10 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { resolveRuntimePromptBootstrap } from "../dist/core/runtime/runtime_bootstrap.js";
+import {
+  createRuntimePromptContext,
+  resolveRuntimePromptBootstrap,
+} from "../dist/core/runtime/runtime_bootstrap.js";
 import {
   AUTO_COMPACTION_ARCHIVE_DOCUMENTATION,
   createAutoCompactionArchiver,
@@ -45,7 +48,6 @@ import {
 describe("runtime prompt bootstrap", () => {
   it("keeps ancestor AGENTS files when resolving prompt context through a command", async () => {
     const resolved = await resolveRuntimePromptBootstrap({
-      discoveredSkills: [],
       cwd: "/workspace/repo",
       home: "/workspace",
       includeAgentContext: true,
@@ -53,7 +55,7 @@ describe("runtime prompt bootstrap", () => {
         async runNodeScript(_script, args) {
           expect(args[0]).toBe("/workspace/repo");
           return {
-            output: JSON.stringify({
+            stdout: JSON.stringify({
               platform: "linux",
               repoRoot: "/workspace/repo",
               repositoryRemote: "git@GitHub.com:example/repo.git",
@@ -87,17 +89,20 @@ describe("runtime prompt bootstrap", () => {
         cwd,
         home,
         includeAgentContext: false,
-        discoveredSkills: ["alpha", "beta"].map((name) => ({
-          name,
-          description: `${name} skill`,
-          path: join(cwd, name, "SKILL.md"),
-        })),
         backend: createLocalToolExecutionBackend(),
       });
       expect(resolved.agentsFiles).toEqual([]);
       expect(resolved.promptContext.projectContextBlock).toBeUndefined();
-      expect(resolved.promptContext.skillsBlock).toContain("alpha");
-      expect(resolved.promptContext.skillsBlock).toContain("beta");
+      const context = createRuntimePromptContext(
+        resolved,
+        ["alpha", "beta"].map((name) => ({
+          name,
+          description: `${name} skill`,
+          path: join(cwd, name, "SKILL.md"),
+        })),
+      );
+      expect(context.skillsBlock).toContain("alpha");
+      expect(context.skillsBlock).toContain("beta");
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -118,7 +123,6 @@ describe("runtime prompt bootstrap", () => {
 
     try {
       const resolved = await resolveRuntimePromptBootstrap({
-        discoveredSkills: [],
         cwd: home,
         home,
         includeAgentContext: true,
@@ -148,7 +152,6 @@ describe("runtime prompt bootstrap", () => {
 
     try {
       const resolved = await resolveRuntimePromptBootstrap({
-        discoveredSkills: [],
         cwd: repo,
         home,
         includeAgentContext: true,

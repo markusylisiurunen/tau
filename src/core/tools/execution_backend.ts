@@ -157,11 +157,16 @@ export interface ToolExecutionBackend {
   listDir(path: string): Promise<ListDirResult>;
 }
 
+// Only target backends can run trusted helpers with their own Node runtime, without a login shell.
+export interface EnvironmentBackend extends ToolExecutionBackend {
+  runNodeHelper: ToolExecutionBackend["runNodeScript"];
+}
+
 type LocalBackendDeps = Pick<CoreDeps, "spawn" | "env">;
 
 export function createLocalToolExecutionBackend(
   deps?: Partial<LocalBackendDeps>,
-): ToolExecutionBackend {
+): EnvironmentBackend {
   const envProvider = deps?.env?.env ?? (() => process.env);
   const cwdProvider = deps?.env?.cwd ?? (() => process.cwd());
   const spawnCapture = deps?.spawn ?? spawnWithCapture;
@@ -172,34 +177,30 @@ export function createLocalToolExecutionBackend(
     ...env,
   });
 
-  const runBash: ToolExecutionBackend["runBash"] = async (command, options = {}) => {
+  const run = async (command: string, args: string[], options: BashExecutionOptions) => {
     const effectiveTimeoutMs =
       typeof options.timeoutMs === "number" &&
       Number.isFinite(options.timeoutMs) &&
       options.timeoutMs > 0
         ? options.timeoutMs
         : undefined;
-    const result = await spawnCapture(
-      "bash",
-      ["-lc", applyBashCommand(command), ...(options.args ?? [])],
-      {
-        stdio: options.stdin === undefined ? ["ignore", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
-        env: resolveEnvironment(applyBashEnvironment(options.env)),
-        detached: true,
-        killProcessGroup: true,
-        cwd: resolveCwd(options.cwd),
-        onStarted: options.onStarted,
-        onOutput: options.onOutput,
-        signal: options.signal,
-        timeoutMs: effectiveTimeoutMs,
-        maxCaptureBytes: options.maxCaptureBytes ?? DEFAULT_COMMAND_CAPTURE_BYTES,
-        maxCaptureMode: options.terminateOnCaptureLimit ? "terminate" : "ignore",
-        maxCaptureStrategy: options.terminateOnCaptureLimit ? "head" : "tail",
-        captureOutput: "combined-and-split",
-        killGraceMs: COMMAND_KILL_GRACE_MS,
-        ...(options.stdin !== undefined ? { input: options.stdin } : {}),
-      },
-    );
+    const result = await spawnCapture(command, args, {
+      stdio: options.stdin === undefined ? ["ignore", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
+      env: resolveEnvironment(applyBashEnvironment(options.env)),
+      detached: true,
+      killProcessGroup: true,
+      cwd: resolveCwd(options.cwd),
+      onStarted: options.onStarted,
+      onOutput: options.onOutput,
+      signal: options.signal,
+      timeoutMs: effectiveTimeoutMs,
+      maxCaptureBytes: options.maxCaptureBytes ?? DEFAULT_COMMAND_CAPTURE_BYTES,
+      maxCaptureMode: options.terminateOnCaptureLimit ? "terminate" : "ignore",
+      maxCaptureStrategy: options.terminateOnCaptureLimit ? "head" : "tail",
+      captureOutput: "combined-and-split",
+      killGraceMs: COMMAND_KILL_GRACE_MS,
+      ...(options.stdin !== undefined ? { input: options.stdin } : {}),
+    });
 
     return {
       output: result.output ?? "",
@@ -213,6 +214,8 @@ export function createLocalToolExecutionBackend(
     };
   };
 
+  const runBash: ToolExecutionBackend["runBash"] = (command, options = {}) =>
+    run("bash", ["-lc", applyBashCommand(command), ...(options.args ?? [])], options);
   const runNodeScript: ToolExecutionBackend["runNodeScript"] = (script, args = [], options = {}) =>
     runBash('exec "$0" "$@"', {
       ...options,
@@ -224,6 +227,8 @@ export function createLocalToolExecutionBackend(
 
     runBash,
     runNodeScript,
+    runNodeHelper: (script, args = [], options = {}) =>
+      run(process.execPath, ["-e", script, ...args], options),
 
     async readFile(path) {
       const resolvedPath = resolvePath(path);

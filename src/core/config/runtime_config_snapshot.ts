@@ -1,6 +1,5 @@
 import type { Stats } from "node:fs";
 import { dirname } from "node:path";
-import type { RemoteModelCatalogSnapshot } from "../models/remote_catalog.js";
 import {
   type BashExecutionResult,
   MAX_COMMAND_CAPTURE_BYTES,
@@ -8,11 +7,6 @@ import {
 } from "../tools/execution_backend.js";
 import type { ConfigDeps } from "./deps.js";
 import { configLevels, resolveConfigLevels } from "./paths.js";
-import {
-  loadRuntimeConfig,
-  type SessionRuntimeConfigResult,
-  toSessionRuntimeConfig,
-} from "./runtime.js";
 import { loadSkillsContent } from "./skills_loader.js";
 
 type RuntimeConfigFileSnapshot = {
@@ -24,13 +18,12 @@ type RuntimeConfigSnapshot = {
   files: RuntimeConfigFileSnapshot[];
 };
 
-const COLLECT_RUNTIME_CONFIG_SCRIPT = `
+export const COLLECT_RUNTIME_CONFIG_SCRIPT = `
+function collectConfig(levels, skillsOnly) {
 const fs = require("node:fs");
 const path = require("node:path");
 
-const levels = JSON.parse(fs.readFileSync(0, "utf8"));
 const files = new Map();
-const skillsOnly = process.argv[1] === "skills";
 
 function stat(pathname) {
   try {
@@ -93,46 +86,39 @@ for (const level of levels) {
   addSkills(level.agentsSkillsDir);
 }
 
-
-process.stdout.write(JSON.stringify({
-  files: [...files.entries()].map(([filePath, content]) => ({ path: filePath, content }))
-}));
-`;
-
-export async function loadRuntimeConfigFromToolBackend(options: {
-  backend: ToolExecutionBackend;
-  cwd: string;
-  home: string;
-  remoteCatalog: RemoteModelCatalogSnapshot;
-}): Promise<SessionRuntimeConfigResult> {
-  const deps = await collectRuntimeConfigDeps(options, "runtime");
-  return toSessionRuntimeConfig(
-    await loadRuntimeConfig(options.cwd, deps, { remoteCatalog: options.remoteCatalog }),
-  );
+return { files: [...files.entries()].map(([filePath, content]) => ({ path: filePath, content })) };
 }
+`;
 
 export async function loadSkillsFromToolBackend(options: {
   backend: ToolExecutionBackend;
   cwd: string;
   home: string;
 }) {
-  const deps = await collectRuntimeConfigDeps(options, "skills");
+  const deps = await collectSkillDeps(options);
   return await loadSkillsContent({
     deps,
     levels: resolveConfigLevels(deps, { cwd: options.cwd }),
   });
 }
 
-async function collectRuntimeConfigDeps(
-  options: { backend: ToolExecutionBackend; cwd: string; home: string },
-  scope: "runtime" | "skills",
-): Promise<ConfigDeps> {
-  const result = await options.backend.runNodeScript(COLLECT_RUNTIME_CONFIG_SCRIPT, [scope], {
-    stdin: Buffer.from(JSON.stringify(configLevels(options.home, options.cwd))),
-    cwd: options.cwd,
-    timeoutMs: 30_000,
-    maxCaptureBytes: MAX_COMMAND_CAPTURE_BYTES,
-  });
+async function collectSkillDeps(options: {
+  backend: ToolExecutionBackend;
+  cwd: string;
+  home: string;
+}): Promise<ConfigDeps> {
+  const result = await options.backend.runNodeScript(
+    `${COLLECT_RUNTIME_CONFIG_SCRIPT}
+const levels = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+process.stdout.write(JSON.stringify(collectConfig(levels, process.argv[1] === "skills")));`,
+    ["skills"],
+    {
+      stdin: Buffer.from(JSON.stringify(configLevels(options.home, options.cwd))),
+      cwd: options.cwd,
+      timeoutMs: 30_000,
+      maxCaptureBytes: MAX_COMMAND_CAPTURE_BYTES,
+    },
+  );
   if (result.exitCode !== 0) {
     throw new Error(formatConfigSnapshotCommandFailure(result));
   }
@@ -142,7 +128,7 @@ async function collectRuntimeConfigDeps(
   return createRuntimeConfigSnapshotDeps({
     cwd: options.cwd,
     home: options.home,
-    snapshot: parseRuntimeConfigSnapshot(result.output),
+    snapshot: JSON.parse(result.output),
   });
 }
 
@@ -153,16 +139,7 @@ function formatConfigSnapshotCommandFailure(result: BashExecutionResult): string
     : "failed to collect execution environment config";
 }
 
-function parseRuntimeConfigSnapshot(output: string): RuntimeConfigSnapshot {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(output);
-  } catch (error) {
-    throw new Error("execution environment returned invalid config snapshot JSON", {
-      cause: error,
-    });
-  }
-
+function parseRuntimeConfigSnapshot(parsed: unknown): RuntimeConfigSnapshot {
   if (
     !parsed ||
     typeof parsed !== "object" ||
@@ -187,15 +164,15 @@ function parseRuntimeConfigSnapshot(output: string): RuntimeConfigSnapshot {
   return { files };
 }
 
-function createRuntimeConfigSnapshotDeps(options: {
+export function createRuntimeConfigSnapshotDeps(options: {
   cwd: string;
   home: string;
-  snapshot: RuntimeConfigSnapshot;
+  snapshot: unknown;
 }): ConfigDeps {
   const files = new Map<string, string>();
   const dirs = new Set<string>();
 
-  for (const file of options.snapshot.files) {
+  for (const file of parseRuntimeConfigSnapshot(options.snapshot).files) {
     files.set(file.path, file.content);
     let dir = dirname(file.path);
     while (!dirs.has(dir)) {

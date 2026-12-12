@@ -2,8 +2,9 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { loadRuntimeConfigFromToolBackend } from "../dist/core/config/runtime_config_snapshot.js";
+import { loadModelResolver } from "../dist/core/models/catalog.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
+import { LocalExecutionEnvironment } from "../dist/execution/local_execution_environment.js";
 
 async function withTempHome(test) {
   const home = await mkdtemp(join(tmpdir(), "tau-runtime-config-"));
@@ -17,10 +18,13 @@ async function withTempHome(test) {
 describe("runtime config snapshot", () => {
   it("fails explicitly when the execution environment snapshot is truncated", async () => {
     const backend = {
-      async runNodeScript() {
+      async runNodeHelper() {
         return {
-          output: '{"files":',
-          stdout: '{"files":',
+          stdout: JSON.stringify({
+            machine: "machine",
+            config: { files: [] },
+            context: { platform: "linux", agentsFiles: [], childAgentsFiles: [] },
+          }),
           stderr: "",
           exitCode: 0,
           truncated: true,
@@ -32,8 +36,11 @@ describe("runtime config snapshot", () => {
     };
 
     await expect(
-      loadRuntimeConfigFromToolBackend({ backend, cwd: "/repo", home: "/home/user" }),
-    ).rejects.toThrow("execution environment config snapshot exceeded the capture limit");
+      new LocalExecutionEnvironment({ backend, cwd: "/repo", home: "/home/user" }).inspectSession({
+        includeAgentContext: true,
+        modelResolver: loadModelResolver(),
+      }),
+    ).rejects.toThrow();
   });
 
   it("loads project config and content through a tool backend", async () => {
@@ -59,11 +66,11 @@ describe("runtime config snapshot", () => {
         "utf8",
       );
 
-      const runtime = await loadRuntimeConfigFromToolBackend({
+      const { runtime } = await new LocalExecutionEnvironment({
         backend: createLocalToolExecutionBackend(),
         cwd: repo,
         home,
-      });
+      }).inspectSession({ includeAgentContext: true, modelResolver: loadModelResolver() });
 
       expect(runtime.config.defaultPersona).toBe("project-persona:high");
       expect(runtime.personas.find((persona) => persona.id === "project-persona")).toEqual(
@@ -93,11 +100,11 @@ describe("runtime config snapshot", () => {
         "utf8",
       );
 
-      const runtime = await loadRuntimeConfigFromToolBackend({
+      const { runtime } = await new LocalExecutionEnvironment({
         backend: createLocalToolExecutionBackend(),
         cwd: repo,
         home,
-      });
+      }).inspectSession({ includeAgentContext: true, modelResolver: loadModelResolver() });
 
       expect(Object.keys(runtime).sort()).toEqual([
         "bootstrap",

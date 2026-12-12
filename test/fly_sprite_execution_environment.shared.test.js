@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
+import { loadModelResolver } from "../dist/core/models/catalog.js";
 import {
   createFlySpriteToolExecutionBackend,
   FlySpriteExecutionEnvironment,
@@ -204,6 +205,20 @@ describe("Fly Sprite execution environment", () => {
         });
 
       expect(result.stdout).toBe(`loaded|${home}|argument|input`);
+      await writeFile(join(repo, "AGENTS.md"), "sprite instructions");
+      await mkdir(join(repo, ".tau"));
+      await writeFile(
+        join(repo, ".tau", "config.json"),
+        JSON.stringify({ speech: { vocabulary: ["Sprite"] } }),
+      );
+      const inspection = await environment.inspectSession({
+        includeAgentContext: true,
+        modelResolver: loadModelResolver(),
+      });
+      expect(inspection.runtime.config.speechVocabulary).toEqual(["Sprite"]);
+      expect(inspection.promptBootstrap.promptContext.projectContextBlock).toContain(
+        "sprite instructions",
+      );
       expect(result.exitCode).toBe(0);
 
       const truncated = await environment.getToolExecutionBackend().runBash("printf abc", {

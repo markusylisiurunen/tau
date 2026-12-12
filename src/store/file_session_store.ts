@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
 import {
@@ -14,12 +13,12 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { promisify } from "node:util";
 import {
   InvalidSubagentStateError,
   type SubagentStateStore,
 } from "../core/subagents/state_store.js";
 import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
+import { currentProcessIdentity, isProcessAlive, readProcessIdentity } from "./process_identity.js";
 import {
   createStoredSessionDocument,
   createSubagentStateDocument,
@@ -107,7 +106,7 @@ export class FileSessionStore implements SessionStore {
   async acquireSession(sessionId: string): Promise<() => Promise<void>> {
     await this.ensureDirectoryPermissions();
     const lockPath = this.sessionLeasePath(sessionId);
-    const processIdentity = await readProcessIdentity(process.pid);
+    const processIdentity = await currentProcessIdentity();
     const owner = await this.withSnapshotLockRaw(sessionId, () =>
       acquireSnapshotLock(lockPath, sessionId, { wait: false, processIdentity }),
     );
@@ -450,42 +449,6 @@ function sessionIdFromSnapshotTempFilename(filename: string): string | undefined
 
 function isOwnedByCurrentUser(uid: number): boolean {
   return typeof process.getuid !== "function" || uid === process.getuid();
-}
-
-async function readProcessIdentity(pid: number): Promise<string> {
-  try {
-    if (process.platform === "linux") {
-      const [bootId, status] = await Promise.all([
-        readFile("/proc/sys/kernel/random/boot_id", "utf8"),
-        readFile(`/proc/${pid}/stat`, "utf8"),
-      ]);
-      const startTicks = status.slice(status.lastIndexOf(")") + 2).split(" ")[19];
-      if (!startTicks || !/^\d+$/.test(startTicks)) throw new Error("invalid process start time");
-      return `${bootId.trim()}:${startTicks}`;
-    }
-    const { stdout } = await promisify(execFile)("ps", ["-p", String(pid), "-o", "lstart="], {
-      env: { ...process.env, LC_ALL: "C" },
-      timeout: 5_000,
-    });
-    if (!stdout.trim()) throw new Error("missing process start time");
-    return stdout.trim();
-  } catch (error) {
-    if (!isProcessAlive(pid)) return "exited";
-    throw error;
-  }
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return !(
-      error instanceof Error &&
-      "code" in error &&
-      (error.code === "ESRCH" || error.code === "EINVAL")
-    );
-  }
 }
 
 function isNotFound(error: unknown): boolean {

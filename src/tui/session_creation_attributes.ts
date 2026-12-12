@@ -6,8 +6,16 @@ import {
   normalizeRepositoryReference,
 } from "../core/utils/repository.js";
 
-export function createLocalTuiSessionAttributes(cwd: string): Record<string, string> {
-  const repository = buildRepositoryAttribute(discoverLocalWorkspaceRepositories(cwd));
+export function createLocalTuiSessionAttributes(
+  cwd: string,
+  context: { repoRoot?: string; repository?: string },
+): Record<string, string> {
+  const repositories = context.repoRoot
+    ? context.repository
+      ? [context.repository]
+      : []
+    : discoverChildRepositories(cwd);
+  const repository = buildRepositoryAttribute(repositories);
   return {
     source: "tui",
     ...(repository ? { repository } : {}),
@@ -15,12 +23,13 @@ export function createLocalTuiSessionAttributes(cwd: string): Record<string, str
 }
 
 export function discoverLocalWorkspaceRepositories(cwd: string): string[] {
-  const repositoryRoot = gitOutput(cwd, ["rev-parse", "--show-toplevel"]);
-  if (repositoryRoot) {
-    const repository = repositoryFromRoot(repositoryRoot);
-    return repository ? [repository] : [];
-  }
+  const root = gitOutput(cwd, ["rev-parse", "--show-toplevel"]);
+  if (!root) return discoverChildRepositories(cwd);
+  const repository = repositoryFromRoot(root);
+  return repository ? [repository] : [];
+}
 
+function discoverChildRepositories(cwd: string): string[] {
   let children: Dirent[];
   try {
     children = readdirSync(cwd, { withFileTypes: true })

@@ -1,11 +1,12 @@
-import type { SessionRuntimeConfigResult } from "../core/config/index.js";
-import { loadRuntimeConfigFromToolBackend } from "../core/config/runtime_config_snapshot.js";
-import type { RemoteModelCatalogSnapshot } from "../core/models/remote_catalog.js";
+import { loadRuntimeConfig, toSessionRuntimeConfig } from "../core/config/runtime.js";
+import type { LoadedModelResolver } from "../core/models/catalog.js";
 import {
+  inspectSessionFiles,
   type RuntimePromptBootstrap,
   resolveRuntimePromptBootstrap,
 } from "../core/runtime/runtime_bootstrap.js";
 import {
+  type EnvironmentBackend,
   scopeToolExecutionBackend,
   type ToolExecutionBackend,
 } from "../core/tools/execution_backend.js";
@@ -27,12 +28,12 @@ export class ToolBackendExecutionEnvironment<TSnapshot extends BackendExecutionS
   readonly cwd: string;
   readonly home: string;
   private readonly environmentSnapshot: TSnapshot;
-  private readonly backend: ToolExecutionBackend;
+  private readonly backend: EnvironmentBackend;
   private readonly scopedBackend: ToolExecutionBackend;
 
   constructor(options: {
     snapshot: TSnapshot;
-    backend: ToolExecutionBackend;
+    backend: EnvironmentBackend;
     env?: Record<string, string>;
   }) {
     this.environmentSnapshot = options.snapshot;
@@ -45,23 +46,30 @@ export class ToolBackendExecutionEnvironment<TSnapshot extends BackendExecutionS
     });
   }
 
-  async resolveRuntimeConfig(
-    cwd: string,
-    options: { remoteCatalog: RemoteModelCatalogSnapshot },
-  ): Promise<SessionRuntimeConfigResult> {
-    return await loadRuntimeConfigFromToolBackend({
+  protected inspectFiles(includeAgentContext: boolean) {
+    return inspectSessionFiles({
       backend: this.backend,
-      cwd,
+      cwd: this.cwd,
       home: this.home,
-      remoteCatalog: options.remoteCatalog,
+      includeAgentContext,
     });
+  }
+
+  async inspectSession(options: {
+    includeAgentContext: boolean;
+    modelResolver: LoadedModelResolver;
+  }) {
+    const { machine, promptBootstrap, configDeps } = await this.inspectFiles(
+      options.includeAgentContext,
+    );
+    const runtime = await loadRuntimeConfig(this.cwd, configDeps, options.modelResolver);
+    return { machine, promptBootstrap, runtime: toSessionRuntimeConfig(runtime) };
   }
 
   async resolveRuntimeContext(
     options: ResolveExecutionRuntimeContextOptions,
   ): Promise<ExecutionRuntimeContext> {
     const promptBootstrap: RuntimePromptBootstrap = await resolveRuntimePromptBootstrap({
-      discoveredSkills: options.discoveredSkills,
       cwd: options.cwd,
       home: this.home,
       includeAgentContext: options.includeAgentContext,

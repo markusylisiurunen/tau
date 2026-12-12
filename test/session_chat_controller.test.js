@@ -8,7 +8,7 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import { HistoryManager } from "../dist/core/history/history_manager.js";
 import { LocalHistoryStore } from "../dist/core/history/local_history_store.js";
-import { resolveModel } from "../dist/core/models/catalog.js";
+import { loadModelResolver, resolveModel } from "../dist/core/models/catalog.js";
 import { personas } from "../dist/core/personas.js";
 import { buildAutoCompactionContinuationMessage } from "../dist/core/session/compaction.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
@@ -3411,7 +3411,8 @@ describe("SessionChatController", () => {
 
   it("projects real host retry completion into speech and terminal status", async () => {
     const environment = {
-      resolveRuntimeContext: async () => ({
+      inspectSession: async () => ({
+        machine: "test",
         promptBootstrap: {
           promptContext: { cwd: "/repo", home: "/home/user", platform: "linux" },
           agentsFiles: [],
@@ -3437,7 +3438,7 @@ describe("SessionChatController", () => {
       environment: { now: () => Date.now() },
       executionEnvironmentResolver: { resolve: async () => environment },
       includeAgentContext: false,
-      getRemoteModelCatalog: () => new Map(),
+      getModelResolver: loadModelResolver,
     });
     let controller;
     const view = new FakeView();

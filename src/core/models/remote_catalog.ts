@@ -124,10 +124,6 @@ export function getDefaultModelCatalogStorePath(home: string): string {
   return join(home, ".config", "tau", "models-store.json");
 }
 
-function cloneModel(model: Model<Api>): Model<Api> {
-  return structuredClone(model);
-}
-
 function emptyDocument(): StoreDocument {
   return { version: CACHE_VERSION, providers: {} };
 }
@@ -279,7 +275,7 @@ function createSnapshot(
   const snapshot = new Map<string, readonly Model<Api>[]>();
   for (const [provider, entry] of Object.entries(document.providers)) {
     const models = activeModels(entry, builtinGeneratedAt);
-    if (models.length > 0) snapshot.set(provider, models.map(cloneModel));
+    if (models.length > 0) snapshot.set(provider, models);
   }
   return snapshot;
 }
@@ -355,24 +351,35 @@ export class RemoteModelCatalog {
     this.refreshIntervalMs = options.refreshIntervalMs ?? REFRESH_INTERVAL_MS;
   }
 
-  snapshot(): RemoteModelCatalogSnapshot {
-    return createSnapshot(this.store.read(), this.builtinGeneratedAt);
+  snapshot(options: { refresh?: boolean } = {}): RemoteModelCatalogSnapshot {
+    const stored = this.store.read();
+    if (options.refresh) void this.startRefresh({}, stored).catch(() => {});
+    return createSnapshot(stored, this.builtinGeneratedAt);
   }
 
   refresh(
     options: { force?: boolean; signal?: AbortSignal } = {},
   ): Promise<RemoteCatalogRefreshResult> {
+    return this.startRefresh(options);
+  }
+
+  private startRefresh(
+    options: { force?: boolean; signal?: AbortSignal },
+    stored?: StoreDocument,
+  ): Promise<RemoteCatalogRefreshResult> {
     let active = activeRefreshesByPath.get(this.path);
     if (!active) {
       const controller = new AbortController();
       let created: ActiveRemoteCatalogRefresh;
-      const promise = this.runRefresh({ force: options.force, signal: controller.signal }).finally(
-        () => {
-          if (activeRefreshesByPath.get(this.path) === created) {
-            activeRefreshesByPath.delete(this.path);
-          }
-        },
-      );
+      const promise = this.runRefresh({
+        force: options.force,
+        signal: controller.signal,
+        stored,
+      }).finally(() => {
+        if (activeRefreshesByPath.get(this.path) === created) {
+          activeRefreshesByPath.delete(this.path);
+        }
+      });
       created = { controller, consumers: new Set(), promise };
       activeRefreshesByPath.set(this.path, created);
       active = created;
@@ -443,10 +450,11 @@ export class RemoteModelCatalog {
   }
 
   private async runRefresh(options: {
+    stored?: StoreDocument;
     force?: boolean;
     signal?: AbortSignal;
   }): Promise<RemoteCatalogRefreshResult> {
-    const stored = this.store.read();
+    const stored = options.stored ?? this.store.read();
     const results = new Map<string, RemoteCatalogProviderResult>();
     const updates = await mapConcurrent(this.providerIds, REFRESH_CONCURRENCY, async (provider) => {
       const entry = stored.providers[provider];
@@ -505,6 +513,9 @@ export class RemoteModelCatalog {
       }
     });
 
+    if ([...results.values()].every((result) => result.status === "fresh")) {
+      return { providers: results, snapshot: createSnapshot(stored, this.builtinGeneratedAt) };
+    }
     const applied = await this.store.apply(
       updates.filter((update): update is ProviderUpdate => update !== undefined),
     );

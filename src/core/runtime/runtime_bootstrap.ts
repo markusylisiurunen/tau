@@ -267,16 +267,19 @@ type InspectionTarget = Omit<ResolveRuntimePromptBootstrapArgs, "backend">;
 export async function inspectSessionFiles(
   args: InspectionTarget & { backend: EnvironmentBackend; signal?: AbortSignal },
 ) {
+  // Waiting for EOF would block inspection while the parent evaluates the chat bundle.
   const result = await args.backend.runNodeHelper(
     `
 ${COLLECT_RUNTIME_CONFIG_SCRIPT}
 ${INSPECT_RUNTIME_PROMPT_CONTEXT_SCRIPT}
-const levels = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-process.stdout.write(JSON.stringify({
-  machine: require("node:os").hostname(),
-  config: collectConfig(levels, false),
-  context: inspectContext(levels),
-}));`,
+require("node:readline").createInterface({ input: process.stdin }).once("line", (line) => {
+  const levels = JSON.parse(line);
+  process.stdout.write(JSON.stringify({
+    machine: require("node:os").hostname(),
+    config: collectConfig(levels, false),
+    context: inspectContext(levels),
+  }));
+});`,
     inspectionArgs(args),
     { ...inspectionOptions(args), signal: args.signal },
   );
@@ -358,7 +361,7 @@ function inspectionOptions(args: InspectionTarget) {
   return {
     cwd: args.cwd,
     env: { HOME: args.home },
-    stdin: Buffer.from(JSON.stringify(configLevels(args.home, args.cwd))),
+    stdin: Buffer.from(`${JSON.stringify(configLevels(args.home, args.cwd))}\n`),
     timeoutMs: RUNTIME_PROMPT_CONTEXT_TIMEOUT_MS,
     maxCaptureBytes: MAX_COMMAND_CAPTURE_BYTES,
     terminateOnCaptureLimit: true,

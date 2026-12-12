@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { loadModelResolver } from "../dist/core/models/catalog.js";
 import { inspectSessionFiles } from "../dist/core/runtime/runtime_bootstrap.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
+import { spawnWithCapture } from "../dist/core/utils/spawn_capture.js";
 import {
   LocalExecutionEnvironment,
   LocalExecutionEnvironmentResolver,
@@ -188,6 +189,32 @@ describe("LocalExecutionEnvironment", () => {
         largeAgents,
       );
     } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("returns the session inspection before the parent closes stdin", async () => {
+    const home = await mkdtemp(join(tmpdir(), "tau-local-inspection-"));
+    const backend = createLocalToolExecutionBackend({
+      spawn: (command, args, options) =>
+        spawnWithCapture(command, args, {
+          ...options,
+          keepStdinOpen: true,
+          onSpawn(child) {
+            child.stdout.once("data", () => child.stdin.end());
+          },
+        }),
+    });
+    try {
+      const files = await inspectSessionFiles({
+        cwd: home,
+        home,
+        backend,
+        includeAgentContext: true,
+      });
+      expect(files.promptBootstrap.promptContext.home).toBe(home);
+    } finally {
+      await backend.dispose();
       await rm(home, { recursive: true, force: true });
     }
   });

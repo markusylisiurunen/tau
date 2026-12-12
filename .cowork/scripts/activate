@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cowork pins this hook, but not the setup or lifecycle scripts in the current branch.
-npm ci --ignore-scripts --strict-allow-scripts
-if [[ -f src/diff_tool/app/package.json ]]; then
-  npm ci --ignore-scripts --strict-allow-scripts --prefix src/diff_tool/app
-fi
+exec .git/cowork/scripts/tau-setup --activate

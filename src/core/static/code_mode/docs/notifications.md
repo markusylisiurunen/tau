@@ -27,7 +27,7 @@ Only the main agent receives notifications, and only when the session has them o
 
 For one notification when a job succeeds or fails, set `background: true` and `notifyOnCompletion: true` on `code`. Read the result with `read_code_job` using the job ID in the title. Stopping the job sends no completion notification.
 
-For an event while the job keeps running, call `await notify({ title, body })` inside the background program. This notifies only the agent that started it, never the user. Tau adds the job ID to the title. Keep the title and body short because Tau truncates them. Send only events worth a model turn. A job can send 16 such notifications, independent of completion.
+For an event while the job keeps running, call `await notify({ title, body })` inside the background program. Tau adds the job ID to the title and shows it in the session transcript, so keep sensitive information out of the title. Keep the title and body short because Tau truncates them. Send only events worth a model turn. A job can send 16 such notifications, independent of completion.
 
 Either kind wakes you if idle. Do independent work, then end your turn. Jobs and the inbox do not survive a restart.
 

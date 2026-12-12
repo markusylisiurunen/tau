@@ -14,30 +14,7 @@ Keep `src/diff_tool/` as an isolated island. Diff-tool-specific prompts, HTTP ha
 - `browser.ts` — opens the URL via `open` (macOS) or `xdg-open` (Linux)
 - `app/` — Vite + React TypeScript app (the browser UI)
 
-## API endpoints
-
-The HTTP server (`http_server.ts`) serves these endpoints, which the React app calls:
-
-| Method | Path | Description |
-| --- | --- | --- |
-| GET | `/api/bootstrap` | Session context, changed files, and threads |
-| GET | `/api/diff[?path=<file>]` | Full diff or single-file diff patch |
-| POST | `/api/state` | Patch the review draft state |
-| POST | `/api/thread` | Create a local review thread |
-| POST | `/api/thread/reply` | Add a pending user reply to an existing local thread |
-| POST | `/api/thread/delete` | Delete a local review thread |
-| POST | `/api/thread/resolve` | Mark a local review thread resolved or unresolved |
-| POST | `/api/thread/collapse` | Collapse or expand a local review thread |
-| POST | `/api/thread-message` | Send the pending thread messages to the review agent and store the reply |
-| POST | `/api/thread-message/delete` | Delete one user or agent message from a local review thread |
-| POST | `/api/guide/generate` | Start or join generation of the reviewer guide |
-| POST | `/api/guide/operate` | Add or revise a guide topic, or ask a reviewer question |
-| POST | `/api/guide/comment` | Save the review comment for one guide target |
-| GET | `/api/review` | Preview the composed review text, its source items, and submission ID |
-| POST | `/api/review` | Return the identified preview submission to Tau |
-| POST | `/api/cancel` | Cancel the review session |
-
-Non-API GET requests serve static files from `app/dist/`.
+The React client in `app/src/api.ts`, the handlers in `http_server.ts`, and the development mock in `app/dev-server.js` must agree. Update all three when changing the API.
 
 ## React app (`app/`)
 
@@ -55,8 +32,8 @@ Key areas:
 ### Install and build
 
 ```sh
+npm run setup    # from the repository root
 cd src/diff_tool/app
-npm install
 npm run build    # outputs to app/dist/
 ```
 
@@ -64,66 +41,16 @@ The main project build (`npm run build` at repo root) runs the app build automat
 
 ## Developing the React app
 
-The app can be developed standalone without running Tau. A mock API server (`dev-server.js`) provides sample data that mimics the real diff review session.
+The user starts the dev server. Do not run `npm run dev` or `npx vite` yourself. When the user asks to use `@@skill:agent-browser`, ask them to run this command if needed and share the URL Vite prints:
 
-### Quick start
-
-Terminal 1 — mock API:
 ```sh
 cd src/diff_tool/app
-node dev-server.js
+npm run dev
 ```
 
-Terminal 2 — Vite dev server:
-```sh
-cd src/diff_tool/app
-DIFF_TOOL_API_URL=http://127.0.0.1:9100 npm run dev
-```
+Vite serves both the app and the mock review in `dev-server.js`. Each process has its own in-memory review. Refreshing the page keeps edits. Restarting Vite resets the sample data. Submitting or cancelling logs the result in that terminal.
 
-The Vite dev server proxies `/api` requests to the mock server. Open the URL Vite prints (usually `http://localhost:5173`).
-
-### Mock server details
-
-`dev-server.js` is a plain Node script (no dependencies) that serves the same API shape as the real HTTP server. It provides:
-- A sample session context (repo root, cwd, diff command, conversation summary)
-- Seven sample changed files (added, modified, deleted, renamed)
-- A realistic multi-file unified diff patch
-- Review draft state patching
-- Working thread creation, replies, resolve/collapse/delete mutations, and agent message exchange (returns mock responses)
-- Reviewer guide generation, topic updates, questions, and guide comments
-- Review submission and cancellation (logs to stdout)
-
-Customize the mock data by editing the constants at the top of `dev-server.js`. The `PORT` environment variable controls the listen port (default: `9100`).
-
-### Developing against a real diff-review session
-
-For local UI development without Tau, use the mock server above. To point Vite at a real TUI-created diff-review session:
-
-1. Start the diff-review session from the host entrypoint
-2. Note the port from the log output
-3. Run Vite with the proxy pointed at that port:
-   ```sh
-   cd src/diff_tool/app
-   DIFF_TOOL_API_URL=http://127.0.0.1:<port> npm run dev
-   ```
-
-## Developing with agent-browser
-
-The mock API server and Vite dev server must be started by the user, not the agent. Do not attempt to run `node dev-server.js`, `npm run dev`, or `npx vite` yourself.
-
-When the user asks to develop or test the diff tool UI using `@@skill:agent-browser`:
-
-1. Ask the user to start the mock API server and Vite dev server if they haven't already:
-   ```sh
-   # terminal 1
-   cd src/diff_tool/app && node dev-server.js
-   # terminal 2
-   cd src/diff_tool/app && DIFF_TOOL_API_URL=http://127.0.0.1:9100 npm run dev
-   ```
-
-2. Ask the user for the URL (usually `http://localhost:5173`).
-
-3. Use agent-browser to navigate, snapshot, and interact with the running app. Make code changes to the React app as needed; Vite HMR will pick them up.
+To work against a real TUI-created review, the user can set `DIFF_TOOL_API_URL=http://127.0.0.1:<port>` for `npm run dev` using the port from that session. This routes review actions to the live session, including submission and cancellation.
 
 ### What to verify with agent-browser
 

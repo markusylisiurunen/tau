@@ -59,7 +59,7 @@ Tests live flat in `test/`, mostly named after the module they cover.
 
 ## Verification
 
-Install dependencies with `npm ci` at the root and in `src/diff_tool/app`: on a fresh checkout, after pulling or switching branches, and whenever a build or test fails in a way your change does not explain. Stale dependencies often cause such failures here, and reinstalling is cheap and needs no permission.
+Use Node.js 26+ and npm 12+. Run `npm run setup` from the root on a fresh checkout, after pulling or switching branches, and when a build or test fails for no apparent reason. It refreshes both package roots from their lockfiles.
 
 For a localized change, run `npm run check` and then only the tests that cover the changed behavior and its important consumers. Tests import `dist`, so rebuild after changing source or bundled assets. For the same reason, Vitest's `--changed` cannot map source edits to the tests they affect.
 
@@ -72,12 +72,14 @@ npm run test:only -- session_protocol  # reuse an up-to-date build
 The full suite, which CI and releases also run:
 
 ```sh
-npm run check      # formats Markdown and code, then typechecks
+npm run check      # checks formatting, lint, generated themes and types
 npm run build
 npm run test:only  # all tests against the existing build
 ```
 
-Leave formatting and import order to `check`.
+`check` and `build` leave tracked files alone. To fix only your files, use `npx biome check --write <files>` for code or `npx prettier --write <files>` for Markdown and the diff app. `npm run fix` applies fixes across the checkout. Avoid it when others have edits in progress.
+
+Edit `scripts/generate-themes.js` for palette changes and run `node scripts/generate-themes.js` to update the committed themes.
 
 **Tests have a high bar**, for the same reason as the docs.
 

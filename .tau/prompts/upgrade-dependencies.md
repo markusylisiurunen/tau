@@ -16,4 +16,4 @@ Apply these repository-specific constraints:
 - Review new or changed install scripts using `npm approve-scripts --allow-scripts-pending`. Approve only understood, required scripts and pin approvals to exact versions. Preserve npm 12's strict script policy.
 - Review release notes for breaking changes, peer and engine requirements, both lockfile diffs, and `npm audit` results. Fix upgrade-related compatibility issues without unrelated cleanup.
 
-Confirm a clean `npm ci` succeeds in each package root. Then run `npm run check`, `npm run build`, and `npm test` from the repository root, in that order. Finish only when these checks pass, or report a concrete external blocker. Summarize upgraded versions, material compatibility changes, audit findings, and verification results.
+Run `npm run setup` from the repository root to verify clean installs in both package roots. Then run `npm run check`, `npm run build`, and `npm run test:only` from the repository root, in that order. Finish only when these checks pass, or report a concrete external blocker. Summarize upgraded versions, material compatibility changes, audit findings, and verification results.

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Color from "colorjs.io";
@@ -205,5 +205,17 @@ const output = [
   "",
 ].join("\n");
 
-writeFileSync(outputPath, output);
-execFileSync("npx", ["biome", "format", "--write", outputPath], { stdio: "inherit" });
+const formatted = execFileSync(
+  join(__dirname, "../node_modules/.bin/biome"),
+  ["format", `--stdin-file-path=${outputPath}`],
+  { input: output, encoding: "utf8" },
+);
+
+if (process.argv.includes("--check")) {
+  if (!existsSync(outputPath) || readFileSync(outputPath, "utf8") !== formatted) {
+    console.error("builtin_themes.ts is out of date. Run node scripts/generate-themes.js");
+    process.exitCode = 1;
+  }
+} else {
+  writeFileSync(outputPath, formatted);
+}

@@ -335,7 +335,7 @@
     },
     ".tau/skills/subagents/SKILL.md": {
       "type": "file",
-      "hash": "0e23edb844c3dd0a9f991dc3f7b7cb6fc736f5abc7da3701849098b9c75bad12"
+      "hash": "4be066ce87cd81e308b7ab7e09af55fef29cd5065855219c39119b8b46795365"
     },
     ".tau/skills/tau-workflows/scripts/answer-from-history.js": {
       "type": "file",

@@ -3,7 +3,7 @@ import { codeModeError } from "../../code_mode/errors.js";
 import { MAX_NOTIFICATIONS, type NotificationInbox } from "../agent/notification_inbox.js";
 import { type CodeModePackage, definePackage, method } from "./package.js";
 
-const MAX_JOB_NOTIFICATIONS = 16;
+const MAX_JOB_NOTIFICATIONS = 32;
 
 export function createNotificationsPackage(
   inbox: NotificationInbox,

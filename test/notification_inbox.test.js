@@ -68,8 +68,8 @@ it("limits explicit notifications per job, including concurrent sends", async ()
     return () => api.notify([{ title: "event" }], { signal: new AbortController().signal });
   };
   const send = sender("first");
-  await Promise.all(Array.from({ length: 16 }, send));
+  await Promise.all(Array.from({ length: 32 }, send));
   await expect(send()).rejects.toMatchObject({ code: "notification_limit" });
   await sender("second")();
-  expect(inbox.list()).toHaveLength(17);
+  expect(inbox.list()).toHaveLength(33);
 });

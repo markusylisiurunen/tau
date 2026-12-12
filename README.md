@@ -31,6 +31,8 @@ tau
 
 [Getting started](docs/getting-started.md) covers other providers, choosing a persona, and preparing your shell. The agent runs commands with your user's permissions, so read [security](docs/security.md) before you give it access to anything sensitive.
 
+To work from source, use npm 12 or newer and run `npm run setup` from the repository root. See [verification](AGENTS.md#verification) for build and test commands.
+
 ## Documentation
 
 The [documentation](docs/index.md) matches the installed version, and the agent can read it too. Once a session is running, you can ask Tau about itself:

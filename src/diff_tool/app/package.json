@@ -7,7 +7,8 @@
   "type": "module",
   "scripts": {
     "build": "vite build --logLevel silent",
-    "check": "prettier --log-level warn -w . && tsc -p tsconfig.json --noEmit",
+    "fix": "prettier --log-level warn --write .",
+    "check": "prettier --log-level warn --check . && tsc -p tsconfig.json --noEmit",
     "dev": "vite"
   },
   "dependencies": {

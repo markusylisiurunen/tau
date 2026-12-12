@@ -1,18 +1,4 @@
-/**
- * Mock API server for developing the diff tool React app without running Tau.
- *
- * Usage:
- *   node dev-server.js              # starts on port 9100
- *   PORT=9200 node dev-server.js    # custom port
- *
- * Then in another terminal:
- *   DIFF_TOOL_API_URL=http://127.0.0.1:9100 npm run dev
- */
-
 import { randomUUID } from "node:crypto";
-import { createServer } from "node:http";
-
-const PORT = Number(process.env.PORT) || 9100;
 
 // --- sample data ---
 
@@ -296,16 +282,11 @@ const state = {
 
 // --- server ---
 
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
-      const raw = Buffer.concat(chunks).toString("utf8");
-      resolve(raw ? JSON.parse(raw) : {});
-    });
-    req.on("error", reject);
-  });
+async function readBody(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const raw = Buffer.concat(chunks).toString("utf8");
+  return raw ? JSON.parse(raw) : {};
 }
 
 function sendJson(res, status, data) {
@@ -457,8 +438,9 @@ function longestBacktickRun(content) {
   );
 }
 
-const server = createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host}`);
+export async function mockApi(req, res, next) {
+  if (!req.url.startsWith("/api/")) return next();
+  const url = new URL(req.url, "http://localhost");
 
   if (req.method === "OPTIONS") {
     sendJson(res, 204, null);
@@ -877,12 +859,4 @@ const server = createServer(async (req, res) => {
   } catch (err) {
     sendJson(res, 500, { error: err.message ?? String(err) });
   }
-});
-
-server.listen(PORT, "127.0.0.1", () => {
-  console.log(
-    `mock diff tool api server listening at http://127.0.0.1:${PORT}`,
-  );
-  console.log("start vite in another terminal:");
-  console.log(`  DIFF_TOOL_API_URL=http://127.0.0.1:${PORT} npm run dev`);
-});
+}

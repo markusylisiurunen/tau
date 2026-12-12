@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-npm ci
-npm ci --prefix src/diff_tool/app
+exec .git/cowork/scripts/tau-setup --activate

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-"$(dirname "$0")/activate"
+# Keep the helper with Cowork's pinned hooks before the workspace changes branches.
+install -m 700 scripts/setup.sh .git/cowork/scripts/tau-setup
+npm run setup
 npm run build

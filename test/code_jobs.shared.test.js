@@ -24,14 +24,15 @@ const text = (result) =>
     .filter((part) => part.type === "text")
     .map((part) => part.text)
     .join("\n");
-const startJob = (jobs, { backend, source, api = { unused: () => null }, code }) =>
+const startJob = (jobs, { backend, source, api = { unused: () => null }, code, onCompletion }) =>
   jobs.start({
     source,
     backend,
-    run: {
+    onCompletion,
+    createRun: () => ({
       program: { code, cwd: "/workspace" },
       packages: [{ name: "test", documentation: "# test", api }],
-    },
+    }),
   });
 const call = (tool, args, value = signal()) =>
   tool.execute({ id: "call", name: tool.schema.name, arguments: args }, context(value));
@@ -78,6 +79,7 @@ it("loads saved JavaScript once through the backend and exposes JSON input witho
       { timeout: 10_000 },
       { code: "1", file: "script.js", timeout: 10_000 },
       { file: "script.ts", timeout: 10_000 },
+      { code: "1", timeout: 5, notifyOnCompletion: true },
       { code: "1", background: true, timeout: 5 },
       { code: "1", background: true, maxOutputTokens: 5 },
       { code: "1", timeout: 10_000, input: "x".repeat(16 * 1024) },
@@ -91,6 +93,49 @@ it("loads saved JavaScript once through the backend and exposes JSON input witho
   } finally {
     await jobs.dispose();
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("gates job notifications before launch and keeps failures opt-in", async () => {
+  const defaults = codeToolDefaults();
+  const jobs = new CodeJobRegistry();
+  const tool = () =>
+    createCodeToolDefinition({
+      ...defaults,
+      backend: createLocalToolExecutionBackend(),
+      cwd: process.cwd(),
+      config: {},
+      bashJobs: new BashJobRegistry(),
+      codeJobs: jobs,
+    });
+  const code = `import { notify } from "@tau/notifications"; import { printText } from "@tau/core";
+    try { await notify({title:"event"}); } catch (e) { printText(e.code); }`;
+  try {
+    expect((await call(tool(), { background: true, notifyOnCompletion: true, code })).outcome).toBe(
+      "blocked",
+    );
+    expect(jobs.hasRunning).toBe(false);
+    await call(tool(), { background: true, code });
+    await jobs.waitForIdle();
+    expect((await jobs.inspect()).text).toContain("unavailable");
+    defaults.capabilities.completionNotifications = { available: true };
+    const enabled = tool();
+    expect(text(await call(enabled, { timeout: 10000, code }))).toBe("unavailable");
+    for (const notifyOnCompletion of [false, true]) {
+      const result = await call(enabled, {
+        background: true,
+        notifyOnCompletion,
+        code: 'throw Error("failed")',
+      });
+      await jobs.waitForIdle();
+      expect(defaults.notifications.list()).toHaveLength(Number(notifyOnCompletion));
+      if (notifyOnCompletion)
+        expect(defaults.notifications.list()[0].title).toContain(
+          text(result).match(/[a-f0-9-]{36}/)[0],
+        );
+    }
+  } finally {
+    await jobs.dispose();
   }
 });
 
@@ -150,7 +195,9 @@ it("keeps live output and package call ownership after launch, and cancels waits
     entered = resolve;
   });
   let requestSignal;
+  const onCompletion = vi.fn();
   const id = startJob(jobs, {
+    onCompletion,
     backend,
     source: "workflow.js",
     api: {
@@ -182,6 +229,7 @@ it("keeps live output and package call ownership after launch, and cancels waits
     expect(jobs.hasRunning).toBe(true);
     await jobs.stopJob(id);
     expect(requestSignal.aborted).toBe(true);
+    expect(onCompletion).not.toHaveBeenCalled();
     expect(await jobs.waitJobs([id], 1, signal())).toBe(false);
     const stopped = await jobs.inspect([id]);
     expect(stopped.text).toContain("status: stopped");

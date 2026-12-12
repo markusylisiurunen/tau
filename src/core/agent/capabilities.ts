@@ -11,7 +11,7 @@ export type Availability = { available: true } | { available: false; reason: str
 export type AgentCapabilities = {
   /** Starting and managing workers through `@tau/agents` and `wait_for_agents`. */
   delegation: Availability;
-  /** Workers this agent starts notify it when they finish. */
+  /** This agent can receive notifications from workers and background code jobs. */
   completionNotifications: Availability;
   /** Web search and fetch through `@tau/web`. */
   web: Availability;
@@ -56,7 +56,7 @@ export function workerCapabilities(options: {
 }): AgentCapabilities {
   return {
     delegation: options.delegation,
-    completionNotifications: unavailable("only the main agent is notified when subagents finish"),
+    completionNotifications: unavailable("only the main agent receives notifications"),
     web: webAvailability(options.config),
     models: modelsAvailability(options.config),
   };
@@ -79,9 +79,13 @@ export function formatCapabilitiesForPrompt(capabilities: AgentCapabilities): st
     lines.push(
       `- Starting and managing subagents with \`@tau/agents\` and \`wait_for_agents\`: ${delegation.reason}.`,
     );
-  } else if (!completionNotifications.available) {
+  }
+  if (!completionNotifications.available) {
+    const subagents = delegation.available
+      ? " Subagents you start won't notify you when they finish. Use `wait_for_agents` or `waitUntilIdle` before relying on their results."
+      : "";
     lines.push(
-      `- Completion notifications: ${completionNotifications.reason}. Subagents you start do not notify you when they finish, so wait for them with \`wait_for_agents\` or \`waitUntilIdle\` before you rely on their results.`,
+      `- Completion notifications: ${completionNotifications.reason}. Background code jobs can't send updates or notify you when they finish. If you need a job's result, use \`wait_for_code_jobs\` to wait for it within this turn.${subagents}`,
     );
   }
   if (!web.available) {

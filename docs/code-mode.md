@@ -38,6 +38,8 @@ code({
 
 With `background: true`, `code` returns a job ID right away and the program has no overall deadline. The code job tools work like the [Bash job tools](tools.md#background-jobs). Stopping a program does not stop the Bash jobs or subagents it started.
 
+A background program can notify the main agent while it runs through `@tau/notifications`, or the agent can request a notification on success or failure with `notifyOnCompletion: true`. Both are opt-in. A notification can start a model turn even after you disconnect. [Session notifications](session-protocol.md) must be enabled. Jobs and pending notifications do not survive a host restart.
+
 ## Your own APIs
 
 An SDK program or client tool command can give the model its own API in the same sandbox. See [client tools](client-tools.md#code-mode-tools).

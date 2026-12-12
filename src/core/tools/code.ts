@@ -47,6 +47,7 @@ const CODE_MAX_INPUT_BYTES = 16 * 1024;
 const commonArgs = {
   input: z.json().optional(),
   background: z.boolean().optional(),
+  notifyOnCompletion: z.boolean().optional(),
   timeout: z.number().int().positive().max(CODE_MAX_TIMEOUT_MS).optional(),
   maxOutputTokens: z.number().int().min(1).max(TAU_CODE_MODE_MAX_OUTPUT_TOKENS).optional(),
 };
@@ -62,6 +63,11 @@ const argsSchema = z
     }),
   ])
   .superRefine((args, context) => {
+    if (!args.background && args.notifyOnCompletion !== undefined)
+      context.addIssue({
+        code: "custom",
+        message: "notifyOnCompletion requires background: true.",
+      });
     if (args.background && ("timeout" in args || "maxOutputTokens" in args))
       context.addIssue({
         code: "custom",
@@ -105,16 +111,23 @@ export function createCodeToolDefinition(options: {
     createModelsPackage(options.backend, options.config, capabilities.models),
     createHistoryPackage(options.history),
     createMcpPackage(options.mcp),
-    createNotificationsPackage(options.notifications),
   ];
+  const inbox = capabilities.completionNotifications.available ? options.notifications : undefined;
+  const notifications = createNotificationsPackage(options.notifications);
   const agents = options.agents;
   return createCodeTool({
     backend: options.backend,
     cwd: options.cwd,
     codeJobs: options.codeJobs,
-    summaries: [...packages, { name: "@tau/agents", description: agentsPackageDescription }],
-    packagesFor: (origin) => [
+    inbox,
+    summaries: [
       ...packages,
+      notifications,
+      { name: "@tau/agents", description: agentsPackageDescription },
+    ],
+    packagesFor: (origin, jobId) => [
+      ...packages,
+      jobId && inbox ? createNotificationsPackage(inbox, jobId) : notifications,
       agents
         ? createAgentsPackage(agents, capabilities, origin)
         : createUnavailableAgentsPackage(capabilities.delegation),
@@ -131,7 +144,8 @@ export function createCodeTool(options: {
   cwd: string;
   codeJobs: CodeJobRegistry;
   summaries: ReadonlyArray<{ name: string; description: string }>;
-  packagesFor(origin: string): CodeModePackage[];
+  inbox?: NotificationInbox;
+  packagesFor(origin: string, jobId?: string): CodeModePackage[];
 }): AgentTool {
   const schema: Tool = {
     name: TOOL_NAME_CODE,
@@ -173,7 +187,13 @@ export function createCodeTool(options: {
         background: Type.Optional(
           Type.Boolean({
             description:
-              "Run as a background job and return its ID immediately. Use it only when you can make useful progress while the program runs. The job has no overall deadline and keeps running across turns and interruptions, but is lost when the session restarts. Read, wait for, or stop it with the code job tools, and set the output budget there. Cannot be combined with timeout or maxOutputTokens.",
+              "Run as a background job and return its ID immediately. Use it when you can make progress while it runs, to keep a service running, or to resume on a notification. The job has no overall deadline and keeps running across turns and interruptions, but is lost when the session restarts. Read, wait for, or stop it with the code job tools, and set the output budget there. Cannot be combined with timeout or maxOutputTokens.",
+          }),
+        ),
+        notifyOnCompletion: Type.Optional(
+          Type.Boolean({
+            description:
+              "With background: true, notify you when the job succeeds or fails. Off by default. When enabled, finish independent work and end your turn. Tau wakes you if idle. Use read_code_job for the result. Stopping a job does not notify.",
           }),
         ),
         code: Type.Optional(
@@ -219,6 +239,18 @@ export function createCodeTool(options: {
           ),
         );
       }
+      const inbox = options.inbox;
+      if (args.notifyOnCompletion && !inbox) {
+        return executeTool(
+          context,
+          presentCodeProgramBlocked(
+            call,
+            subject,
+            "Code job notifications are unavailable. Omit notifyOnCompletion and wait for the job within this turn.",
+            "blocked",
+          ),
+        );
+      }
       let run: CodeProgramRun;
       try {
         context.signal.throwIfAborted();
@@ -229,14 +261,25 @@ export function createCodeTool(options: {
           signal: context.signal,
         });
         context.signal.throwIfAborted();
-        run = {
+        const createRun = (jobId?: string): CodeProgramRun => ({
           program,
-          packages: options.packagesFor(context.assistantMessageId),
+          packages: options.packagesFor(context.assistantMessageId, jobId),
           input: args.input,
-        };
+        });
         if (timeoutMs === undefined) {
-          const jobId = options.codeJobs.start({ source, backend: options.backend, run });
-          const text = `Started background code job ${jobId} from ${JSON.stringify(source)} in ${JSON.stringify(options.cwd)}. Use read_code_job to check progress or wait_for_code_jobs to wait for completion.`;
+          const jobId = options.codeJobs.start({
+            source,
+            backend: options.backend,
+            createRun,
+            onCompletion:
+              args.notifyOnCompletion && inbox
+                ? (id, status) => inbox.add(`code job ${id} ${status}`)
+                : undefined,
+          });
+          const next = args.notifyOnCompletion
+            ? "Tau will notify you on success or failure. End your turn when only dependent work remains."
+            : "Use read_code_job to check progress or wait_for_code_jobs to wait for completion.";
+          const text = `Started background code job ${jobId} from ${JSON.stringify(source)} in ${JSON.stringify(options.cwd)}. ${next}`;
           return executeTool(context, () => ({
             ...createTextToolOutcome(text, "succeeded"),
             uiEvent: {
@@ -254,6 +297,7 @@ export function createCodeTool(options: {
             },
           }));
         }
+        run = createRun();
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         const outcome = context.signal.aborted ? "cancelled" : "failed";

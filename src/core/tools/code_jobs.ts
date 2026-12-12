@@ -22,7 +22,12 @@ export class CodeJobRegistry {
   private readonly jobs = new Map<string, CodeJob>();
   private closed = false;
 
-  start(options: { source: string; backend: ToolExecutionBackend; run: CodeProgramRun }): string {
+  start(options: {
+    source: string;
+    backend: ToolExecutionBackend;
+    createRun(id: string): CodeProgramRun;
+    onCompletion?(id: string, status: "succeeded" | "failed"): void;
+  }): string {
     if (this.closed) throw new Error("Code jobs are closed.");
     if (this.jobs.size >= MAX_JOBS) {
       const oldest = [...this.jobs.values()].find((job) => !job.active);
@@ -32,11 +37,12 @@ export class CodeJobRegistry {
         );
       this.jobs.delete(oldest.id);
     }
+    const id = randomUUID();
+    const run = options.createRun(id);
     const job: CodeJob = {
-      id: randomUUID(),
+      id,
       source: truncateForTokens(options.source, { maxTokens: 128, strategy: "middle" }).content,
-      cwd: truncateForTokens(options.run.program.cwd, { maxTokens: 128, strategy: "middle" })
-        .content,
+      cwd: truncateForTokens(run.program.cwd, { maxTokens: 128, strategy: "middle" }).content,
       status: "running",
       controller: new AbortController(),
       output: new JobOutput(options.backend, DEFAULT_COMMAND_CAPTURE_BYTES),
@@ -46,7 +52,7 @@ export class CodeJobRegistry {
     this.jobs.set(job.id, job);
     job.done = (async () => {
       try {
-        const result = await runCodeProgram(options.backend, options.run, {
+        const result = await runCodeProgram(options.backend, run, {
           timeoutMs: null,
           signal: job.controller.signal,
           output: job.output.capture,
@@ -67,6 +73,9 @@ export class CodeJobRegistry {
       }
       await job.output.finish();
       job.active = false;
+      if (!job.controller.signal.aborted && job.status !== "stopped") {
+        options.onCompletion?.(job.id, job.status);
+      }
     })();
     return job.id;
   }

@@ -561,6 +561,63 @@ describe("LocalSessionHost", () => {
     }
   });
 
+  it("wakes for a running code job and its finished output after the client leaves", async () => {
+    const host = createHost(new MemorySessionStore());
+    const session = await host.createSession(localCreateInput);
+    const { agent, mcp, notifications, backgroundJobs } = session.runtime;
+    const answer = deferred();
+    vi.spyOn(mcp, "callTool").mockImplementation(() => answer.promise);
+    const stream = vi.fn(() => ({
+      async *[Symbol.asyncIterator]() {},
+      async result() {
+        return fauxAssistantMessage("handled");
+      },
+    }));
+    agent.spec.model.stream = stream;
+    try {
+      const result = await agent.spec.tools.get("code").execute(
+        {
+          id: "watch",
+          name: "code",
+          arguments: {
+            background: true,
+            notifyOnCompletion: true,
+            code: `import { notify } from "@tau/notifications";
+            import { callTool } from "@tau/mcp";
+            import { printText } from "@tau/core";
+            await notify({title: "waiting", body: "request 42"});
+            printText((await callTool("service", "wait", {})).content[0].text);`,
+          },
+        },
+        {
+          agentId: agent.agentIdValue,
+          turnId: "turn",
+          assistantMessageId: "message",
+          signal: new AbortController().signal,
+          emitActivity: async () => {},
+        },
+      );
+      expect(result.outcome).toBe("succeeded");
+      host.releaseSession(session);
+      await vi.waitFor(() => expect(stream).toHaveBeenCalledTimes(1));
+      await session.waitForActiveTurn();
+      expect(backgroundJobs.codeJobs.hasRunning).toBe(true);
+      const [progress] = notifications.list();
+      expect(progress.body).toBe("request 42");
+      const id = progress.title.match(/[a-f0-9-]{36}/)[0];
+      expect(result.content[0].text).toContain(id);
+      notifications.read(progress.id);
+      answer.resolve({ content: [{ type: "text", text: "decision" }], isError: false });
+      await vi.waitFor(() => expect(session.isDisposed).toBe(true));
+      expect(stream).toHaveBeenCalledTimes(2);
+      expect(notifications.list()[1].title).toContain(id);
+      expect((await backgroundJobs.codeJobs.inspect([id])).text).toContain("decision");
+    } finally {
+      answer.resolve();
+      await host.shutdown();
+    }
+  });
+
   it("keeps the notification message as the root of an automatic turn joined by a record", async () => {
     const host = createHost(new MemorySessionStore());
     const session = await host.createSession(localCreateInput);
@@ -5017,7 +5074,7 @@ describe("LocalSessionHost", () => {
       const id = childJobs.codeJobs.start({
         backend,
         source: "inline code",
-        run: {
+        createRun: () => ({
           program: {
             code: 'import { printText } from "@tau/core"; import { wait } from "test"; printText("ready"); await wait();',
             cwd: process.cwd(),
@@ -5040,7 +5097,7 @@ describe("LocalSessionHost", () => {
               },
             },
           ],
-        },
+        }),
       });
       await entered.promise;
       session.interruptActiveWork();

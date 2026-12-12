@@ -3,11 +3,35 @@ import { codeModeError } from "../../code_mode/errors.js";
 import { MAX_NOTIFICATIONS, type NotificationInbox } from "../agent/notification_inbox.js";
 import { type CodeModePackage, definePackage, method } from "./package.js";
 
-export function createNotificationsPackage(inbox: NotificationInbox): CodeModePackage {
+const MAX_JOB_NOTIFICATIONS = 32;
+
+export function createNotificationsPackage(
+  inbox: NotificationInbox,
+  jobId?: string,
+): CodeModePackage {
+  let sent = 0;
   return definePackage(
     "notifications",
-    "List and read notifications Tau delivers to you, such as workers that became idle.",
+    "Read notifications from workers and code jobs, or notify yourself from a background code job.",
     {
+      notify: method(
+        z.tuple([z.strictObject({ title: z.string().trim().min(1), body: z.string().optional() })]),
+        ([{ title, body }]) => {
+          if (!jobId)
+            throw codeModeError(
+              "unavailable",
+              "Only background code jobs of the main agent in sessions with notifications enabled can notify.",
+            );
+          if (sent >= MAX_JOB_NOTIFICATIONS)
+            throw codeModeError(
+              "notification_limit",
+              `A code job can send at most ${MAX_JOB_NOTIFICATIONS} notifications.`,
+            );
+          sent++;
+          inbox.add(`code job ${jobId}: ${title}`, body);
+          return null;
+        },
+      ),
       list: method(
         z.tuple([z.strictObject({ includeRead: z.boolean().optional() }).optional()]),
         ([options]) =>

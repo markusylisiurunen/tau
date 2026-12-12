@@ -33,7 +33,7 @@ wait_for_bash_jobs({ ids: [id], timeout: 60000 });
 stop_bash_job({ id });
 ```
 
-Jobs suit services and work the agent does not need to wait for. They have no time limit and survive turns, interruption, and clients detaching. A finished job never starts a turn by itself. Each job belongs to the agent that started it.
+Jobs suit services and work the agent does not need to wait for. They have no time limit and survive turns, interruption, and clients detaching. A finished Bash job never starts a turn by itself. Each job belongs to the agent that started it.
 
 Jobs stop when the session closes or the host shuts down, and they are not recovered after a restart. A process that daemonizes itself or runs in tmux is not stopped. An unknown job ID does not prove that the command stopped.
 

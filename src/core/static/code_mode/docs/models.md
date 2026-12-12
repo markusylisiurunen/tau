@@ -117,7 +117,7 @@ type GptImageSettings = { // gpt-image-2.6-flare, gpt-image-2.6-sunburst
   format?: "png" | "jpeg" | "webp"; // default "png"
   compression?: number; // 0 to 100, jpeg or webp only
 };
-type NanoBananaSettings = { // gemini-nano-banana-2.1
+type NanoBananaSettings = { // gemini-nano-banana-3
   aspectRatio?: string; // such as "1:1", "16:9", "21:9", or "8:1"
   resolution?: "1K" | "2K" | "4K";
   thinking?: "minimal" | "medium" | "high";
@@ -125,7 +125,7 @@ type NanoBananaSettings = { // gemini-nano-banana-2.1
 };
 ```
 
-Start with `gpt-image-2.6-flare` at `quality: "medium"`. Use `gpt-image-2.6-sunburst` for demanding edits, and `gemini-nano-banana-2.1` for very wide images. `gpt-image-2.6-*` sizes use multiples of 16, at most 3840 per side, an aspect ratio between 1:3 and 3:1, and 655,360 to 8,294,400 pixels in total, such as `"1024x1024"` or `"1536x1024"`. `complexity: "low"` suits focused edits, and `"medium"` or `"high"` suit dense text and layouts. `gpt-image-2.6-*` models take up to 16 references, and `gemini-nano-banana-2.1` up to 14 references totaling 19 MB.
+Start with `gpt-image-2.6-flare` at `quality: "medium"`. Use `gpt-image-2.6-sunburst` for demanding edits, and `gemini-nano-banana-3` for very wide images. `gpt-image-2.6-*` sizes use multiples of 16, at most 3840 per side, an aspect ratio between 1:3 and 3:1, and 655,360 to 8,294,400 pixels in total, such as `"1024x1024"` or `"1536x1024"`. `complexity: "low"` suits focused edits, and `"medium"` or `"high"` suit dense text and layouts. `gpt-image-2.6-*` models take up to 16 references. `gemini-nano-banana-3` takes up to 14, with a 19 MB limit on the whole request including base64-encoded images.
 
 The model sees only the prompt and references, so describe what to keep when editing:
 
@@ -145,7 +145,7 @@ const { outputPath } = await generateImage(
 printText(outputPath);
 ```
 
-At 1024x1024, a `gpt-image-2.6-*` image costs about $0.03 at `low`, $0.04 at `medium`, $0.05 at `high`, and $0.21 at `max`. A `gemini-nano-banana-2.1` image costs about $0.03 at 1K, $0.05 at 2K, and $0.11 at 4K. Input and thinking cost extra.
+At 1024x1024, a `gpt-image-2.6-*` image costs about $0.03 at `low`, $0.04 at `medium`, $0.05 at `high`, and $0.21 at `max`. A `gemini-nano-banana-3` image costs about $0.03 at 1K, $0.05 at 2K, and $0.11 at 4K. Input and thinking cost extra.
 
 ## Speech
 

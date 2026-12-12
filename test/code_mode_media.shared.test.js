@@ -74,7 +74,7 @@ it("reports operations without a key as unavailable before any request or output
       ),
     () =>
       unconfigured.generateImage(
-        ["otter", { model: "gemini-nano-banana-2.1", outputPath: "b.png" }],
+        ["otter", { model: "gemini-nano-banana-3", outputPath: "b.png" }],
         context,
       ),
     () => unconfigured.generateSpeech([script, options], context),
@@ -233,7 +233,7 @@ it("retains the paid Gemini response and usage when conversion fails", async () 
   );
   await expect(
     models.generateImage(
-      ["edit", { model: "gemini-nano-banana-2.1", outputPath: "edit.png" }],
+      ["edit", { model: "gemini-nano-banana-3", outputPath: "edit.png" }],
       context,
     ),
   ).rejects.toThrow();
@@ -244,4 +244,7 @@ it("retains the paid Gemini response and usage when conversion fails", async () 
       .candidatesTokenCount,
   ).toBe(17);
   expect(fetchImpl).toHaveBeenCalledTimes(1);
+  expect(fetchImpl.mock.calls[0][0]).toBe(
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent",
+  );
 });

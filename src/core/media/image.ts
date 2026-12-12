@@ -37,7 +37,7 @@ const openaiSettings = z
     message: "compression requires jpeg or webp and an integer from 0 to 100",
   });
 
-const googleModel = "gemini-nano-banana-2.1";
+const googleModel = "gemini-nano-banana-3";
 const openAIModels = ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"] as const;
 export const imageModels = [googleModel, ...openAIModels];
 const commonOptions = {

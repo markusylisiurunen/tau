@@ -282,9 +282,7 @@ export type TauClientToolCommandOutput =
   | TauClientToolCommandResult;
 
 export type TauClientToolCommandInput =
-  | TauClientToolCommandPrepare
-  | TauClientToolCommandExecute
-  | TauClientToolCommandExecResponse;
+  TauClientToolCommandPrepare | TauClientToolCommandExecute | TauClientToolCommandExecResponse;
 
 export type TauClientToolCommandExecResponse =
   | {

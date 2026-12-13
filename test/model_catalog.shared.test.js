@@ -1,3 +1,4 @@
+import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import { describe, expect, it } from "vitest";
 import { loadModelResolver, resolveModel } from "../dist/core/models/catalog.js";
 import { createBuiltinPersonas } from "../dist/core/personas.js";
@@ -23,15 +24,10 @@ describe("model catalog", () => {
   });
 
   it.each(["openai", "openai-codex"])(
-    "builds Astra personas with 6.2 specs before the remote catalog lists 6.3 for %s",
+    "uses the bundled Astra model without a remote catalog for %s",
     (provider) => {
       const resolver = loadModelResolver({ remoteCatalog: new Map() });
-      const model = {
-        ...resolveModel(provider, "gpt-6.2-astra"),
-        id: "gpt-6.3-astra",
-        name: "GPT-6.3 Astra",
-      };
-      expect(resolver.resolveConfiguredModel(provider, model.id)).toEqual(model);
+      const model = getBuiltinModel(provider, "gpt-6.3-astra");
       const prefix = provider === "openai-codex" ? `${model.id}-chatgpt` : model.id;
       const personas = createBuiltinPersonas(resolver.resolveConfiguredModel);
       expect(personas.find((p) => p.id === `${prefix}-coder`)?.model).toEqual(model);

@@ -150,8 +150,7 @@ export type SessionProtocolFlySpriteExecutionEnvironmentInput = {
 };
 
 export type SessionProtocolExecutionEnvironmentInput =
-  | SessionProtocolLocalExecutionEnvironmentInput
-  | SessionProtocolFlySpriteExecutionEnvironmentInput;
+  SessionProtocolLocalExecutionEnvironmentInput | SessionProtocolFlySpriteExecutionEnvironmentInput;
 
 export type SessionProtocolCreateParams = {
   executionEnvironment: SessionProtocolExecutionEnvironmentInput;
@@ -822,22 +821,10 @@ export type SessionProtocolPromptCompositionSnapshot = {
 };
 
 export type SessionProtocolReasoningEffort =
-  | "none"
-  | "minimal"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh"
-  | "max";
+  "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export type SessionProtocolThinkingLevel =
-  | "off"
-  | "minimal"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh"
-  | "max";
+  "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export type SessionProtocolServiceTier = "priority" | "flex";
 
@@ -1210,8 +1197,7 @@ export type SessionProtocolErrorResponseMessage = {
 };
 
 export type SessionProtocolResponseMessage =
-  | SessionProtocolSuccessResponseMessage
-  | SessionProtocolErrorResponseMessage;
+  SessionProtocolSuccessResponseMessage | SessionProtocolErrorResponseMessage;
 
 export type SessionProtocolParsedSuccessResponseMessage = Omit<
   SessionProtocolSuccessResponseMessage,
@@ -1221,8 +1207,7 @@ export type SessionProtocolParsedSuccessResponseMessage = Omit<
 };
 
 export type SessionProtocolParsedResponseMessage =
-  | SessionProtocolParsedSuccessResponseMessage
-  | SessionProtocolErrorResponseMessage;
+  SessionProtocolParsedSuccessResponseMessage | SessionProtocolErrorResponseMessage;
 
 export type SessionProtocolDeltaCause =
   | {
@@ -1323,8 +1308,7 @@ export type SessionProtocolClientToolCancelMessage = {
 };
 
 export type SessionProtocolClientToolMessage =
-  | SessionProtocolClientToolCallMessage
-  | SessionProtocolClientToolCancelMessage;
+  SessionProtocolClientToolCallMessage | SessionProtocolClientToolCancelMessage;
 
 export type SessionProtocolEphemeralAgentThreadUpdateEvent = {
   type: "ephemeral-agent.thread-update";
@@ -1427,8 +1411,7 @@ export type SessionProtocolOutgoingParseSuccess = {
 };
 
 export type SessionProtocolOutgoingParseResult =
-  | SessionProtocolOutgoingParseFailure
-  | SessionProtocolOutgoingParseSuccess;
+  SessionProtocolOutgoingParseFailure | SessionProtocolOutgoingParseSuccess;
 
 export type SessionProtocolParseFailure = {
   ok: false;
@@ -1444,12 +1427,10 @@ export type SessionProtocolParseSuccess = {
 export type SessionProtocolParseResult = SessionProtocolParseFailure | SessionProtocolParseSuccess;
 
 export type SessionProtocolParamsValidationResult<T> =
-  | { ok: true; value: T }
-  | { ok: false; error: SessionProtocolError };
+  { ok: true; value: T } | { ok: false; error: SessionProtocolError };
 
 export type SessionProtocolResultValidationResult<T> =
-  | { ok: true; value: T }
-  | { ok: false; error: SessionProtocolError };
+  { ok: true; value: T } | { ok: false; error: SessionProtocolError };
 
 const sessionProtocolMethodSchema = z.enum(SESSION_PROTOCOL_METHODS);
 const sessionProtocolMethodListSchema = z

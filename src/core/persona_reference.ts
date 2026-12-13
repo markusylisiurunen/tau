@@ -1,9 +1,7 @@
 import { REASONING_LEVELS, type ReasoningEffort } from "./types.js";
 
 export type PersonaReferenceParseError =
-  | "empty-persona"
-  | "missing-reasoning"
-  | "invalid-reasoning";
+  "empty-persona" | "missing-reasoning" | "invalid-reasoning";
 
 export type ParsedPersonaReference = {
   personaId?: string;

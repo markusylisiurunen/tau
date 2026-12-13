@@ -36,8 +36,7 @@ export type TauDiffReviewUserMetadata = {
 };
 
 export type TauSummaryCompactionUserMetadata =
-  | TauCompactionUserMetadata
-  | TauAutoCompactionUserMetadata;
+  TauCompactionUserMetadata | TauAutoCompactionUserMetadata;
 
 export type TauUserMetadata =
   | TauCompactionUserMetadata

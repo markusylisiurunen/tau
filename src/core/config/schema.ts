@@ -138,9 +138,7 @@ export type TelegramCompositeProjectConfig = TelegramProjectBaseConfig & {
 };
 
 export type TelegramProjectConfig =
-  | TelegramRepositoryProjectConfig
-  | TelegramDirectoryProjectConfig
-  | TelegramCompositeProjectConfig;
+  TelegramRepositoryProjectConfig | TelegramDirectoryProjectConfig | TelegramCompositeProjectConfig;
 
 type ConfigDiagnostics = {
   config: Config;

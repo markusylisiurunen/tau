@@ -4,14 +4,7 @@ import type { CoreDeps } from "../runtime/deps.js";
 import { createDefaultCoreDeps } from "../runtime/deps.js";
 
 export type DiffReviewFileStatus =
-  | "added"
-  | "modified"
-  | "deleted"
-  | "renamed"
-  | "copied"
-  | "type-changed"
-  | "unmerged"
-  | "unknown";
+  "added" | "modified" | "deleted" | "renamed" | "copied" | "type-changed" | "unmerged" | "unknown";
 
 export type DiffReviewFile = {
   path: string;

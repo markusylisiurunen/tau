@@ -146,9 +146,7 @@ export type AntigravitySubagentConfig = {
 };
 
 export type SubagentRuntimeConfig =
-  | NativeSubagentConfig
-  | ClaudeCodeSubagentConfig
-  | AntigravitySubagentConfig;
+  NativeSubagentConfig | ClaudeCodeSubagentConfig | AntigravitySubagentConfig;
 
 export type ResolveSubagentPrompt = (options: { cwd: string; persona: Persona }) => Promise<string>;
 

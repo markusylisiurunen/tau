@@ -30,10 +30,7 @@ import {
 import type { DiffReviewSnapshot } from "./snapshot.js";
 
 export type DiffReviewCancelledReason =
-  | "tool_cancelled"
-  | "tool_disconnected"
-  | "controller_cancelled"
-  | "launch_failed";
+  "tool_cancelled" | "tool_disconnected" | "controller_cancelled" | "launch_failed";
 
 export type DiffReviewResult =
   | {

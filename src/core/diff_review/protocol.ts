@@ -61,8 +61,7 @@ export type DiffReviewThreadSubmitMessageParams = {
   reasoning?: ReasoningEffort;
 };
 export type DiffReviewSubmission =
-  | { outcome: "approved" }
-  | { outcome: "commented"; review: string };
+  { outcome: "approved" } | { outcome: "commented"; review: string };
 export type DiffReviewSessionReturnReviewParams = DiffReviewSubmission;
 export type DiffReviewSessionCancelParams = Record<string, never>;
 export type DiffReviewSessionCloseParams = Record<string, never>;
@@ -177,8 +176,7 @@ export type DiffReviewErrorResponseMessage = {
 };
 
 export type DiffReviewResponseMessage =
-  | DiffReviewSuccessResponseMessage
-  | DiffReviewErrorResponseMessage;
+  DiffReviewSuccessResponseMessage | DiffReviewErrorResponseMessage;
 
 export type DiffReviewMessage = DiffReviewRequestMessage | DiffReviewResponseMessage;
 
@@ -202,8 +200,7 @@ export type DiffReviewParseResult = DiffReviewParseFailure | DiffReviewParseSucc
 export type DiffReviewMessageParseResult = DiffReviewParseFailure | DiffReviewMessageParseSuccess;
 
 export type DiffReviewParamsValidationResult<T> =
-  | { ok: true; value: T }
-  | { ok: false; error: DiffReviewError };
+  { ok: true; value: T } | { ok: false; error: DiffReviewError };
 
 const EMPTY_OBJECT = Object.freeze({}) as Record<string, never>;
 

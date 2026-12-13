@@ -45,11 +45,7 @@ import {
 } from "./workspace.js";
 
 export type TelegramSessionState =
-  | "queued"
-  | "preparing-workspace"
-  | "running"
-  | "waiting-input"
-  | "failed";
+  "queued" | "preparing-workspace" | "running" | "waiting-input" | "failed";
 
 export type TelegramSessionLogLevel = "info" | "warn" | "error";
 
@@ -391,8 +387,7 @@ export type TelegramSessionTurnRejected = {
 };
 
 export type TelegramSessionTurnNotification =
-  | TelegramSessionTurnFailure
-  | TelegramSessionTurnRejected;
+  TelegramSessionTurnFailure | TelegramSessionTurnRejected;
 
 export type TelegramSessionManagerEvent =
   | {

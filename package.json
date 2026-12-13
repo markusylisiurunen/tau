@@ -36,10 +36,10 @@
     "access": "public"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "1.9.1",
-    "@earendil-works/pi-mcp": "1.9.1",
-    "@earendil-works/pi-tui": "1.9.1",
-    "@fly/sprites": "^0.2.5",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-mcp": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
+    "@fly/sprites": "^0.3.0",
     "chalk": "^6.0.1",
     "colorjs.io": "^0.7.1",
     "esbuild": "0.28.2",
@@ -53,9 +53,9 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.341",
-    "@biomejs/biome": "2.6.10",
-    "@cloudflare/workers-types": "^5.20261209.1",
+    "@anthropic-ai/claude-agent-sdk": "0.3.346",
+    "@biomejs/biome": "2.6.11",
+    "@cloudflare/workers-types": "^5.20261210.1",
     "@types/node": "^26.6.12",
     "@types/ws": "^8.18.2",
     "miniflare": "5.20261208.1",

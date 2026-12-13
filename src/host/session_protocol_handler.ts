@@ -60,8 +60,7 @@ type SessionProtocolPendingBoundarySubmission = {
 };
 
 type SessionProtocolPendingUserSubmission =
-  | SessionProtocolPendingIdleSubmission
-  | SessionProtocolPendingBoundarySubmission;
+  SessionProtocolPendingIdleSubmission | SessionProtocolPendingBoundarySubmission;
 
 type SessionProtocolUserSubmissionAction =
   | { type: "busy" }

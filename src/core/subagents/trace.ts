@@ -2,8 +2,7 @@ import { AgentRequestError } from "./errors.js";
 import type { ContentBlock, TraceItem } from "./events.js";
 
 export type TraceContent =
-  | { kind: "inline"; blocks: ContentBlock[] }
-  | { kind: "reference"; ref: string; bytes: number };
+  { kind: "inline"; blocks: ContentBlock[] } | { kind: "reference"; ref: string; bytes: number };
 export type TraceKind = TraceItem["kind"];
 type Entry<T> = T extends { content: ContentBlock[] }
   ? Omit<T, "key" | "content"> & { content: TraceContent }

@@ -45,13 +45,7 @@ export type ToolCardDetailTruncation =
     };
 
 export type ToolRunPresentationStatus =
-  | "preparing"
-  | "queued"
-  | "running"
-  | "succeeded"
-  | "failed"
-  | "blocked"
-  | "cancelled";
+  "preparing" | "queued" | "running" | "succeeded" | "failed" | "blocked" | "cancelled";
 
 export type ToolRunActionLabels = Record<ToolRunPresentationStatus, string>;
 

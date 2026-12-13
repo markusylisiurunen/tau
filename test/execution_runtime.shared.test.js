@@ -52,6 +52,7 @@ describe("execution environment subagent prompt resolver", () => {
         runNodeScript: vi.fn(async () => ({
           exitCode: 0,
           output: JSON.stringify({
+            unreadableDirs: [],
             files: [
               {
                 path: skills[0].path,

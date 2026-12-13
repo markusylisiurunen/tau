@@ -78,7 +78,7 @@ Check that the changelog covers every user-visible change in this pull request. 
 - `pull_request.ready`: the PR first becomes ready for review, either opened as a non-draft or marked ready for the first time. It fires once per PR.
 - `pull_request.updated`: the head of a ready PR changes, or the PR is marked ready again after being a draft.
 
-List each trigger once. Issue workflows must use exactly `[command]`, repository workflows must omit `triggers`, and only repository workflows may set `schedule` and `timezone`.
+List each trigger once. Issue workflows must use exactly `[command]`, repository workflows must omit `triggers`, and only repository workflows may set `schedule`, `timezone`, and `notify`.
 
 Event triggers fire only for non-draft PRs without the `<!-- cowork:skip-auto -->` marker whose author is in Cowork's user allowlist or is the Cowork bot account itself. For event runs, the wrapper gives the base and head commits, and the previous head after a push.
 
@@ -131,6 +131,8 @@ Inspect open dependency update pull requests. Post a summary in the designated t
 ```
 
 State the allowed actions and any expected output explicitly in the body, because Cowork does not automatically publish success or failure comments for scheduled runs.
+
+Set `notify: true` to get a Sidetone push notification when each run finishes. The notification can include a short summary that an external model writes from the run's transcript.
 
 `schedule` is a five-field cron expression, and `timezone` is an IANA name such as `UTC`. To pause a schedule, delete its file. An invalid file disables only its own schedule.
 

@@ -53,7 +53,7 @@ async function createSession(recordUsage = vi.fn(), config = {}, reasoning = "me
   const backend = createLocalToolExecutionBackend();
   backend.runNodeScript = vi.fn(async () => ({
     exitCode: 0,
-    output: JSON.stringify({ files: [] }),
+    output: JSON.stringify({ files: [], unreadableDirs: [] }),
     truncated: false,
   }));
   const executionEnvironment = {

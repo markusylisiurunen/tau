@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -22,7 +22,7 @@ describe("runtime config snapshot", () => {
         return {
           stdout: JSON.stringify({
             machine: "machine",
-            config: { files: [] },
+            config: { files: [], unreadableDirs: [] },
             context: { platform: "linux", agentsFiles: [], childAgentsFiles: [] },
           }),
           stderr: "",
@@ -79,6 +79,28 @@ describe("runtime config snapshot", () => {
           systemPrompt: "project system prompt",
         }),
       );
+    });
+  });
+
+  it("warns about unreadable content without treating absent directories as errors", async () => {
+    await withTempHome(async (home) => {
+      const cwd = join(home, "repo");
+      const prompts = join(cwd, ".tau", "prompts");
+      const prompt = join(prompts, "review.md");
+      const skills = join(cwd, ".tau", "skills");
+      await mkdir(prompts, { recursive: true });
+      await symlink("missing", prompt);
+      await symlink(skills, skills);
+
+      const { runtime } = await new LocalExecutionEnvironment({
+        backend: createLocalToolExecutionBackend(),
+        cwd,
+        home,
+      }).inspectSession({ includeAgentContext: true, modelResolver: loadModelResolver() });
+
+      expect(runtime.warnings).toHaveLength(2);
+      expect(runtime.warnings).toContainEqual(expect.stringContaining(prompt));
+      expect(runtime.warnings).toContainEqual(expect.stringContaining(skills));
     });
   });
 

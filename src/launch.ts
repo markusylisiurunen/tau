@@ -24,7 +24,7 @@ function chatOptions(argv: string[]) {
 
 async function prepareChat(includeAgentContext: boolean) {
   const controller = new AbortController();
-  const cancel = () => controller.abort();
+  const cancel = (signal: NodeJS.Signals) => controller.abort(signal);
   process.once("SIGINT", cancel);
   process.once("SIGTERM", cancel);
   const inspection = prepareLocalSession(process.cwd(), includeAgentContext, controller.signal);
@@ -39,6 +39,8 @@ async function prepareChat(includeAgentContext: boolean) {
   } catch (error) {
     controller.abort();
     await inspection.catch(() => {});
+    if (controller.signal.reason === "SIGINT") process.exit(130);
+    if (controller.signal.reason === "SIGTERM") process.exit(143);
     throw error;
   } finally {
     process.off("SIGINT", cancel);

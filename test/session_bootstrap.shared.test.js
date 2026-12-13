@@ -18,6 +18,7 @@ import {
 } from "../dist/core/config/ownership.js";
 import { loadRuntimeConfig } from "../dist/core/config/runtime.js";
 import { loadModelResolver } from "../dist/core/models/catalog.js";
+import { PersonaSelectionError } from "../dist/core/persona_selection.js";
 import { resolveSessionBootstrap } from "../dist/host/session_bootstrap.js";
 
 function createFixture() {
@@ -201,7 +202,7 @@ describe("resolveSessionBootstrap", () => {
 
       await expect(
         bootstrap(fx, project, { personaRequest: { persona: "missing-persona" } }),
-      ).rejects.toThrow();
+      ).rejects.toThrow(PersonaSelectionError);
     } finally {
       fx.cleanup();
     }

@@ -107,7 +107,11 @@ function createTestExecutionEnvironment(
   const runNodeScript = toolBackend.runNodeScript.bind(toolBackend);
   toolBackend.runNodeScript = (script, args, options) =>
     args[0] === "skills"
-      ? Promise.resolve({ exitCode: 0, output: JSON.stringify({ files: [] }), truncated: false })
+      ? Promise.resolve({
+          exitCode: 0,
+          output: JSON.stringify({ files: [], unreadableDirs: [] }),
+          truncated: false,
+        })
       : runNodeScript(script, args, options);
   return {
     async inspectSession({ includeAgentContext }) {

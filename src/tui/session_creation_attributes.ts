@@ -22,13 +22,6 @@ export function createLocalTuiSessionAttributes(
   };
 }
 
-export function discoverLocalWorkspaceRepositories(cwd: string): string[] {
-  const root = gitOutput(cwd, ["rev-parse", "--show-toplevel"]);
-  if (!root) return discoverChildRepositories(cwd);
-  const repository = repositoryFromRoot(root);
-  return repository ? [repository] : [];
-}
-
 function discoverChildRepositories(cwd: string): string[] {
   let children: Dirent[];
   try {

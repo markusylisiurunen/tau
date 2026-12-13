@@ -2,7 +2,7 @@ import { parsePersonaString } from "../core/cli.js";
 import type { HostProviderConfig, SessionConfig } from "../core/config/ownership.js";
 import type { SessionRuntimeConfigResult } from "../core/config/runtime.js";
 import type { ModelResolver } from "../core/models/catalog.js";
-import { resolvePersonaSelection } from "../core/persona_selection.js";
+import { PersonaSelectionError, resolvePersonaSelection } from "../core/persona_selection.js";
 import type { PromptTemplate } from "../core/prompts.js";
 import type { Persona, ReasoningEffort, Skill } from "../core/types.js";
 import type { SessionProtocolPersonaOverrides } from "../protocol/session_protocol.js";
@@ -72,7 +72,7 @@ export function resolveSessionBootstrap(options: {
             request.selection.personaId,
             request.selection,
           )
-        : selectPersona(runtime, cwd, request),
+        : selectPersona(runtime, request),
     ...(selection?.autoCompactThresholdTokens !== undefined
       ? { initialAutoCompactThresholdTokens: selection.autoCompactThresholdTokens }
       : {}),
@@ -90,14 +90,13 @@ export function resolveSessionBootstrap(options: {
 
 function selectPersona(
   runtime: SessionRuntimeConfigResult,
-  cwd: string,
   request: { persona?: string; reasoning?: ReasoningEffort },
 ): Persona {
   const reference = request.persona ?? runtime.config.defaultPersona;
   const parsed = reference ? parsePersonaString(reference, runtime.personas) : undefined;
   if (request.persona !== undefined && !parsed?.personaId) {
-    throw new Error(
-      `persona '${request.persona}' is not available for execution environment cwd '${cwd}'`,
+    throw new PersonaSelectionError(
+      `unknown persona '${request.persona}'. available personas: ${runtime.personas.map((persona) => persona.id).join(", ")}`,
     );
   }
   const selected =

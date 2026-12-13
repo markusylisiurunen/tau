@@ -11,11 +11,12 @@ import { loadSkillsContent } from "./skills_loader.js";
 
 type RuntimeConfigFileSnapshot = {
   path: string;
-  content: string;
+  content: string | null;
 };
 
 type RuntimeConfigSnapshot = {
   files: RuntimeConfigFileSnapshot[];
+  unreadableDirs: string[];
 };
 
 export const COLLECT_RUNTIME_CONFIG_SCRIPT = `
@@ -24,69 +25,52 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const files = new Map();
+const unreadableDirs = new Set();
 
-function stat(pathname) {
+function addFile(pathname, listed = false) {
   try {
-    return fs.statSync(pathname);
-  } catch {
-    return undefined;
+    const info = fs.statSync(pathname);
+    files.set(pathname, info.isFile() ? fs.readFileSync(pathname, "utf8") : null);
+  } catch (error) {
+    if (listed || (error.code !== "ENOENT" && error.code !== "ENOTDIR")) files.set(pathname, null);
   }
 }
 
-function isDirectory(pathname) {
-  return Boolean(stat(pathname)?.isDirectory());
-}
-
-function addFile(pathname) {
-  const info = stat(pathname);
-  if (!info?.isFile()) return;
+function listDir(dir) {
   try {
-    files.set(path.resolve(pathname), fs.readFileSync(pathname, "utf8"));
-  } catch {}
-}
-
-function addFiles(dir, suffix) {
-  if (!isDirectory(dir)) return;
-  let entries = [];
-  try {
-    entries = fs.readdirSync(dir);
-  } catch {
-    return;
+    return fs.readdirSync(dir);
+  } catch (error) {
+    if (error.code !== "ENOENT") unreadableDirs.add(dir);
+    return [];
   }
-  for (const entry of entries) {
-    if (entry.endsWith(suffix)) {
-      addFile(path.join(dir, entry));
-    }
+}
+
+function addMarkdown(dir) {
+  for (const entry of listDir(dir)) {
+    if (entry.endsWith(".md")) addFile(path.join(dir, entry), true);
   }
 }
 
 function addSkills(dir) {
-  if (!isDirectory(dir)) return;
-  let entries = [];
-  try {
-    entries = fs.readdirSync(dir);
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    const skillDir = path.join(dir, entry);
-    if (isDirectory(skillDir)) {
-      addFile(path.join(skillDir, "SKILL.md"));
-    }
+  for (const entry of listDir(dir)) {
+    addFile(path.join(dir, entry, "SKILL.md"));
   }
 }
 
 for (const level of levels) {
   if (!skillsOnly) {
     addFile(level.configPath);
-    addFiles(level.personasDir, ".md");
-    addFiles(level.promptsDir, ".md");
+    addMarkdown(level.personasDir);
+    addMarkdown(level.promptsDir);
   }
   addSkills(level.skillsDir);
   addSkills(level.agentsSkillsDir);
 }
 
-return { files: [...files.entries()].map(([filePath, content]) => ({ path: filePath, content })) };
+return {
+  files: [...files].map(([path, content]) => ({ path, content })),
+  unreadableDirs: [...unreadableDirs],
+};
 }
 `;
 
@@ -143,25 +127,29 @@ function parseRuntimeConfigSnapshot(parsed: unknown): RuntimeConfigSnapshot {
   if (
     !parsed ||
     typeof parsed !== "object" ||
-    !Array.isArray((parsed as RuntimeConfigSnapshot).files)
+    !("files" in parsed) ||
+    !Array.isArray(parsed.files) ||
+    !("unreadableDirs" in parsed) ||
+    !Array.isArray(parsed.unreadableDirs) ||
+    !parsed.unreadableDirs.every((dir) => typeof dir === "string")
   ) {
     throw new Error("execution environment returned invalid config snapshot shape");
   }
 
   const files: RuntimeConfigFileSnapshot[] = [];
-  for (const file of (parsed as RuntimeConfigSnapshot).files) {
+  for (const file of parsed.files) {
     if (
       !file ||
       typeof file !== "object" ||
       typeof file.path !== "string" ||
-      typeof file.content !== "string"
+      (file.content !== null && typeof file.content !== "string")
     ) {
       throw new Error("execution environment returned invalid config snapshot file entry");
     }
     files.push({ path: file.path, content: file.content });
   }
 
-  return { files };
+  return { files, unreadableDirs: parsed.unreadableDirs };
 }
 
 export function createRuntimeConfigSnapshotDeps(options: {
@@ -169,12 +157,12 @@ export function createRuntimeConfigSnapshotDeps(options: {
   home: string;
   snapshot: unknown;
 }): ConfigDeps {
-  const files = new Map<string, string>();
+  const snapshot = parseRuntimeConfigSnapshot(options.snapshot);
+  const unreadableDirs = new Set(snapshot.unreadableDirs);
+  const files = new Map<string, string | null>();
   const dirs = new Set<string>();
 
-  for (const file of parseRuntimeConfigSnapshot(options.snapshot).files) {
-    files.set(file.path, file.content);
-    let dir = dirname(file.path);
+  function addDirectory(dir: string) {
     while (!dirs.has(dir)) {
       dirs.add(dir);
       const parent = dirname(dir);
@@ -183,10 +171,17 @@ export function createRuntimeConfigSnapshotDeps(options: {
     }
   }
 
+  for (const dir of unreadableDirs) addDirectory(dir);
+  for (const file of snapshot.files) {
+    files.set(file.path, file.content);
+    addDirectory(dirname(file.path));
+  }
+
   return {
     fs: {
       readFile: (path) => {
         const content = files.get(path);
+        if (content === null) throw new Error(`unreadable file: ${path}`);
         if (content === undefined) {
           throw new Error(`file not found: ${path}`);
         }
@@ -194,6 +189,7 @@ export function createRuntimeConfigSnapshotDeps(options: {
       },
       exists: (path) => files.has(path) || dirs.has(path),
       listDir: (path) => {
+        if (unreadableDirs.has(path)) throw new Error(`unreadable directory: ${path}`);
         if (!dirs.has(path)) {
           throw new Error(`directory not found: ${path}`);
         }

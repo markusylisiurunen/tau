@@ -23,6 +23,14 @@ export class HostDiagnosticRelay {
     this.deliver(this.target, diagnostic);
   }
 
+  takePendingConfigWarnings(): string[] {
+    return this.pending.flatMap((diagnostic) =>
+      diagnostic.event === "session_config_warnings"
+        ? this.takeUnseenWarnings(diagnostic.cwd, diagnostic.warnings)
+        : [],
+    );
+  }
+
   attach(target: HostDiagnosticTarget): void {
     this.target = target;
     for (const diagnostic of this.pending.splice(0)) this.deliver(target, diagnostic);

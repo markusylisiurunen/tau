@@ -17,7 +17,11 @@ type ChatLaunch = {
 };
 
 export async function runChat(launch: ChatLaunch): Promise<never> {
-  const app = await openChat(launch);
+  const hostDiagnostics = new HostDiagnosticRelay();
+  const app = await openChat(launch, hostDiagnostics).catch((error) => {
+    for (const warning of hostDiagnostics.takePendingConfigWarnings()) console.error(warning);
+    throw error;
+  });
 
   let isShuttingDown = false;
   const shutdown = async (code = 0) => {
@@ -41,7 +45,10 @@ export async function runChat(launch: ChatLaunch): Promise<never> {
   }
 }
 
-async function openChat({ cli, local, initialUserMessage }: ChatLaunch) {
+async function openChat(
+  { cli, local, initialUserMessage }: ChatLaunch,
+  hostDiagnostics: HostDiagnosticRelay,
+) {
   const { cwd } = local;
   const configDeps = createDefaultConfigDeps();
   const remoteModelCatalog = new RemoteModelCatalog({
@@ -52,7 +59,6 @@ async function openChat({ cli, local, initialUserMessage }: ChatLaunch) {
   const bootstrap = loadRuntimeBootstrap(cwd, configDeps, modelResolver);
   const clientConfig = bootstrap.client;
   let sessionChatApp: SessionChatApp | undefined;
-  const hostDiagnostics = new HostDiagnosticRelay();
   hostDiagnostics.report({ event: "session_config_warnings", cwd, warnings: bootstrap.warnings });
   const clientTools = createTuiClientTools({
     enabled: !cli.noClientTools,

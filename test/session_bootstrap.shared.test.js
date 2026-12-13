@@ -17,6 +17,8 @@ import {
   loadSessionConfig,
 } from "../dist/core/config/ownership.js";
 import { loadRuntimeConfig } from "../dist/core/config/runtime.js";
+import { loadModelResolver } from "../dist/core/models/catalog.js";
+import { PersonaSelectionError } from "../dist/core/persona_selection.js";
 import { resolveSessionBootstrap } from "../dist/host/session_bootstrap.js";
 
 function createFixture() {
@@ -35,11 +37,7 @@ function createFixture() {
     },
     env: { getEnv: () => ({}), cwd: () => cwd, home: () => home },
   });
-  const environment = (cwd) => ({
-    snapshot: () => ({ kind: "local", cwd, home }),
-    resolveRuntimeConfig: (target, options) => loadRuntimeConfig(target, deps(target), options),
-  });
-  return { root, home, write, deps, environment, cleanup: () => rmSync(root, { recursive: true }) };
+  return { root, home, write, deps, cleanup: () => rmSync(root, { recursive: true }) };
 }
 
 const server = (command) => ({ type: "stdio", command });
@@ -65,9 +63,9 @@ function writeConflictingProjects(fx) {
 }
 
 async function bootstrap(fx, cwd, options = {}) {
-  return await resolveSessionBootstrap({
-    executionEnvironment: fx.environment(cwd),
-    remoteCatalog: new Map(),
+  return resolveSessionBootstrap({
+    cwd,
+    runtime: await loadRuntimeConfig(cwd, fx.deps(cwd), loadModelResolver()),
     recovering: false,
     hostProviders: { apiKeys: { openai: "host-key" } },
     ...options,
@@ -204,7 +202,7 @@ describe("resolveSessionBootstrap", () => {
 
       await expect(
         bootstrap(fx, project, { personaRequest: { persona: "missing-persona" } }),
-      ).rejects.toThrow();
+      ).rejects.toThrow(PersonaSelectionError);
     } finally {
       fx.cleanup();
     }

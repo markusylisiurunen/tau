@@ -67,14 +67,14 @@ function createCatalogState(remoteCatalog?: RemoteModelCatalogSnapshot): Catalog
     const providerModels = providers.get(provider);
     if (!providerModels) continue;
     for (const model of models) {
-      providerModels.set(model.id, structuredClone(model));
+      providerModels.set(model.id, model);
     }
   }
 
   for (const model of supplementalModels) {
     const providerModels = providers.get(model.provider);
     if (!providerModels || providerModels.has(model.id)) continue;
-    providerModels.set(model.id, structuredClone(model));
+    providerModels.set(model.id, model);
   }
 
   return { providers };
@@ -86,10 +86,6 @@ function getCatalogState(): CatalogState {
   }
 
   return catalogState;
-}
-
-function modelKey(provider: string, modelId: string): string {
-  return `${provider}\u0000${modelId}`;
 }
 
 function cloneCompat(value: unknown): unknown {
@@ -119,84 +115,27 @@ function cloneModel(model: Model<Api>): Model<Api> {
   };
 }
 
-function createSyntheticModel(
-  provider: string,
-  modelId: string,
-  providerTemplates: Map<string, Model<Api>>,
-): Model<Api> | undefined {
-  const template = providerTemplates.get(provider);
-  if (!template) {
-    return undefined;
-  }
-
-  return {
-    ...cloneModel(template),
-    id: modelId,
-    name: modelId,
-  };
-}
-
 export function loadModelResolver(
   options: { remoteCatalog?: RemoteModelCatalogSnapshot } = {},
 ): LoadedModelResolver {
   const state = options.remoteCatalog
     ? createCatalogState(options.remoteCatalog)
     : getCatalogState();
-  const knownProviders = new Set(state.providers.keys());
-  const modelsByKey = new Map<string, Model<Api>>();
-  const providerTemplates = new Map<string, Model<Api>>();
-
-  for (const [provider, providerModels] of state.providers.entries()) {
-    const models = [...providerModels.values()];
-    if (models.length === 0) {
-      continue;
-    }
-
-    providerTemplates.set(provider, cloneModel(models[0]!));
-    for (const model of models) {
-      modelsByKey.set(modelKey(provider, model.id), cloneModel(model));
-    }
+  function lookup(providerRaw: string, modelIdRaw: string, allowSynthetic: boolean) {
+    const provider = providerRaw.trim().toLowerCase();
+    const modelId = modelIdRaw.trim();
+    const models = state.providers.get(provider);
+    if (!models || !modelId) return undefined;
+    const existing = models.get(modelId);
+    if (existing) return cloneModel(existing);
+    if (!allowSynthetic || provider === GOOGLE_AI_ULTRA_PROVIDER_ID) return undefined;
+    const template = models.values().next().value;
+    return template ? { ...cloneModel(template), id: modelId, name: modelId } : undefined;
   }
 
-  const resolveConfiguredModel: ModelResolver = (providerRaw, modelIdRaw) => {
-    const provider = providerRaw.trim().toLowerCase();
-    const modelId = modelIdRaw.trim();
-    if (!provider || !modelId || !knownProviders.has(provider)) {
-      return undefined;
-    }
-
-    const existing = modelsByKey.get(modelKey(provider, modelId));
-    if (!existing) {
-      return undefined;
-    }
-
-    return cloneModel(existing);
-  };
-
-  const resolveModel: ModelResolver = (providerRaw, modelIdRaw) => {
-    const provider = providerRaw.trim().toLowerCase();
-    const modelId = modelIdRaw.trim();
-    if (!provider || !modelId || !knownProviders.has(provider)) {
-      return undefined;
-    }
-
-    const existing = resolveConfiguredModel(provider, modelId);
-    if (existing) {
-      return existing;
-    }
-
-    if (provider === GOOGLE_AI_ULTRA_PROVIDER_ID) return undefined;
-    const synthetic = createSyntheticModel(provider, modelId, providerTemplates);
-    if (!synthetic) {
-      return undefined;
-    }
-
-    return synthetic;
-  };
-
   return {
-    resolveModel,
-    resolveConfiguredModel,
+    resolveModel: (provider, id) => lookup(provider, id, true),
+    resolveConfiguredModel: (provider, id) => lookup(provider, id, false),
   };
 }
 

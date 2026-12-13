@@ -1,5 +1,3 @@
-import { fileTypeFromBuffer } from "file-type";
-import sharp from "sharp";
 import { z } from "zod";
 
 export const OPENROUTER_TEXT_BYTES = 20 * 1024 * 1024;
@@ -111,6 +109,7 @@ export async function prepareOpenRouterAttachments(
     encodedBytes += 4 * Math.ceil(bytes.length / 3);
     if (encodedBytes > OPENROUTER_REQUEST_BYTES)
       throw new Error("attachments exceed the 512 MiB encoded request limit");
+    const { fileTypeFromBuffer } = await import("file-type");
     const type = await fileTypeFromBuffer(bytes);
     if (attachment.mimeType !== undefined && type?.mime !== attachment.mimeType)
       throw new Error("attachment MIME type does not match its bytes");
@@ -118,6 +117,7 @@ export async function prepareOpenRouterAttachments(
       if (!type || !["image/png", "image/jpeg", "image/webp"].includes(type.mime)) {
         throw new Error(`unsupported image: ${path}; use PNG, JPEG, or WebP`);
       }
+      const { default: sharp } = await import("sharp");
       const image = sharp(bytes, { limitInputPixels: 100_000_000 });
       const metadata = await image.metadata();
       if (

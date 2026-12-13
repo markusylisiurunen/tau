@@ -9,7 +9,7 @@ import { toSessionConfig } from "../dist/core/config/ownership.js";
 import { HistoryManager } from "../dist/core/history/history_manager.js";
 import { LocalHistoryStore } from "../dist/core/history/local_history_store.js";
 import { McpManager } from "../dist/core/mcp/manager.js";
-import { resolveModel } from "../dist/core/models/catalog.js";
+import { loadModelResolver, resolveModel } from "../dist/core/models/catalog.js";
 import { personas } from "../dist/core/personas.js";
 import { renderSubagentPrefixPrompt } from "../dist/core/static/index.js";
 import { ToolCatalog } from "../dist/core/tools/catalog.js";
@@ -106,18 +106,22 @@ function createTestExecutionEnvironment(
 ) {
   const runNodeScript = toolBackend.runNodeScript.bind(toolBackend);
   toolBackend.runNodeScript = (script, args, options) =>
-    script === 'process.stdout.write(require("node:os").hostname())'
+    args[0] === "skills"
       ? Promise.resolve({
           exitCode: 0,
-          stdout: "execution-machine",
-          output: "execution-machine",
+          output: JSON.stringify({ files: [], unreadableDirs: [] }),
           truncated: false,
         })
-      : args[0] === "skills"
-        ? Promise.resolve({ exitCode: 0, output: JSON.stringify({ files: [] }), truncated: false })
-        : runNodeScript(script, args, options);
+      : runNodeScript(script, args, options);
   return {
-    resolveRuntimeConfig: async () => ({
+    async inspectSession({ includeAgentContext }) {
+      return {
+        machine: "execution-machine",
+        runtime: await this.runtimeConfig(),
+        ...(await this.resolveRuntimeContext({ cwd: snapshot.cwd, includeAgentContext })),
+      };
+    },
+    runtimeConfig: async () => ({
       bootstrap: { modelResolver: { resolveModel } },
       config: toSessionConfig({}),
       personas: [personas[0]],
@@ -171,7 +175,7 @@ function createHost(store, options = {}) {
     autoCompactDefaults: options.autoCompactDefaults,
     includeAgentContext: options.includeAgentContext ?? false,
     environment: createEnvironment(options.now),
-    getRemoteModelCatalog: options.getRemoteModelCatalog ?? (() => new Map()),
+    getModelResolver: loadModelResolver,
     ...(options.recordUsage ? { recordUsage: options.recordUsage } : {}),
     ...(options.resolveSessionBootstrap
       ? { resolveSessionBootstrap: options.resolveSessionBootstrap }
@@ -913,13 +917,6 @@ describe("LocalSessionHost", () => {
       cwd: "/remote/work",
       home: "/root",
     });
-    vi.spyOn(environment.getToolExecutionBackend(), "runNodeScript").mockResolvedValueOnce({
-      exitCode: 0,
-      stdout: "execution-machine",
-      stderr: "node warning",
-      output: "execution-machinenode warning",
-      truncated: false,
-    });
     const host = createHostForEnvironment(store, environment, { history });
     const session = await host.createSession({
       ...localCreateInput,
@@ -942,35 +939,31 @@ describe("LocalSessionHost", () => {
     ).toEqual(expected);
     await host.shutdown();
     const recoveredEnvironment = createTestExecutionEnvironment();
-    const probe = vi.spyOn(recoveredEnvironment.getToolExecutionBackend(), "runNodeScript");
+    const inspect = recoveredEnvironment.inspectSession.bind(recoveredEnvironment);
+    recoveredEnvironment.inspectSession = async (options) => ({
+      ...(await inspect(options)),
+      machine: "another-machine",
+    });
     const recoveredHost = createHostForEnvironment(store, recoveredEnvironment);
     try {
       const recovered = await recoveredHost.observeSession(session.sessionId);
       expect((await recovered.snapshot()).attributes).toEqual(expected);
-      expect(
-        probe.mock.calls.some(([script]) => script.includes('require("node:os").hostname()')),
-      ).toBe(false);
     } finally {
       await recoveredHost.shutdown();
     }
   });
 
-  it.each([
-    { exitCode: 127, output: "node: command not found" },
-    { exitCode: 0, aborted: true, output: "partial abort diagnostic" },
-    { exitCode: 0, truncated: true, output: "partial truncated diagnostic" },
-  ])("preserves probe diagnostics and disposes failed creation: %j", async (result) => {
+  it("disposes failed inspections before persisting a session", async () => {
     const store = new MemorySessionStore();
     const environment = createTestExecutionEnvironment();
-    environment.getToolExecutionBackend().runNodeScript = vi.fn(async () => ({
-      stdout: "execution-machine",
-      truncated: false,
-      ...result,
-    }));
+    const failure = new Error("inspection failed");
+    environment.inspectSession = async () => {
+      throw failure;
+    };
     const dispose = vi.spyOn(environment, "dispose");
     const host = createHostForEnvironment(store, environment);
     try {
-      await expect(host.createSession(localCreateInput)).rejects.toThrow(result.output);
+      await expect(host.createSession(localCreateInput)).rejects.toBe(failure);
       expect(dispose).toHaveBeenCalledOnce();
       expect(await store.listSessionSnapshots()).toEqual([]);
     } finally {
@@ -1000,9 +993,9 @@ describe("LocalSessionHost", () => {
     const first = { ...personas[0], id: "first", autoCompactThresholdTokens: 200000 };
     const second = { ...first, id: "second", model: { ...first.model, contextWindow: 90000 } };
     const environment = createTestExecutionEnvironment();
-    const resolveRuntimeConfig = environment.resolveRuntimeConfig;
-    environment.resolveRuntimeConfig = async () => ({
-      ...(await resolveRuntimeConfig()),
+    const runtimeConfig = environment.runtimeConfig;
+    environment.runtimeConfig = async () => ({
+      ...(await runtimeConfig()),
       personas: [first, second],
     });
     const store = new MemorySessionStore();
@@ -1064,8 +1057,8 @@ describe("LocalSessionHost", () => {
     const environment = createTestExecutionEnvironment();
     const second = { ...personas[0], id: "second" };
     const catalog = [personas[0], second];
-    const resolveConfig = environment.resolveRuntimeConfig;
-    environment.resolveRuntimeConfig = async () => ({
+    const resolveConfig = environment.runtimeConfig;
+    environment.runtimeConfig = async () => ({
       ...(await resolveConfig()),
       personas: catalog,
     });
@@ -3759,9 +3752,9 @@ describe("LocalSessionHost", () => {
     const apiKeys = { openai: "host-model-key", exa: "host-tool-key" };
     const alternatePersona = { ...personas[0], id: "alternate" };
     const executionEnvironment = createTestExecutionEnvironment();
-    const resolveRuntimeConfig = executionEnvironment.resolveRuntimeConfig;
-    executionEnvironment.resolveRuntimeConfig = async () => ({
-      ...(await resolveRuntimeConfig()),
+    const runtimeConfig = executionEnvironment.runtimeConfig;
+    executionEnvironment.runtimeConfig = async () => ({
+      ...(await runtimeConfig()),
       config: {
         ...toSessionConfig({}),
         apiKeys: { openai: "target-model-key", exa: "target-tool-key" },
@@ -4674,8 +4667,8 @@ describe("LocalSessionHost", () => {
       try {
         const session = await host.createSession(localCreateInput);
         if (method === "reload") {
-          const resolveConfig = environment.resolveRuntimeConfig;
-          environment.resolveRuntimeConfig = async (...args) => {
+          const resolveConfig = environment.runtimeConfig;
+          environment.runtimeConfig = async (...args) => {
             started.resolve();
             await finish.promise;
             return await resolveConfig(...args);

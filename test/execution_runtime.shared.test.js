@@ -24,7 +24,6 @@ function createPromptBootstrap(cwd = "/workspace/repo") {
       repoRoot: "/workspace/repo",
       platform: "linux",
       includeAgentContext: true,
-      skillsBlock: "### Skills\n\ntarget skill context",
       projectContextBlock: "### Project context\n\ntarget AGENTS context",
     },
     agentsFiles: ["/workspace/repo/docs/AGENTS.md"],
@@ -45,7 +44,7 @@ describe("execution environment subagent prompt resolver", () => {
       promptBootstrap: createPromptBootstrap(),
     }));
     const executionEnvironment = {
-      resolveRuntimeConfig: vi.fn(() => {
+      inspectSession: vi.fn(() => {
         throw new Error("must not load runtime config");
       }),
       snapshot: () => ({ home: "/workspace" }),
@@ -53,6 +52,7 @@ describe("execution environment subagent prompt resolver", () => {
         runNodeScript: vi.fn(async () => ({
           exitCode: 0,
           output: JSON.stringify({
+            unreadableDirs: [],
             files: [
               {
                 path: skills[0].path,
@@ -78,16 +78,15 @@ describe("execution environment subagent prompt resolver", () => {
       persona: sourcePersona,
     });
 
-    expect(executionEnvironment.resolveRuntimeConfig).not.toHaveBeenCalled();
+    expect(executionEnvironment.inspectSession).not.toHaveBeenCalled();
     expect(resolveRuntimeContext).toHaveBeenCalledWith({
       cwd: "/workspace/repo",
-      discoveredSkills: skills,
       includeAgentContext: true,
     });
     expect(prompts).toContain("source main instructions");
     expect(prompts).not.toContain("conflicting target main instructions");
     expect(prompts).toContain("target AGENTS context");
-    expect(prompts).toContain("target skill context");
+    expect(prompts).toContain(skills[0].path);
     expect(prompts).toContain("- Current working directory: `/workspace/repo`");
     expect(prompts).toContain("- Platform: Linux");
   });

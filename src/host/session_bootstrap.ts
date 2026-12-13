@@ -2,11 +2,9 @@ import { parsePersonaString } from "../core/cli.js";
 import type { HostProviderConfig, SessionConfig } from "../core/config/ownership.js";
 import type { SessionRuntimeConfigResult } from "../core/config/runtime.js";
 import type { ModelResolver } from "../core/models/catalog.js";
-import type { RemoteModelCatalogSnapshot } from "../core/models/remote_catalog.js";
-import { resolvePersonaSelection } from "../core/persona_selection.js";
+import { PersonaSelectionError, resolvePersonaSelection } from "../core/persona_selection.js";
 import type { PromptTemplate } from "../core/prompts.js";
 import type { Persona, ReasoningEffort, Skill } from "../core/types.js";
-import type { ExecutionEnvironment } from "../execution/execution_environment.js";
 import type { SessionProtocolPersonaOverrides } from "../protocol/session_protocol.js";
 
 type PromptReference = Pick<PromptTemplate, "id" | "label" | "path">;
@@ -36,18 +34,15 @@ export type SessionConfigWarningsDiagnostic = {
   warnings: string[];
 };
 
-export async function resolveSessionBootstrap(options: {
-  executionEnvironment: Pick<ExecutionEnvironment, "resolveRuntimeConfig" | "snapshot">;
-  remoteCatalog: RemoteModelCatalogSnapshot;
+export function resolveSessionBootstrap(options: {
+  cwd: string;
+  runtime: SessionRuntimeConfigResult;
   recovering: boolean;
   hostProviders: HostProviderConfig;
   personaRequest?: SessionPersonaRequest;
   onDiagnostic?: (diagnostic: SessionConfigWarningsDiagnostic) => void;
-}): Promise<SessionBootstrap> {
-  const { cwd } = options.executionEnvironment.snapshot();
-  const runtime = await options.executionEnvironment.resolveRuntimeConfig(cwd, {
-    remoteCatalog: options.remoteCatalog,
-  });
+}): SessionBootstrap {
+  const { cwd, runtime } = options;
   if (runtime.warnings.length > 0) {
     try {
       options.onDiagnostic?.({
@@ -77,7 +72,7 @@ export async function resolveSessionBootstrap(options: {
             request.selection.personaId,
             request.selection,
           )
-        : selectPersona(runtime, cwd, request),
+        : selectPersona(runtime, request),
     ...(selection?.autoCompactThresholdTokens !== undefined
       ? { initialAutoCompactThresholdTokens: selection.autoCompactThresholdTokens }
       : {}),
@@ -95,14 +90,13 @@ export async function resolveSessionBootstrap(options: {
 
 function selectPersona(
   runtime: SessionRuntimeConfigResult,
-  cwd: string,
   request: { persona?: string; reasoning?: ReasoningEffort },
 ): Persona {
   const reference = request.persona ?? runtime.config.defaultPersona;
   const parsed = reference ? parsePersonaString(reference, runtime.personas) : undefined;
   if (request.persona !== undefined && !parsed?.personaId) {
-    throw new Error(
-      `persona '${request.persona}' is not available for execution environment cwd '${cwd}'`,
+    throw new PersonaSelectionError(
+      `unknown persona '${request.persona}'. available personas: ${runtime.personas.map((persona) => persona.id).join(", ")}`,
     );
   }
   const selected =

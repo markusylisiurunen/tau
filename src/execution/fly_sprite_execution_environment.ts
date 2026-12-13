@@ -3,8 +3,10 @@ import { type Sprite, SpritesClient } from "@fly/sprites";
 import {
   applyBashCommand,
   applyBashEnvironment,
+  type BashExecutionOptions,
   type BashExecutionResult,
   DEFAULT_COMMAND_CAPTURE_BYTES,
+  type EnvironmentBackend,
   fileTooLargeError,
   type ListDirEntry,
   normalizeToolExecutionBackendError,
@@ -52,7 +54,7 @@ export class FlySpriteExecutionEnvironment extends ToolBackendExecutionEnvironme
     spriteName: string;
     cwd: string;
     home: string;
-    backend: ToolExecutionBackend;
+    backend: EnvironmentBackend;
   }) {
     super({
       snapshot: {
@@ -126,13 +128,14 @@ export class FlySpriteExecutionEnvironmentResolver implements ExecutionEnvironme
 export function createFlySpriteToolExecutionBackend(options: {
   sprite: SpriteLike;
   cwd: string;
-}): ToolExecutionBackend {
+}): EnvironmentBackend {
   const worker = new FlySpriteWorker(options.sprite, options.cwd);
-  const runBash: ToolExecutionBackend["runBash"] = async (command, runOptions = {}) =>
+  const run = async (runtime: "bash" | "node", command: string, runOptions: BashExecutionOptions) =>
     await worker.request(
       "exec",
       {
-        command: applyBashCommand(command),
+        runtime,
+        command,
         args: runOptions.args,
         stdinBase64: runOptions.stdin?.toString("base64"),
         cwd: runOptions.cwd ?? options.cwd,
@@ -144,6 +147,8 @@ export function createFlySpriteToolExecutionBackend(options: {
       },
       { signal: runOptions.signal, onStarted: runOptions.onStarted, onOutput: runOptions.onOutput },
     );
+  const runBash: ToolExecutionBackend["runBash"] = (command, options = {}) =>
+    run("bash", applyBashCommand(command), options);
   const runNodeScript: ToolExecutionBackend["runNodeScript"] = (
     script,
     args = [],
@@ -157,6 +162,7 @@ export function createFlySpriteToolExecutionBackend(options: {
   return {
     runBash,
     runNodeScript,
+    runNodeHelper: (script, args = [], options = {}) => run("node", script, { ...options, args }),
 
     async readFile(path) {
       const result = await worker.request("readFile", {
@@ -217,6 +223,7 @@ type FlySpriteWorkerRequestByMethod = {
   exec: {
     streamOutput: boolean;
     terminateOnCaptureLimit?: boolean;
+    runtime: "bash" | "node";
     command: string;
     args?: string[];
     stdinBase64?: string;
@@ -645,8 +652,8 @@ async function handleLine(line) {
     if (request.method === "exec") {
       const result = await runCommand(
         request.id,
-        "bash",
-        ["-lc", request.command, ...(request.args ?? [])],
+        request.runtime === "node" ? process.execPath : "bash",
+        [request.runtime === "node" ? "-e" : "-lc", request.command, ...(request.args ?? [])],
         {
           cwd: request.cwd,
           timeoutMs: request.timeoutMs,

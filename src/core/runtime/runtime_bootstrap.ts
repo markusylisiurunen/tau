@@ -1,5 +1,10 @@
 import { configLevels } from "../config/paths.js";
 import {
+  COLLECT_RUNTIME_CONFIG_SCRIPT,
+  createRuntimeConfigSnapshotDeps,
+} from "../config/runtime_config_snapshot.js";
+import {
+  type EnvironmentBackend,
   MAX_COMMAND_CAPTURE_BYTES,
   type ToolExecutionBackend,
 } from "../tools/execution_backend.js";
@@ -9,7 +14,6 @@ import { normalizeRepositoryReference } from "../utils/repository.js";
 import type { ChatRuntimePromptContext } from "./chat_runtime.js";
 
 export type ResolveRuntimePromptBootstrapArgs = {
-  discoveredSkills: Skill[];
   cwd: string;
   home: string;
   includeAgentContext: boolean;
@@ -17,11 +21,19 @@ export type ResolveRuntimePromptBootstrapArgs = {
 };
 
 export type RuntimePromptBootstrap = {
-  promptContext: ChatRuntimePromptContext;
+  promptContext: Omit<ChatRuntimePromptContext, "skillsBlock">;
   agentsFiles: string[];
 };
 
+export function createRuntimePromptContext(
+  bootstrap: RuntimePromptBootstrap,
+  skills: Skill[],
+): ChatRuntimePromptContext {
+  return { ...bootstrap.promptContext, skillsBlock: buildSkillsIndexBlock(skills) };
+}
+
 const INSPECT_RUNTIME_PROMPT_CONTEXT_SCRIPT = `
+function inspectContext(levels) {
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
@@ -86,7 +98,7 @@ function addContextFile(pathname) {
 
 const childAgentsFiles = [];
 if (includeAgentContext) {
-  for (const root of JSON.parse(fs.readFileSync(0, "utf8"))) {
+  for (const {levelRoot: root} of levels) {
     addContextFile(path.join(root, "AGENTS.md"));
   }
 
@@ -172,13 +184,14 @@ if (repoRoot) {
   } catch {}
 }
 
-process.stdout.write(JSON.stringify({
+return {
   platform: process.platform,
   repoRoot,
   repositoryRemote,
   agentsFiles,
   childAgentsFiles: [...new Set(childAgentsFiles)].sort((a, b) => a.localeCompare(b)),
-}));
+};
+}
 `;
 
 const DEFAULT_IGNORED_CHILD_DIRS = [
@@ -235,7 +248,71 @@ type RuntimePromptContextInspection = {
 export async function resolveRuntimePromptBootstrap(
   args: ResolveRuntimePromptBootstrapArgs,
 ): Promise<RuntimePromptBootstrap> {
-  const inspection = await inspectRuntimePromptContext(args);
+  const result = await args.backend.runNodeScript(
+    `${INSPECT_RUNTIME_PROMPT_CONTEXT_SCRIPT}
+const levels = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+process.stdout.write(JSON.stringify(inspectContext(levels)));`,
+    inspectionArgs(args),
+    inspectionOptions(args),
+  );
+  if (result.exitCode !== 0 || result.truncated || result.timedOut || result.aborted)
+    throw new Error(
+      `failed to inspect execution environment prompt context: ${result.stderr.trim() || result.exitCode}`,
+    );
+  return buildPromptBootstrap(args, JSON.parse(result.stdout));
+}
+
+type InspectionTarget = Omit<ResolveRuntimePromptBootstrapArgs, "backend">;
+
+export async function inspectSessionFiles(
+  args: InspectionTarget & { backend: EnvironmentBackend; signal?: AbortSignal },
+) {
+  // Waiting for EOF would block inspection while the parent evaluates the chat bundle.
+  const result = await args.backend.runNodeHelper(
+    `
+${COLLECT_RUNTIME_CONFIG_SCRIPT}
+${INSPECT_RUNTIME_PROMPT_CONTEXT_SCRIPT}
+require("node:readline").createInterface({ input: process.stdin }).once("line", (line) => {
+  const levels = JSON.parse(line);
+  process.stdout.write(JSON.stringify({
+    machine: require("node:os").hostname(),
+    config: collectConfig(levels, false),
+    context: inspectContext(levels),
+  }));
+});`,
+    inspectionArgs(args),
+    { ...inspectionOptions(args), signal: args.signal },
+  );
+  // stdout may contain credentials from the target's config, even on failure.
+  if (result.truncated)
+    throw new Error("execution environment inspection exceeded the capture limit");
+  if (result.timedOut) throw new Error("execution environment inspection timed out");
+  if (result.aborted) throw new Error("execution environment inspection aborted");
+  if (result.exitCode !== 0)
+    throw new Error(
+      `failed to inspect execution environment: ${result.stderr.trim() || result.exitCode}`,
+    );
+  let value: { machine?: unknown; config?: unknown; context?: unknown };
+  try {
+    value = JSON.parse(result.stdout);
+  } catch {
+    throw new Error("execution environment returned invalid inspection JSON");
+  }
+  if (typeof value?.machine !== "string" || !value.machine.trim())
+    throw new Error("execution environment returned invalid hostname");
+  return {
+    machine: value.machine.trim(),
+    promptBootstrap: buildPromptBootstrap(args, value.context),
+    configDeps: createRuntimeConfigSnapshotDeps({
+      cwd: args.cwd,
+      home: args.home,
+      snapshot: value.config,
+    }),
+  };
+}
+
+function buildPromptBootstrap(args: InspectionTarget, parsed: unknown): RuntimePromptBootstrap {
+  const inspection = parsePromptContext(parsed);
   const contentByPath = new Map(inspection.agentsFiles.map((file) => [file.path, file.content]));
   const projectContextBlock = args.includeAgentContext
     ? buildProjectContextBlock({
@@ -263,55 +340,35 @@ export async function resolveRuntimePromptBootstrap(
       platform: inspection.platform,
       includeAgentContext: args.includeAgentContext,
       projectContextBlock,
-      skillsBlock: buildSkillsIndexBlock(args.discoveredSkills),
     },
     agentsFiles: inspection.agentsFiles.map((file) => file.path),
   };
 }
 
-async function inspectRuntimePromptContext(
-  args: ResolveRuntimePromptBootstrapArgs,
-): Promise<RuntimePromptContextInspection> {
-  const result = await args.backend.runNodeScript(
-    INSPECT_RUNTIME_PROMPT_CONTEXT_SCRIPT,
-    [
-      args.cwd,
-      args.home,
-      String(args.includeAgentContext),
-      JSON.stringify(DEFAULT_IGNORED_CHILD_DIRS),
-      JSON.stringify(HOME_IGNORED_CHILD_DIRS),
-      String(CHILD_AGENTS_WALK_MAX_DIRS),
-      String(CHILD_AGENTS_WALK_MAX_DEPTH),
-    ],
-    {
-      cwd: args.cwd,
-      stdin: Buffer.from(
-        JSON.stringify([
-          ...new Set(configLevels(args.home, args.cwd).map((level) => level.levelRoot)),
-        ]),
-      ),
-      timeoutMs: RUNTIME_PROMPT_CONTEXT_TIMEOUT_MS,
-      maxCaptureBytes: MAX_COMMAND_CAPTURE_BYTES,
-    },
-  );
-  if (result.exitCode !== 0) {
-    const output = result.output.trim();
-    throw new Error(
-      output
-        ? `failed to inspect execution environment prompt context: ${output}`
-        : "failed to inspect execution environment prompt context",
-    );
-  }
-  if (result.truncated) {
-    throw new Error("execution environment prompt context exceeded the capture limit");
-  }
+function inspectionArgs(args: InspectionTarget) {
+  return [
+    args.cwd,
+    args.home,
+    String(args.includeAgentContext),
+    JSON.stringify(DEFAULT_IGNORED_CHILD_DIRS),
+    JSON.stringify(HOME_IGNORED_CHILD_DIRS),
+    String(CHILD_AGENTS_WALK_MAX_DIRS),
+    String(CHILD_AGENTS_WALK_MAX_DEPTH),
+  ];
+}
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(result.output);
-  } catch (error) {
-    throw new Error("execution environment returned invalid prompt context JSON", { cause: error });
-  }
+function inspectionOptions(args: InspectionTarget) {
+  return {
+    cwd: args.cwd,
+    env: { HOME: args.home },
+    stdin: Buffer.from(`${JSON.stringify(configLevels(args.home, args.cwd))}\n`),
+    timeoutMs: RUNTIME_PROMPT_CONTEXT_TIMEOUT_MS,
+    maxCaptureBytes: MAX_COMMAND_CAPTURE_BYTES,
+    terminateOnCaptureLimit: true,
+  };
+}
+
+function parsePromptContext(parsed: unknown): RuntimePromptContextInspection {
   if (!parsed || typeof parsed !== "object") {
     throw new Error("execution environment returned invalid prompt context shape");
   }

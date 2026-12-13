@@ -1,62 +1,32 @@
 #!/usr/bin/env node
 import { writeSync } from "node:fs";
+import { enableCompileCache } from "node:module";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
 import type { AuthCliCommand, AuthPromptFn } from "./core/auth/cli.js";
 import type { CliOptions } from "./core/cli.js";
-import {
-  CliError,
-  parseCliArgs,
-  parsePersonaString,
-  printDiffToolHelp,
-  printHelp,
-} from "./core/cli.js";
 import { createDefaultConfigDeps } from "./core/config/deps.js";
-import {
-  type ClientConfig,
-  type HostConfig,
-  loadClientConfig,
-  loadHostConfig,
-  loadSessionConfig,
-  type SessionConfig,
-} from "./core/config/ownership.js";
+import type { ClientConfig, HostConfig, SessionConfig } from "./core/config/ownership.js";
 import type { RuntimeBootstrap } from "./core/config/runtime.js";
-import { loadRuntimeBootstrap, loadRuntimeConfig } from "./core/config/runtime.js";
 import type { ThemeDefinition } from "./core/config/theme_variants.js";
-import { resolveHistoryRemoteTarget } from "./core/history/config.js";
-import { HistoryManager } from "./core/history/history_manager.js";
-import { getDefaultHistoryDatabasePath } from "./core/history/local_history_store.js";
-import {
-  getDefaultModelCatalogStorePath,
-  RemoteModelCatalog,
-} from "./core/models/remote_catalog.js";
 import { getStartupPlatformError } from "./core/platform_support.js";
 import type { PromptTemplate } from "./core/prompts.js";
-import { createDefaultCoreDeps } from "./core/runtime/deps.js";
-import { createLocalToolExecutionBackend } from "./core/tools/execution_backend.js";
 import type { Persona, ReasoningEffort, Skill } from "./core/types.js";
-import { CompositeExecutionEnvironmentResolver } from "./execution/execution_environment.js";
-import { LocalExecutionEnvironmentResolver } from "./execution/local_execution_environment.js";
-import { LocalSessionHost } from "./host/local_session_host.js";
-import { resolveSessionBootstrap } from "./host/session_bootstrap.js";
 import type {
   SessionProtocolCreateParams,
   SessionProtocolExecutionEnvironmentInput,
 } from "./protocol/session_protocol.js";
-import { createTauSdkClientWithHostConfig } from "./sdk/local_client.js";
 import type { TauSdkHostDiagnostic } from "./sdk/types.js";
-import { FileSessionStore, getDefaultSessionStoreDirectory } from "./store/file_session_store.js";
-import { createTuiClientTools, HostDiagnosticRelay, SessionChatApp } from "./tui/index.js";
-import { createLocalTuiSessionAttributes } from "./tui/session_creation_attributes.js";
 import { detectTerminalColors } from "./tui/terminal_appearance.js";
 
 const cwd = process.cwd();
 const configDeps = createDefaultConfigDeps();
 const hostHome = configDeps.env.home();
-const remoteModelCatalog = new RemoteModelCatalog({
-  path: getDefaultModelCatalogStorePath(hostHome),
-});
+
+function getModelResolver() {
+  return loadModelResolver({ remoteCatalog: remoteModelCatalog.snapshot() });
+}
 
 function refreshRemoteModelCatalogAtStartup(): void {
   if (process.env.TAU_OFFLINE === undefined) {
@@ -94,6 +64,30 @@ function registerTerminalExitCleanup(): void {
 if (!isDiffToolSubcommand) {
   registerTerminalExitCleanup();
 }
+
+if (argv.length === 0 || argv[0]?.startsWith("-")) {
+  enableCompileCache();
+  const { launchChat } = await import("./launch.js");
+  await launchChat(argv);
+}
+
+const { CliError, parseCliArgs, parsePersonaString, printDiffToolHelp, printHelp } = await import(
+  "./core/cli.js"
+);
+const { createDefaultCoreDeps } = await import("./core/runtime/deps.js");
+const { HistoryManager } = await import("./core/history/history_manager.js");
+const { getDefaultHistoryDatabasePath } = await import("./core/history/local_history_store.js");
+const { loadModelResolver } = await import("./core/models/catalog.js");
+const { loadClientConfig, loadHostConfig, loadSessionConfig } = await import(
+  "./core/config/ownership.js"
+);
+const { loadRuntimeBootstrap, loadRuntimeConfig } = await import("./core/config/runtime.js");
+const { getDefaultModelCatalogStorePath, RemoteModelCatalog } = await import(
+  "./core/models/remote_catalog.js"
+);
+const remoteModelCatalog = new RemoteModelCatalog({
+  path: getDefaultModelCatalogStorePath(hostHome),
+});
 
 function printAuthHelp(): void {
   console.log(
@@ -398,21 +392,20 @@ let hostConfig: HostConfig;
 let clientConfig: ClientConfig;
 let launchSessionConfig: SessionConfig;
 
-async function readPipedStdin(): Promise<string | undefined> {
-  if (process.stdin.isTTY) return undefined;
-
-  process.stdin.setEncoding("utf8");
-  let data = "";
-  for await (const chunk of process.stdin) {
-    data += chunk;
-  }
-  return data;
-}
-
-async function createLocalSessionHost(options: {
-  cli: CliOptions;
-  config: HostConfig;
-}): Promise<LocalSessionHost> {
+async function createLocalSessionHost(options: { cli: CliOptions; config: HostConfig }) {
+  const { resolveHistoryRemoteTarget } = await import("./core/history/config.js");
+  const { createLocalToolExecutionBackend } = await import("./core/tools/execution_backend.js");
+  const { CompositeExecutionEnvironmentResolver } = await import(
+    "./execution/execution_environment.js"
+  );
+  const { LocalExecutionEnvironmentResolver } = await import(
+    "./execution/local_execution_environment.js"
+  );
+  const { LocalSessionHost } = await import("./host/local_session_host.js");
+  const { resolveSessionBootstrap } = await import("./host/session_bootstrap.js");
+  const { FileSessionStore, getDefaultSessionStoreDirectory } = await import(
+    "./store/file_session_store.js"
+  );
   const deps = createDefaultCoreDeps();
   const home = deps.env.home() || process.env.HOME || homedir();
   const toolBackend = createLocalToolExecutionBackend();
@@ -442,16 +435,14 @@ async function createLocalSessionHost(options: {
     historyRemote: resolveHistoryRemoteTarget(options.config),
     executionEnvironmentResolver: new CompositeExecutionEnvironmentResolver(resolvers),
     includeAgentContext: !options.cli.noAgentContextFiles,
-    getRemoteModelCatalog: () => remoteModelCatalog.snapshot(),
+    getModelResolver,
     environment: {
       now: () => deps.clock.now(),
     },
     deps,
-    resolveSessionBootstrap: async ({ executionEnvironment, remoteCatalog, recovering }) =>
-      await resolveSessionBootstrap({
-        executionEnvironment,
-        remoteCatalog,
-        recovering,
+    resolveSessionBootstrap: (session) =>
+      resolveSessionBootstrap({
+        ...session,
         hostProviders: options.config,
         personaRequest: {
           persona: options.cli.personaId,
@@ -468,7 +459,6 @@ let prompts: PromptTemplate[];
 let skills: Skill[];
 let themes: ThemeDefinition[] = [];
 let runtimeBootstrap: RuntimeBootstrap | undefined;
-let launchConfigWarnings: string[] = [];
 
 if (argv[0] === "mcp") {
   const { getAuthPath } = await import("./core/auth/auth_paths.js");
@@ -793,9 +783,7 @@ if (isDiffToolSubcommand) {
 }
 
 try {
-  const runtime = await loadRuntimeConfig(cwd, configDeps, {
-    remoteCatalog: remoteModelCatalog.snapshot(),
-  });
+  const runtime = await loadRuntimeConfig(cwd, configDeps, getModelResolver());
   runtimeBootstrap = runtime.bootstrap;
   hostConfig = runtime.bootstrap.host;
   clientConfig = runtime.bootstrap.client;
@@ -804,7 +792,6 @@ try {
   prompts = runtime.prompts;
   skills = runtime.skills;
   themes = runtime.themes;
-  launchConfigWarnings = runtime.warnings;
   if (runtime.warnings.length > 0) {
     // eslint-disable-next-line no-console
     console.error("config warnings:");
@@ -820,9 +807,7 @@ try {
   // eslint-disable-next-line no-console
   console.error(`failed to load user content: ${(err as Error).message}`);
 
-  runtimeBootstrap = loadRuntimeBootstrap(cwd, configDeps, {
-    remoteCatalog: remoteModelCatalog.snapshot(),
-  });
+  runtimeBootstrap = loadRuntimeBootstrap(cwd, configDeps, getModelResolver());
   hostConfig = runtimeBootstrap.host;
   clientConfig = runtimeBootstrap.client;
   launchSessionConfig = runtimeBootstrap.session;
@@ -872,6 +857,7 @@ if (isAttachSubcommand) {
           input: buildAttachCreateInput(attach),
         } as const)
       : ({ mode: "select" } as const);
+  const { SessionChatApp } = await import("./tui/index.js");
   const app = await SessionChatApp.connect({
     transport: "websocket",
     url: attach.target.url,
@@ -991,7 +977,7 @@ if (cli.personaId) {
 if (cli.debug) {
   const [
     { printDebugInfo },
-    { resolveRuntimePromptBootstrap },
+    { resolveRuntimePromptBootstrap, createRuntimePromptContext },
     { ToolCatalog },
     { createLocalToolExecutionBackend },
     { ToolRegistry },
@@ -1015,7 +1001,6 @@ if (cli.debug) {
   const debugBackend = createLocalToolExecutionBackend();
   const debugPromptBootstrap = debugPersona
     ? await resolveRuntimePromptBootstrap({
-        discoveredSkills: skills,
         cwd,
         home: debugDeps.env.home() || process.env.HOME || homedir(),
         includeAgentContext: !cli.noAgentContextFiles,
@@ -1040,7 +1025,10 @@ if (cli.debug) {
     virtualBundle,
     selection:
       debugPersona && debugPromptBootstrap
-        ? { persona: debugPersona, promptContext: debugPromptBootstrap.promptContext }
+        ? {
+            persona: debugPersona,
+            promptContext: createRuntimePromptContext(debugPromptBootstrap, skills),
+          }
         : undefined,
     cwd,
     datetime: new Date(debugDeps.clock.now()).toISOString(),
@@ -1088,81 +1076,4 @@ if (isServeSubcommand) {
     process.off("SIGINT", onSigInt);
     process.off("SIGTERM", onSigTerm);
   }
-}
-
-if (personas.length === 0) {
-  // eslint-disable-next-line no-console
-  console.error(
-    "no personas available. add a custom persona in ~/.config/tau/personas or .tau/personas.",
-  );
-  process.exit(1);
-}
-
-const initialUserMessage = await readPipedStdin();
-
-const terminalColors = detectTerminalColors();
-
-let sessionChatApp: SessionChatApp | undefined;
-const hostDiagnostics = new HostDiagnosticRelay({ cwd, warnings: launchConfigWarnings });
-const clientTools = createTuiClientTools({
-  enabled: !cli.noClientTools,
-  getController: () => sessionChatApp?.getController(),
-  commandTools: clientConfig.clientTools,
-});
-refreshRemoteModelCatalogAtStartup();
-const sessionClient = await createTauSdkClientWithHostConfig(
-  {
-    cwd,
-    persona: cli.personaId,
-    reasoning: cli.reasoningOverride,
-    noAgentContextFiles: cli.noAgentContextFiles,
-    initialize: { client: { name: "tau-tui", version: "1" } },
-    clientTools,
-    onDiagnostic: (diagnostic) => hostDiagnostics.report(diagnostic),
-  },
-  hostConfig,
-  { remoteModelCatalog },
-);
-const app = await SessionChatApp.open({
-  client: sessionClient,
-  configuredClientToolNames: cli.noClientTools
-    ? []
-    : (clientConfig.clientTools ?? []).map((tool) => tool.name),
-  targetLabel: "in-process",
-  sessionSelection: {
-    mode: "create",
-    input: {
-      executionEnvironment: { kind: "local", cwd },
-      attributes: createLocalTuiSessionAttributes(cwd),
-      ...(initialPersonaId !== undefined ? { personaId: initialPersonaId } : {}),
-      ...(reasoningOverride !== undefined ? { reasoning: reasoningOverride } : {}),
-    },
-  },
-  themes,
-  terminalColors,
-  themeId: clientConfig.defaultTheme,
-  initialUserMessage,
-  config: clientConfig,
-});
-sessionChatApp = app;
-hostDiagnostics.attach(app.getController());
-
-let isShuttingDown = false;
-const shutdown = async (code = 0) => {
-  if (isShuttingDown) return;
-  isShuttingDown = true;
-  await app.stop();
-  process.exit(code);
-};
-
-process.on("SIGINT", () => void shutdown(0));
-process.on("SIGTERM", () => void shutdown(0));
-
-try {
-  await app.start();
-} catch (err) {
-  await app.stop();
-  // eslint-disable-next-line no-console
-  console.error(err);
-  process.exit(1);
 }

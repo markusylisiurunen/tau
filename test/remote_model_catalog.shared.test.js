@@ -202,7 +202,10 @@ describe("remote model catalog", () => {
         fetch: fetchMock,
       });
 
-      await catalog.refresh({ force: true });
+      const startup = catalog.snapshot({ refresh: true });
+      await catalog.refresh();
+      expect(startup.size).toBe(0);
+      expect(catalog.snapshot().get("openai")?.[0].id).toBe("remote-openai");
       expect(fetchMock.mock.calls[0][1].headers["User-Agent"]).toMatch(
         new RegExp(`^pi/${PI_AI_VERSION.replaceAll(".", "\\.")} `),
       );

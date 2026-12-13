@@ -1,5 +1,4 @@
-import { type LoadedModelResolver, loadModelResolver } from "../models/catalog.js";
-import type { RemoteModelCatalogSnapshot } from "../models/remote_catalog.js";
+import type { LoadedModelResolver } from "../models/catalog.js";
 import { parsePersonaReference } from "../persona_reference.js";
 import type { PromptTemplate } from "../prompts.js";
 import type { Persona, Skill } from "../types.js";
@@ -47,10 +46,9 @@ export type SessionRuntimeConfigResult = Omit<RuntimeConfigResult, "bootstrap" |
 export function loadRuntimeBootstrap(
   cwd: string,
   deps: ConfigDeps,
-  options: { remoteCatalog?: RemoteModelCatalogSnapshot } = {},
+  modelResolver: LoadedModelResolver,
 ): RuntimeBootstrap {
   const levels = resolveConfigLevels(deps, { cwd });
-  const modelResolver = loadModelResolver({ remoteCatalog: options.remoteCatalog });
   const configResult = loadConfigWithDiagnostics(deps, {
     levels,
     modelResolver,
@@ -82,9 +80,9 @@ export function toSessionRuntimeConfig(result: RuntimeConfigResult): SessionRunt
 export async function loadRuntimeConfig(
   cwd: string,
   deps: ConfigDeps,
-  options: { remoteCatalog?: RemoteModelCatalogSnapshot } = {},
+  modelResolver: LoadedModelResolver,
 ): Promise<RuntimeConfigResult> {
-  const bootstrap = loadRuntimeBootstrap(cwd, deps, options);
+  const bootstrap = loadRuntimeBootstrap(cwd, deps, modelResolver);
   const content = await loadAllContent(bootstrap.session, {
     deps,
     levels: bootstrap.levels,

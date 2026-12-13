@@ -1,8 +1,7 @@
 import type { SessionRuntimeConfigResult } from "../core/config/index.js";
-import type { RemoteModelCatalogSnapshot } from "../core/models/remote_catalog.js";
+import type { LoadedModelResolver } from "../core/models/catalog.js";
 import type { RuntimePromptBootstrap } from "../core/runtime/runtime_bootstrap.js";
 import type { ToolExecutionBackend } from "../core/tools/execution_backend.js";
-import type { Skill } from "../core/types.js";
 import type {
   SessionProtocolExecutionEnvironmentInput,
   SessionProtocolExecutionEnvironmentSnapshot,
@@ -10,7 +9,6 @@ import type {
 
 export type ResolveExecutionRuntimeContextOptions = {
   cwd: string;
-  discoveredSkills: Skill[];
   includeAgentContext: boolean;
 };
 
@@ -19,10 +17,10 @@ export type ExecutionRuntimeContext = {
 };
 
 export interface ExecutionEnvironment {
-  resolveRuntimeConfig(
-    cwd: string,
-    options: { remoteCatalog: RemoteModelCatalogSnapshot },
-  ): Promise<SessionRuntimeConfigResult>;
+  inspectSession(options: {
+    includeAgentContext: boolean;
+    modelResolver: LoadedModelResolver;
+  }): Promise<ExecutionRuntimeContext & { machine: string; runtime: SessionRuntimeConfigResult }>;
   resolveRuntimeContext(
     options: ResolveExecutionRuntimeContextOptions,
   ): Promise<ExecutionRuntimeContext>;

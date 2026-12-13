@@ -15,17 +15,20 @@ export class HostDiagnosticRelay {
   private readonly pending: TauSdkHostDiagnostic[] = [];
   private readonly shownWarnings = new Set<string>();
 
-  /** `printed` holds warnings the user already saw on stderr before the TUI started. */
-  constructor(printed: { cwd: string; warnings: string[] }) {
-    this.takeUnseenWarnings(printed.cwd, printed.warnings);
-  }
-
   report(diagnostic: TauSdkHostDiagnostic): void {
     if (!this.target) {
       this.pending.push(diagnostic);
       return;
     }
     this.deliver(this.target, diagnostic);
+  }
+
+  takePendingConfigWarnings(): string[] {
+    return this.pending.flatMap((diagnostic) =>
+      diagnostic.event === "session_config_warnings"
+        ? this.takeUnseenWarnings(diagnostic.cwd, diagnostic.warnings)
+        : [],
+    );
   }
 
   attach(target: HostDiagnosticTarget): void {

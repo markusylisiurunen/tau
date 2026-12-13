@@ -1,6 +1,5 @@
 import type { Stats } from "node:fs";
 import { dirname } from "node:path";
-import type { RemoteModelCatalogSnapshot } from "../models/remote_catalog.js";
 import {
   type BashExecutionResult,
   MAX_COMMAND_CAPTURE_BYTES,
@@ -8,131 +7,102 @@ import {
 } from "../tools/execution_backend.js";
 import type { ConfigDeps } from "./deps.js";
 import { configLevels, resolveConfigLevels } from "./paths.js";
-import {
-  loadRuntimeConfig,
-  type SessionRuntimeConfigResult,
-  toSessionRuntimeConfig,
-} from "./runtime.js";
 import { loadSkillsContent } from "./skills_loader.js";
 
 type RuntimeConfigFileSnapshot = {
   path: string;
-  content: string;
+  content: string | null;
 };
 
 type RuntimeConfigSnapshot = {
   files: RuntimeConfigFileSnapshot[];
+  unreadableDirs: string[];
 };
 
-const COLLECT_RUNTIME_CONFIG_SCRIPT = `
+export const COLLECT_RUNTIME_CONFIG_SCRIPT = `
+function collectConfig(levels, skillsOnly) {
 const fs = require("node:fs");
 const path = require("node:path");
 
-const levels = JSON.parse(fs.readFileSync(0, "utf8"));
 const files = new Map();
-const skillsOnly = process.argv[1] === "skills";
+const unreadableDirs = new Set();
 
-function stat(pathname) {
+function addFile(pathname, listed = false) {
   try {
-    return fs.statSync(pathname);
-  } catch {
-    return undefined;
+    const info = fs.statSync(pathname);
+    files.set(pathname, info.isFile() ? fs.readFileSync(pathname, "utf8") : null);
+  } catch (error) {
+    if (listed || (error.code !== "ENOENT" && error.code !== "ENOTDIR")) files.set(pathname, null);
   }
 }
 
-function isDirectory(pathname) {
-  return Boolean(stat(pathname)?.isDirectory());
-}
-
-function addFile(pathname) {
-  const info = stat(pathname);
-  if (!info?.isFile()) return;
+function listDir(dir) {
   try {
-    files.set(path.resolve(pathname), fs.readFileSync(pathname, "utf8"));
-  } catch {}
-}
-
-function addFiles(dir, suffix) {
-  if (!isDirectory(dir)) return;
-  let entries = [];
-  try {
-    entries = fs.readdirSync(dir);
-  } catch {
-    return;
+    return fs.readdirSync(dir);
+  } catch (error) {
+    if (error.code !== "ENOENT") unreadableDirs.add(dir);
+    return [];
   }
-  for (const entry of entries) {
-    if (entry.endsWith(suffix)) {
-      addFile(path.join(dir, entry));
-    }
+}
+
+function addMarkdown(dir) {
+  for (const entry of listDir(dir)) {
+    if (entry.endsWith(".md")) addFile(path.join(dir, entry), true);
   }
 }
 
 function addSkills(dir) {
-  if (!isDirectory(dir)) return;
-  let entries = [];
-  try {
-    entries = fs.readdirSync(dir);
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    const skillDir = path.join(dir, entry);
-    if (isDirectory(skillDir)) {
-      addFile(path.join(skillDir, "SKILL.md"));
-    }
+  for (const entry of listDir(dir)) {
+    addFile(path.join(dir, entry, "SKILL.md"));
   }
 }
 
 for (const level of levels) {
   if (!skillsOnly) {
     addFile(level.configPath);
-    addFiles(level.personasDir, ".md");
-    addFiles(level.promptsDir, ".md");
+    addMarkdown(level.personasDir);
+    addMarkdown(level.promptsDir);
   }
   addSkills(level.skillsDir);
   addSkills(level.agentsSkillsDir);
 }
 
-
-process.stdout.write(JSON.stringify({
-  files: [...files.entries()].map(([filePath, content]) => ({ path: filePath, content }))
-}));
-`;
-
-export async function loadRuntimeConfigFromToolBackend(options: {
-  backend: ToolExecutionBackend;
-  cwd: string;
-  home: string;
-  remoteCatalog: RemoteModelCatalogSnapshot;
-}): Promise<SessionRuntimeConfigResult> {
-  const deps = await collectRuntimeConfigDeps(options, "runtime");
-  return toSessionRuntimeConfig(
-    await loadRuntimeConfig(options.cwd, deps, { remoteCatalog: options.remoteCatalog }),
-  );
+return {
+  files: [...files].map(([path, content]) => ({ path, content })),
+  unreadableDirs: [...unreadableDirs],
+};
 }
+`;
 
 export async function loadSkillsFromToolBackend(options: {
   backend: ToolExecutionBackend;
   cwd: string;
   home: string;
 }) {
-  const deps = await collectRuntimeConfigDeps(options, "skills");
+  const deps = await collectSkillDeps(options);
   return await loadSkillsContent({
     deps,
     levels: resolveConfigLevels(deps, { cwd: options.cwd }),
   });
 }
 
-async function collectRuntimeConfigDeps(
-  options: { backend: ToolExecutionBackend; cwd: string; home: string },
-  scope: "runtime" | "skills",
-): Promise<ConfigDeps> {
-  const result = await options.backend.runNodeScript(COLLECT_RUNTIME_CONFIG_SCRIPT, [scope], {
-    stdin: Buffer.from(JSON.stringify(configLevels(options.home, options.cwd))),
-    cwd: options.cwd,
-    timeoutMs: 30_000,
-    maxCaptureBytes: MAX_COMMAND_CAPTURE_BYTES,
-  });
+async function collectSkillDeps(options: {
+  backend: ToolExecutionBackend;
+  cwd: string;
+  home: string;
+}): Promise<ConfigDeps> {
+  const result = await options.backend.runNodeScript(
+    `${COLLECT_RUNTIME_CONFIG_SCRIPT}
+const levels = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+process.stdout.write(JSON.stringify(collectConfig(levels, process.argv[1] === "skills")));`,
+    ["skills"],
+    {
+      stdin: Buffer.from(JSON.stringify(configLevels(options.home, options.cwd))),
+      cwd: options.cwd,
+      timeoutMs: 30_000,
+      maxCaptureBytes: MAX_COMMAND_CAPTURE_BYTES,
+    },
+  );
   if (result.exitCode !== 0) {
     throw new Error(formatConfigSnapshotCommandFailure(result));
   }
@@ -142,7 +112,7 @@ async function collectRuntimeConfigDeps(
   return createRuntimeConfigSnapshotDeps({
     cwd: options.cwd,
     home: options.home,
-    snapshot: parseRuntimeConfigSnapshot(result.output),
+    snapshot: JSON.parse(result.output),
   });
 }
 
@@ -153,51 +123,46 @@ function formatConfigSnapshotCommandFailure(result: BashExecutionResult): string
     : "failed to collect execution environment config";
 }
 
-function parseRuntimeConfigSnapshot(output: string): RuntimeConfigSnapshot {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(output);
-  } catch (error) {
-    throw new Error("execution environment returned invalid config snapshot JSON", {
-      cause: error,
-    });
-  }
-
+function parseRuntimeConfigSnapshot(parsed: unknown): RuntimeConfigSnapshot {
   if (
     !parsed ||
     typeof parsed !== "object" ||
-    !Array.isArray((parsed as RuntimeConfigSnapshot).files)
+    !("files" in parsed) ||
+    !Array.isArray(parsed.files) ||
+    !("unreadableDirs" in parsed) ||
+    !Array.isArray(parsed.unreadableDirs) ||
+    !parsed.unreadableDirs.every((dir) => typeof dir === "string")
   ) {
     throw new Error("execution environment returned invalid config snapshot shape");
   }
 
   const files: RuntimeConfigFileSnapshot[] = [];
-  for (const file of (parsed as RuntimeConfigSnapshot).files) {
+  for (const file of parsed.files) {
     if (
       !file ||
       typeof file !== "object" ||
       typeof file.path !== "string" ||
-      typeof file.content !== "string"
+      (file.content !== null && typeof file.content !== "string")
     ) {
       throw new Error("execution environment returned invalid config snapshot file entry");
     }
     files.push({ path: file.path, content: file.content });
   }
 
-  return { files };
+  return { files, unreadableDirs: parsed.unreadableDirs };
 }
 
-function createRuntimeConfigSnapshotDeps(options: {
+export function createRuntimeConfigSnapshotDeps(options: {
   cwd: string;
   home: string;
-  snapshot: RuntimeConfigSnapshot;
+  snapshot: unknown;
 }): ConfigDeps {
-  const files = new Map<string, string>();
+  const snapshot = parseRuntimeConfigSnapshot(options.snapshot);
+  const unreadableDirs = new Set(snapshot.unreadableDirs);
+  const files = new Map<string, string | null>();
   const dirs = new Set<string>();
 
-  for (const file of options.snapshot.files) {
-    files.set(file.path, file.content);
-    let dir = dirname(file.path);
+  function addDirectory(dir: string) {
     while (!dirs.has(dir)) {
       dirs.add(dir);
       const parent = dirname(dir);
@@ -206,10 +171,17 @@ function createRuntimeConfigSnapshotDeps(options: {
     }
   }
 
+  for (const dir of unreadableDirs) addDirectory(dir);
+  for (const file of snapshot.files) {
+    files.set(file.path, file.content);
+    addDirectory(dirname(file.path));
+  }
+
   return {
     fs: {
       readFile: (path) => {
         const content = files.get(path);
+        if (content === null) throw new Error(`unreadable file: ${path}`);
         if (content === undefined) {
           throw new Error(`file not found: ${path}`);
         }
@@ -217,6 +189,7 @@ function createRuntimeConfigSnapshotDeps(options: {
       },
       exists: (path) => files.has(path) || dirs.has(path),
       listDir: (path) => {
+        if (unreadableDirs.has(path)) throw new Error(`unreadable directory: ${path}`);
         if (!dirs.has(path)) {
           throw new Error(`directory not found: ${path}`);
         }

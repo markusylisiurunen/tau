@@ -1,8 +1,11 @@
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { loadModelResolver } from "../dist/core/models/catalog.js";
+import { inspectSessionFiles } from "../dist/core/runtime/runtime_bootstrap.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
+import { spawnWithCapture } from "../dist/core/utils/spawn_capture.js";
 import {
   LocalExecutionEnvironment,
   LocalExecutionEnvironmentResolver,
@@ -90,6 +93,11 @@ describe("LocalExecutionEnvironment", () => {
         .runNodeScript('process.stdout.write("base-node")');
 
       expect(result.stdout).toBe("profile-node");
+      const inspected = await environment.inspectSession({
+        includeAgentContext: true,
+        modelResolver: loadModelResolver(),
+      });
+      expect(inspected.promptBootstrap.promptContext.home).toBe(home);
       expect(result.exitCode).toBe(0);
     } finally {
       await rm(home, { recursive: true, force: true });
@@ -174,7 +182,6 @@ describe("LocalExecutionEnvironment", () => {
 
       const runtimeContext = await environment.resolveRuntimeContext({
         cwd: repo,
-        discoveredSkills: [],
         includeAgentContext: true,
       });
 
@@ -182,6 +189,71 @@ describe("LocalExecutionEnvironment", () => {
         largeAgents,
       );
     } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("returns the session inspection before the parent closes stdin", async () => {
+    const home = await mkdtemp(join(tmpdir(), "tau-local-inspection-"));
+    const backend = createLocalToolExecutionBackend({
+      spawn: (command, args, options) =>
+        spawnWithCapture(command, args, {
+          ...options,
+          keepStdinOpen: true,
+          onSpawn(child) {
+            child.stdout.once("data", () => child.stdin.end());
+          },
+        }),
+    });
+    try {
+      const files = await inspectSessionFiles({
+        cwd: home,
+        home,
+        backend,
+        includeAgentContext: true,
+      });
+      expect(files.promptBootstrap.promptContext.home).toBe(home);
+    } finally {
+      await backend.dispose();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("consumes the prepared inspection only on the first matching creation", async () => {
+    const home = await mkdtemp(join(tmpdir(), "tau-local-prepared-"));
+    const backend = createLocalToolExecutionBackend();
+    try {
+      const cwd = join(home, "project");
+      await mkdir(join(cwd, ".tau"), { recursive: true });
+      const write = async (version) => {
+        await writeFile(join(cwd, "AGENTS.md"), version);
+        await writeFile(
+          join(cwd, ".tau", "config.json"),
+          JSON.stringify({ speech: { vocabulary: [version] } }),
+        );
+      };
+      await write("original");
+      const files = await inspectSessionFiles({ cwd, home, backend, includeAgentContext: true });
+      const resolver = new LocalExecutionEnvironmentResolver({
+        home,
+        toolBackend: backend,
+        initial: { cwd, home, includeAgentContext: true, files },
+      });
+      const input = { kind: "local", cwd };
+      const options = { includeAgentContext: true, modelResolver: loadModelResolver() };
+      const first = await resolver.resolve(input);
+      const probe = vi.spyOn(backend, "runNodeHelper");
+      const before = await first.inspectSession(options);
+      expect(probe).not.toHaveBeenCalled();
+      expect(before.runtime.config.speechVocabulary).toEqual(["original"]);
+      await write("updated");
+      for (const environment of [first, await resolver.resolve(input)]) {
+        const after = await environment.inspectSession(options);
+        expect(after.runtime.config.speechVocabulary).toEqual(["updated"]);
+        expect(after.promptBootstrap.promptContext.projectContextBlock).toContain("updated");
+      }
+    } finally {
+      await backend.dispose();
       await rm(home, { recursive: true, force: true });
     }
   });
@@ -234,7 +306,10 @@ describe("LocalExecutionEnvironment", () => {
         cwd: repo,
         home: storedHome,
       });
-      const runtime = await environment.resolveRuntimeConfig(repo, { remoteCatalog: new Map() });
+      const { runtime } = await environment.inspectSession({
+        includeAgentContext: true,
+        modelResolver: loadModelResolver(),
+      });
 
       expect(runtime.config.speechVocabulary).toEqual(["StoredHome"]);
       expect(runtime.prompts.find((prompt) => prompt.id === "large")?.template).toBe(largePrompt);

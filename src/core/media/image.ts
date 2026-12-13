@@ -1,6 +1,4 @@
 import { basename, extname, join } from "node:path";
-import { fileTypeFromBuffer } from "file-type";
-import sharp from "sharp";
 import { z } from "zod";
 import { unavailableError } from "../agent/capabilities.js";
 import { getGoogleApiKey, getOpenAIApiKey } from "../config/schema.js";
@@ -110,6 +108,7 @@ async function prepareImageGeneration(
   let referenceBytes = 0;
   for (const path of reference) {
     const data = (await ctx.backend.readFileBinary(path, { maxBytes: 50_000_000 })).content;
+    const { fileTypeFromBuffer } = await import("file-type");
     const type = await fileTypeFromBuffer(data);
     if (!type || !["image/png", "image/jpeg", "image/webp"].includes(type.mime)) {
       throw new Error(`unsupported reference image: ${path}`);
@@ -278,6 +277,7 @@ async function publishImage(
     ),
   );
   const { format } = generation.settings;
+  const { default: sharp } = await import("sharp");
   const actual = (await sharp(image.bytes).metadata()).format;
   await sharp(image.bytes).stats();
   if (actual !== format && generation.provider !== "google")

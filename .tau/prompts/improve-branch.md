@@ -2,13 +2,13 @@
 label: "improve current branch"
 ---
 
-Improve the design of the current branch against `main` with the `improve` workflow from skill `tau-workflows`, without changing what the branch is meant to do. You can delegate and let the workflow edit files.
+Improve the design of the current branch against its target branch with the `improve` workflow from skill `tau-workflows`, without changing what the branch is meant to do. You can delegate and let the workflow edit files.
 
 - `gatherContext`: `true`
 - `focus`: unset
 
 Use these settings unless I override them below. Leave `focus` out when it's unset. The workflow handles context gathering from my Tau history and GitHub itself, so don't look for context or pass any.
 
-Use the merge base of `main` and `HEAD` as the base and `HEAD` as the head. If there are uncommitted changes, ask me what to do with them first.
+The target branch is the branch I name, otherwise the base branch of the current branch's open PR if there is one, otherwise `main`. Use the merge base of the target branch and `HEAD` as the base and `HEAD` as the head. If there are uncommitted changes, ask me what to do with them first.
 
 Leave the workflow's edits uncommitted, without reviewing, changing, or rechecking them. Report any check failures it lists, and use its result to tell me what changed and why it's better, which suggestions were rejected and why, and what's still open. Don't commit, push, or post anything on GitHub.

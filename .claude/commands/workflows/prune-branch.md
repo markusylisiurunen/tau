@@ -3,7 +3,9 @@ description: "prune current branch"
 disable-model-invocation: true
 ---
 
-Prune the current branch against `main`, so it keeps only what earns its place. Every test, guard, and layer it adds is something to maintain, so each one has to protect behavior worth that cost. Follow the repository's testing policy in AGENTS.md.
+Prune the current branch against its target branch, so it keeps only what earns its place. Every test, guard, and layer it adds is something to maintain, so each one has to protect behavior worth that cost. Follow the repository's testing policy in AGENTS.md.
+
+The target branch is the branch I name, otherwise the base branch of the current branch's open PR if there is one, otherwise `main`. Use the merge base of the target branch and `HEAD` as the base and `HEAD` as the head.
 
 Focus: the whole branch
 

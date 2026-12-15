@@ -293,7 +293,7 @@ describe("code composition", () => {
     });
   });
 
-  it.each(["openai/gpt-6-luna-decisions", "google/gemini-decision-1"])(
+  it.each(["openai/gpt-6-luna-decisions", "google/gemini-decision-2"])(
     "composes ordered path and inline %s images through the scoped backend",
     async (model) => {
       const bytes = await sharp({
@@ -377,7 +377,7 @@ describe("code composition", () => {
       quality: { type: "score", instructions: "Rate", criteria: ["Low", "High"] },
     };
     const reply = {
-      model: "google/gemini-decision-1",
+      model: "google/gemini-decision-2",
       answers: {
         valid: { type: "noul", noul: 0.9 },
         category: { type: "choice", choice: "a" },

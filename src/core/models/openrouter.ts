@@ -63,7 +63,7 @@ export const openRouterModels: Record<Operation, OpenRouterModel[]> = {
       role: "Recommended first choice for classification, scoring, and verification with text or images.",
     },
     {
-      id: "google/gemini-decision-1",
+      id: "google/gemini-decision-2",
       decisionLimits: { choices: 255 },
       inputs: ["state", "questions", "image", "audio", "video"],
       reasoning: [],
@@ -198,7 +198,7 @@ async function requestOpenRouter(
   if (!/^[\x21-\x7e]+$/.test(key))
     throw new Error("OpenRouter API key must contain only printable ASCII without whitespace");
   const response = await (options.fetchImpl ?? fetch)(
-    `https://openrouter.ai/api/${operation === "decisions" ? "alpha/decisions" : "v1/chat/completions"}`,
+    `https://openrouter.ai/api/v1/${operation === "decisions" ? "decisions" : "chat/completions"}`,
     {
       method: "POST",
       redirect: "error",

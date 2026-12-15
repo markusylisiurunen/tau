@@ -222,7 +222,7 @@ describe("OpenRouter standalone commands", () => {
         ...harness(
           operation === "chat"
             ? chatReply()
-            : { ...decisionReply(), model: "google/gemini-decision-1" },
+            : { ...decisionReply(), model: "google/gemini-decision-2" },
         ),
         cwd,
         spawnImpl,
@@ -232,7 +232,7 @@ describe("OpenRouter standalone commands", () => {
         [
           operation,
           "--model",
-          operation === "chat" ? "google/gemini-3.8-flash" : "google/gemini-decision-1",
+          operation === "chat" ? "google/gemini-3.8-flash" : "google/gemini-decision-2",
           ...(operation === "chat" ? ["--prompt", "Compare"] : ["--input", "-"]),
           "--video",
           "video",
@@ -313,7 +313,7 @@ describe("OpenRouter standalone commands", () => {
       };
       await runOpenRouterCommand([...decisions.slice(0, -1), path], options);
       const [url, init] = options.fetchImpl.mock.calls[0];
-      expect(url).toBe("https://openrouter.ai/api/alpha/decisions");
+      expect(url).toBe("https://openrouter.ai/api/v1/decisions");
       expect(JSON.parse(init.body)).toEqual({
         model: "typesafe/jev-1.14",
         state: JSON.stringify(decisionInput.state),
@@ -349,7 +349,7 @@ describe("OpenRouter standalone commands", () => {
     });
   });
 
-  it.each(["openai/gpt-6-luna-decisions", "google/gemini-decision-1"])(
+  it.each(["openai/gpt-6-luna-decisions", "google/gemini-decision-2"])(
     "keeps image-part-shaped %s state as text rather than bypassing attachment validation",
     async (model) => {
       const state = [
@@ -398,8 +398,8 @@ describe("OpenRouter standalone commands", () => {
   it.each([
     ["openai/gpt-6-luna-decisions", "--audio", "missing.wav"],
     ["openai/gpt-6-luna-decisions", "--image", "broken.png"],
-    ["google/gemini-decision-1", "--audio", "broken.wav"],
-    ["google/gemini-decision-1", "--video", "broken.mp4"],
+    ["google/gemini-decision-2", "--audio", "broken.wav"],
+    ["google/gemini-decision-2", "--video", "broken.mp4"],
   ])(
     "rejects unsupported or invalid decision attachments before billing: %s %s",
     async (model, flag, path) => {
@@ -429,7 +429,7 @@ describe("OpenRouter standalone commands", () => {
     expect(options.fetchImpl).not.toHaveBeenCalled();
   });
 
-  it.each(["openai/gpt-6-luna-decisions", "google/gemini-decision-1"])(
+  it.each(["openai/gpt-6-luna-decisions", "google/gemini-decision-2"])(
     "rejects excessive %s choice categories before billing",
     async (model) => {
       const questions = {

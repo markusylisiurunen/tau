@@ -70,7 +70,7 @@ export const openRouterModels: Record<Operation, OpenRouterModel[]> = {
       role: "Classification and scoring with text, images, audio, or video.",
     },
     {
-      id: "typesafe/jev-1.14",
+      id: "typesafe/jev-1.16",
       inputs: ["state", "questions", "image"],
       reasoning: [],
       role: "High-volume text, JSON, or PNG/JPEG image decisions when cost is the priority.",
@@ -239,7 +239,7 @@ export async function requestOpenRouterDecisions(
       attachments,
       options.mediaAdapter,
       options.signal,
-      model === "typesafe/jev-1.14" ? "jev" : "standard",
+      model === "typesafe/jev-1.16" ? "jev" : "standard",
     );
     const text = typeof input.state === "string" ? input.state : JSON.stringify(input.state);
     const state = media.length ? [text, ...media] : text;

@@ -46,7 +46,7 @@ function harness(reply = chatReply()) {
   return { config: { apiKeys: { openrouter: "config-key" } }, env: {}, stdout, fetchImpl };
 }
 const chat = ["chat", "--model", "openai/gpt-6-luna", "--prompt", "Summarize"];
-const decisions = ["decisions", "--model", "typesafe/jev-1.14", "--input", "-"];
+const decisions = ["decisions", "--model", "typesafe/jev-1.16", "--input", "-"];
 const decisionInput = {
   state: { report: "Checkout broke" },
   questions: {
@@ -61,7 +61,7 @@ const decisionInput = {
 };
 function decisionReply() {
   return {
-    model: "typesafe/jev-1.14-20261014",
+    model: "typesafe/jev-1.16-20261216",
     answers: {
       bug: { type: "noul", noul: 0.1 },
       team: {
@@ -315,12 +315,12 @@ describe("OpenRouter standalone commands", () => {
       const [url, init] = options.fetchImpl.mock.calls[0];
       expect(url).toBe("https://openrouter.ai/api/v1/decisions");
       expect(JSON.parse(init.body)).toEqual({
-        model: "typesafe/jev-1.14",
+        model: "typesafe/jev-1.16",
         state: JSON.stringify(decisionInput.state),
         questions: decisionInput.questions,
       });
       expect(JSON.parse(options.stdout.mock.calls[0][0])).toEqual({
-        requested_model: "typesafe/jev-1.14",
+        requested_model: "typesafe/jev-1.16",
         ...decisionReply(),
       });
     }

@@ -17,7 +17,7 @@ tau tool openrouter chat --list-models
 | --- | --- | --- |
 | `decisions` | `openai/gpt-6-luna-decisions` | First choice, supports text and images |
 | `decisions` | `google/gemini-decision-2` | Judgments about audio or video |
-| `decisions` | `typesafe/jev-1.14` | High volume when cost matters most |
+| `decisions` | `typesafe/jev-1.16` | High volume when cost matters most |
 | `chat` | `google/gemini-3.8-flash` | First choice for audio, video, and images |
 | `chat` | `google/gemini-4-carbon` | Multimodal analysis |
 | `chat` | `openai/gpt-6-luna` | Cheap extraction and summaries |

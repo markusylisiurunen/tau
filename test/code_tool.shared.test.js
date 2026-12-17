@@ -445,7 +445,7 @@ describe("code composition", () => {
           "Compare",
           {
             ...input,
-            model: "typesafe/jev-1.14",
+            model: "typesafe/jev-1.16",
             attachments: [inline],
           },
         ],

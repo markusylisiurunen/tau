@@ -257,8 +257,7 @@ export class SessionChatController {
       newSession: () => this.createNewSession(),
       rewind: () => this.startRewindFlow(),
       diff: (argsText) => this.startDiffReview(argsText),
-      compactSummaryOnly: (extra) => this.compactSession("summary-only", extra),
-      compactSummaryAndLast: (extra) => this.compactSession("summary-and-last", extra),
+      compact: () => this.compactSession(),
       reload: () => this.reloadContent(),
       listen: (action) => this.handleListenCommand(action),
       speak: () => this.speakLastAssistantMessage(),
@@ -1739,7 +1738,7 @@ export class SessionChatController {
 
       const nextSnapshot = applySessionProtocolDelta(this.snapshot, delta);
       if (delta.cause.type === "compaction" && delta.delta.type === "snapshot.reset") {
-        this.renderCompactedReset(nextSnapshot, delta.cause);
+        this.renderCompactedSnapshot(nextSnapshot);
       } else {
         if (delta.cause.type === "rewind") {
           for (const [id, item] of this.ephemeralTimelineItems) {
@@ -2450,19 +2449,6 @@ export class SessionChatController {
     this.renderSnapshot(snapshot);
   }
 
-  private renderCompactedReset(
-    snapshot: SessionProtocolSnapshot,
-    cause: Extract<SessionProtocolDeltaMessage["cause"], { type: "compaction" }>,
-  ): void {
-    this.view.resetToolUiSessionPreservingSubagents();
-    this.startCompactedUiSession();
-    this.renderSnapshot(snapshot);
-
-    if (cause.kind === "auto") {
-      this.view.addTranscriptNotice(formatAutoCompactionRetainedText(cause), "default");
-    }
-  }
-
   private toggleThinkingVisibility(): void {
     this.showThinking = !this.showThinking;
     this.view.setThinkingVisibility(this.showThinking);
@@ -2641,24 +2627,15 @@ export class SessionChatController {
     }
   }
 
-  private async compactSession(
-    mode: "summary-only" | "summary-and-last",
-    guidanceText?: string,
-  ): Promise<void> {
-    if (this.isSessionOperationActive()) {
-      this.view.showFooterNotice("cannot compact while a session turn is running", "default");
-      return;
-    }
-
-    const guidance = guidanceText?.trim() ?? "";
+  private async compactSession(): Promise<void> {
     this.manualCompactionInProgress = true;
     this.refreshStatus();
 
     try {
-      const result = await this.session.compact(mode, {
-        ...(guidance ? { guidance } : {}),
-      });
-      if (result.snapshot.revision > this.snapshot.revision) {
+      const result = await this.session.compact();
+      if (result.status === "scheduled") {
+        this.view.showFooterNotice("compaction requested for the next step", "default");
+      } else if (result.snapshot.revision > this.snapshot.revision) {
         this.renderCompactedSnapshot(result.snapshot);
       }
     } catch (error) {
@@ -3521,18 +3498,6 @@ function formatContextFileReloadSummary(count: number): string[] {
     return [];
   }
   return [`${count} context file${count === 1 ? "" : "s"}`];
-}
-
-function formatAutoCompactionRetainedText(result: {
-  cutType: "turn-boundary" | "split-turn";
-  retainedMessageCount: number;
-}): string {
-  const count = result.retainedMessageCount;
-  const messageLabel = count === 1 ? "message" : "messages";
-  if (result.cutType === "split-turn") {
-    return `retained current turn suffix, ${count} ${messageLabel}`;
-  }
-  return `retained ${count} recent ${messageLabel}`;
 }
 
 function isCoreMessage(

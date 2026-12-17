@@ -17,7 +17,7 @@ import {
 import { environmentVariablesSchema } from "./environment_variables.js";
 import { type IntermediateSystemMessage, isIntermediateSystemMessage } from "./system_message.js";
 
-export const SESSION_PROTOCOL_VERSION = 21 as const;
+export const SESSION_PROTOCOL_VERSION = 22 as const;
 export const MIN_AUTO_COMPACT_THRESHOLD_TOKENS = 50_000;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES = 16;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_CONTENT_BLOCKS = 1024;
@@ -242,10 +242,7 @@ export type SessionProtocolAutocompletePathsParams = SessionProtocolSessionIdPar
   limit: number;
 };
 export type SessionProtocolReloadParams = SessionProtocolSessionIdParams;
-export type SessionProtocolCompactParams = SessionProtocolSessionIdParams & {
-  mode: "summary-only" | "summary-and-last";
-  guidance?: string;
-};
+export type SessionProtocolCompactParams = SessionProtocolSessionIdParams;
 export type SessionProtocolRewindParams = SessionProtocolSessionIdParams & {
   historyEntryId: string;
 };
@@ -1070,11 +1067,8 @@ export type SessionProtocolInterruptResult = {
   isTurnRunning: boolean;
 };
 
-export type SessionProtocolCompactResult = {
-  snapshot: SessionProtocolSnapshot;
-  compactionMessage: string;
-  includedLastAssistant: boolean;
-};
+export type SessionProtocolCompactResult =
+  { status: "scheduled" } | { status: "compacted"; snapshot: SessionProtocolSnapshot };
 export type SessionProtocolRewindResult = {
   snapshot: SessionProtocolSnapshot;
   historyEntryId: string;
@@ -1228,8 +1222,6 @@ export type SessionProtocolDeltaCause =
       previousEpoch: number;
       epoch: number;
       kind: "auto" | "manual";
-      cutType: "turn-boundary" | "split-turn";
-      retainedMessageCount: number;
     }
   | { type: "rewind"; epoch: number; cutoffSequence: number }
   | { type: "resync" };
@@ -1529,7 +1521,7 @@ const modelThinkingContentSchema = z
     redacted: z.boolean().optional(),
   })
   .strip();
-const modelToolCallSchema = z
+export const modelToolCallSchema = z
   .object({
     type: z.literal("toolCall"),
     id: nonEmptyStringSchema,
@@ -1604,7 +1596,7 @@ const modelAssistantMessageSchema = z
     timestamp: z.number().finite(),
   })
   .strip() as z.ZodType<AssistantMessage>;
-const modelToolResultMessageSchema = z
+export const modelToolResultMessageSchema = z
   .object({
     role: z.literal("toolResult"),
     toolCallId: nonEmptyStringSchema,
@@ -1870,14 +1862,6 @@ const sessionProtocolAutocompletePathsParamsSchema = z
     sessionId: nonEmptyStringSchema,
     query: z.string(),
     limit: z.number().int().positive().max(100),
-  })
-  .strip();
-
-const sessionProtocolCompactParamsSchema = z
-  .object({
-    sessionId: nonEmptyStringSchema,
-    mode: z.enum(["summary-only", "summary-and-last"]),
-    guidance: z.string().optional(),
   })
   .strip();
 
@@ -2593,27 +2577,29 @@ const sessionProtocolTurnRecordSchema = z.discriminatedUnion("state", [
     .strip(),
 ]);
 
+export const sessionSnapshotFields = {
+  sessionId: nonEmptyStringSchema,
+  attributes: sessionAttributesSchema,
+  createdAt: z.number().finite().nonnegative(),
+  revision: z.number().int().positive(),
+  agentState: sessionProtocolAgentStateSnapshotSchema,
+  lifecycle: sessionProtocolSessionLifecycleSchema,
+  costTotal: z.number().nonnegative(),
+  settings: sessionProtocolSettingsSnapshotSchema,
+  bootstrap: sessionProtocolBootstrapSnapshotSchema,
+  catalog: sessionProtocolContentCatalogSnapshotSchema,
+  executionEnvironment: sessionProtocolExecutionEnvironmentSnapshotSchema,
+  messages: z.array(sessionProtocolMessageSchema),
+  turns: z.record(nonEmptyStringSchema, sessionProtocolTurnRecordSchema),
+  timeline: sessionProtocolTimelineSchema,
+  tools: z.record(nonEmptyStringSchema, sessionProtocolToolRunSchema),
+  operations: z.record(nonEmptyStringSchema, sessionProtocolOperationSchema),
+  agents: z.record(nonEmptyStringSchema, sessionProtocolAgentRunSchema),
+  facets: z.record(nonEmptyStringSchema, sessionProtocolFacetSchema),
+};
+
 const sessionProtocolSnapshotSchema = z
-  .object({
-    sessionId: nonEmptyStringSchema,
-    attributes: sessionAttributesSchema,
-    createdAt: z.number().finite().nonnegative(),
-    revision: z.number().int().positive(),
-    agentState: sessionProtocolAgentStateSnapshotSchema,
-    lifecycle: sessionProtocolSessionLifecycleSchema,
-    costTotal: z.number().nonnegative(),
-    settings: sessionProtocolSettingsSnapshotSchema,
-    bootstrap: sessionProtocolBootstrapSnapshotSchema,
-    catalog: sessionProtocolContentCatalogSnapshotSchema,
-    executionEnvironment: sessionProtocolExecutionEnvironmentSnapshotSchema,
-    messages: z.array(sessionProtocolMessageSchema),
-    turns: z.record(nonEmptyStringSchema, sessionProtocolTurnRecordSchema),
-    timeline: sessionProtocolTimelineSchema,
-    tools: z.record(nonEmptyStringSchema, sessionProtocolToolRunSchema),
-    operations: z.record(nonEmptyStringSchema, sessionProtocolOperationSchema),
-    agents: z.record(nonEmptyStringSchema, sessionProtocolAgentRunSchema),
-    facets: z.record(nonEmptyStringSchema, sessionProtocolFacetSchema),
-  })
+  .object(sessionSnapshotFields)
   .strip()
   .superRefine((snapshot, ctx) => {
     const messagesById = new Map<string, SessionProtocolMessage>();
@@ -2923,8 +2909,6 @@ const sessionProtocolDeltaCauseSchema = z.union([
       previousEpoch: z.number().int().positive(),
       epoch: z.number().int().positive(),
       kind: z.enum(["auto", "manual"]),
-      cutType: z.enum(["turn-boundary", "split-turn"]),
-      retainedMessageCount: z.number().int().nonnegative(),
     })
     .strip(),
   z
@@ -3479,13 +3463,10 @@ const sessionProtocolSettingsUpdateResultSchema = z
   })
   .strip();
 
-const sessionProtocolCompactResultSchema = z
-  .object({
-    snapshot: sessionProtocolSnapshotSchema,
-    compactionMessage: nonEmptyStringSchema,
-    includedLastAssistant: z.boolean(),
-  })
-  .strip();
+const sessionProtocolCompactResultSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("scheduled") }),
+  z.object({ status: z.literal("compacted"), snapshot: sessionProtocolSnapshotSchema }),
+]);
 
 const sessionProtocolRewindResultSchema = z
   .object({
@@ -4726,7 +4707,7 @@ export function validateSessionProtocolParams(
     case "session.autocompletePaths":
       return validateAutocompletePathsParams(params);
     case "session.compact":
-      return validateCompactParams(params);
+      return validateSessionIdParams("session.compact", params);
     case "session.rewind":
       return validateRewindParams(params);
     case "session.interruptSubagent":
@@ -4825,7 +4806,8 @@ function validateSessionIdParams<
     | "session.retry"
     | "session.interrupt"
     | "session.snapshot"
-    | "session.reload",
+    | "session.reload"
+    | "session.compact",
 >(
   method: T,
   params: unknown,
@@ -5146,33 +5128,6 @@ function validateAutocompletePathsParams(
       sessionId: parsed.data.sessionId,
       query: parsed.data.query,
       limit: parsed.data.limit,
-    },
-  };
-}
-
-function validateCompactParams(
-  params: unknown,
-): SessionProtocolParamsValidationResult<SessionProtocolCompactParams> {
-  const parsed = sessionProtocolCompactParamsSchema.safeParse(params);
-  if (!parsed.success) {
-    const message = hasIssue(parsed.error, [], "invalid_type")
-      ? "session.compact params must be an object"
-      : hasIssue(parsed.error, ["sessionId"])
-        ? "session.compact params.sessionId must be a non-empty string"
-        : hasIssue(parsed.error, ["mode"])
-          ? "session.compact params.mode must be 'summary-only' or 'summary-and-last'"
-          : hasIssue(parsed.error, ["guidance"])
-            ? "session.compact params.guidance must be a string when provided"
-            : `session.compact params are invalid: ${formatZodError(parsed.error)}`;
-    return invalidParams(message);
-  }
-
-  return {
-    ok: true,
-    value: {
-      sessionId: parsed.data.sessionId,
-      mode: parsed.data.mode,
-      ...(parsed.data.guidance !== undefined ? { guidance: parsed.data.guidance } : {}),
     },
   };
 }

@@ -359,8 +359,7 @@ function createSessionManagerHarness(initialSessions = [], options = {}) {
       if (!session) throw new Error("missing session");
       return {
         snapshot: session.snapshot,
-        compactionMessage: "summary",
-        includedLastAssistant: false,
+        status: "compacted",
       };
     }),
     setAutoCompactThreshold: vi.fn(async (sessionId, thresholdTokens) => {

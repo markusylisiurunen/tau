@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTauSdkClient } from "@markusylisiurunen/tau/sdk";
@@ -105,6 +105,7 @@ describe("sdk client integration", () => {
       await writeConfig(projectB, "ProjectB");
       const client = await createTauSdkClient({ cwd: startup, refreshModelCatalog: false });
       let sessionId;
+      let snapshot;
       try {
         const a = await client.sessions.create({
           executionEnvironment: { kind: "local", cwd: projectA },
@@ -129,6 +130,7 @@ describe("sdk client integration", () => {
           mcp: { status: "available", servers: ["ProjectA", "global"] },
           speechVocabulary: ["Changed", "Personal"],
         });
+        snapshot = reloaded.snapshot;
         expect(reloaded.warnings).toHaveLength(1);
         expect((await b.snapshot()).catalog.speechVocabulary).toEqual(["ProjectB", "Personal"]);
       } finally {
@@ -141,8 +143,8 @@ describe("sdk client integration", () => {
         "sessions",
         `${Buffer.from(sessionId).toString("base64url")}.json`,
       );
-      const legacy = JSON.parse(await readFile(storedPath, "utf8"));
-      legacy.version = 13;
+      await rm(`${storedPath}l`);
+      const legacy = { format: "tau-session", version: 13, snapshot };
       legacy.snapshot.catalog.mcpServers = legacy.snapshot.catalog.mcp.servers;
       delete legacy.snapshot.catalog.mcp;
       delete legacy.snapshot.catalog.speechVocabulary;

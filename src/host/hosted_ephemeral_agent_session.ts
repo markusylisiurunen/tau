@@ -20,7 +20,6 @@ import { resolveAgentModel } from "../core/runtime/agent_model.js";
 import type { ChatRuntimePromptContext } from "../core/runtime/chat_runtime.js";
 import { createDefaultCoreDeps } from "../core/runtime/deps.js";
 import { composeSessionPrompts } from "../core/runtime/session_prompt_composer.js";
-import { createAutoCompactionArchiver } from "../core/session/auto_compaction_archive.js";
 import type { AgentJobRegistry, AgentJobs } from "../core/tools/agent_jobs.js";
 import { ToolCatalog } from "../core/tools/catalog.js";
 import { ToolRegistry } from "../core/tools/registry.js";
@@ -53,6 +52,8 @@ export type EphemeralAgentUsageSnapshot = {
   contextWindowUsageTokens: number;
   contextWindow: number;
 };
+
+import { Transcript } from "../core/session/transcript.js";
 
 type EphemeralAgentThreadUpdate = {
   costTotal: number;
@@ -194,8 +195,11 @@ export class HostedEphemeralAgentSession {
   ): Promise<EphemeralAgentThread> {
     const jobs = this.options.jobs.create();
     const spec = forkFrom?.spec ?? this.spec;
+    const transcript = new Transcript();
+    if (forkFrom) transcript.update(forkFrom.state.historyEntries);
     return new EphemeralAgentThread({
       threadId,
+      transcript,
       jobs,
       spec: {
         ...spec,
@@ -206,13 +210,13 @@ export class HostedEphemeralAgentSession {
           bashJobs: jobs.bashJobs,
           codeJobs: jobs.codeJobs,
           history: this.options.history,
+          transcript: () => transcript,
           mcp: this.options.mcp,
           notifications: new NotificationInbox(),
           capabilities: ephemeralCapabilities(this.options.config),
         }),
       },
       deps: createDefaultCoreDeps(),
-      backend: this.options.executionEnvironment.getToolExecutionBackend(),
       ...(forkFrom ? { forkFrom } : {}),
       onUpdate: (update) => this.options.emitUpdate(threadId, update),
       ...(this.options.recordUsage ? { recordUsage: this.options.recordUsage } : {}),
@@ -225,11 +229,11 @@ export class HostedEphemeralAgentSession {
 }
 
 type EphemeralAgentThreadOptions = {
+  transcript: Transcript;
   threadId: string;
   jobs: AgentJobs;
   spec: AgentSpec;
   deps: ReturnType<typeof createDefaultCoreDeps>;
-  backend: ReturnType<ExecutionEnvironment["getToolExecutionBackend"]>;
   forkFrom?: EphemeralAgentThreadForkSource;
   onUpdate?: (update: EphemeralAgentThreadUpdate) => void;
   recordUsage?: UsageRecorder;
@@ -265,9 +269,17 @@ class EphemeralAgentThread {
       : undefined;
     this.runtime = new AgentRuntime({
       spec,
-      eventSink: async (event) => this.handleEvent(event),
+      eventSink: async (event) => {
+        if ("revision" in event)
+          options.transcript.update(
+            this.runtime.rawHistoryEntriesSnapshot,
+            event.type === "compaction_end" && event.outcome === "compacted"
+              ? event.result.through
+              : undefined,
+          );
+        await this.handleEvent(event);
+      },
       clock: options.deps.clock,
-      archiveAutoCompaction: createAutoCompactionArchiver(options.backend),
       ...(state ? { state } : {}),
     });
     if (options.forkFrom) {

@@ -14,6 +14,8 @@ printText(status || "Working tree is clean.");
 
 The agent loads the reference for each package when it needs it, so you do not need to learn the APIs to use Tau. To read them yourself, for example when writing or reviewing a saved program, ask the agent to print `docs()` from `@tau/core`, a package reference such as `docs("@tau/web")`, or `docs("examples")`.
 
+`@tau/transcript` reads the calling agent’s own conversation. `read()` returns the latest page in chronological order. Pass `before` or `after` with an entry ID to read its neighbors, or `get(id)` to retrieve the original. Each handoff starts a new `epoch`. Entries preserve model-visible `<system>` blocks and omit private reasoning.
+
 ## Saved programs
 
 A skill can ship a reviewed program, which the agent runs with `file` in place of inline code and a JSON `input` of up to 16 KiB. Programs share code through absolute or relative `.js` imports:

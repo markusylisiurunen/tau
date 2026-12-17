@@ -480,16 +480,8 @@ class TauSdkClientImpl implements TauSdkClient {
     return this.transport.request("session.reload", { sessionId });
   }
 
-  sendCompact(
-    sessionId: string,
-    mode: "summary-only" | "summary-and-last",
-    options: { guidance?: string },
-  ): Promise<SessionProtocolResultByMethod["session.compact"]> {
-    return this.transport.request("session.compact", {
-      sessionId,
-      mode,
-      ...(options.guidance !== undefined ? { guidance: options.guidance } : {}),
-    });
+  sendCompact(sessionId: string): Promise<SessionProtocolResultByMethod["session.compact"]> {
+    return this.transport.request("session.compact", { sessionId });
   }
 
   sendRewind(
@@ -855,12 +847,9 @@ class TauSdkSessionImpl implements TauSdkSession {
     return result;
   }
 
-  async compact(
-    mode: "summary-only" | "summary-and-last",
-    options: { guidance?: string } = {},
-  ): Promise<SessionProtocolResultByMethod["session.compact"]> {
-    const result = await this.client.sendCompact(this.activeSessionId(), mode, options);
-    this.discardBufferedDeltasThrough(result.snapshot.revision);
+  async compact(): Promise<SessionProtocolResultByMethod["session.compact"]> {
+    const result = await this.client.sendCompact(this.activeSessionId());
+    if (result.status === "compacted") this.discardBufferedDeltasThrough(result.snapshot.revision);
     return result;
   }
 

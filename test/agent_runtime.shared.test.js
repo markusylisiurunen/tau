@@ -117,18 +117,6 @@ function createRuntime(options = {}) {
     spec,
     eventSink,
     clock: options.clock ?? { now: () => Date.now() },
-    archiveAutoCompaction:
-      options.archiveAutoCompaction ??
-      (async () => ({
-        textPath: "/tmp/tau-auto-compaction-test/000001.txt",
-        jsonPath: "/tmp/tau-auto-compaction-test/000001.json",
-        documentationPath: "/tmp/tau-auto-compaction-test/README.md",
-      })),
-    ...(options.getCompactionContinuationSystemMessages
-      ? {
-          getCompactionContinuationSystemMessages: options.getCompactionContinuationSystemMessages,
-        }
-      : {}),
   });
   return { runtime, events, persona, spec };
 }
@@ -1009,9 +997,70 @@ describe("AgentRuntime", () => {
     expect(streamModel).toHaveBeenCalledTimes(3);
   });
 
+  it("accepts steering during the first handoff without ending an unanswered turn", async () => {
+    const { runtime, persona, events } = createRuntime();
+    const gate = deferred();
+    const started = deferred();
+    const stream = setStreams(runtime, [
+      createStream([], createAssistant(persona, "original")),
+      {
+        async result() {
+          started.resolve();
+          await gate.promise;
+          return createAssistant(persona, "note");
+        },
+      },
+      createStream([], createAssistant(persona, "corrected")),
+    ]);
+    await runtime.submit("first");
+    runtime.updateSpec({ ...runtime.spec, autoCompactThresholdTokens: 0 });
+    const turn = runtime.submit("second");
+    await started.promise;
+    const steering = runtime.steer("wait for approval");
+    gate.resolve();
+    const result = await turn;
+    expect(result.finalMessage.content[0].text).toBe("corrected");
+    expect((await steering.result).historyEntryId).toBe(
+      events.find((e) => e.origin === "steering").historyEntryId,
+    );
+    expect(
+      stream.mock.calls[2][0].messages.map((m) => splitTauUserText(m.content[0].text).displayText),
+    ).toEqual([expect.stringContaining("note"), "second", "wait for approval"]);
+  });
+
+  it("keeps a completed response when a scheduled handoff fails", async () => {
+    const { runtime, persona, events } = createRuntime();
+    const started = deferred();
+    const gate = deferred();
+    setStreams(runtime, [
+      {
+        async *[Symbol.asyncIterator]() {
+          started.resolve();
+          await gate.promise;
+          yield* [];
+        },
+        async result() {
+          return createAssistant(persona, "finished");
+        },
+      },
+      ...Array.from({ length: 2 }, () => createStream([], undefined, new Error("no summary"))),
+    ]);
+    const running = runtime.submit("task");
+    await started.promise;
+    runtime.requestCompaction();
+    gate.resolve();
+    const result = await running;
+    expect(result.finalMessage.content[0].text).toBe("finished");
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: "compaction_end", reason: "manual", outcome: "failed" }),
+    );
+    expect(runtime.rawHistory).toHaveLength(2);
+  });
+
   it("rejects instruction insertion during manual compaction and accepts it afterwards", async () => {
     const { runtime, persona } = createRuntime();
-    await runtime.commitUserText("request");
+    setStreams(runtime, [createStream([], createAssistant(persona, "answer"))]);
+    await runtime.submit("request");
     const started = deferred();
     const gate = deferred();
     setStreams(runtime, [
@@ -1023,7 +1072,7 @@ describe("AgentRuntime", () => {
         },
       },
     ]);
-    const compact = runtime.compact({ mode: "summary-only" });
+    const compact = runtime.compact();
     await started.promise;
     const before = runtime.snapshot();
     try {
@@ -1039,7 +1088,7 @@ describe("AgentRuntime", () => {
     expect(runtime.rawHistory.at(-1).content).toBe("after compaction");
   });
 
-  it("compacts native messages with reasoning and full tool results without exposing tools", async () => {
+  it("preserves the prompt prefix, tools, reasoning and full results for the handoff", async () => {
     const execute = vi.fn(async () => ({
       content: [{ type: "text", text: `result ${"x".repeat(60_000)}` }],
       isError: false,
@@ -1070,25 +1119,25 @@ describe("AgentRuntime", () => {
     });
     const userId = runtime.rawHistoryEntriesSnapshot[0].id;
     const before = structuredClone(runtime.rawHistory);
-    await runtime.compact({ mode: "summary-only" });
+    await runtime.compact();
     const [context, options] = stream.mock.calls[2];
     expect(context.systemPrompt).toBe("system");
-    expect(context).not.toHaveProperty("tools");
+    expect(context.tools).toEqual(stream.mock.calls[0][0].tools);
     expect(context.messages.map((message) => message.role)).toEqual([
       "user",
       "assistant",
       "toolResult",
       "assistant",
-      "system",
       "user",
     ]);
     expect(context.messages[1]).toEqual(assistant);
     expect(context.messages[2]).toEqual(before[2]);
-    expect(context.messages[4]).not.toHaveProperty("metadata");
+    expect(runtime.rawHistory.map((m) => m.role)).toEqual(["user", "system"]);
+    expect(runtime.rawHistory[1].content).toBe("keep validating");
     const checkpointRequest = splitTauUserText(context.messages.at(-1).content[0].text);
     expect(checkpointRequest.displayText).toBe("Compact the context.");
     expect(checkpointRequest.hiddenSystemBlocks).toHaveLength(1);
-    expect(checkpointRequest.hiddenSystemBlocks[0].text).not.toContain(userId);
+    expect(checkpointRequest.hiddenSystemBlocks[0].text).toContain(userId);
     expect(checkpointRequest.hiddenSystemBlocks[0].text).not.toContain(
       "<preserved-user-message-ids>",
     );
@@ -1101,7 +1150,8 @@ describe("AgentRuntime", () => {
     async (failure) => {
       const execute = vi.fn();
       const { runtime, persona } = createRuntime({ tools: [createTool("mutate", execute)] });
-      await runtime.commitUserText("original request");
+      setStreams(runtime, [createStream([], createAssistant(persona, "answer"))]);
+      await runtime.submit("original request");
       const before = runtime.snapshot();
       const controller = new AbortController();
       const response =
@@ -1127,22 +1177,22 @@ describe("AgentRuntime", () => {
         },
         createStream([], undefined, new Error("provider failure")),
       ]);
-      await expect(
-        runtime.compact({ mode: "summary-only", signal: controller.signal }),
-      ).rejects.toThrow();
+      await expect(runtime.compact({ signal: controller.signal })).rejects.toThrow();
       expect(runtime.snapshot()).toEqual(before);
       expect(execute).not.toHaveBeenCalled();
-      expect(stream.mock.calls[0][0]).not.toHaveProperty("tools");
+      expect(stream.mock.calls[0][0].tools).toEqual(runtime.spec.tools.schemas);
     },
   );
 
   it("rejects oversized native checkpoint requests before inference", async () => {
     const persona = createPersona({ model: { ...personas[0].model, contextWindow: 20_000 } });
     const { runtime } = createRuntime({ persona });
-    await runtime.commitUserText("x".repeat(180_000));
+    setStreams(runtime, [createStream([], createAssistant(persona, "answer"))]);
+    await runtime.submit("x".repeat(180_000));
+    runtime.restoreState({ ...runtime.snapshot(), usageCheckpoint: undefined });
     const before = runtime.snapshot();
     const stream = setStreams(runtime, []);
-    await expect(runtime.compact({ mode: "summary-only" })).rejects.toThrow();
+    await expect(runtime.compact()).rejects.toThrow();
     expect(stream).not.toHaveBeenCalled();
     expect(runtime.snapshot()).toEqual(before);
   });
@@ -1169,7 +1219,7 @@ describe("AgentRuntime", () => {
       ]);
       await runtime.submit("x".repeat(720_000));
       if (mode === "manual") {
-        await runtime.compact({ mode: "summary-only" });
+        await runtime.compact();
       } else {
         await runtime.submit("second request");
       }
@@ -1219,15 +1269,12 @@ describe("AgentRuntime", () => {
     );
     expect(checkpointRequest.displayText).toBe("Compact the context.");
     expect(checkpointRequest.hiddenSystemBlocks).toHaveLength(1);
-    expect(stream.mock.calls[2][0].messages.map((message) => message.role)).toEqual([
-      "user",
-      "user",
-    ]);
+    expect(stream.mock.calls[2][0].messages.map((message) => message.role)).toEqual(["user"]);
     expect(events).toContainEqual(
       expect.objectContaining({
         type: "compaction_end",
         outcome: "compacted",
-        result: expect.objectContaining({ retainedMessageCount: 0 }),
+        result: expect.objectContaining({ through: expect.any(String) }),
       }),
     );
   });
@@ -1248,7 +1295,7 @@ describe("AgentRuntime", () => {
     ]);
 
     await runtime.submit("first request");
-    await expect(runtime.compact({ mode: "summary-only" })).rejects.toThrow("sink unavailable");
+    await expect(runtime.compact()).rejects.toThrow("sink unavailable");
 
     expect(events.filter((event) => event.type === "compaction_end")).toEqual([
       expect.objectContaining({ type: "compaction_end", outcome: "compacted" }),

@@ -475,7 +475,7 @@ export type TelegramTauSession = {
   interrupt(): Promise<SessionProtocolInterruptResult>;
   record(text: string): Promise<SessionProtocolRecordResult>;
   resolvePrompt(promptId: string): Promise<SessionProtocolResolvePromptResult>;
-  compact(mode: "summary-only" | "summary-and-last"): Promise<SessionProtocolCompactResult>;
+  compact(): Promise<SessionProtocolCompactResult>;
   setPersona(
     personaId: string | null,
     overrides?: SessionProtocolPersonaOverrides,
@@ -846,13 +846,10 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
 
   async compactSession(sessionId: string): Promise<SessionProtocolCompactResult> {
     const entry = this.requireSession(sessionId);
-    if (entry.record.state === "running" || entry.activeSubmit) {
-      throw new TelegramSessionManagerError("busy", "session is running");
-    }
     if (!entry.tauSession) {
       throw new TelegramSessionManagerError("not_ready", "session is still preparing");
     }
-    return await entry.tauSession.compact("summary-only");
+    return await entry.tauSession.compact();
   }
 
   async setPersona(

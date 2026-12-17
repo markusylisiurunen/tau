@@ -4,6 +4,7 @@ import {
   chmod,
   lstat,
   mkdir,
+  open,
   readdir,
   readFile,
   rename,
@@ -19,15 +20,15 @@ import {
 } from "../core/subagents/state_store.js";
 import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
 import { currentProcessIdentity, isProcessAlive, readProcessIdentity } from "./process_identity.js";
+import { readSessionHeader, SessionLog } from "./session_log.js";
 import {
-  createStoredSessionDocument,
-  createSubagentStateDocument,
   parseStoredSessionDocument,
   parseSubagentStateDocument,
   UnsupportedStoredSessionVersionError,
 } from "./session_snapshot_migrations.js";
 import {
   assertExpectedSessionRevision,
+  type SessionHeader,
   type SessionStore,
   type SessionStoreCommitOptions,
   validateSessionStoreSnapshot,
@@ -46,7 +47,7 @@ type SnapshotLockOwner = {
 
 const SNAPSHOT_FILE_EXTENSION = ".json";
 const SNAPSHOT_TEMP_FILE_PATTERN =
-  /^([A-Za-z0-9_-]+\.json)\.(\d+)\.(\d+)\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.tmp$/;
+  /^([A-Za-z0-9_-]+\.jsonl?)\.(\d+)\.(\d+)\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.tmp$/;
 const SNAPSHOT_LOCK_OWNER_FILENAME = "owner.json";
 const SNAPSHOT_LOCK_TIMEOUT_MS = 30_000;
 const SNAPSHOT_LOCK_RETRY_MS = 10;
@@ -66,40 +67,63 @@ export class FileSessionStore implements SessionStore {
     this.directory = options.directory;
   }
 
+  private readonly leased = new Set<string>();
+  private readonly logs = new Map<string, SessionLog>();
+  private readonly writers = new Map<string, Promise<void>>();
+
+  private async withLog<T>(
+    sessionId: string,
+    operation: (log: SessionLog) => Promise<T>,
+    readOnly = false,
+  ): Promise<T> {
+    const run = async () => {
+      const existing = this.logs.get(sessionId);
+      if (existing) return operation(existing);
+      return this.withSnapshotLock(sessionId, async () => {
+        const otherWriter =
+          !this.leased.has(sessionId) &&
+          (await readSnapshotLockOwner(this.sessionLeasePath(sessionId)));
+        if (otherWriter && !readOnly) throw new Error(`session is already in use: ${sessionId}`);
+        const log = await this.openLog(sessionId, !otherWriter);
+        if (this.leased.has(sessionId)) this.logs.set(sessionId, log);
+        return operation(log);
+      });
+    };
+    const result = (this.writers.get(sessionId) ?? Promise.resolve()).then(run);
+    const settled = result.then(
+      () => {},
+      () => {},
+    );
+    this.writers.set(sessionId, settled);
+    try {
+      return await result;
+    } finally {
+      if (this.writers.get(sessionId) === settled) this.writers.delete(sessionId);
+    }
+  }
+
   subagentStates(sessionId: string): SubagentStateStore {
-    const directory = `${this.snapshotPath(sessionId)}.subagents`;
-    const pathFor = (id: string) => join(directory, snapshotFilename(id));
     return {
-      read: async (id) => {
-        let raw: string;
-        try {
-          raw = await readFile(pathFor(id), "utf8");
-        } catch (error) {
-          if (isNotFound(error)) return undefined;
-          throw error;
-        }
-        try {
-          return parseSubagentStateDocument(JSON.parse(raw));
-        } catch (cause) {
-          if (cause instanceof UnsupportedStoredSessionVersionError) throw cause;
-          throw new InvalidSubagentStateError(`invalid subagent state: ${id}`, { cause });
-        }
+      transcript: (id) => {
+        const log = this.logs.get(sessionId);
+        if (!log) throw new Error("session is not open");
+        return log.transcript(id);
       },
-      save: async (id, state) => {
-        await mkdir(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
-        const path = pathFor(id),
-          temp = `${path}.${randomUUID()}.tmp`;
-        try {
-          await writeFile(temp, JSON.stringify(createSubagentStateDocument(state)), {
-            mode: PRIVATE_FILE_MODE,
-            flag: "wx",
-          });
-          await rename(temp, path);
-        } finally {
-          await rm(temp, { force: true });
-        }
-      },
-      remove: (id) => rm(pathFor(id), { force: true }),
+      admit: (agentId, messageId, call) =>
+        this.withLog(sessionId, (log) => log.admit(agentId, messageId, call)),
+      bufferResult: (agentId, messageId, message) =>
+        this.withLog(sessionId, (log) => log.bufferResult(agentId, messageId, message)),
+      read: (id) => this.withLog(sessionId, async (log) => structuredClone(log.workers.get(id))),
+      save: (id, state, through) =>
+        this.withLog(sessionId, async (log) => {
+          if (id !== state.agentId || !log.snapshot)
+            throw new Error("missing parent session or mismatched worker id");
+          await log.saveWorker(state, through);
+        }),
+      remove: (id) =>
+        this.withLog(sessionId, async (log) => {
+          if (log.workers.delete(id)) await log.replace(log.snapshot!);
+        }),
     };
   }
 
@@ -110,8 +134,13 @@ export class FileSessionStore implements SessionStore {
     const owner = await this.withSnapshotLockRaw(sessionId, () =>
       acquireSnapshotLock(lockPath, sessionId, { wait: false, processIdentity }),
     );
-    return async () =>
+    this.leased.add(sessionId);
+    return async () => {
+      await this.writers.get(sessionId);
+      this.leased.delete(sessionId);
+      this.logs.delete(sessionId);
       await this.withSnapshotLockRaw(sessionId, () => releaseSnapshotLock(lockPath, owner));
+    };
   }
 
   async commitSessionSnapshot(
@@ -119,43 +148,90 @@ export class FileSessionStore implements SessionStore {
     options: SessionStoreCommitOptions = {},
   ): Promise<void> {
     const validated = validateSessionStoreSnapshot(snapshot);
-    await this.withSnapshotLock(validated.sessionId, async () => {
-      const current = await this.loadSessionUnlocked(validated.sessionId);
-      assertExpectedSessionRevision(validated.sessionId, options.expectedRevision, current);
-
-      const finalPath = this.snapshotPath(validated.sessionId);
-      const tempPath = `${finalPath}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
-      try {
-        await writeFile(tempPath, `${JSON.stringify(createStoredSessionDocument(validated))}\n`, {
-          encoding: "utf8",
-          flag: "wx",
-          mode: PRIVATE_FILE_MODE,
-        });
-        await rename(tempPath, finalPath);
-        await chmod(finalPath, PRIVATE_FILE_MODE);
-      } finally {
-        await rm(tempPath, { force: true });
-      }
+    await this.withLog(validated.sessionId, async (log) => {
+      assertExpectedSessionRevision(validated.sessionId, options.expectedRevision, log.snapshot);
+      await log.commit(validated, options.window);
     });
   }
 
   async loadSession(sessionId: string): Promise<SessionProtocolSnapshot | undefined> {
-    await this.ensureInitialized();
-    return await this.loadSessionUnlocked(sessionId);
+    return this.withLog(sessionId, async (log) => structuredClone(log.snapshot), true);
   }
 
-  async listSessionSnapshots(): Promise<SessionProtocolSnapshot[]> {
+  async listSessionHeaders(): Promise<SessionHeader[]> {
     await this.ensureInitialized();
-    const filenames = await this.snapshotFilenames();
-    const snapshots: SessionProtocolSnapshot[] = [];
-    for (const filename of filenames) {
-      const sessionId = sessionIdFromSnapshotFilename(filename);
-      const snapshot = await this.loadSessionUnlocked(sessionId);
-      if (snapshot) {
-        snapshots.push(snapshot);
+    const ids = new Set<string>();
+    for (const name of await readdir(this.directory)) {
+      const base = name.endsWith(".jsonl") ? name.slice(0, -1) : name;
+      if (isSnapshotFilename(base)) ids.add(sessionIdFromSnapshotFilename(base));
+    }
+    const headers: SessionHeader[] = [];
+    for (const id of [...ids].sort((a, b) =>
+      snapshotFilename(a).localeCompare(snapshotFilename(b)),
+    )) {
+      const snapshot =
+        this.logs.get(id)?.snapshot ??
+        (await readSessionHeader(`${this.snapshotPath(id)}l`, id).catch(async (error) => {
+          if (!isNotFound(error)) throw error;
+          return await this.loadSessionUnlocked(id);
+        }));
+      if (snapshot)
+        headers.push({
+          sessionId: id,
+          executionEnvironment: structuredClone(snapshot.executionEnvironment),
+          lifecycle: snapshot.lifecycle,
+        });
+    }
+    return headers;
+  }
+
+  private async openLog(sessionId: string, writable: boolean): Promise<SessionLog> {
+    const legacyPath = this.snapshotPath(sessionId);
+    const log = new SessionLog(sessionId, `${legacyPath}l`);
+    const owned = this.leased.has(sessionId);
+    const file = await open(log.path, writable ? "r+" : "r").catch((error) => {
+      if (isNotFound(error)) return undefined;
+      throw error;
+    });
+    if (file) {
+      try {
+        if (writable) await file.chmod(PRIVATE_FILE_MODE);
+        await log.scan(file, writable && owned);
+      } finally {
+        await file.close();
+      }
+      if (writable && owned) await log.recoverCalls();
+      return log;
+    }
+    const snapshot = await this.loadSessionUnlocked(sessionId);
+    if (!snapshot) return log;
+    if (!writable) {
+      log.snapshot = snapshot;
+      return log;
+    }
+    for (const id of Object.keys(snapshot.agents)) {
+      const path = join(`${legacyPath}.subagents`, snapshotFilename(id));
+      const raw = await readFile(path, "utf8").catch((error) => {
+        if (isNotFound(error)) return undefined;
+        throw error;
+      });
+      if (raw === undefined) continue;
+      try {
+        const state = parseSubagentStateDocument(JSON.parse(raw));
+        if (state.agentId !== id)
+          throw new InvalidSubagentStateError(`mismatched worker id: ${id}`);
+        log.workers.set(id, state);
+      } catch (error) {
+        if (error instanceof UnsupportedStoredSessionVersionError) throw error;
+        throw new InvalidSubagentStateError(`invalid subagent state: ${id}`, { cause: error });
       }
     }
-    return snapshots;
+    await log.replace(snapshot, true);
+    // The synced log now owns these messages. A later rewind must not leave a second copy.
+    await rm(legacyPath);
+    for (const id of log.workers.keys())
+      await rm(join(`${legacyPath}.subagents`, snapshotFilename(id)));
+    return log;
   }
 
   private async ensureInitialized(): Promise<void> {
@@ -207,11 +283,6 @@ export class FileSessionStore implements SessionStore {
     return parseStoredSnapshot(sessionId, raw);
   }
 
-  private async snapshotFilenames(): Promise<string[]> {
-    const entries = await readdir(this.directory);
-    return entries.filter((entry) => isSnapshotFilename(entry)).sort((a, b) => a.localeCompare(b));
-  }
-
   private snapshotPath(sessionId: string): string {
     return join(this.directory, snapshotFilename(sessionId));
   }
@@ -225,11 +296,19 @@ export class FileSessionStore implements SessionStore {
   }
 
   private async cleanupSessionTemporaryFiles(sessionId: string): Promise<void> {
+    if (
+      !this.leased.has(sessionId) &&
+      (await readSnapshotLockOwner(this.sessionLeasePath(sessionId)))
+    )
+      return;
     const expectedSnapshotFilename = snapshotFilename(sessionId);
     const entries = await readdir(this.directory);
     for (const entry of entries) {
       const match = SNAPSHOT_TEMP_FILE_PATTERN.exec(entry);
-      if (!match || match[1] !== expectedSnapshotFilename) {
+      if (
+        !match ||
+        (match[1] !== expectedSnapshotFilename && match[1] !== `${expectedSnapshotFilename}l`)
+      ) {
         continue;
       }
       const path = join(this.directory, entry);
@@ -443,8 +522,9 @@ function sessionIdFromSnapshotTempFilename(filename: string): string | undefined
   if (!match?.[1]) {
     return undefined;
   }
-  const sessionId = sessionIdFromSnapshotFilename(match[1]);
-  return snapshotFilename(sessionId) === match[1] ? sessionId : undefined;
+  const base = match[1].replace(/\.jsonl$/, ".json");
+  const sessionId = sessionIdFromSnapshotFilename(base);
+  return snapshotFilename(sessionId) === base ? sessionId : undefined;
 }
 
 function isOwnedByCurrentUser(uid: number): boolean {

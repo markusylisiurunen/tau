@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -965,7 +965,7 @@ describe("LocalSessionHost", () => {
     try {
       await expect(host.createSession(localCreateInput)).rejects.toBe(failure);
       expect(dispose).toHaveBeenCalledOnce();
-      expect(await store.listSessionSnapshots()).toEqual([]);
+      expect(await store.listSessionHeaders()).toEqual([]);
     } finally {
       await host.shutdown();
     }
@@ -983,7 +983,7 @@ describe("LocalSessionHost", () => {
           ),
         }),
       ).rejects.toThrow();
-      expect(await store.listSessionSnapshots()).toEqual([]);
+      expect(await store.listSessionHeaders()).toEqual([]);
     } finally {
       await host.shutdown();
     }
@@ -1113,6 +1113,7 @@ describe("LocalSessionHost", () => {
         expect(thread.runtime.spec.autoCompactThresholdTokens).toBeNull();
         await host.shutdown();
         if (legacy) {
+          rmSync(join(directory, `${Buffer.from(snapshot.sessionId).toString("base64url")}.jsonl`));
           delete snapshot.settings.autoCompactThresholdTokens;
           delete snapshot.settings.effectiveAutoCompactThresholdTokens;
           writeFileSync(
@@ -1703,10 +1704,7 @@ describe("LocalSessionHost", () => {
       outcome: "compacted",
       result: {
         summaryHistoryEntryId: "split-turn-summary",
-        continuationHistoryEntryId: "split-turn-continuation",
-        compactionMessage: summaryText,
-        cutType: "split-turn",
-        retainedMessageCount: 0,
+        through: "split-turn-root",
       },
       revision,
     });
@@ -1748,13 +1746,19 @@ describe("LocalSessionHost", () => {
     const session = await host.createSession(localCreateInput);
     await session.acceptTurn({ text: "rewind this turn", historyEntryId: "rewound-turn" });
 
+    await expect(session.rewindToHistoryEntryId("rewound-turn")).rejects.toThrow(
+      "active or pending input",
+    );
+    session.interruptTurn();
+    await session.runAcceptedTurn("rewound-turn");
     await session.rewindToHistoryEntryId("rewound-turn");
 
     await expect(session.snapshot()).resolves.toMatchObject({
       turns: {
         "rewound-turn": {
           userHistoryEntryId: "rewound-turn",
-          state: "running",
+          state: "settled",
+          outcome: { status: "aborted" },
         },
       },
     });
@@ -2158,12 +2162,9 @@ describe("LocalSessionHost", () => {
         await expect(session.retryTurn()).resolves.toMatchObject({ status: "completed" });
         expect(stream).toHaveBeenCalledTimes(1);
         expect(stream.mock.calls[0][0].messages).toContainEqual(retirement);
-        const persisted = JSON.parse(readFileSync(path, "utf8"));
-        expect(persisted.version).toBe(STORED_SESSION_DOCUMENT_VERSION);
-        expect(persisted.snapshot).not.toHaveProperty("goal");
-        expect((await store.loadSession(snapshot.sessionId)).messages).toEqual(
-          persisted.snapshot.messages,
-        );
+        const persisted = await new FileSessionStore({ directory }).loadSession(snapshot.sessionId);
+        expect(persisted).not.toHaveProperty("goal");
+        expect((await store.loadSession(snapshot.sessionId)).messages).toEqual(persisted.messages);
       } finally {
         await host.shutdown();
         rmSync(directory, { recursive: true, force: true });
@@ -2379,6 +2380,157 @@ describe("LocalSessionHost", () => {
     expect(snapshot.bootstrap.model).not.toHaveProperty("headers");
   });
 
+  it("converts an old compacted session and worker together only after both validate", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "tau-old-windows-"));
+    const store = new FileSessionStore({ directory });
+    const id = "legacy-worker";
+    const path = join(directory, `${Buffer.from(id).toString("base64url")}.json`);
+    const note = prependTauUserMetadata("an old summary", [
+      { type: "compaction", version: 1, summary: "an old summary" },
+    ]);
+    const snapshot = createProtocolSnapshot({
+      sessionId: id,
+      historyEntries: [{ id: "note", message: { role: "user", content: note, timestamp: 1 } }],
+    });
+    snapshot.agents.child = { ...createRunningSubagentState("child"), parentId: id };
+    const childPath = join(`${path}.subagents`, "Y2hpbGQ.json");
+    const state = {
+      agentId: "child",
+      revision: 1,
+      modelContextKey: "model",
+      historyEntries: [
+        { id: "task", message: { role: "user", content: "worker input", timestamp: 1 } },
+      ],
+    };
+    try {
+      mkdirSync(`${path}.subagents`);
+      writeFileSync(
+        path,
+        JSON.stringify({
+          format: STORED_SESSION_DOCUMENT_FORMAT,
+          version: STORED_SESSION_DOCUMENT_VERSION,
+          snapshot,
+        }),
+      );
+      writeFileSync(childPath, JSON.stringify({ version: 999, state }));
+      await expect(store.loadSession(id)).rejects.toThrow("newer Tau version");
+      expect(JSON.parse(readFileSync(path, "utf8")).snapshot.sessionId).toBe(id);
+      writeFileSync(childPath, JSON.stringify({ version: 1, state }));
+      const release = await store.acquireSession(id);
+      try {
+        expect((await store.loadSession(id)).messages).toEqual(snapshot.messages);
+        const states = store.subagentStates(id);
+        expect(states.transcript(id).incomplete).toBe(true);
+        expect(states.transcript("child").incomplete).toBe(false);
+        expect((await states.transcript("child").items[0].load()).content).toBe("worker input");
+      } finally {
+        await release();
+      }
+      await expect(
+        new FileSessionStore({ directory }).subagentStates(id).read("child"),
+      ).resolves.toEqual(state);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("reopens logical windows, then rewinds only the selected suffix without freeing receipts", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "tau-windows-"));
+    let store = new FileSessionStore({ directory });
+    let host = createHost(store);
+    try {
+      let session = await host.createSession({
+        ...localCreateInput,
+        autoCompactThresholdTokens: 50000,
+      });
+      const id = session.sessionId;
+      const path = join(directory, `${Buffer.from(id).toString("base64url")}.jsonl`);
+      const first = fauxAssistantMessage("first answer");
+      Object.assign(first, {
+        model: personas[0].model.id,
+        provider: personas[0].model.provider,
+        api: personas[0].model.api,
+      });
+      first.usage.input = 60000;
+      first.usage.totalTokens = 60001;
+      const replies = [
+        first,
+        fauxAssistantMessage("first handoff"),
+        fauxAssistantMessage("second answer"),
+        fauxAssistantMessage("second handoff"),
+        fauxAssistantMessage("third answer"),
+      ];
+      const stream = vi.fn(() => ({
+        async *[Symbol.asyncIterator]() {},
+        async result() {
+          return replies.shift();
+        },
+      }));
+      session.runtime.agent.spec.model.stream = stream;
+      for (const [historyEntryId, text] of [
+        ["one", "first request"],
+        ["two", "don’t push"],
+      ]) {
+        await session.acceptTurn({ text, historyEntryId });
+        await session.runAcceptedTurn(historyEntryId);
+      }
+      expect(JSON.stringify(stream.mock.calls[1][0].messages)).not.toContain("don’t push");
+      const next = stream.mock.calls[2][0].messages;
+      expect(next).toHaveLength(2);
+      expect(next[0].content[0].text).toContain("first handoff");
+      expect(next[1].content[0].text).toBe("don’t push");
+      const lines = readFileSync(path, "utf8").trim().split("\n").map(JSON.parse);
+      const receipt = lines.find((line) => line.turns?.two?.state === "running");
+      expect(receipt.messages.map((m) => m.id)).toEqual(["two"]);
+      const handoff = lines.find((line) => line.handoff).handoff;
+      expect(handoff.entry.message.content[0].text).toContain("first handoff");
+      await session.compact();
+      await session.acceptTurn({ text: "remove this request", historyEntryId: "three" });
+      await session.runAcceptedTurn("three");
+      const restart = async () => {
+        await host.shutdown();
+        store = new FileSessionStore({ directory });
+        host = createHost(store);
+        session = await host.observeSession(id);
+        return store.subagentStates(id).transcript(id);
+      };
+      const log = await restart();
+      expect(log.items.map((i) => i.epoch)).toEqual([1, 1, 2, 2, 2, 3, 3, 3]);
+      const lookup = await session.runtime.agent.spec.tools.get("code").execute(
+        fauxToolCall("code", {
+          timeout: 10000,
+          code: `import {get,read} from "@tau/transcript";
+        import {printText} from "@tau/core";
+        const page=await read({before:"two",limit:1});
+        printText((await get(page.entries[0].id)).content[0].text);`,
+        }),
+        {
+          agentId: id,
+          turnId: "turn",
+          assistantMessageId: "assistant",
+          signal: new AbortController().signal,
+          emitActivity: async () => {},
+        },
+      );
+      expect(lookup.outcome).toBe("succeeded");
+      expect(JSON.stringify(lookup)).toContain("first handoff");
+      expect(log.items[1].id).toBe(handoff.through);
+      expect(log.items[3].id).toBe("two");
+      expect((await log.items[3].load()).content[0].text).toBe("don’t push");
+      await session.rewindToHistoryEntryId("three");
+      const after = await restart();
+      expect(after.items.map((i) => i.id)).toEqual(log.items.slice(0, 6).map((i) => i.id));
+      expect((await after.items[2].load()).content[0].text).toContain("first handoff");
+      expect(readFileSync(path, "utf8")).not.toContain("remove this request");
+      await expect(session.acceptTurn({ historyEntryId: "three", text: "repeat" })).rejects.toThrow(
+        "already accepted",
+      );
+    } finally {
+      await host.shutdown();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("replaces the active epoch after successful manual compaction", async () => {
     const host = createHost(new MemorySessionStore());
     const hostedSession = await host.createSession(localCreateInput);
@@ -2404,7 +2556,7 @@ describe("LocalSessionHost", () => {
     const deltas = [];
     hostedSession.onDelta((delta) => deltas.push(delta));
 
-    const result = await hostedSession.compact({ mode: "summary-only" });
+    const result = await hostedSession.compact();
 
     expect(result.snapshot.timeline).toMatchObject({
       epoch: previousSnapshot.timeline.epoch + 1,
@@ -2421,7 +2573,6 @@ describe("LocalSessionHost", () => {
         previousEpoch: previousSnapshot.timeline.epoch,
         epoch: previousSnapshot.timeline.epoch + 1,
         kind: "manual",
-        retainedMessageCount: 0,
       },
       delta: { type: "snapshot.reset" },
     });
@@ -2467,7 +2618,7 @@ describe("LocalSessionHost", () => {
     const deltas = [];
     hostedSession.onDelta((delta) => deltas.push(delta));
 
-    const compaction = hostedSession.compact({ mode: "summary-only" });
+    const compaction = hostedSession.compact();
     await persistenceReached.promise;
     expect(hostedSession.interruptActiveWork()).toBe(true);
     releasePersistence.resolve();
@@ -4054,24 +4205,20 @@ describe("LocalSessionHost", () => {
       const recoveredSession = await host.observeSession(storedSnapshot.sessionId);
       if (!recoveredSession) throw new Error("expected stored session to recover");
 
-      const persisted = JSON.parse(readFileSync(path, "utf8"));
-      expect(persisted).toMatchObject({
-        format: STORED_SESSION_DOCUMENT_FORMAT,
-        version: STORED_SESSION_DOCUMENT_VERSION,
-        snapshot: {
-          revision: 8,
-          agentState: {
-            revision: storedSnapshot.revision,
-            modelContextKey: recoveredSession.runtime.snapshot().modelContextKey,
-          },
-          messages: expect.arrayContaining([
-            expect.objectContaining({ id: "legacy-user", modelVisible: true }),
-          ]),
-        },
-      });
-      expect(persisted.snapshot.agentState.modelContextKey).not.toBe(
-        LEGACY_SESSION_MODEL_CONTEXT_KEY,
+      const persisted = await new FileSessionStore({ directory }).loadSession(
+        storedSnapshot.sessionId,
       );
+      expect(persisted).toMatchObject({
+        revision: 8,
+        agentState: {
+          revision: storedSnapshot.revision,
+          modelContextKey: recoveredSession.runtime.snapshot().modelContextKey,
+        },
+        messages: expect.arrayContaining([
+          expect.objectContaining({ id: "legacy-user", modelVisible: true }),
+        ]),
+      });
+      expect(persisted.agentState.modelContextKey).not.toBe(LEGACY_SESSION_MODEL_CONTEXT_KEY);
     } finally {
       await host.shutdown();
       rmSync(directory, { recursive: true, force: true });
@@ -4758,6 +4905,90 @@ describe("LocalSessionHost", () => {
     }
   });
 
+  it("rewinds a newer worker while preserving one launched in an earlier window that finished last", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "tau-worker-rewind-"));
+    const store = new FileSessionStore({ directory });
+    let host = createHost(store);
+    const gate = deferred();
+    try {
+      const session = await host.createSession(localCreateInput);
+      const supervisor = session.runtime.supervisor;
+      function launch(origin, name) {
+        const child = supervisor.spawn({
+          parentId: supervisor.mainAgentId,
+          notifyOnCompletion: false,
+          launchEpoch: supervisor.prepareSpawn(supervisor.mainAgentId),
+          runtimeConfig: {
+            kind: "native",
+            systemPrompt: "child system",
+            autoCompactThresholdTokens: 80000,
+            workingDirectory: "/repo",
+            model: personas[0].model,
+            settings: {},
+          },
+          prompt: `task ${name}`,
+          title: "child",
+          originHistoryEntryId: origin,
+          config: {},
+          backend: createLocalToolExecutionBackend(),
+          jobs: session.runtime.jobs,
+          history: {},
+          mcp: new McpManager(),
+          agents: { persona: personas[0] },
+        });
+        const agent = supervisor.records.get(child.id).runtime.agent;
+        agent.spec.model.stream = () => ({
+          async *[Symbol.asyncIterator]() {
+            if (name === "A") await gate.promise;
+            yield* [];
+          },
+          async result() {
+            return fauxAssistantMessage(`reply ${name}`);
+          },
+        });
+        return child.id;
+      }
+      const first = await session.record({ text: "keep" });
+      const a = launch(first.userHistoryEntryId, "A");
+      const answers = ["launched", "handoff"];
+      session.runtime.agent.spec.model.stream = () => ({
+        async *[Symbol.asyncIterator]() {},
+        async result() {
+          return fauxAssistantMessage(answers.shift());
+        },
+      });
+      await session.runTurn();
+      await session.compact();
+      const second = await session.record({ text: "remove" });
+      const b = launch(second.userHistoryEntryId, "B");
+      await supervisor.waitForAgents([b]);
+      await expect(session.rewindToHistoryEntryId(second.userHistoryEntryId)).rejects.toThrow(
+        "subagents are running",
+      );
+      gate.resolve();
+      await supervisor.waitForIdle();
+      await session.rewindToHistoryEntryId(second.userHistoryEntryId);
+      await host.shutdown();
+      const reopenedStore = new FileSessionStore({ directory });
+      host = createHost(reopenedStore);
+      const reopened = await host.observeSession(session.sessionId);
+      await expect(reopened.runtime.supervisor.getLastResponse(a)).resolves.toBe("reply A");
+      expect(reopened.runtime.supervisor.list().map((agent) => agent.id)).toEqual([a]);
+      const states = reopenedStore.subagentStates(session.sessionId);
+      expect(states.transcript(a).items.map((item) => item.role)).toEqual(["user", "assistant"]);
+      expect(
+        states.transcript(session.sessionId).positions.has(states.transcript(a).items[0].id),
+      ).toBe(false);
+      await expect(states.read(b)).resolves.toBeUndefined();
+      const path = join(directory, `${Buffer.from(session.sessionId).toString("base64url")}.jsonl`);
+      expect(readFileSync(path, "utf8")).not.toContain("reply B");
+    } finally {
+      gate.resolve();
+      await host.shutdown();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("keeps running subagents alive after release and preserves idle workers under retention", async () => {
     const directory = mkdtempSync(join(tmpdir(), "tau-workers-"));
     const store = new FileSessionStore({ directory });
@@ -4816,7 +5047,7 @@ describe("LocalSessionHost", () => {
       const priorTotal = (await session.snapshot()).costTotal;
       expect(priorTotal).toBe(0.01);
       // A failed parent rewind leaves the committed worker recoverable.
-      expect(supervisor.retainOrigins(new Set())).toEqual([child.id]);
+      expect(supervisor.removeOrigins(new Set([origin.userHistoryEntryId]))).toEqual([child.id]);
       host.setRetention(session.sessionId, null);
       host.releaseSession(session);
       expect(await host.collectSession(session.sessionId)).toEqual({ disposed: true });

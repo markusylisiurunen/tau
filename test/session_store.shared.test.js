@@ -24,8 +24,8 @@ describe("MemorySessionStore", () => {
       store.commitSessionSnapshot(createSnapshot("session-1", "hello")),
     ).resolves.toBeUndefined();
 
-    await expect(store.listSessionSnapshots()).resolves.toEqual([
-      createSnapshot("session-1", "hello"),
+    await expect(store.listSessionHeaders()).resolves.toEqual([
+      expect.objectContaining({ sessionId: "session-1" }),
     ]);
     await expect(store.loadSession("session-1")).resolves.toEqual(
       createSnapshot("session-1", "hello"),
@@ -39,9 +39,9 @@ describe("MemorySessionStore", () => {
     );
 
     await store.commitSessionSnapshot(createSnapshot("session-2", "hi"));
-    await expect(store.listSessionSnapshots()).resolves.toEqual([
-      createSnapshot("session-1", "updated", 7),
-      createSnapshot("session-2", "hi"),
+    await expect(store.listSessionHeaders()).resolves.toEqual([
+      expect.objectContaining({ sessionId: "session-1" }),
+      expect.objectContaining({ sessionId: "session-2" }),
     ]);
   });
 

@@ -2,7 +2,16 @@ import type { SubagentStateStore } from "../core/subagents/state_store.js";
 import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
 import { validateSessionProtocolResult } from "../protocol/session_protocol.js";
 
+export type SessionHeader = Pick<
+  SessionProtocolSnapshot,
+  "sessionId" | "executionEnvironment" | "lifecycle"
+>;
+
+export type SessionWindowChange =
+  { type: "rewind"; id: string } | { type: "handoff"; through: string };
+
 export type SessionStoreCommitOptions = {
+  window?: SessionWindowChange;
   expectedRevision?: number;
 };
 
@@ -14,7 +23,20 @@ export interface SessionStore {
     options?: SessionStoreCommitOptions,
   ): Promise<void>;
   loadSession(sessionId: string): Promise<SessionProtocolSnapshot | undefined>;
-  listSessionSnapshots(): Promise<SessionProtocolSnapshot[]>;
+  listSessionHeaders(): Promise<SessionHeader[]>;
+}
+
+export function conversationEntries(snapshot: SessionProtocolSnapshot) {
+  return snapshot.messages.flatMap(({ id, message, modelVisible, state }) => {
+    if (
+      !modelVisible ||
+      state === "draft" ||
+      (message.role === "system" && !("metadata" in message)) ||
+      (message.role === "assistant" && !("stopReason" in message))
+    )
+      return [];
+    return [{ id, message }];
+  });
 }
 
 export class SessionStoreConflictError extends Error {

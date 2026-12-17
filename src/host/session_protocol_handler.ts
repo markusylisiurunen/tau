@@ -1351,11 +1351,8 @@ export class SessionProtocolHandler {
   private async handleCompact(
     request: Extract<SessionProtocolRequestMessage, { method: "session.compact" }>,
   ): Promise<void> {
-    await this.withSessionMutation(request, "session compacted", async (state) => {
-      const result = await state.session.compact({
-        mode: request.params.mode,
-        ...(request.params.guidance !== undefined ? { guidance: request.params.guidance } : {}),
-      });
+    await this.withNonInterruptingSessionMutation(request, async (state) => {
+      const result = await state.session.compact();
       this.sendMessage(createSessionProtocolSuccessResponse(request.id, "session.compact", result));
     });
   }

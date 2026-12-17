@@ -12,7 +12,7 @@ import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import { appendUsageLogEntry, type UsageRecorder } from "../usage/logs.js";
 import { AgentRequestError } from "./errors.js";
 import type { SubagentRuntimeEvent } from "./events.js";
-import { formatActiveSubagentsForCompaction } from "./format.js";
+
 import { createSubagentRuntime, type SubagentLaunch, type SubagentRuntime } from "./runtime.js";
 import { InvalidSubagentStateError, type SubagentStateStore } from "./state_store.js";
 import type { TraceAnswers, TraceRequest } from "./trace.js";
@@ -119,6 +119,10 @@ export class AgentSupervisor {
     this.deps = options.deps ?? createDefaultCoreDeps();
   }
 
+  transcript(id: string) {
+    return this.options.store.transcript(id);
+  }
+
   get mainAgentId(): string {
     return this.options.mainAgentId;
   }
@@ -173,12 +177,12 @@ export class AgentSupervisor {
   }
 
   /** Drops workers whose origin is gone and returns their IDs for {@link forget}. */
-  retainOrigins(originHistoryEntryIds: ReadonlySet<string>): string[] {
+  removeOrigins(originHistoryEntryIds: ReadonlySet<string>): string[] {
     const removed: string[] = [];
     this.mainLaunchEpoch++;
     for (const record of this.delegatedRecords()) {
       const id = record.id;
-      if (originHistoryEntryIds.has(record.originHistoryEntryId)) continue;
+      if (!originHistoryEntryIds.has(record.originHistoryEntryId)) continue;
       removed.push(id);
       this.records.delete(id);
       record.runtime.dispose();
@@ -203,15 +207,6 @@ export class AgentSupervisor {
 
   getActiveCount(): number {
     return this.delegatedRecords().filter((record) => record.run.status === "running").length;
-  }
-
-  getActiveCompactionContext(callerId: string): string | undefined {
-    const active = this.scope(callerId)
-      .list()
-      .filter((state) => state.status !== "idle");
-    if (active.length === 0) return undefined;
-    const state = formatActiveSubagentsForCompaction(active);
-    return `<active-subagents>\n${state}\n</active-subagents>`;
   }
 
   spawn(options: SpawnOptions): SubagentConversationState {
@@ -273,6 +268,7 @@ export class AgentSupervisor {
       ...options,
       id,
       sessionIds,
+      store: this.options.store,
       supervisor: this,
       delegation,
       agents: options.agents,
@@ -674,7 +670,7 @@ export class AgentSupervisor {
     const record = this.records.get(id);
     if (record?.kind !== "delegated") return;
     if (event.type === "native_state") {
-      await this.options.store.save(id, event.state);
+      await this.options.store.save(id, event.state, event.through);
     } else if (event.type === "external_session") {
       record.externalSessionId = event.id;
       await this.emit({ type: "subagent_updated", state: this.toSnapshot(record) });

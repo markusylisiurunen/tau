@@ -10,7 +10,6 @@ import { HistoryManager } from "../dist/core/history/history_manager.js";
 import { LocalHistoryStore } from "../dist/core/history/local_history_store.js";
 import { loadModelResolver, resolveModel } from "../dist/core/models/catalog.js";
 import { personas } from "../dist/core/personas.js";
-import { buildAutoCompactionContinuationMessage } from "../dist/core/session/compaction.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
 import {
   buildToolRunPresentation,
@@ -390,10 +389,8 @@ class FakeSession {
       .filter((path) => path.includes(query))
       .slice(0, limit),
   }));
-  compact = vi.fn(async (mode, options = {}) => {
-    const compactionMessage = options.guidance
-      ? `compacted summary: ${options.guidance}`
-      : "compacted summary";
+  compact = vi.fn(async () => {
+    const compactionMessage = "compacted summary";
     const previousEpoch = this.snapshotValue.timeline.epoch;
     this.snapshotValue = updateSnapshot(this.snapshotValue, {
       revision: this.snapshotValue.revision + 1,
@@ -410,8 +407,7 @@ class FakeSession {
     this.snapshotValue.timeline.epoch = previousEpoch + 1;
     return {
       snapshot: this.snapshotValue,
-      compactionMessage,
-      includedLastAssistant: mode === "summary-and-last",
+      status: "compacted",
     };
   });
 
@@ -1336,10 +1332,7 @@ describe("SessionChatController", () => {
         model: { type: "user", text: "retained before compaction" },
       },
     ]);
-    expect(view.transcriptNotices).toContainEqual({
-      text: "retained 1 recent message",
-      tone: "default",
-    });
+    expect(view.transcriptNotices).toEqual([]);
 
     const attachedSession = new FakeSession(compactedSnapshot);
     const attachedView = new FakeView();
@@ -2627,7 +2620,7 @@ describe("SessionChatController", () => {
     });
     controller.start();
 
-    for (const command of ["/compact-all", "/compact-keep-last"]) {
+    for (const command of ["/compact", "/compact"]) {
       controller.getInputHandlers().onSubmit(command);
       await flush();
       expect(view.status.footer).toEqual({ type: "activity", label: "compacting context" });
@@ -3810,11 +3803,13 @@ describe("SessionChatController", () => {
         },
         {
           id: "history-continuation",
-          message: buildAutoCompactionContinuationMessage({
-            cutType: "turn-boundary",
-            now: 1,
-            archive: undefined,
-          }),
+          message: {
+            role: "user",
+            content: prependTauUserMetadata("", [
+              { type: "auto-compaction-continuation", version: 1 },
+            ]),
+            timestamp: 1,
+          },
         },
         {
           id: "history-3",

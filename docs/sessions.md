@@ -27,10 +27,6 @@ The minimum is 50,000 tokens, and the last value is also the maximum. Applying a
 
 Each native agent can read its own earlier messages with `@tau/transcript` in [code mode](code-mode.md), even after a restart or when searchable [history](history.md) is offline. Tau keeps the main conversation and native workers in one private JSONL file per session. Older sessions convert on first open. Earlier windows that the old format discarded remain unavailable.
 
-## Rewind
-
-`/rewind` removes a user message from the current window and all later main messages, then puts the text back in the editor. Workers launched from removed messages disappear with their descendants. Earlier workers keep their conversations, even if they finished later. Settings, spend and turn receipts survive. It also removes those entries from history and cannot be undone. It needs an idle session with no pending messages and no running subagents.
-
 ## Reload
 
 `/reload` reads configuration, personas, prompts, skills, and `AGENTS.md` again from the working directory, reports warnings, and applies them to later turns. It keeps the current persona if it still exists. It does not change MCP servers, the execution environment, running subagents, or anything owned by the client. See [how Tau works](how-tau-works.md) for what needs a restart.

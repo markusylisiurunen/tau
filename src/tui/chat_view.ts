@@ -1,4 +1,4 @@
-import type { AutocompleteProvider, Component, ProgramStatus } from "@earendil-works/pi-tui";
+import type { AutocompleteProvider, ProgramStatus } from "@earendil-works/pi-tui";
 import { Spacer, TuiMainScreen } from "@earendil-works/pi-tui";
 import { resolveThemeTokensForAppearance, type ThemeDefinition } from "../core/config/index.js";
 import type { RecordingShortcut } from "../core/config/schema.js";
@@ -22,7 +22,6 @@ import {
   type FooterStatus,
 } from "./ui/footer.js";
 import { PendingMessagesComponent } from "./ui/pending_messages.js";
-import { RewindPickerComponent, type RewindPickerItem } from "./ui/rewind_picker.js";
 import { SubagentEditorPaneComponent } from "./ui/subagent_editor_pane.js";
 import { SubagentPanelComponent, type SubagentPanelSnapshot } from "./ui/subagent_panel.js";
 import {
@@ -70,18 +69,11 @@ export type ChatViewInputHandlers = {
   onDisabledSubmit?: (mode: EditorSubmissionMode) => void;
 };
 
-export type RewindPickerOptions = {
-  items: RewindPickerItem[];
-  onSelect: (id: string) => void;
-  onCancel: () => void;
-};
-
 export interface ChatView {
   start(): void;
   stop(): void;
   requestRender(): void;
   removeMessages(ids: readonly string[]): void;
-  removeMessagesFrom(id: string): void;
   addMessage(model: ChatMessageModel, id?: string): string;
   updateMessage(id: string, model: ChatMessageModel): void;
   updateAssistantMessage(id: string, model: AssistantMessageModel): void;
@@ -109,8 +101,6 @@ export interface ChatView {
   beginEditorTextPreview(): EditorTextPreview;
   setEditorInputEnabled(enabled: boolean): void;
   submitEditor(mode: EditorSubmissionMode): void;
-  showRewindPicker(options: RewindPickerOptions): void;
-  hideRewindPicker(): void;
   getEditorCursor(): { line: number; col: number };
   getEditorLines(): string[];
   bindInputHandlers(handlers: ChatViewInputHandlers): void;
@@ -126,8 +116,6 @@ export class TuiChatView implements ChatView {
   private subagentPanel: SubagentPanelComponent;
   private editor: CustomEditor;
   private editorPane: SubagentEditorPaneComponent;
-  private rewindPicker?: RewindPickerComponent;
-  private activeInputPane: Component;
   private uiTheme: Theme;
   private readonly terminalColors: TerminalColors;
   private readonly themes: ThemeDefinition[];
@@ -158,7 +146,6 @@ export class TuiChatView implements ChatView {
       this.subagentPanel,
       this.editor,
     );
-    this.activeInputPane = this.editorPane;
     this.toolUiRouter = new ToolUiRouter({
       chatContainer: this.chatContainer,
       requestRender: () => this.ui.requestRender(),
@@ -195,11 +182,6 @@ export class TuiChatView implements ChatView {
 
   removeMessages(ids: readonly string[]): void {
     this.chatContainer.removeMessages(ids);
-    this.ui.requestRender();
-  }
-
-  removeMessagesFrom(id: string): void {
-    this.chatContainer.removeMessagesFrom(id);
     this.ui.requestRender();
   }
 
@@ -361,28 +343,6 @@ export class TuiChatView implements ChatView {
     this.editor.submit(mode);
   }
 
-  showRewindPicker(options: RewindPickerOptions): void {
-    const picker = new RewindPickerComponent(this.uiTheme, options.items);
-    picker.onSelect = options.onSelect;
-    picker.onCancel = options.onCancel;
-
-    this.rewindPicker = picker;
-    this.activeInputPane = picker;
-    this.renderLayout();
-    this.ui.setFocus(picker);
-    this.ui.requestRender();
-  }
-
-  hideRewindPicker(): void {
-    if (!this.rewindPicker) return;
-
-    this.rewindPicker = undefined;
-    this.activeInputPane = this.editorPane;
-    this.renderLayout();
-    this.ui.setFocus(this.editor);
-    this.ui.requestRender();
-  }
-
   getEditorCursor(): { line: number; col: number } {
     return this.editor.getCursor();
   }
@@ -431,7 +391,6 @@ export class TuiChatView implements ChatView {
     this.subagentPanel.setTheme(this.uiTheme);
     this.editor.setUiTheme(this.uiTheme);
     this.editorPane.setTheme(this.uiTheme);
-    this.rewindPicker?.setTheme(this.uiTheme);
 
     if (this.lastStatus) {
       this.updateEditorVisualState(this.lastStatus.editor);
@@ -442,17 +401,12 @@ export class TuiChatView implements ChatView {
   }
 
   private setupUi(): void {
-    this.renderLayout();
-    this.ui.setFocus(this.editor);
-  }
-
-  private renderLayout(): void {
-    this.ui.clear();
     this.ui.addChild(this.chatContainer);
     this.ui.addChild(new Spacer(1));
     this.ui.addChild(this.pendingMessages);
-    this.ui.addChild(this.activeInputPane);
+    this.ui.addChild(this.editorPane);
     this.ui.addChild(this.footer);
+    this.ui.setFocus(this.editor);
   }
 
   private updateEditorVisualState(state: ChatViewStatus["editor"]): void {

@@ -53,13 +53,6 @@ export type AgentEvent =
       | { origin: "notification"; notificationTitles: string[]; omittedNotifications: number }
     ))
   | {
-      type: "history_rewound";
-      historyEntryId: string;
-      text: string;
-      removedEntryIds: string[];
-      revision: number;
-    }
-  | {
       type: "system_message";
       historyEntryId: string;
       message: IntermediateSystemMessage;

@@ -287,7 +287,6 @@ describe("Antigravity ACP runner and runtime", () => {
         append: (entries) => {
           historyEvents.push(...entries);
         },
-        truncateFromSources: () => {},
       });
       const recordUsage = vi.fn();
       const supervisor = new AgentSupervisor({
@@ -313,7 +312,6 @@ describe("Antigravity ACP runner and runtime", () => {
         },
         prompt: "first task",
         title: "agy worker",
-        originHistoryEntryId: "origin-1",
         config: {},
         backend,
       });
@@ -826,7 +824,6 @@ describe("Antigravity ACP runner and runtime", () => {
               model: { provider: "antigravity", id: "gemini-4-neon", reasoning: "medium" },
               workingDirectory: "/tmp",
               createdAt: 1,
-              originHistoryEntryId: "entry-1",
               externalSessionId: "f394bb70-07c3-4d70-936b-d670ba2e766d",
               run: {
                 revision: 1,

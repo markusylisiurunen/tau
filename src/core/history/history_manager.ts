@@ -52,10 +52,7 @@ export type HistoryManagerOptions = {
   requireCompleteRecording?: boolean;
 };
 
-type RecordingChange =
-  | { type: "register" }
-  | { type: "append"; entries: HistoryEntry[] }
-  | { type: "truncate"; sourceIds: string[] };
+type RecordingChange = { type: "register" } | { type: "append"; entries: HistoryEntry[] };
 type PendingRecording = {
   session: HistorySessionRecord;
   remote?: HistoryRemoteTarget;
@@ -65,7 +62,6 @@ type PendingRecording = {
 
 export type HistorySessionWriter = {
   append(entries: HistoryEntry[]): string | undefined;
-  truncateFromSources(sourceIds: string[]): string | undefined;
 };
 
 export class HistoryManager {
@@ -104,10 +100,6 @@ export class HistoryManager {
         entries.length === 0
           ? undefined
           : this.enqueue(record, { type: "append", entries }, target),
-      truncateFromSources: (sourceIds) =>
-        sourceIds.length === 0
-          ? undefined
-          : this.enqueue(record, { type: "truncate", sourceIds }, target),
     };
   }
 
@@ -216,12 +208,6 @@ export class HistoryManager {
         await this.local.createSession(item.session, item.remote);
         if (item.change.type === "append")
           await this.local.append(item.session.sessionId, item.change.entries, item.remote);
-        else if (item.change.type === "truncate")
-          await this.local.truncateFromSources(
-            item.session.sessionId,
-            item.change.sourceIds,
-            item.remote,
-          );
         if (this.closed) return;
         if (this.delayed) {
           this.delayed = false;

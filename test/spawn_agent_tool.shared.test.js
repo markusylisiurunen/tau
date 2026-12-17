@@ -52,7 +52,7 @@ function fixture(overrides = {}) {
     ...rest,
     supervisor,
   };
-  return { options, supervisor, api: createAgentsPackage(options, capabilities, "origin").api };
+  return { options, supervisor, api: createAgentsPackage(options, capabilities).api };
 }
 
 describe("agents capability", () => {
@@ -142,12 +142,11 @@ describe("agents capability", () => {
     expect(supervisor.spawn).toHaveBeenCalledTimes(2);
   });
 
-  it("inherits launch settings and binds the launching conversation origin", async () => {
+  it("inherits launch settings", async () => {
     const { api, options, supervisor } = fixture();
     await api.spawn(["task", { title: "child" }], context());
     expect(supervisor.spawn).toHaveBeenCalledWith(
       expect.objectContaining({
-        originHistoryEntryId: "origin",
         prompt: "task",
         title: "child",
         runtimeConfig: expect.objectContaining({

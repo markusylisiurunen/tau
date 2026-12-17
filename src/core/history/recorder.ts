@@ -24,7 +24,6 @@ export const historyRecordEventSchema = z.discriminatedUnion("type", [
   }),
   z.object({ type: z.literal("diagnostic"), message: z.string() }),
   z.object({ type: z.literal("endTurn") }),
-  z.object({ type: z.literal("rewind"), sourceIds: z.array(z.string()) }),
 ]);
 
 export type HistoryRecordEvent = z.infer<typeof historyRecordEventSchema>;
@@ -70,9 +69,6 @@ export class HistoryRecorder {
       case "endTurn":
         this.calls.clear();
         return;
-      case "rewind":
-        this.calls.clear();
-        return this.writer.truncateFromSources(event.sourceIds);
     }
   }
 }

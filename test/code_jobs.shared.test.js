@@ -17,7 +17,6 @@ const context = (value = signal()) => ({
   emitActivity: async () => {},
   agentId: "agent",
   turnId: "turn",
-  assistantMessageId: "message",
 });
 const text = (result) =>
   result.content

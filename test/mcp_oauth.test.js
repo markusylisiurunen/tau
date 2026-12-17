@@ -266,7 +266,6 @@ describe("MCP OAuth", () => {
         {
           agentId: "agent",
           turnId: "turn",
-          assistantMessageId: "message",
           signal: signal(),
           emitActivity: async () => {},
         },

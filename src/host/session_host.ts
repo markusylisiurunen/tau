@@ -26,8 +26,6 @@ import type {
   SessionProtocolReloadResult,
   SessionProtocolResolvePromptParams,
   SessionProtocolResolvePromptResult,
-  SessionProtocolRewindParams,
-  SessionProtocolRewindResult,
   SessionProtocolSampleParams,
   SessionProtocolSampleResult,
   SessionProtocolSessionSummary,
@@ -120,9 +118,6 @@ export type TauHostedSession = {
   ): Promise<SessionProtocolAutocompletePathsResult>;
   reload(): Promise<SessionProtocolReloadResult>;
   compact(): Promise<SessionProtocolCompactResult>;
-  rewindToHistoryEntryId(
-    historyEntryId: SessionProtocolRewindParams["historyEntryId"],
-  ): Promise<SessionProtocolRewindResult>;
   interruptSubagent(subagentId: string): Promise<SessionProtocolInterruptSubagentResult>;
   createEphemeralContext(
     options: Omit<SessionProtocolEphemeralCreateParams, "sessionId">,

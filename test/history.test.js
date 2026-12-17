@@ -416,7 +416,7 @@ describe("history search time ranges", () => {
 });
 
 describe("session history", () => {
-  it("stores, searches, reads, and truncates active transcripts", async () => {
+  it("stores, searches, and reads active transcripts", async () => {
     const store = new LocalHistoryStore(":memory:");
     const assistantId = "a".repeat(2_049);
     try {
@@ -475,17 +475,6 @@ describe("session history", () => {
       await expect(
         store.read({ sessionId: "session-1", limit: 2, cursor: firstPage.nextCursor }),
       ).resolves.toMatchObject({ entries: [{ id: "tool-1", type: "tool" }] });
-
-      store.truncateFromSources("session-1", ["assistant-call"]);
-      await expect(store.read({ sessionId: "session-1", limit: 10 })).resolves.toMatchObject({
-        session: { lastEntryId: assistantId },
-        entries: [{ id: "user-1" }, { id: assistantId }],
-      });
-      store.truncateFromSources("session-1", [assistantId]);
-      store.append("session-1", [createTextEntry("replacement", "user", "new branch", 200)]);
-      await expect(
-        store.read({ sessionId: "session-1", cursor: firstPage.nextCursor, limit: 2 }),
-      ).rejects.toThrow("history read anchor was not found");
     } finally {
       store.close();
     }
@@ -815,70 +804,7 @@ describe("session history", () => {
     }
   });
 
-  it("reconciles overlapping rewinds through the manager without quarantining or replaying removed entries", async () => {
-    const harness = createSqliteD1Harness();
-    initializeHistoryD1(harness);
-    const store = new LocalHistoryStore(":memory:");
-    const reportReplicationFailure = vi.fn();
-    const manager = new HistoryManager(store, { reportReplicationFailure });
-    const remote = { endpoint: "https://history.example.com", apiKey: "secret" };
-    store.createSession({ sessionId: "rewinds", attributes: {}, createdAt: 1 }, remote);
-    store.append(
-      "rewinds",
-      ["a", "b", "c"].map((id, index) => createTextEntry(id, "user", id, index + 2)),
-      remote,
-    );
-    store.truncateFromSources("rewinds", ["c"], remote);
-    store.truncateFromSources("rewinds", ["b"], remote);
-    const operations = store
-      .listPendingOperations(remote.endpoint, 10)
-      .map((item) => item.operation);
-    const rewinds = operations.filter((operation) => operation.type === "truncate");
-    const prepare = harness.database.prepare.bind(harness.database);
-    let interleaved = false;
-    harness.database.prepare = (query) => {
-      const statement = prepare(query);
-      if (query === "SELECT position FROM entries WHERE session_id = ? AND entry_id = ?") {
-        const first = statement.first.bind(statement);
-        statement.first = async () => {
-          if (!interleaved) {
-            interleaved = true;
-            for (const rewind of rewinds) await applyOperation(harness.database, rewind);
-          }
-          return await first();
-        };
-      }
-      return statement;
-    };
-    vi.stubGlobal("fetch", async (_url, init) =>
-      callHistoryWorker("/v1/operations", JSON.parse(init.body), harness),
-    );
-    try {
-      const writer = manager.openSession(
-        { sessionId: "rewinds", attributes: {}, createdAt: 1 },
-        remote,
-      );
-      await manager.flush();
-      expect(interleaved).toBe(true);
-      expect(reportReplicationFailure).not.toHaveBeenCalled();
-      expect(store.listReplicationFailures(remote.endpoint)).toEqual([]);
-      expect(store.listPendingOperations(remote.endpoint, 10)).toEqual([]);
-      writer.append([createTextEntry("d", "user", "after rewind", 10)]);
-      await manager.flush();
-      expect(
-        harness.sqlite
-          .prepare("SELECT entry_id FROM entries ORDER BY position")
-          .all()
-          .map((row) => row.entry_id),
-      ).toEqual(["a", "d"]);
-    } finally {
-      manager.close();
-      harness.sqlite.close();
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("attributes a batched rewind failure and supports retrying a persisted quarantine", async () => {
+  it("reports a registration conflict and supports retrying a persisted quarantine", async () => {
     const directory = mkdtempSync(join(tmpdir(), "tau-history-retry-"));
     const path = join(directory, "history.sqlite");
     const harness = createSqliteD1Harness();
@@ -887,16 +813,15 @@ describe("session history", () => {
     const reportReplicationFailure = vi.fn();
     let manager = new HistoryManager(store, { reportReplicationFailure });
     const remote = { endpoint: "https://history.example.com", apiKey: "secret" };
-    const session = { sessionId: "rewind", attributes: {}, createdAt: 1 };
+    const session = { sessionId: "conflict", attributes: {}, createdAt: 1 };
+    await applyOperation(harness.database, {
+      id: "existing",
+      type: "create",
+      sessionId: session.sessionId,
+      session: { ...session, createdAt: 2 },
+    });
     store.createSession(session, remote);
-    // The remote is missing a locally retained anchor.
-    store.append("rewind", [createTextEntry("anchor", "user", "anchor", 2)]);
-    store.append("rewind", [createTextEntry("removed", "user", "removed", 3)], remote);
-    store.truncateFromSources("rewind", ["removed"], remote);
-    const operations = store
-      .listPendingOperations(remote.endpoint, 10)
-      .map((item) => item.operation);
-    const rewind = operations.at(-1);
+    const [{ operation: registration }] = store.listPendingOperations(remote.endpoint, 1);
     vi.stubGlobal("fetch", async (_url, init) =>
       callHistoryWorker("/v1/operations", JSON.parse(init.body), harness),
     );
@@ -904,27 +829,22 @@ describe("session history", () => {
       manager.openSession(session, remote);
       await manager.flush();
       expect(store.listReplicationFailures(remote.endpoint)).toMatchObject([
-        { operationId: rewind.id, code: "not_found" },
+        { operationId: registration.id, code: "immutable_conflict" },
       ]);
       expect(reportReplicationFailure).toHaveBeenCalledWith(
-        expect.objectContaining({ operationId: rewind.id, quarantined: true }),
+        expect.objectContaining({ operationId: registration.id, quarantined: true }),
       );
-      expect(
-        harness.sqlite
-          .prepare("SELECT 1 FROM operations WHERE operation_id = ?")
-          .get(operations[1].id),
-      ).toBeDefined();
       manager.close();
       store = new LocalHistoryStore(path);
       manager = new HistoryManager(store, { reportReplicationFailure });
       await manager.retryReplication(remote, session.sessionId);
       expect(store.listReplicationFailures(remote.endpoint)).toMatchObject([
-        { operationId: rewind.id },
+        { operationId: registration.id },
       ]);
-      // A marker committed by another sender makes retry safe even with the anchor absent.
+      // A marker committed by another sender makes retry safe despite the conflict.
       harness.sqlite
         .prepare("INSERT INTO operations (operation_id, session_id, applied_at) VALUES (?, ?, ?)")
-        .run(rewind.id, session.sessionId, 4);
+        .run(registration.id, session.sessionId, 4);
       await manager.retryReplication(remote, session.sessionId);
       expect(store.listReplicationFailures(remote.endpoint)).toEqual([]);
       expect(store.listPendingOperations(remote.endpoint, 10)).toEqual([]);
@@ -1284,35 +1204,10 @@ describe("session history", () => {
       expect((await search("unique"))[0].snippets).toEqual([
         expect.stringContaining("unique append"),
       ]);
-      await applyOperation(database, {
-        id: "rewind",
-        sessionId: "existing",
-        type: "truncate",
-        afterEntryId: "one",
-      });
-      expect(await search("remove")).toEqual([]);
-      expect(await search("unique")).toEqual([]);
       expect(await search("keep")).toHaveLength(1);
       sqlite.exec("UPDATE entries SET search_text = 'replacement phrase' WHERE entry_id = 'one'");
       expect(await search("keep")).toEqual([]);
       expect((await search("replacement"))[0].snippets).toEqual(["replacement phrase"]);
-
-      sqlite.exec(`CREATE TRIGGER fail_operation BEFORE INSERT ON operations
-        WHEN new.operation_id = 'fail' BEGIN SELECT RAISE(ABORT, 'test failure'); END;`);
-      await expect(applyOperation(database, { ...append, id: "fail" })).rejects.toThrow();
-      expect(await search("unique")).toEqual([]);
-      expect(sqlite.prepare("SELECT COUNT(*) AS count FROM entries").get().count).toBe(1);
-      await applyOperation(database, {
-        id: "clear",
-        sessionId: "existing",
-        type: "truncate",
-        afterEntryId: null,
-      });
-      expect(await search("replacement")).toEqual([]);
-      await applyOperation(database, { ...append, id: "append-again" });
-      expect((await search("unique"))[0].snippets).toEqual([
-        expect.stringContaining("unique append"),
-      ]);
       sqlite.exec(
         "INSERT INTO entries_search_fts(entries_search_fts, rank) VALUES ('integrity-check', 1)",
       );
@@ -1698,22 +1593,6 @@ describe("session history", () => {
       ).toEqual(Array.from({ length: 208 }, (_, index) => index));
       expect(html).not.toContain("<script>alert(1)</script>");
 
-      const staleCursor = (await (await callHistoryViewer(endpoint, harness)).json()).nextCursor;
-      await applyOperation(harness.database, {
-        id: "viewer-rewind",
-        sessionId: "viewer/session",
-        type: "truncate",
-        afterEntryId: "viewer-user",
-      });
-      const stale = await callHistoryViewer(
-        `${endpoint}?cursor=${encodeURIComponent(staleCursor)}`,
-        harness,
-      );
-      expect(stale.status).toBe(404);
-      expect(stale.headers.get("content-type")).toContain("application/json");
-      expect(stale.headers.get("cache-control")).toBe("no-store");
-      await expect(stale.json()).resolves.toMatchObject({ error: { code: "anchor_not_found" } });
-
       const missing = await callHistoryViewer("/sessions/missing", harness);
       expect(missing.status).toBe(404);
       await expect(missing.text()).resolves.toContain(
@@ -1844,11 +1723,11 @@ describe("session history", () => {
     const directory = mkdtempSync(join(tmpdir(), "tau-read-snapshot-"));
     const path = join(directory, "d1.sqlite");
     const writer = createSqliteD1Harness({ path });
-    let rewind;
+    let clearEntries;
     const reader = createSqliteD1Harness({
       path,
       afterQuery() {
-        rewind?.();
+        clearEntries?.();
       },
     });
     try {
@@ -1868,8 +1747,8 @@ describe("session history", () => {
         type: "append",
         entries: [createTextEntry("anchor", "user", "original", 2), tail],
       });
-      rewind = () => {
-        rewind = undefined;
+      clearEntries = () => {
+        clearEntries = undefined;
         writer.sqlite.exec("DELETE FROM entries WHERE session_id = 'snapshot'");
       };
       const input = { sessionId: session.sessionId, afterEntryId: "anchor" };
@@ -1878,8 +1757,8 @@ describe("session history", () => {
         session: { lastEntryId: tail.id },
         entries: [tail],
       });
-      const afterRewind = await callHistoryWorker("/v1/read", input, reader);
-      expect(await afterRewind.json()).toMatchObject({ error: { code: "anchor_not_found" } });
+      const afterDeletion = await callHistoryWorker("/v1/read", input, reader);
+      expect(await afterDeletion.json()).toMatchObject({ error: { code: "anchor_not_found" } });
       const empty = await callHistoryWorker("/v1/read", { sessionId: session.sessionId }, reader);
       expect(await empty.json()).toMatchObject({ session: { lastEntryId: null }, entries: [] });
     } finally {
@@ -1979,18 +1858,6 @@ describe("session history", () => {
         ["user", [{ type: "thinking", thinking: "hidden" }]],
         ["user", [{ type: "text", text: "request", extra: true }]],
       ];
-      await client.applyOperations([
-        { id: "rewind", sessionId: "session-1", type: "truncate", afterEntryId: valid[3].id },
-        {
-          id: "branch",
-          sessionId: "session-1",
-          type: "append",
-          entries: [createTextEntry("replacement", "user", "new branch", 8)],
-        },
-      ]);
-      await expect(
-        client.read({ sessionId: "session-1", cursor: tail.nextCursor, limit: 10 }),
-      ).rejects.toMatchObject({ code: "anchor_not_found" });
       await expect(
         client.read({ sessionId: "missing", afterEntryId: "missing", limit: 1 }),
       ).rejects.toMatchObject({ code: "not_found" });

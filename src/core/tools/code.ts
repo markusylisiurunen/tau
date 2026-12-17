@@ -129,27 +129,23 @@ export function createCodeToolDefinition(options: {
       notifications,
       { name: "@tau/agents", description: agentsPackageDescription },
     ],
-    packagesFor: (origin, jobId) => [
+    packagesFor: (jobId) => [
       ...packages,
       jobId && inbox ? createNotificationsPackage(inbox, jobId) : notifications,
       agents
-        ? createAgentsPackage(agents, capabilities, origin)
+        ? createAgentsPackage(agents, capabilities)
         : createUnavailableAgentsPackage(capabilities.delegation),
     ],
   });
 }
 
-/**
- * The `code` tool over a fixed set of packages. `packagesFor` receives the assistant message
- * that launches a program, because `@tau/agents` records it as the origin of new workers.
- */
 export function createCodeTool(options: {
   backend: ToolExecutionBackend;
   cwd: string;
   codeJobs: CodeJobRegistry;
   summaries: ReadonlyArray<{ name: string; description: string }>;
   inbox?: NotificationInbox;
-  packagesFor(origin: string, jobId?: string): CodeModePackage[];
+  packagesFor(jobId?: string): CodeModePackage[];
 }): AgentTool {
   const schema: Tool = {
     name: TOOL_NAME_CODE,
@@ -267,7 +263,7 @@ export function createCodeTool(options: {
         context.signal.throwIfAborted();
         const createRun = (jobId?: string): CodeProgramRun => ({
           program,
-          packages: options.packagesFor(context.assistantMessageId, jobId),
+          packages: options.packagesFor(jobId),
           input: args.input,
         });
         if (timeoutMs === undefined) {

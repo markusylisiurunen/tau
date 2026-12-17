@@ -194,7 +194,6 @@ type SessionProtocolMutationRequest = Extract<
       | "session.setPersona"
       | "session.reload"
       | "session.compact"
-      | "session.rewind"
       | "session.interruptSubagent";
   }
 >;
@@ -314,9 +313,6 @@ export class SessionProtocolHandler {
           return;
         case "session.compact":
           await this.handleCompact(request);
-          return;
-        case "session.rewind":
-          await this.handleRewind(request);
           return;
         case "session.interruptSubagent":
           await this.handleInterruptSubagent(request);
@@ -1354,29 +1350,6 @@ export class SessionProtocolHandler {
     await this.withNonInterruptingSessionMutation(request, async (state) => {
       const result = await state.session.compact();
       this.sendMessage(createSessionProtocolSuccessResponse(request.id, "session.compact", result));
-    });
-  }
-
-  private async handleRewind(
-    request: Extract<SessionProtocolRequestMessage, { method: "session.rewind" }>,
-  ): Promise<void> {
-    await this.withNonInterruptingSessionMutation(request, async (state) => {
-      if (
-        state.live.activeSubmit ||
-        state.session.isTurnRunning ||
-        state.live.pendingSubmissions.length > 0
-      ) {
-        this.sendMessage(
-          createSessionProtocolErrorResponse(
-            request.id,
-            SESSION_PROTOCOL_ERROR_CODES.busy,
-            "cannot rewind while session work is active or pending",
-          ),
-        );
-        return;
-      }
-      const result = await state.session.rewindToHistoryEntryId(request.params.historyEntryId);
-      this.sendMessage(createSessionProtocolSuccessResponse(request.id, "session.rewind", result));
     });
   }
 

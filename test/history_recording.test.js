@@ -48,7 +48,7 @@ async function waitForEntries(store, ids) {
 }
 
 describe("background history recording", () => {
-  it("keeps recording responsive under cross-process contention and preserves rewind order", async () => {
+  it("keeps recording responsive under cross-process contention and preserves append order", async () => {
     const directory = mkdtempSync(join(tmpdir(), "tau-history-contention-"));
     const path = join(directory, "history.sqlite");
     const reader = new LocalHistoryStore(path);
@@ -70,7 +70,6 @@ describe("background history recording", () => {
     try {
       const writer = manager.openSession(session, remote);
       writer.append([entry("a"), entry("b"), entry("c")]);
-      writer.truncateFromSources(["b", "c"]);
       writer.append([entry("d")]);
       await vi.waitFor(
         () => {
@@ -83,21 +82,19 @@ describe("background history recording", () => {
       expect(ticks).toBeGreaterThan(0);
       await release();
       released = true;
-      await waitForEntries(reader, ["a", "d"]);
+      await waitForEntries(reader, ["a", "b", "c", "d"]);
       expect(reportRecording).toHaveBeenCalledWith(
         expect.objectContaining({ status: "recovered" }),
       );
       writer.append([entry("later")]);
-      await waitForEntries(reader, ["a", "d", "later"]);
+      await waitForEntries(reader, ["a", "b", "c", "d", "later"]);
       await manager.flush();
       expect(replicated.map((operation) => operation.type)).toEqual([
         "create",
         "append",
-        "truncate",
         "append",
         "append",
       ]);
-      expect(replicated[2].afterEntryId).toBe("a");
       expect(reader.listPendingOperations(remote.endpoint, 10)).toEqual([]);
     } finally {
       clearInterval(heartbeat);
@@ -243,7 +240,7 @@ describe("background history recording", () => {
 });
 
 describe("native agent history projection", () => {
-  it("records rejected calls and recovery results, retains pre-compaction entries, and truncates on rewind", async () => {
+  it("records rejected calls and recovery results and retains pre-compaction entries", async () => {
     const store = new LocalHistoryStore(":memory:");
     const manager = new HistoryManager(store);
     const recorder = new AgentHistoryRecorder(manager.openSession(session));
@@ -286,11 +283,6 @@ describe("native agent history projection", () => {
         result: result.content,
         outcome: "blocked",
       });
-      recorder.record({ type: "history_rewound", removedEntryIds: ["assistant", "recovery"] });
-      await manager.flush();
-      expect((await store.read({ sessionId: session.sessionId, limit: 100 })).entries).toEqual([
-        before.entries[0],
-      ]);
     } finally {
       manager.close();
     }
@@ -337,9 +329,6 @@ describe("shared history recording", () => {
         result: [{ type: "text", text: "b" }],
         sourceIds: ["assistant", "b:result"],
       });
-      recorder.record({ type: "rewind", sourceIds: ["assistant"] });
-      await manager.flush();
-      expect((await store.read({ sessionId: session.sessionId, limit: 100 })).entries).toEqual([]);
     } finally {
       manager.close();
     }

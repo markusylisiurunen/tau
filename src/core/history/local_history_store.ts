@@ -168,9 +168,6 @@ export class LocalHistoryStore {
       const insertSearch = this.database.prepare(
         "INSERT INTO history_entries_fts (rowid, session_id, text) VALUES (?, ?, ?)",
       );
-      const insertSource = this.database.prepare(
-        "INSERT INTO history_entry_sources (session_id, entry_id, source_id) VALUES (?, ?, ?)",
-      );
       for (const entry of inserted) {
         position += 1;
         const searchText = historyEntrySearchText(entry);
@@ -184,9 +181,6 @@ export class LocalHistoryStore {
           searchText,
         );
         insertSearch.run(Number(result.lastInsertRowid), sessionId, searchText);
-        for (const sourceId of new Set(entry.sourceIds)) {
-          insertSource.run(sessionId, entry.id, sourceId);
-        }
       }
       const updatedAt = Math.max(
         ...inserted.map((entry) => entry.timestamp),
@@ -206,57 +200,6 @@ export class LocalHistoryStore {
         }
       }
       return inserted;
-    });
-  }
-
-  truncateFromSources(
-    sessionId: string,
-    sourceIds: string[],
-    remote?: HistoryRemoteTarget,
-  ): string | null | undefined {
-    if (sourceIds.length === 0) return undefined;
-    return this.transaction(() => {
-      const firstRemoved = this.database
-        .prepare(
-          `SELECT MIN(e.position) AS position
-           FROM history_entries e
-           JOIN history_entry_sources s
-             ON s.session_id = e.session_id AND s.entry_id = e.entry_id
-           WHERE e.session_id = ? AND s.source_id IN (${sourceIds.map(() => "?").join(", ")})`,
-        )
-        .get(sessionId, ...sourceIds) as SqlRow;
-      if (firstRemoved.position === null) return undefined;
-      const position = Number(firstRemoved.position);
-      const removedRows = this.database
-        .prepare(
-          "SELECT rowid, entry_id FROM history_entries WHERE session_id = ? AND position >= ? ORDER BY position",
-        )
-        .all(sessionId, position) as SqlRow[];
-      const deleteSearch = this.database.prepare("DELETE FROM history_entries_fts WHERE rowid = ?");
-      for (const row of removedRows) {
-        deleteSearch.run(Number(row.rowid));
-      }
-      this.database
-        .prepare("DELETE FROM history_entries WHERE session_id = ? AND position >= ?")
-        .run(sessionId, position);
-      const previous = this.database
-        .prepare(
-          "SELECT entry_id FROM history_entries WHERE session_id = ? ORDER BY position DESC LIMIT 1",
-        )
-        .get(sessionId) as SqlRow | undefined;
-      const afterEntryId = previous ? String(previous.entry_id) : null;
-      this.database
-        .prepare("UPDATE history_sessions SET updated_at = ? WHERE session_id = ?")
-        .run(Date.now(), sessionId);
-      if (remote) {
-        this.enqueue(remote.endpoint, {
-          id: randomUUID(),
-          sessionId,
-          type: "truncate",
-          afterEntryId,
-        });
-      }
-      return afterEntryId;
     });
   }
 
@@ -509,16 +452,6 @@ export class LocalHistoryStore {
       );
       CREATE INDEX IF NOT EXISTS history_entries_order
         ON history_entries(session_id, position);
-      CREATE TABLE IF NOT EXISTS history_entry_sources (
-        session_id TEXT NOT NULL,
-        entry_id TEXT NOT NULL,
-        source_id TEXT NOT NULL,
-        PRIMARY KEY (session_id, entry_id, source_id),
-        FOREIGN KEY (session_id, entry_id)
-          REFERENCES history_entries(session_id, entry_id) ON DELETE CASCADE
-      );
-      CREATE INDEX IF NOT EXISTS history_entry_sources_lookup
-        ON history_entry_sources(session_id, source_id);
       CREATE VIRTUAL TABLE IF NOT EXISTS history_entries_fts USING fts5(session_id UNINDEXED, text);
       CREATE TABLE IF NOT EXISTS history_replication_targets (
         session_id TEXT NOT NULL REFERENCES history_sessions(session_id) ON DELETE CASCADE,

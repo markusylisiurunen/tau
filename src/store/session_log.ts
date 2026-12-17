@@ -20,11 +20,7 @@ import {
   sessionProtocolAgentStateSnapshotSchema,
   sessionSnapshotFields,
 } from "../protocol/session_protocol.js";
-import {
-  conversationEntries,
-  type SessionWindowChange,
-  validateSessionStoreSnapshot,
-} from "./session_store.js";
+import { conversationEntries, validateSessionStoreSnapshot } from "./session_store.js";
 
 const id = z.string().min(1);
 const header = z.strictObject({
@@ -107,7 +103,6 @@ const recordSchema = z.discriminatedUnion("type", [
     call: callSchema,
   }),
   z.strictObject({ type: z.literal("result"), agentId: id, messageId: id, message: resultSchema }),
-  z.strictObject({ type: z.literal("past"), agentId: id, epoch: count, entry }),
 ]);
 type RecordLine = z.infer<typeof recordSchema>;
 
@@ -325,23 +320,17 @@ async function readLine(path: string, offset: number, length: number) {
   }
 }
 
-function bindEntry(load: (id: string) => Promise<Message>, id: string) {
-  return () => load(id);
-}
-
 function loader(path: string, offset: number, length: number) {
   return async (id: string): Promise<Message> => {
     const record = await readLine(path, offset, length);
     const entries =
       "handoff" in record && record.handoff
         ? [record.handoff.entry]
-        : record.type === "past"
-          ? [record.entry]
-          : record.type === "session"
-            ? record.messages
-            : record.type === "worker"
-              ? record.entries
-              : [];
+        : record.type === "session"
+          ? record.messages
+          : record.type === "worker"
+            ? record.entries
+            : [];
     const item = entries?.find((e) => e.id === id);
     if (!item) throw new Error("transcript entry no longer available");
     return item.message as Message;
@@ -377,19 +366,6 @@ export class SessionLog {
     const advance = () => {
       this.offset += length;
     };
-    if (line.type === "past") {
-      if (this.snapshot || line.epoch < 1) throw new Error("invalid historical entry");
-      const { id, message } = line.entry;
-      return () => {
-        transcript.restorePast({
-          id,
-          epoch: line.epoch,
-          role: message.role,
-          load: bindEntry(load, id),
-        });
-        advance();
-      };
-    }
     if (!this.snapshot && line.type !== "session") throw new Error("missing initial session state");
     if (line.type === "call") {
       const calls = this.admitted.get(agentId) ?? new Map<string, PendingCall>();
@@ -603,29 +579,24 @@ export class SessionLog {
     await this.append(line);
   }
 
-  async commit(snapshot: Snapshot, window?: SessionWindowChange) {
+  async commit(snapshot: Snapshot, through?: string) {
     const next = durable(snapshot);
     const previous = this.snapshot;
-    if (!previous) return this.replace(next);
+    if (!previous) return this.initialize(next);
     if (next.revision <= previous.revision) throw new Error("session revision did not advance");
-    if (window?.type === "rewind") {
-      const at = previous.messages.findIndex((item) => item.id === window.id);
-      if (at < 1 || !isDeepStrictEqual(previous.messages.slice(0, at), next.messages))
-        throw new Error("invalid rewind boundary");
-      return this.replace(next);
-    }
-    const line = sessionChange(previous, next, window?.through);
+    const line = sessionChange(previous, next, through);
     if (line.handoff && !isDeepStrictEqual(applySession(previous, line).messages, next.messages))
       throw new Error("handoff changed pending input");
     if (line.messages) {
       const ids = new Set(next.messages.map((m) => m.id));
       if (previous.messages.some((m) => !ids.has(m.id)))
-        throw new Error("removing session messages requires an explicit rewind");
+        throw new Error("cannot remove session messages outside a handoff");
     }
     await this.append(line);
   }
 
-  async replace(next: Snapshot, legacy = false) {
+  async initialize(next: Snapshot, legacy = false) {
+    if (this.snapshot) throw new Error("session log already initialized");
     const path = `${this.path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
     const fresh = new SessionLog(this.sessionId, this.path);
     try {
@@ -645,26 +616,13 @@ export class SessionLog {
           await file.writeFile(bytes);
           fresh.prepare(recordSchema.parse(line), bytes.length)();
         };
-        for (const [agentId, transcript] of this.transcripts) {
-          if (agentId !== this.sessionId && !Object.hasOwn(next.agents, agentId)) continue;
-          for (const item of transcript.items) {
-            if (item.epoch === transcript.epoch) break;
-            await write({
-              type: "past",
-              agentId,
-              epoch: item.epoch,
-              entry: { id: item.id, message: await item.load() },
-            });
-          }
-        }
         const line = sessionChange(undefined, next);
         if (
-          this.transcript(this.sessionId).incomplete ||
-          (legacy &&
-            (next.timeline.epoch > 1 ||
-              conversationEntries(next).some((e) =>
-                getSummaryCompactionMetadataFromMessage(e.message),
-              )))
+          legacy &&
+          (next.timeline.epoch > 1 ||
+            conversationEntries(next).some((e) =>
+              getSummaryCompactionMetadataFromMessage(e.message),
+            ))
         )
           line.incomplete = true;
         await write(line);
@@ -672,9 +630,8 @@ export class SessionLog {
           if (!Object.hasOwn(next.agents, agentId)) continue;
           const worker = workerChange(undefined, state);
           if (
-            this.transcript(agentId).incomplete ||
-            (legacy &&
-              state.historyEntries.some((e) => getSummaryCompactionMetadataFromMessage(e.message)))
+            legacy &&
+            state.historyEntries.some((e) => getSummaryCompactionMetadataFromMessage(e.message))
           )
             worker.incomplete = true;
           await write(worker);

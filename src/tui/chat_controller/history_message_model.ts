@@ -5,7 +5,7 @@ import type { ChatMessageModel } from "../ui/chat_message_model.js";
 
 export function buildHistoryMessageModel(message: Message): ChatMessageModel | undefined {
   if (message.role === "user") {
-    const text = extractHistoryUserText(message);
+    const text = extractUserText(message);
     return text.trim()
       ? { type: "user", text, ...(hasDiffReviewMetadata(message) ? { kind: "review" } : {}) }
       : undefined;
@@ -24,10 +24,6 @@ export function buildHistoryMessageModel(message: Message): ChatMessageModel | u
     title: formatToolResultNotice(message as ToolResultMessage),
     tone: "default",
   };
-}
-
-export function extractHistoryUserText(message: Message): string {
-  return extractUserText(message);
 }
 
 function formatToolResultNotice(toolResult: ToolResultMessage): string {

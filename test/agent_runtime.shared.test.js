@@ -336,13 +336,13 @@ describe("AgentRuntime", () => {
     expect(streams).toHaveBeenCalledTimes(5);
   });
 
-  it("commits system instructions durably, projects metadata away, and rewinds them", async () => {
+  it("commits system instructions durably and projects metadata away", async () => {
     const { runtime, events, persona } = createRuntime();
     const firstId = await runtime.commitSystemMessage("first instruction", {
       type: "instruction",
       version: 1,
     });
-    const userId = await runtime.commitUserText("request");
+    await runtime.commitUserText("request");
     const secondId = await runtime.commitSystemMessage("second instruction", {
       type: "instruction",
       version: 1,
@@ -367,8 +367,6 @@ describe("AgentRuntime", () => {
     });
     expect(context.messages[2]).not.toHaveProperty("metadata");
     expect(restored.rawHistory[0].metadata).toEqual({ type: "instruction", version: 1 });
-    await restored.rewindToHistoryEntryId(userId);
-    expect(restored.rawHistoryEntriesSnapshot.map((entry) => entry.id)).toEqual([firstId]);
   });
 
   it("blocks dependent work until system persistence and rolls back failed commits", async () => {
@@ -1504,43 +1502,6 @@ describe("AgentRuntime", () => {
     });
   });
 
-  it("rewinds through an awaited durable event and rejects active turns", async () => {
-    const modelRun = deferred();
-    const { runtime, persona, events } = createRuntime();
-    const rewindId = await runtime.commitUserText("rewind me");
-    const result = await runtime.rewindToHistoryEntryId(rewindId);
-
-    expect(result).toEqual({
-      historyEntryId: rewindId,
-      text: "rewind me",
-      removedEntryIds: [rewindId],
-    });
-    expect(events.at(-1)).toEqual({
-      type: "history_rewound",
-      ...result,
-      revision: runtime.state.revision,
-    });
-
-    setStreams(runtime, [
-      {
-        async *[Symbol.asyncIterator]() {
-          await modelRun.promise;
-          yield* [];
-        },
-        async result() {
-          return createAssistant(persona, "done");
-        },
-      },
-    ]);
-    const turn = runtime.submit("active");
-    await vi.waitFor(() => expect(runtime.status).toBe("running"));
-    await expect(
-      runtime.rewindToHistoryEntryId(runtime.state.historyEntries[0].id),
-    ).rejects.toThrow("cannot rewind a running agent");
-    modelRun.resolve();
-    await turn;
-  });
-
   it("settles queued tools as cancelled when a turn is interrupted", async () => {
     const firstCall = fauxToolCall("queued_tool", {}, { id: "queued-first" });
     const secondCall = fauxToolCall("queued_tool", {}, { id: "queued-second" });
@@ -1622,15 +1583,11 @@ describe("AgentRuntime", () => {
     await started.promise;
     expect(Object.keys(executionContext).sort()).toEqual([
       "agentId",
-      "assistantMessageId",
       "emitActivity",
       "signal",
       "turnId",
     ]);
     expect(executionContext.agentId).toBe(runtime.agentIdValue);
-    expect(executionContext.assistantMessageId).toBe(
-      events.find((event) => event.type === "assistant_start").historyEntryId,
-    );
     expect(runtime.interrupt()).toBe(true);
     await expect(turn).resolves.toMatchObject({ aborted: true });
 

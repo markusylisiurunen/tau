@@ -410,7 +410,6 @@ describe("session runner", () => {
         executionContext: {
           agentId: "agent-1",
           turnId: "turn-1",
-          assistantMessageId: "assistant-1",
         },
       },
       new AbortController().signal,
@@ -469,7 +468,7 @@ describe("session runner", () => {
             return result;
           }),
         ]),
-        executionContext: { agentId: "agent-1", turnId: "turn-1", assistantMessageId: "a-1" },
+        executionContext: { agentId: "agent-1", turnId: "turn-1" },
       },
       new AbortController().signal,
     );
@@ -535,7 +534,6 @@ describe("session runner", () => {
         executionContext: {
           agentId: "agent-1",
           turnId: "turn-1",
-          assistantMessageId: "assistant-1",
         },
       },
       new AbortController().signal,

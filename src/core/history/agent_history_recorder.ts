@@ -63,9 +63,6 @@ export class NativeHistoryAdapter {
             };
           },
         );
-      case "history_rewound":
-        this.outcomes.clear();
-        return [{ type: "rewind", sourceIds: event.removedEntryIds }];
       case "turn_finished":
         this.outcomes.clear();
         return [{ type: "endTurn" }];

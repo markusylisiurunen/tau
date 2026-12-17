@@ -68,7 +68,6 @@ function createSpawnOptions(overrides = {}) {
     },
     prompt: "do work",
     title: "child task",
-    originHistoryEntryId: "parent-origin",
     config: {},
     backend: createLocalToolExecutionBackend(),
     jobs: new AgentJobRegistry(),
@@ -161,11 +160,10 @@ describe("AgentSupervisor", () => {
     cutRecord.runtime.agent.spec.model.stream = () => createStream(createAssistant("late"), gate);
     await vi.waitFor(() => expect(cutRecord.runtime.agent.status).toBe("running"));
     supervisor.sendInput({ id: cut.id, prompt: "queued", mode: "queue" });
-    const unsaved = supervisor.spawn(createSpawnOptions());
-    const saved = [done, cut, unsaved].map(({ id }) => supervisor.getSnapshot(id));
+    const saved = [done, cut].map(({ id }) => supervisor.getSnapshot(id));
+    saved.push({ ...saved[0], id: "missing" });
     supervisor.dispose();
     release();
-    await store.remove(unsaved.id);
 
     const reopened = new AgentSupervisor(options);
     const launch = createSpawnOptions();
@@ -290,7 +288,6 @@ describe("AgentSupervisor", () => {
         {
           agentId: spawned.id,
           turnId: "turn",
-          assistantMessageId: "assistant",
           signal: new AbortController().signal,
           emitActivity: async () => {},
         },
@@ -365,7 +362,6 @@ describe("AgentSupervisor", () => {
         {
           agentId: "parent-agent",
           turnId: "parent-turn",
-          assistantMessageId: "parent-origin",
           signal: new AbortController().signal,
           emitActivity: async () => {},
         },
@@ -526,7 +522,7 @@ describe("AgentSupervisor", () => {
     ]);
   });
 
-  it("enforces the active limit and cleans records removed by parent rewind", async () => {
+  it("enforces the active limit", async () => {
     let releaseProgress;
     const progressGate = new Promise((resolve) => {
       releaseProgress = resolve;
@@ -541,23 +537,15 @@ describe("AgentSupervisor", () => {
         }
       },
     });
-    const ids = [];
     for (let index = 0; index < 16; index += 1) {
-      const result = supervisor.spawn(
-        createSpawnOptions({ originHistoryEntryId: `origin-${index}` }),
-      );
-
-      ids.push(result.id);
+      supervisor.spawn(createSpawnOptions());
     }
 
     expect(() => supervisor.spawn(createSpawnOptions())).toThrow(
       expect.objectContaining({ code: "operation_failed" }),
     );
-    supervisor.removeOrigins(new Set(ids.slice(1).map((_, i) => `origin-${i + 1}`)));
-    expect(supervisor.list().map((snapshot) => snapshot.id)).toEqual([ids[0]]);
-    expect(supervisor.records.size).toBe(1);
+    supervisor.dispose();
     releaseProgress();
-    await supervisor.interrupt(ids[0]);
   });
 });
 
@@ -609,7 +597,6 @@ it("isolates main and sibling jobs while retaining child jobs across follow-ups"
       {
         agentId: "test",
         turnId: "turn",
-        assistantMessageId: "message",
         signal: new AbortController().signal,
         emitActivity: async () => {},
       },
@@ -802,7 +789,7 @@ describe("worker conversation scheduling", () => {
   });
 });
 
-it("keeps background orchestration attribution and cancels only its wait", async () => {
+it("cancels a background program’s wait without stopping its worker", async () => {
   let release;
   const gate = new Promise((resolve) => {
     release = resolve;
@@ -850,7 +837,6 @@ it("keeps background orchestration attribution and cancels only its wait", async
       {
         agentId: "main",
         turnId: "turn",
-        assistantMessageId: "launch-origin",
         signal: new AbortController().signal,
         emitActivity: async () => {},
       },
@@ -858,7 +844,6 @@ it("keeps background orchestration attribution and cancels only its wait", async
     expect(launched.outcome).toBe("succeeded");
     await vi.waitFor(() => expect(supervisor.list()).toHaveLength(1));
     const [worker] = supervisor.list();
-    expect(getRecord(supervisor, worker.id).originHistoryEntryId).toBe("launch-origin");
     await codeJobs.dispose();
     expect(supervisor.read(worker.id).status).toBe("working");
     release();
@@ -940,7 +925,6 @@ describe("nested supervision", () => {
       const leafContext = {
         agentId: b.id,
         turnId: "turn",
-        assistantMessageId: "message",
         signal: new AbortController().signal,
         emitActivity: async () => {},
       };
@@ -974,11 +958,6 @@ describe("nested supervision", () => {
         }
       }
       await Promise.all([a, b, sibling].map(({ id }) => supervisor.waitForAgents([id])));
-      supervisor.removeOrigins(new Set(["parent-origin"]));
-      expect(supervisor.list()).toEqual([]);
-      expect(() => scope.spawn(createSpawnOptions())).toThrow(
-        expect.objectContaining({ code: "unknown_agent" }),
-      );
     } finally {
       supervisor.dispose();
     }
@@ -1019,15 +998,14 @@ describe("nested supervision", () => {
     }
   });
 
-  it("invalidates pending root launches on rewind and rejects launches after disposal", () => {
+  it("rejects pending and new root launches after disposal", () => {
     const { supervisor } = pool();
     const scope = supervisor.scope(supervisor.mainAgentId);
     const epoch = scope.prepareSpawn();
-    supervisor.removeOrigins(new Set(["parent-origin"]));
+    supervisor.dispose();
     expect(() => scope.spawn({ ...createSpawnOptions(), launchEpoch: epoch })).toThrow(
       expect.objectContaining({ code: "operation_failed" }),
     );
-    supervisor.dispose();
     expect(() => scope.prepareSpawn()).toThrow(
       expect.objectContaining({ code: "operation_failed" }),
     );

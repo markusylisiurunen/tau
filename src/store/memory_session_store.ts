@@ -43,10 +43,7 @@ export class MemorySessionStore implements SessionStore {
     );
     this.subagentStates(validated.sessionId)
       .transcript(validated.sessionId)
-      .update(
-        conversationEntries(validated),
-        options.window?.type === "handoff" ? options.window.through : undefined,
-      );
+      .update(conversationEntries(validated), options.through);
     this.snapshots.set(validated.sessionId, cloneSessionSnapshot(validated));
   }
 

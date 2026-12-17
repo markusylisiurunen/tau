@@ -107,12 +107,6 @@ export class Transcript {
       for (const item of additions) this.add(item);
     };
   }
-
-  restorePast(item: TranscriptItem): void {
-    this.add(item);
-    this.start = this.items.length;
-    this.epoch = item.epoch + 1;
-  }
 }
 
 function bindLoad(load: (id: string) => Promise<Message>, id: string) {

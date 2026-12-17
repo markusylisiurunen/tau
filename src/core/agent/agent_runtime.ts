@@ -41,13 +41,9 @@ import type { TauStreamOptions } from "../utils/streaming_settings.js";
 import { bytesToTokens, estimateMessageTokens } from "../utils/token.js";
 import {
   formatTauUserText,
-  getAutoCompactionMetadataFromMessage,
-  getSummaryCompactionMetadataFromMessage,
   hasAutoCompactionContinuationMetadata,
   isTauUserMessageHidden,
   prependTauHiddenSystemMessages,
-  stripTauUserDisplayText,
-  stripTauUserMetadata,
   stripTauUserMetadataFromMessage,
   type TauUserMetadata,
 } from "../utils/user_metadata.js";
@@ -160,17 +156,6 @@ export type SteeringSubmission = {
 export type CancelledSteeringSubmission = {
   id: string;
   text: string;
-};
-
-export type RewindCandidate = {
-  historyEntryId: string;
-  text: string;
-};
-
-export type RewindResult = {
-  historyEntryId: string;
-  text: string;
-  removedEntryIds: string[];
 };
 
 type AgentTurnSpec = {
@@ -583,76 +568,6 @@ export class AgentRuntime {
     } finally {
       this.historyCommitPending = undefined;
     }
-  }
-
-  listRewindCandidates(): RewindCandidate[] {
-    return this.historyEntries.flatMap((entry, index) => {
-      if (entry.message.role !== "user" || !this.isVisibleRewindCandidate(index)) {
-        return [];
-      }
-      return [{ historyEntryId: entry.id, text: this.extractRewindUserText(entry.message) }];
-    });
-  }
-
-  private isVisibleRewindCandidate(index: number): boolean {
-    const entry = this.historyEntries[index];
-    if (
-      !entry ||
-      getSummaryCompactionMetadataFromMessage(entry.message) ||
-      hasAutoCompactionContinuationMetadata(entry.message) ||
-      isTauUserMessageHidden(entry.message)
-    ) {
-      return false;
-    }
-
-    for (let i = index - 1; i >= 0; i -= 1) {
-      const message = this.historyEntries[i]!.message;
-      if (
-        hasAutoCompactionContinuationMetadata(message) ||
-        isSystemCompactionContinuation(message)
-      ) {
-        return true;
-      }
-      const metadata = getAutoCompactionMetadataFromMessage(message);
-      if (metadata) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  async rewindToHistoryEntryId(historyEntryId: string): Promise<RewindResult | undefined> {
-    this.assertHistoryMutable();
-    if (this.status !== "idle") {
-      throw new Error("cannot rewind a running agent");
-    }
-
-    const historyIndex = this.historyEntries.findIndex((entry) => entry.id === historyEntryId);
-    if (historyIndex < 0) {
-      return undefined;
-    }
-
-    const entry = this.historyEntries[historyIndex];
-    if (!entry) {
-      throw new Error(`history entry missing at index ${historyIndex}`);
-    }
-    if (
-      entry.message.role !== "user" ||
-      getSummaryCompactionMetadataFromMessage(entry.message) ||
-      hasAutoCompactionContinuationMetadata(entry.message) ||
-      isTauUserMessageHidden(entry.message)
-    ) {
-      return undefined;
-    }
-    const result = {
-      historyEntryId: entry.id,
-      text: this.extractRewindUserText(entry.message),
-      removedEntryIds: this.historyEntries.slice(historyIndex).map((item) => item.id),
-    };
-    this.replaceHistoryEntries(this.historyEntries.slice(0, historyIndex));
-    await this.deliver({ type: "history_rewound", ...result, revision: this.revision });
-    return result;
   }
 
   get history(): readonly Message[] {
@@ -1215,27 +1130,6 @@ export class AgentRuntime {
     return generated;
   }
 
-  private extractUserText(message: Message): string {
-    if (typeof message.content === "string") {
-      return stripTauUserMetadata(message.content);
-    }
-
-    const parts: string[] = [];
-    for (const block of message.content) {
-      if (typeof block === "string") {
-        parts.push(block);
-      } else if (block.type === "text") {
-        parts.push(block.text ?? "");
-      }
-    }
-
-    return stripTauUserMetadata(parts.join("\n\n"));
-  }
-
-  private extractRewindUserText(message: Message): string {
-    return stripTauUserDisplayText(this.extractUserText(message));
-  }
-
   private getCurrentTurnUserHistoryEntryId(): string {
     for (let i = this.historyEntries.length - 1; i >= 0; i -= 1) {
       const entry = this.historyEntries[i]!;
@@ -1477,7 +1371,6 @@ export class AgentRuntime {
         executionContext: {
           agentId: this.agentId,
           turnId: turnSettings.turnId,
-          assistantMessageId: historyEntryId,
         },
         now: this.clock.now,
       },

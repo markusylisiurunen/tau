@@ -335,7 +335,6 @@ describe("bundled Claude Agent SDK runner", () => {
           config: {},
           title: "steering test",
           prompt: "initial instruction",
-          originHistoryEntryId: "origin",
         });
         const [settled] = await supervisor.waitForAgents([state.id]);
         expect(settled).toMatchObject({ status: "idle", reason: "completed" });
@@ -432,7 +431,6 @@ describe("bundled Claude Agent SDK runner", () => {
       append: (batch) => {
         entries.push(...batch);
       },
-      truncateFromSources: () => {},
     });
     const runtime = new ClaudeCodeRuntime({
       ...createRuntimeOptions(directory, events),
@@ -572,7 +570,6 @@ describe("bundled Claude Agent SDK runner", () => {
         config: {},
         title: "usage test",
         prompt: "complete a model call then wait",
-        originHistoryEntryId: "origin",
       });
 
       id = spawned.id;
@@ -616,7 +613,6 @@ describe("bundled Claude Agent SDK runner", () => {
       append: (batch) => {
         entries.push(...batch);
       },
-      truncateFromSources: () => {},
     });
     const runtime = new ClaudeCodeRuntime({
       ...createRuntimeOptions(directory, events),

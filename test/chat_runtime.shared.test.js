@@ -91,7 +91,6 @@ describe("ChatRuntime", () => {
           signal: new AbortController().signal,
           agentId: "parent",
           turnId: "turn",
-          assistantMessageId: "assistant",
           emitActivity: async () => {},
         },
       );

@@ -7,11 +7,8 @@ export type SessionHeader = Pick<
   "sessionId" | "executionEnvironment" | "lifecycle"
 >;
 
-export type SessionWindowChange =
-  { type: "rewind"; id: string } | { type: "handoff"; through: string };
-
 export type SessionStoreCommitOptions = {
-  window?: SessionWindowChange;
+  through?: string;
   expectedRevision?: number;
 };
 

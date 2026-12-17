@@ -90,7 +90,6 @@ function fixture(run, { conversation = [] } = {}) {
       },
       prompt: "first task",
       title: "claude task",
-      originHistoryEntryId: "origin",
       config: {},
       backend,
     });
@@ -348,7 +347,7 @@ describe("Claude Code supervised lifecycle", () => {
     f.supervisor.dispose();
   });
 
-  it("disposes running Claude children when their origins are removed", async () => {
+  it("disposes running Claude children when the supervisor shuts down", async () => {
     let started;
     const ready = new Promise((resolve) => {
       started = resolve;
@@ -362,7 +361,7 @@ describe("Claude Code supervised lifecycle", () => {
     });
     f.spawn();
     await ready;
-    f.supervisor.removeOrigins(new Set(["origin"]));
+    f.supervisor.dispose();
     expect(f.calls[0].options.signal.aborted).toBe(true);
     expect(f.supervisor.list()).toEqual([]);
   });
@@ -370,7 +369,6 @@ describe("Claude Code supervised lifecycle", () => {
   it.each([
     "runner",
     "malformed",
-    { type: "rewind", sourceIds: ["answer"] },
     { type: "endTurn" },
     { type: "toolCall", callId: "call", sourceId: "answer", name: "Bash" },
     { type: "toolResult", callId: "call", sourceId: "result", outcome: "succeeded" },
@@ -435,7 +433,6 @@ describe("Claude Code supervised lifecycle", () => {
       append: (batch) => {
         entries.push(...batch);
       },
-      truncateFromSources: () => {},
     });
     const f = fixture(async (_input, options, turn) => {
       emit(options, {

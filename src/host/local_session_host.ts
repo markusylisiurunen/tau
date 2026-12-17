@@ -36,6 +36,7 @@ import {
   filterProjectPathAutocompleteEntries,
   loadProjectPathAutocompleteEntriesWithBackend,
 } from "../core/utils/project_files.js";
+import { hasToolRecoveryMetadata } from "../core/utils/user_metadata.js";
 import type {
   ExecutionEnvironment,
   ExecutionEnvironmentResolver,
@@ -48,7 +49,6 @@ import type {
   SessionProtocolChange,
   SessionProtocolClientToolPresentation,
   SessionProtocolClientToolResult,
-  SessionProtocolCompactParams,
   SessionProtocolCompactResult,
   SessionProtocolContentCatalogSnapshot,
   SessionProtocolCreateParams,
@@ -108,7 +108,7 @@ import {
   isIntermediateSystemMessage,
 } from "../protocol/system_message.js";
 import { LEGACY_SESSION_MODEL_CONTEXT_KEY } from "../store/session_snapshot_migrations.js";
-import type { SessionStore } from "../store/session_store.js";
+import type { SessionStore, SessionWindowChange } from "../store/session_store.js";
 import { ClientToolBroker } from "./client_tool_broker.js";
 import {
   createExecutionEnvironmentSubagentPromptResolver,
@@ -634,7 +634,9 @@ export class LocalSessionHost implements TauSessionHost {
     }
   }
 
-  private canRestoreSnapshot(snapshot: SessionProtocolSnapshot): boolean {
+  private canRestoreSnapshot(
+    snapshot: Pick<SessionProtocolSnapshot, "executionEnvironment">,
+  ): boolean {
     return this.sessionOptions.executionEnvironmentResolver.canRestore(
       snapshot.executionEnvironment,
     );
@@ -766,7 +768,7 @@ export class LocalSessionHost implements TauSessionHost {
   async listSessions(): Promise<SessionProtocolSessionSummary[]> {
     this.assertHostActive();
     await this.refreshStore();
-    const snapshots = await this.store.listSessionSnapshots();
+    const snapshots = await this.store.listSessionHeaders();
     return snapshots
       .filter((snapshot) => this.canRestoreSnapshot(snapshot))
       .map((snapshot) => ({
@@ -1185,7 +1187,9 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     if (
       historyEntryId !== undefined &&
       (this.turns.has(historyEntryId) ||
-        this.pendingAcceptedTurnHistoryEntryIds.has(historyEntryId))
+        this.pendingAcceptedTurnHistoryEntryIds.has(historyEntryId) ||
+        (this.persistedSnapshot &&
+          this.runtime.supervisor.transcript(this.sessionId).positions.has(historyEntryId)))
     ) {
       throw new Error(`history entry id '${historyEntryId}' belongs to an accepted turn`);
     }
@@ -1223,6 +1227,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       if (
         this.turns.has(normalizedId) ||
         this.pendingAcceptedTurnHistoryEntryIds.has(normalizedId) ||
+        (this.persistedSnapshot &&
+          this.runtime.supervisor.transcript(this.sessionId).positions.has(normalizedId)) ||
         this.session.rawHistoryEntries.some((entry) => entry.id === normalizedId)
       ) {
         throw new Error(`turn '${normalizedId}' was already accepted`);
@@ -1736,22 +1742,16 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     return await this.pathAutocompleteLoad;
   }
 
-  async compact(
-    options: Omit<SessionProtocolCompactParams, "sessionId">,
-  ): Promise<SessionProtocolCompactResult> {
+  async compact(): Promise<SessionProtocolCompactResult> {
+    this.assertActive();
+    if (this.runtime.isTurnRunning) {
+      this.runtime.agent.requestCompaction();
+      return { status: "scheduled" };
+    }
     return await this.runAgentStateMutation(() =>
       this.runMaintenance(async (signal) => {
-        const result = await this.session.compact({
-          mode: options.mode === "summary-only" ? "only-summary" : "with-last-assistant",
-          ...(options.guidance !== undefined ? { guidance: options.guidance } : {}),
-          signal,
-        });
-
-        return {
-          snapshot: await this.snapshot(),
-          compactionMessage: result.compactionMessage,
-          includedLastAssistant: result.includedLastAssistant,
-        };
+        await this.session.compact({ signal });
+        return { status: "compacted" as const, snapshot: await this.snapshot() };
       }),
     );
   }
@@ -1813,6 +1813,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
   async rewindToHistoryEntryId(historyEntryId: string): Promise<SessionProtocolRewindResult> {
     this.assertActive();
+    if (this.isTurnRunning || this.pendingAcceptedTurnHistoryEntryIds.size)
+      throw new Error("cannot rewind with active or pending input");
     if (
       !this.timeline.items.some(
         (item) => item.type === "message" && item.messageId === historyEntryId,
@@ -2031,7 +2033,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   }
 
   private async commitSnapshot(
-    options: { removeMissingAgents?: boolean } = {},
+    options: { removeMissingAgents?: boolean; window?: SessionWindowChange } = {},
   ): Promise<SessionProtocolSnapshot> {
     this.assertNotDisposed();
     this.reconcileProjections(options);
@@ -2050,6 +2052,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
     await this.store.commitSessionSnapshot(snapshot, {
       expectedRevision: this.persistedSnapshot?.revision ?? 0,
+      window: options.window,
     });
     this.persistedSnapshot = cloneSessionProtocolSnapshot(snapshot);
     this.committedSnapshot = cloneSessionProtocolSnapshot(snapshot);
@@ -2769,7 +2772,10 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         }
         const cutoffSequence = rewindItem.sequence - 1;
         this.timeline.items = this.timeline.items.filter((item) => item.sequence <= cutoffSequence);
-        const snapshot = await this.commitSnapshot({ removeMissingAgents: true });
+        const snapshot = await this.commitSnapshot({
+          removeMissingAgents: true,
+          window: { type: "rewind", id: event.historyEntryId },
+        });
         this.emitSnapshotReset(
           { type: "rewind", epoch: this.timeline.epoch, cutoffSequence },
           snapshot,
@@ -2999,31 +3005,29 @@ class LocalHostedSessionHandle implements LocalHostedSession {
             (candidate.kind === "auto-compaction" || candidate.kind === "manual-compaction") &&
             candidate.status === "running",
         );
-        if (operation) {
+        if (operation && event.outcome !== "compacted") {
           const finishedAt = Date.now();
           const finishedOperation: SessionProtocolOperation =
-            event.outcome === "compacted"
-              ? { ...operation, status: "succeeded", finishedAt }
-              : event.outcome === "failed"
+            event.outcome === "failed"
+              ? {
+                  ...operation,
+                  status: "failed",
+                  finishedAt,
+                  error: event.errorMessage,
+                }
+              : event.outcome === "skipped"
                 ? {
                     ...operation,
-                    status: "failed",
+                    status: "skipped",
                     finishedAt,
-                    error: event.errorMessage,
+                    reason: "no-eligible-history",
                   }
-                : event.outcome === "skipped"
-                  ? {
-                      ...operation,
-                      status: "skipped",
-                      finishedAt,
-                      reason: "no-eligible-history",
-                    }
-                  : {
-                      ...operation,
-                      status: "cancelled",
-                      finishedAt,
-                      reason: "interrupted",
-                    };
+                : {
+                    ...operation,
+                    status: "cancelled",
+                    finishedAt,
+                    reason: "interrupted",
+                  };
           this.operations.set(operation.id, finishedOperation);
           await this.emitPatch("maintenance", [
             { type: "operation.set", operation: structuredClone(finishedOperation) },
@@ -3035,29 +3039,33 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         }
 
         const previousEpoch = this.timeline.epoch;
+        const notices = new Map(
+          this.timeline.items.flatMap((item) =>
+            item.type === "notice" && item.notice.subject.type === "message"
+              ? [[item.notice.subject.id, item] as const]
+              : [],
+          ),
+        );
         this.timeline = { epoch: previousEpoch + 1, sequence: 0, items: [] };
         this.tools.clear();
         this.operations.clear();
         this.facets.clear();
         this.draftAssistantMessage = undefined;
-        const summary = this.session.rawHistoryEntries.find(
-          (entry) => entry.id === event.result.summaryHistoryEntryId,
-        );
-        if (!summary) {
-          throw new Error(
-            `missing compaction summary '${event.result.summaryHistoryEntryId}' in runtime history`,
-          );
+        for (const entry of this.session.rawHistoryEntries) {
+          const notice = notices.get(entry.id);
+          if (notice) this.appendNoticeTimelineItem(notice.id, notice.createdAt, notice.notice);
+          else if (!hasToolRecoveryMetadata(entry.message))
+            this.appendMessageTimelineItem(entry.id, entry.message.timestamp);
         }
-        this.appendMessageTimelineItem(summary.id, summary.message.timestamp);
-        const snapshot = await this.commitSnapshot({ removeMissingAgents: true });
+        const snapshot = await this.commitSnapshot({
+          window: { type: "handoff", through: event.result.through },
+        });
         this.emitSnapshotReset(
           {
             type: "compaction",
             previousEpoch,
             epoch: this.timeline.epoch,
             kind: event.reason === "manual" ? "manual" : "auto",
-            cutType: event.result.cutType,
-            retainedMessageCount: event.result.retainedMessageCount,
           },
           snapshot,
         );

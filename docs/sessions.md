@@ -12,9 +12,11 @@ Exiting a local TUI shuts down its host and interrupts running work. Detaching f
 
 ## Compaction
 
-Compaction replaces what the model sees with a summary that the model writes, so a session can continue past the context window. Searchable [history](history.md) keeps the original entries. Summaries lose detail over time.
+Compaction clears the model’s context window. The model writes a short handoff for itself through the last complete exchange. Its next call gets the same instructions and tools, the handoff, and any input it has yet to answer, including attachments. If the handoff fails, the current window stays intact.
 
-**Automatic compaction** runs when context exceeds a threshold, and Tau keeps recent messages (up to 20,000 estimated tokens). The threshold is the first of these that is set:
+Use `/compact` to request this at the next safe point. A running turn continues, steering keeps its usual timing, and queued messages wait for the next turn. Compacting while idle leaves the session idle.
+
+Tau also checks the context size between model calls. The automatic threshold is the first of these that is set:
 
 1. the session override, set with `/auto-compact 50k`
 2. a Telegram bot's `autoCompactThresholdTokens`
@@ -23,17 +25,11 @@ Compaction replaces what the model sees with a summary that the model writes, so
 
 The minimum is 50,000 tokens, and the last value is also the maximum. Applying a persona clears the session override. A lower threshold can reduce the cost of later requests, but each summary also costs tokens.
 
-Before an automatic compaction, Tau tries to save the old context to an archive in the execution environment's temporary directory and tells the agent where it is. The files are temporary and can be removed by system cleanup.
-
-**Manual compaction** runs with `/compact-all` or `/compact-keep-last` while idle. It keeps no recent messages and saves no archive. Text after the command guides the summary:
-
-```text
-/compact-all preserve the deployment constraints
-```
+Each native agent can read its own earlier messages with `@tau/transcript` in [code mode](code-mode.md), even after a restart or when searchable [history](history.md) is offline. Tau keeps the main conversation and native workers in one private JSONL file per session. Older sessions convert on first open. Earlier windows that the old format discarded remain unavailable.
 
 ## Rewind
 
-`/rewind` removes a chosen user message and everything after it, then puts the text back in the editor. It also removes those entries from history and cannot be undone. It needs an idle session with no pending messages and no running subagents.
+`/rewind` removes a user message from the current window and all later main messages, then puts the text back in the editor. Workers launched from removed messages disappear with their descendants. Earlier workers keep their conversations, even if they finished later. Settings, spend and turn receipts survive. It also removes those entries from history and cannot be undone. It needs an idle session with no pending messages and no running subagents.
 
 ## Reload
 

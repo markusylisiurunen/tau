@@ -30,8 +30,7 @@ Escape interrupts the session, and Ctrl+C does not. Pressing Enter twice on an e
 | `/new` | Start another session in the same environment. |
 | `/rewind` | Remove an earlier message and everything after it. |
 | `/diff [git diff args]` | Review changes in the browser. |
-| `/compact-all [guidance]` | Replace the model's context with a summary. |
-| `/compact-keep-last [guidance]` | Same, keeping the last response word for word. |
+| `/compact` | Start a fresh context window at the next safe point. |
 | `/auto-compact [tokens\|default]` | Show or set the automatic-compaction threshold. |
 | `/reload` | Reload configuration and content from the execution environment. |
 | `/persona:<id>`, `/prompt:<id>`, `/theme:<id>` | Switch persona, fill the editor from a prompt, or switch theme for this run. |

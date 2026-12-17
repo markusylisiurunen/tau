@@ -17,10 +17,7 @@ export type AgentTurnFailure =
 
 export type AgentCompactionResult = {
   summaryHistoryEntryId: string;
-  continuationHistoryEntryId: string;
-  compactionMessage: string;
-  cutType: "turn-boundary" | "split-turn";
-  retainedMessageCount: number;
+  through: string;
 };
 
 export type AgentFeedback =
@@ -93,6 +90,7 @@ export type AgentEvent =
       historyEntryId: string;
       toolCall: ToolCall;
     }
+  | { type: "tool_result_buffered"; historyEntryId: string; message: ToolResultMessage }
   | { type: "tool_activity"; activity: ToolActivity }
   | {
       type: "tool_run_queued";

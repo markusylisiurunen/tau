@@ -136,8 +136,7 @@ class FakeSessionProtocolTransport {
                 },
               ],
             }),
-            compactionMessage: "compacted summary",
-            includedLastAssistant: params.mode === "summary-and-last",
+            status: "compacted",
           };
         case "session.rewind":
           return {
@@ -542,22 +541,17 @@ describe("sdk_client", () => {
       params: { sessionId: "session-1", promptId: "fix" },
     });
 
-    await expect(
-      readySession.compact("summary-and-last", { guidance: "preserve decisions" }),
-    ).resolves.toEqual({
+    await expect(readySession.compact()).resolves.toEqual({
       snapshot: expect.objectContaining({
         sessionId: "session-1",
         revision: 2,
       }),
-      compactionMessage: "compacted summary",
-      includedLastAssistant: true,
+      status: "compacted",
     });
     expect(transport.requests.at(-1)).toEqual({
       method: "session.compact",
       params: {
         sessionId: "session-1",
-        mode: "summary-and-last",
-        guidance: "preserve decisions",
       },
     });
 

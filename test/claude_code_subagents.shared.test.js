@@ -362,7 +362,7 @@ describe("Claude Code supervised lifecycle", () => {
     });
     f.spawn();
     await ready;
-    f.supervisor.retainOrigins(new Set());
+    f.supervisor.removeOrigins(new Set(["origin"]));
     expect(f.calls[0].options.signal.aborted).toBe(true);
     expect(f.supervisor.list()).toEqual([]);
   });

@@ -41,7 +41,7 @@ By default, a subagent uses its parent's model and reasoning. An agent can choos
 
 The nearest list replaces broader ones. Each entry is an exact `<provider>/<model>:<effort>` combination. Agents omit the model unless you or active instructions ask for one.
 
-A subagent without an override uses its parent's compaction threshold. With an override, it uses the persona's `subagentAutoCompactThresholdTokens` entry for that model, or the model's default.
+Each native worker compacts independently and can read its own earlier windows with `@tau/transcript`. A subagent without an override uses its parent's compaction threshold. With an override, it uses the persona's `subagentAutoCompactThresholdTokens` entry for that model, or the model's default.
 
 ## Managing subagents
 

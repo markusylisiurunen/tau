@@ -226,10 +226,7 @@ export type TauSdkSession = {
     limit: number;
   }): Promise<TauSdkAutocompletePathsResult>;
   reload(): Promise<TauSdkSessionReloadResult>;
-  compact(
-    mode: "summary-only" | "summary-and-last",
-    options?: { guidance?: string },
-  ): Promise<TauSdkSessionCompactResult>;
+  compact(): Promise<TauSdkSessionCompactResult>;
   rewindToHistoryEntryId(historyEntryId: string): Promise<TauSdkSessionRewindResult>;
   interruptSubagent(subagentId: string): Promise<TauSdkSessionInterruptSubagentResult>;
   createEphemeralContext(options: {

@@ -152,7 +152,7 @@ A repository can include an executable `.tau/scripts/provision` with a shebang. 
 | `/effort [level]` | Set reasoning for future turns, also during a turn. |
 | `/prompt [id]` | Add a saved prompt to the conversation without starting a turn. |
 | `/auto_compact [tokens\|default]` | Show or set the compaction threshold. |
-| `/compact` | Compact while idle. |
+| `/compact` | Compact now if idle, or at the next safe point during a turn. |
 | `/interrupt` | Interrupt the running turn. |
 | `/tts_on`, `/tts_off` | Turn voice replies on or off. |
 

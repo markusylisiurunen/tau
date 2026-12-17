@@ -553,7 +553,7 @@ describe("AgentSupervisor", () => {
     expect(() => supervisor.spawn(createSpawnOptions())).toThrow(
       expect.objectContaining({ code: "operation_failed" }),
     );
-    supervisor.retainOrigins(new Set(["origin-0"]));
+    supervisor.removeOrigins(new Set(ids.slice(1).map((_, i) => `origin-${i + 1}`)));
     expect(supervisor.list().map((snapshot) => snapshot.id)).toEqual([ids[0]]);
     expect(supervisor.records.size).toBe(1);
     releaseProgress();
@@ -974,7 +974,7 @@ describe("nested supervision", () => {
         }
       }
       await Promise.all([a, b, sibling].map(({ id }) => supervisor.waitForAgents([id])));
-      supervisor.retainOrigins(new Set());
+      supervisor.removeOrigins(new Set(["parent-origin"]));
       expect(supervisor.list()).toEqual([]);
       expect(() => scope.spawn(createSpawnOptions())).toThrow(
         expect.objectContaining({ code: "unknown_agent" }),
@@ -1023,7 +1023,7 @@ describe("nested supervision", () => {
     const { supervisor } = pool();
     const scope = supervisor.scope(supervisor.mainAgentId);
     const epoch = scope.prepareSpawn();
-    supervisor.retainOrigins(new Set());
+    supervisor.removeOrigins(new Set(["parent-origin"]));
     expect(() => scope.spawn({ ...createSpawnOptions(), launchEpoch: epoch })).toThrow(
       expect.objectContaining({ code: "operation_failed" }),
     );

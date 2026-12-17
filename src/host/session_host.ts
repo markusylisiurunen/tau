@@ -7,7 +7,6 @@ import type {
   SessionProtocolClientToolDefinition,
   SessionProtocolClientToolPresentation,
   SessionProtocolClientToolResult,
-  SessionProtocolCompactParams,
   SessionProtocolCompactResult,
   SessionProtocolCreateParams,
   SessionProtocolDeltaMessage,
@@ -120,9 +119,7 @@ export type TauHostedSession = {
     options: Omit<SessionProtocolAutocompletePathsParams, "sessionId">,
   ): Promise<SessionProtocolAutocompletePathsResult>;
   reload(): Promise<SessionProtocolReloadResult>;
-  compact(
-    options: Omit<SessionProtocolCompactParams, "sessionId">,
-  ): Promise<SessionProtocolCompactResult>;
+  compact(): Promise<SessionProtocolCompactResult>;
   rewindToHistoryEntryId(
     historyEntryId: SessionProtocolRewindParams["historyEntryId"],
   ): Promise<SessionProtocolRewindResult>;

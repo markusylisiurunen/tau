@@ -49,6 +49,7 @@ export interface SubagentRuntime {
 }
 
 export type SubagentRuntimeOptions = {
+  store: import("./state_store.js").SubagentStateStore;
   id: string;
   sessionIds: string[];
   supervisor: AgentSupervisor;

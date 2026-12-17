@@ -434,7 +434,7 @@ function createHarness(options = {}) {
         if (options.compact) {
           return await runActiveWork((signal) => options.compact({ ...compactOptions, signal }));
         }
-        const compactionMessage = `compacted with ${compactOptions.mode}`;
+        const compactionMessage = "compacted";
         historyEntries.splice(0, historyEntries.length, {
           id: `history-${nextHistoryId++}`,
           message: {
@@ -445,8 +445,7 @@ function createHarness(options = {}) {
         });
         return {
           snapshot: await hostedSession.snapshot(),
-          compactionMessage,
-          includedLastAssistant: compactOptions.mode === "summary-and-last",
+          status: "compacted",
         };
       },
       rewindToHistoryEntryId: vi.fn(async (historyEntryId) => {
@@ -1909,34 +1908,22 @@ describe("SessionProtocolHandler", () => {
     await automatic;
   });
 
-  it("waits for host-owned turns before applying an interrupting mutation", async () => {
-    let release;
-    let unwinding = false;
-    const gate = new Promise((resolve) => {
-      release = resolve;
-    });
-    const harness = createHarness({
-      afterTurnRelease: async () => {
-        unwinding = true;
-        await gate;
-      },
-    });
-    const compact = vi.spyOn(harness.seededSession, "compact");
+  it("schedules compaction without interrupting the active turn", async () => {
+    const harness = createHarness();
+    const compact = vi
+      .spyOn(harness.seededSession, "compact")
+      .mockResolvedValue({ status: "scheduled" });
     const automatic = harness.seededSession.runTurn();
-    const mutation = harness.connection.handleRequest(
-      request("compact-automatic", "session.compact", {
-        sessionId: "session-1",
-        mode: "summary-only",
-      }),
+    await harness.connection.handleRequest(
+      request("compact-automatic", "session.compact", { sessionId: "session-1" }),
     );
-    await waitFor(() => unwinding);
-    expect(compact).not.toHaveBeenCalled();
-    release();
-    await Promise.all([automatic, mutation]);
     expect(compact).toHaveBeenCalledTimes(1);
     expect(harness.lines.find((line) => line.id === "compact-automatic")).toMatchObject({
       ok: true,
+      result: { status: "scheduled" },
     });
+    harness.releaseTurn();
+    await automatic;
   });
 
   it("interrupts manual compaction while it holds the mutation queue", async () => {
@@ -1951,7 +1938,6 @@ describe("SessionProtocolHandler", () => {
     const compact = harness.connection.handleRequest(
       request("compact", "session.compact", {
         sessionId: "session-1",
-        mode: "summary-only",
       }),
     );
     await waitFor(() => compactSignal);

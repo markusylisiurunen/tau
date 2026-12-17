@@ -5,6 +5,7 @@ import type { SessionConfig, SessionRuntimeSettings } from "../config/index.js";
 import type { HistoryQuery } from "../history/types.js";
 import { McpManager } from "../mcp/manager.js";
 import type { ModelResolver } from "../models/catalog.js";
+import { Transcript } from "../session/transcript.js";
 import { AgentSupervisor } from "../subagents/agent_supervisor.js";
 import { createMemorySubagentStateStore } from "../subagents/state_store.js";
 import type { ResolveSubagentPrompt } from "../subagents/types.js";
@@ -31,6 +32,7 @@ export type AgentToolsOptions = {
   bashJobs: BashJobRegistry;
   codeJobs: CodeJobRegistry;
   history: HistoryQuery;
+  transcript: () => Transcript;
   mcp: McpManager;
   /** The agent's own inbox, which is empty for agents nothing notifies. */
   notifications: NotificationInbox;
@@ -75,6 +77,7 @@ export const ToolCatalog = {
     const jobs = new AgentJobRegistry();
     return this.createSessionRegistry({
       ...options,
+      transcript: () => new Transcript(),
       jobs,
       ...jobs.create(),
       mcp: new McpManager(options.config.mcpServers),

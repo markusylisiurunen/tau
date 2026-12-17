@@ -20,7 +20,6 @@ import type { OpenSubagentHistory } from "../history/recorder.js";
 import type { HistoryQuery } from "../history/types.js";
 import type { McpManager } from "../mcp/manager.js";
 import type { ModelResolver } from "../models/catalog.js";
-import { createAutoCompactionArchiver } from "../session/auto_compaction_archive.js";
 import type { AutoCompactDefaults } from "../session/auto_compaction_threshold.js";
 import { AgentSupervisor } from "../subagents/agent_supervisor.js";
 import type { SubagentStateStore } from "../subagents/state_store.js";
@@ -169,10 +168,20 @@ export class ChatRuntime {
         tools,
       }),
       eventSink: async (event) => {
-        if (event.type === "history_rewound") {
-          const removed = this.supervisor.retainOrigins(
-            new Set(this.agent.rawHistoryEntriesSnapshot.map((entry) => entry.id)),
+        if (event.type === "tool_result_buffered")
+          await options.subagentStates.bufferResult(
+            options.sessionId,
+            event.historyEntryId,
+            event.message,
           );
+        if (event.type === "tool_call_admitted")
+          await options.subagentStates.admit(
+            options.sessionId,
+            event.historyEntryId,
+            event.toolCall,
+          );
+        if (event.type === "history_rewound") {
+          const removed = this.supervisor.removeOrigins(new Set(event.removedEntryIds));
           // Commit the removal before deleting saved state that recovery would otherwise need.
           await options.eventSink(event);
           return await this.supervisor.forget(removed);
@@ -180,11 +189,6 @@ export class ChatRuntime {
         await options.eventSink(event);
       },
       clock: this.deps.clock,
-      archiveAutoCompaction: createAutoCompactionArchiver(this.backend),
-      getCompactionContinuationSystemMessages: () => {
-        const context = this.supervisor.getActiveCompactionContext(this.supervisor.mainAgentId);
-        return context ? [context] : [];
-      },
     });
   }
 
@@ -422,6 +426,7 @@ export class ChatRuntime {
       jobs: this.jobs,
       ...this.backgroundJobs,
       history: this.historyQuery,
+      transcript: () => this.supervisor.transcript(this.sessionId),
       clientTools: this.clientTools,
       mcp: this.mcp,
       ...(this.resolveSubagentPrompt ? { resolveSubagentPrompt: this.resolveSubagentPrompt } : {}),

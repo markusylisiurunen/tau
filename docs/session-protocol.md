@@ -7,14 +7,14 @@ This is the protocol that clients use to control sessions hosted by `tau serve`.
 Each WebSocket text message is one JSON object. Authentication and deployment are in [remote sessions](remote-sessions.md). The server speaks first, and the versions must match exactly:
 
 ```json
-{ "version": 21, "type": "ready", "methods": ["initialize", "session.create"] }
+{ "version": 22, "type": "ready", "methods": ["initialize", "session.create"] }
 ```
 
 Use the `version` the server sends. Then send `initialize`, optionally advertising client tools:
 
 ```json
 {
-  "version": 21,
+  "version": 22,
   "type": "request",
   "id": "init-1",
   "method": "initialize",
@@ -25,8 +25,8 @@ Use the `version` the server sends. Then send `initialize`, optionally advertisi
 Responses echo the request ID. A request can stay open while other messages arrive, so route responses by `id` and streamed messages by `sessionId`.
 
 ```json
-{ "version": 21, "type": "response", "id": "req-42", "ok": true, "result": {} }
-{ "version": 21, "type": "response", "id": "req-42", "ok": false, "error": { "code": "busy", "message": "..." } }
+{ "version": 22, "type": "response", "id": "req-42", "ok": true, "result": {} }
+{ "version": 22, "type": "response", "id": "req-42", "ok": false, "error": { "code": "busy", "message": "..." } }
 ```
 
 Error codes are `parse_error`, `invalid_request`, `method_not_found`, `invalid_params`, `not_found`, `busy`, `cancelled`, and `internal_error`. Branch on the code, never on the message.
@@ -68,7 +68,7 @@ Render from `timeline.items`, because some model-visible messages have no timeli
 
 ```json
 {
-  "version": 21,
+  "version": 22,
   "type": "session.delta",
   "sessionId": "...",
   "fromRevision": 8,
@@ -146,7 +146,7 @@ Every request has `params`, even if empty. All `session.*` methods take `session
 | `session.resolvePrompt` | Load a prompt body. |
 | `session.autocompletePaths` | Suggest paths from the execution environment. |
 | `session.reload` | Reload configuration and content. |
-| `session.compact` | Replace the model's context with a summary. |
+| `session.compact` | Pass only `sessionId`. Returns `{ status: "scheduled" }` during a turn or `{ status: "compacted", snapshot }` while idle. Watch for the compaction reset. |
 | `session.rewind` | Remove a user message and everything after it. |
 | `session.interruptSubagent` | Interrupt one subagent's run. |
 | `session.ephemeral.create` | Create an unsaved agent context. |

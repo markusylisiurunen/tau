@@ -16,7 +16,6 @@ import { NativeHistoryAdapter } from "../history/agent_history_recorder.js";
 import type { HistoryRecordSink } from "../history/recorder.js";
 import { resolveAgentModel } from "../runtime/agent_model.js";
 import { formatModelPromptNotes } from "../runtime/model_prompt_notes.js";
-import { createAutoCompactionArchiver } from "../session/auto_compaction_archive.js";
 import type { AgentJobs } from "../tools/agent_jobs.js";
 import { ToolCatalog } from "../tools/catalog.js";
 import type { ToolRunPresentation } from "../tools/presentation.js";
@@ -109,6 +108,7 @@ export class NativeSubagentRuntime implements SubagentRuntime {
           bashJobs: this.jobs.bashJobs,
           codeJobs: this.jobs.codeJobs,
           history: options.history,
+          transcript: () => options.store.transcript(options.id),
           mcp: options.mcp,
           notifications: new NotificationInbox(),
           capabilities,
@@ -116,9 +116,19 @@ export class NativeSubagentRuntime implements SubagentRuntime {
         }),
       }),
       eventSink: async (event) => {
+        if (event.type === "tool_result_buffered")
+          await options.store.bufferResult(options.id, event.historyEntryId, event.message);
+        if (event.type === "tool_call_admitted")
+          await options.store.admit(options.id, event.historyEntryId, event.toolCall);
         if ("revision" in event && event.revision !== this.savedRevision) {
           const state = this.agent.snapshot();
-          await options.onEvent({ type: "native_state", state });
+          await options.onEvent({
+            type: "native_state",
+            state,
+            ...(event.type === "compaction_end" && event.outcome === "compacted"
+              ? { through: event.result.through }
+              : {}),
+          });
           this.savedRevision = state.revision;
         }
         await this.recordEvent(event);
@@ -127,11 +137,6 @@ export class NativeSubagentRuntime implements SubagentRuntime {
         }
       },
       clock: options.deps.clock,
-      getCompactionContinuationSystemMessages: () => {
-        const context = options.supervisor.getActiveCompactionContext(options.id);
-        return context ? [context] : [];
-      },
-      archiveAutoCompaction: createAutoCompactionArchiver(options.backend),
     });
     this.historySink = options.openHistory?.();
     this.savedRevision = restored?.revision;

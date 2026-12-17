@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, chmod, mkdir, rm, stat, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -10,7 +10,6 @@ import {
   LEGACY_SESSION_MODEL_CONTEXT_KEY,
   STORED_SESSION_DOCUMENT_FORMAT,
   STORED_SESSION_DOCUMENT_VERSION,
-  UnsupportedStoredSessionVersionError,
 } from "../dist/store/session_snapshot_migrations.js";
 import { SessionStoreConflictError } from "../dist/store/session_store.js";
 import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
@@ -60,8 +59,9 @@ async function withTempStore(test) {
 }
 
 describe("FileSessionStore", () => {
-  it("saves a subagent's conversation beside its session and rejects newer formats", async () => {
-    await withTempStore(async (store, directory) => {
+  it("stores a native worker in the parent session log", async () => {
+    await withTempStore(async (store) => {
+      await store.commitSessionSnapshot(createSnapshot("session-1", "parent"));
       const states = store.subagentStates("session-1");
       const state = {
         agentId: "child",
@@ -109,12 +109,49 @@ describe("FileSessionStore", () => {
       await expect(store.subagentStates("session-1").read("child")).resolves.toEqual(state);
       await states.remove("child");
       await expect(states.read("child")).resolves.toBeUndefined();
+    });
+  });
 
-      const saved = join(directory, "c2Vzc2lvbi0x.json.subagents");
-      await writeFile(join(saved, "Y2hpbGQ.json"), JSON.stringify({ version: 999, state: {} }));
-      await expect(states.read("child")).rejects.toBeInstanceOf(
-        UnsupportedStoredSessionVersionError,
-      );
+  it("discards only an unterminated tail, recovering an admitted call once without replaying it", async () => {
+    await withTempStore(async (store, directory) => {
+      const path = join(directory, "c2Vzc2lvbi0x.jsonl");
+      const id = "session-1";
+      await store.commitSessionSnapshot(createSnapshot(id, "parent"));
+      await store.subagentStates(id).admit(id, "uncommitted", {
+        type: "toolCall",
+        id: "call",
+        name: "test",
+        arguments: { key: "specific value" },
+      });
+      await store
+        .subagentStates(id)
+        .admit(id, "uncommitted", { type: "toolCall", id: "call2", name: "test", arguments: {} });
+      await store.subagentStates(id).bufferResult(id, "uncommitted", {
+        role: "toolResult",
+        toolCallId: "call2",
+        toolName: "test",
+        isError: false,
+        timestamp: 2,
+        content: [{ type: "text", text: "already finished" }],
+      });
+      await appendFile(path, '{"type":"session",');
+      for (let i = 0; i < 2; i++) {
+        const release = await store.acquireSession(id);
+        try {
+          const recovered = await store.loadSession(id);
+          expect(recovered.messages).toHaveLength(3);
+          expect(recovered.messages.at(-1).message.content[0].text).toContain("specific value");
+          expect(recovered.messages.at(-1).message.content[0].text).toContain("already finished");
+          expect(recovered.messages.at(-1).message.content[0].text).toContain(
+            "completion status is unknown",
+          );
+          expect((await readFile(path, "utf8")).endsWith("\n")).toBe(true);
+        } finally {
+          await release();
+        }
+      }
+      await appendFile(path, '{"type":"broken"}\n');
+      await expect(store.loadSession(id)).rejects.toThrow();
     });
   });
 
@@ -240,9 +277,9 @@ describe("FileSessionStore", () => {
       await expect(store.loadSession("session/one")).resolves.toEqual(
         createSnapshot("session/one", "hello"),
       );
-      await expect(store.listSessionSnapshots()).resolves.toEqual([
-        createSnapshot("session-two", "hi", 2),
-        createSnapshot("session/one", "hello"),
+      await expect(store.listSessionHeaders()).resolves.toEqual([
+        expect.objectContaining({ sessionId: "session-two" }),
+        expect.objectContaining({ sessionId: "session/one" }),
       ]);
 
       await expect(store.loadSession("session-two")).resolves.toEqual(
@@ -685,7 +722,7 @@ describe("FileSessionStore", () => {
       ).rejects.toThrow("session snapshot is invalid");
 
       await expect(store.loadSession("session-1")).resolves.toBeUndefined();
-      await expect(store.listSessionSnapshots()).resolves.toEqual([]);
+      await expect(store.listSessionHeaders()).resolves.toEqual([]);
     });
   });
 
@@ -764,14 +801,14 @@ describe("FileSessionStore", () => {
       }
 
       expect((await stat(directory)).mode & 0o777).toBe(0o700);
-      expect((await stat(join(directory, "c2Vzc2lvbi0x.json"))).mode & 0o777).toBe(0o600);
+      expect((await stat(join(directory, "c2Vzc2lvbi0x.jsonl"))).mode & 0o777).toBe(0o600);
 
       await chmod(directory, 0o755);
-      await chmod(join(directory, "c2Vzc2lvbi0x.json"), 0o644);
+      await chmod(join(directory, "c2Vzc2lvbi0x.jsonl"), 0o644);
       await store.loadSession("session-1");
 
       expect((await stat(directory)).mode & 0o777).toBe(0o700);
-      expect((await stat(join(directory, "c2Vzc2lvbi0x.json"))).mode & 0o777).toBe(0o600);
+      expect((await stat(join(directory, "c2Vzc2lvbi0x.jsonl"))).mode & 0o777).toBe(0o600);
     });
   });
 
@@ -785,7 +822,7 @@ describe("FileSessionStore", () => {
       await writeFile(startupTemp, "stale", { mode: 0o600 });
 
       const store = new FileSessionStore({ directory });
-      await store.listSessionSnapshots();
+      await store.listSessionHeaders();
       await expect(access(startupTemp)).rejects.toMatchObject({ code: "ENOENT" });
 
       await store.commitSessionSnapshot(createSnapshot("session-1", "private"));

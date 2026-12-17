@@ -5,6 +5,8 @@ import {
 import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
 import {
   assertExpectedSessionRevision,
+  conversationEntries,
+  type SessionHeader,
   type SessionStore,
   type SessionStoreCommitOptions,
   validateSessionStoreSnapshot,
@@ -39,6 +41,12 @@ export class MemorySessionStore implements SessionStore {
       options.expectedRevision,
       this.snapshots.get(validated.sessionId),
     );
+    this.subagentStates(validated.sessionId)
+      .transcript(validated.sessionId)
+      .update(
+        conversationEntries(validated),
+        options.window?.type === "handoff" ? options.window.through : undefined,
+      );
     this.snapshots.set(validated.sessionId, cloneSessionSnapshot(validated));
   }
 
@@ -47,8 +55,12 @@ export class MemorySessionStore implements SessionStore {
     return snapshot ? cloneSessionSnapshot(snapshot) : undefined;
   }
 
-  async listSessionSnapshots(): Promise<SessionProtocolSnapshot[]> {
-    return [...this.snapshots.values()].map((snapshot) => cloneSessionSnapshot(snapshot));
+  async listSessionHeaders(): Promise<SessionHeader[]> {
+    return [...this.snapshots.values()].map(({ sessionId, executionEnvironment, lifecycle }) => ({
+      sessionId,
+      executionEnvironment: structuredClone(executionEnvironment),
+      lifecycle,
+    }));
   }
 }
 

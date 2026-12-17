@@ -445,7 +445,6 @@ function createHarness(options = {}) {
         });
         return {
           snapshot: await hostedSession.snapshot(),
-          status: "compacted",
         };
       },
       interruptTurn() {
@@ -1844,24 +1843,6 @@ describe("SessionProtocolHandler", () => {
     expect(release).not.toHaveBeenCalled();
     await harness.connection.close("detach");
     expect(release).toHaveBeenCalledTimes(1);
-    harness.releaseTurn();
-    await automatic;
-  });
-
-  it("schedules compaction without interrupting the active turn", async () => {
-    const harness = createHarness();
-    const compact = vi
-      .spyOn(harness.seededSession, "compact")
-      .mockResolvedValue({ status: "scheduled" });
-    const automatic = harness.seededSession.runTurn();
-    await harness.connection.handleRequest(
-      request("compact-automatic", "session.compact", { sessionId: "session-1" }),
-    );
-    expect(compact).toHaveBeenCalledTimes(1);
-    expect(harness.lines.find((line) => line.id === "compact-automatic")).toMatchObject({
-      ok: true,
-      result: { status: "scheduled" },
-    });
     harness.releaseTurn();
     await automatic;
   });

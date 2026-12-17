@@ -2750,16 +2750,15 @@ class TelegramAdapterImpl {
     const session = await this.requireActiveSession(chatId);
     if (!session) return;
 
-    if (session.state !== "running") await this.reply(chatId, "compacting session...");
+    if (session.state === "running") {
+      await this.reply(chatId, "wait for the current turn to finish, then use /compact again.");
+      return;
+    }
+    await this.reply(chatId, "compacting session...");
     try {
       const sessionManager = this.getSessionManagerForChat(chatId);
-      const result = await sessionManager.compactSession(session.id);
-      await this.reply(
-        chatId,
-        result.status === "scheduled"
-          ? "compaction requested for the next step."
-          : "session compacted.",
-      );
+      await sessionManager.compactSession(session.id);
+      await this.reply(chatId, "session compacted.");
     } catch (error) {
       this.log("error", "telegram session compaction failed", {
         sessionId: session.id,

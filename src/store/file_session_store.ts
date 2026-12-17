@@ -14,10 +14,8 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import {
-  InvalidSubagentStateError,
-  type SubagentStateStore,
-} from "../core/subagents/state_store.js";
+import type { SubagentStateStore } from "../core/subagents/state_store.js";
+import { getSummaryCompactionMetadataFromMessage } from "../core/utils/user_metadata.js";
 import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
 import { currentProcessIdentity, isProcessAlive, readProcessIdentity } from "./process_identity.js";
 import { readSessionHeader, SessionLog } from "./session_log.js";
@@ -28,6 +26,7 @@ import {
 } from "./session_snapshot_migrations.js";
 import {
   assertExpectedSessionRevision,
+  conversationEntries,
   type SessionHeader,
   type SessionStore,
   type SessionStoreCommitOptions,
@@ -212,17 +211,32 @@ export class FileSessionStore implements SessionStore {
         throw error;
       });
       if (raw === undefined) continue;
-      try {
-        const state = parseSubagentStateDocument(JSON.parse(raw));
-        if (state.agentId !== id)
-          throw new InvalidSubagentStateError(`mismatched worker id: ${id}`);
-        log.workers.set(id, state);
-      } catch (error) {
-        if (error instanceof UnsupportedStoredSessionVersionError) throw error;
-        throw new InvalidSubagentStateError(`invalid subagent state: ${id}`, { cause: error });
-      }
+      // An unreadable worker stays on disk, and host recovery reports it as unavailable.
+      const state = (() => {
+        try {
+          return parseSubagentStateDocument(JSON.parse(raw));
+        } catch (error) {
+          if (error instanceof UnsupportedStoredSessionVersionError) throw error;
+          return undefined;
+        }
+      })();
+      if (state?.agentId === id) log.workers.set(id, state);
     }
-    await log.initialize(snapshot, true);
+    // A summary in an older conversation means its earlier windows were discarded.
+    const incomplete = new Set<string>();
+    if (
+      snapshot.timeline.epoch > 1 ||
+      conversationEntries(snapshot).some((entry) =>
+        getSummaryCompactionMetadataFromMessage(entry.message),
+      )
+    )
+      incomplete.add(sessionId);
+    for (const [id, state] of log.workers)
+      if (
+        state.historyEntries.some((entry) => getSummaryCompactionMetadataFromMessage(entry.message))
+      )
+        incomplete.add(id);
+    await log.initialize(snapshot, incomplete);
     await rm(legacyPath);
     for (const id of log.workers.keys())
       await rm(join(`${legacyPath}.subagents`, snapshotFilename(id)));

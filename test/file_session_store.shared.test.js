@@ -597,6 +597,91 @@ describe("FileSessionStore", () => {
     });
   });
 
+  it("converts an older session without obsolete continuations or unreadable workers", async () => {
+    await withTempStore(async (store, directory) => {
+      const continuation = (id) => ({
+        id,
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `\u001eTAU_METADATA_V1:${Buffer.from(
+                JSON.stringify([{ type: "auto-compaction-continuation", version: 1 }]),
+              ).toString("base64url")}\u001e`,
+            },
+          ],
+          timestamp: 2,
+        },
+      });
+      const agent = (id) => ({
+        id,
+        parentId: "main",
+        depth: 1,
+        title: id,
+        model: { provider: "openai", id: "gpt", reasoning: "medium" },
+        workingDirectory: "/tmp/project",
+        availability: "idle",
+        createdAt: 1,
+        run: {
+          revision: 1,
+          status: "succeeded",
+          startedAt: 1,
+          finishedAt: 2,
+          interruptRequested: false,
+          response: "done",
+        },
+        costTotal: 0,
+        usage: {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          contextWindowUsageTokens: 2,
+          contextWindow: 200_000,
+        },
+      });
+      const expected = createSnapshot("session-1", "hello");
+      expected.agents = { child: agent("child"), broken: agent("broken") };
+      const legacy = structuredClone(expected);
+      legacy.messages.push({
+        ...continuation("continuation"),
+        state: "committed",
+        modelVisible: true,
+      });
+      const child = {
+        agentId: "child",
+        revision: 2,
+        modelContextKey: "openai/gpt:medium",
+        historyEntries: [
+          { id: "task", message: { role: "user", content: "task", timestamp: 1 } },
+          continuation("child-continuation"),
+        ],
+      };
+      const subagents = join(directory, "c2Vzc2lvbi0x.json.subagents");
+      await mkdir(subagents, { recursive: true });
+      await writeFile(
+        join(directory, "c2Vzc2lvbi0x.json"),
+        JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 19, snapshot: legacy }),
+      );
+      await writeFile(
+        join(subagents, "Y2hpbGQ.json"),
+        JSON.stringify({ version: 1, state: child }),
+      );
+      await writeFile(join(subagents, "YnJva2Vu.json"), "{");
+
+      await expect(store.loadSession("session-1")).resolves.toEqual(expected);
+      const states = store.subagentStates("session-1");
+      await expect(states.read("child")).resolves.toEqual({
+        ...child,
+        historyEntries: child.historyEntries.slice(0, 1),
+      });
+      await expect(states.read("broken")).resolves.toBeUndefined();
+      await expect(readFile(join(subagents, "YnJva2Vu.json"), "utf8")).resolves.toBe("{");
+      await expect(access(join(subagents, "Y2hpbGQ.json"))).rejects.toThrow();
+    });
+  });
+
   it("migrates v18 claudeCodeSessionId on saved subagents to externalSessionId", async () => {
     await withTempStore(async (store, directory) => {
       const sessionId = "11111111-2222-4333-8444-555555555555";

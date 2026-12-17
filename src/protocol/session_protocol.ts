@@ -1060,8 +1060,7 @@ export type SessionProtocolInterruptResult = {
   isTurnRunning: boolean;
 };
 
-export type SessionProtocolCompactResult =
-  { status: "scheduled" } | { status: "compacted"; snapshot: SessionProtocolSnapshot };
+export type SessionProtocolCompactResult = { snapshot: SessionProtocolSnapshot };
 export type SessionProtocolReloadResult = {
   snapshot: SessionProtocolSnapshot;
   warnings: string[];
@@ -3418,10 +3417,7 @@ const sessionProtocolSettingsUpdateResultSchema = z
   })
   .strip();
 
-const sessionProtocolCompactResultSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("scheduled") }),
-  z.object({ status: z.literal("compacted"), snapshot: sessionProtocolSnapshotSchema }),
-]);
+const sessionProtocolCompactResultSchema = z.object({ snapshot: sessionProtocolSnapshotSchema });
 
 const sessionProtocolReloadResultSchema = z
   .object({

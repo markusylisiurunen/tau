@@ -406,7 +406,6 @@ class FakeSession {
     this.snapshotValue.timeline.epoch = previousEpoch + 1;
     return {
       snapshot: this.snapshotValue,
-      status: "compacted",
     };
   });
 
@@ -1198,9 +1197,6 @@ describe("SessionChatController", () => {
         retainedMessageCount: 1,
       },
     ]);
-    const continuationText = prependTauUserMetadata("", [
-      { type: "auto-compaction-continuation", version: 1 },
-    ]);
     const compactedSnapshot = createProtocolSnapshot({
       sessionId: "session-1",
       revision: 2,
@@ -1213,13 +1209,6 @@ describe("SessionChatController", () => {
           },
         },
         retainedEntry,
-        {
-          id: "continuation-entry",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: continuationText }],
-          },
-        },
       ],
       timeline: [{ type: "message", id: "timeline-summary-entry", messageId: "summary-entry" }],
     });
@@ -1345,13 +1334,6 @@ describe("SessionChatController", () => {
           },
         },
         nextEntry,
-        {
-          id: "second-continuation-entry",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: continuationText }],
-          },
-        },
       ],
       timeline: [
         {
@@ -1423,9 +1405,6 @@ describe("SessionChatController", () => {
         retainedMessageCount: 1,
       },
     ]);
-    const continuationText = prependTauUserMetadata("", [
-      { type: "auto-compaction-continuation", version: 1 },
-    ]);
     const compactedSnapshot = createProtocolSnapshot({
       sessionId: "session-1",
       revision: 2,
@@ -1439,13 +1418,6 @@ describe("SessionChatController", () => {
           },
         },
         retainedAssistant,
-        {
-          id: "continuation-entry",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: continuationText }],
-          },
-        },
       ],
       timeline: [{ type: "message", id: "timeline-summary-entry", messageId: "summary-entry" }],
     });

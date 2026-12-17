@@ -261,7 +261,6 @@ export function createCommandRegistry(): CommandRegistry<CommandDispatchContext>
     usage: "/compact",
     description: "start a fresh context window in this session",
     argument: "none",
-    allowDuringStreaming: true,
     parse: (raw) => (raw.trim() === "/compact" ? { type: "compact" } : null),
     run: (ctx) => ctx.compact(),
   });

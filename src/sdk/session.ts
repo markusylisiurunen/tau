@@ -839,7 +839,7 @@ class TauSdkSessionImpl implements TauSdkSession {
 
   async compact(): Promise<SessionProtocolResultByMethod["session.compact"]> {
     const result = await this.client.sendCompact(this.activeSessionId());
-    if (result.status === "compacted") this.discardBufferedDeltasThrough(result.snapshot.revision);
+    this.discardBufferedDeltasThrough(result.snapshot.revision);
     return result;
   }
 

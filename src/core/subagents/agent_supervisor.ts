@@ -14,7 +14,7 @@ import { AgentRequestError } from "./errors.js";
 import type { SubagentRuntimeEvent } from "./events.js";
 
 import { createSubagentRuntime, type SubagentLaunch, type SubagentRuntime } from "./runtime.js";
-import { InvalidSubagentStateError, type SubagentStateStore } from "./state_store.js";
+import type { SubagentStateStore } from "./state_store.js";
 import type { TraceAnswers, TraceRequest } from "./trace.js";
 import type {
   SubagentCapacitySnapshot,
@@ -379,13 +379,8 @@ export class AgentSupervisor {
         },
       };
     }
-    try {
-      const restored = await this.options.store.read(state.id);
-      return restored ? { kind: "native", config, restored } : undefined;
-    } catch (error) {
-      if (error instanceof InvalidSubagentStateError) return undefined;
-      throw error;
-    }
+    const restored = await this.options.store.read(state.id);
+    return restored ? { kind: "native", config, restored } : undefined;
   }
 
   /** Only a direct child of main can notify, and only while it runs. */

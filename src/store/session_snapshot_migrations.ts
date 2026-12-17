@@ -87,7 +87,10 @@ export function parseStoredSessionDocument(value: unknown): StoredSessionDocumen
     version += 1;
   }
 
-  const validated = validateSessionProtocolResult("session.snapshot", snapshot);
+  const validated = validateSessionProtocolResult(
+    "session.snapshot",
+    removeLegacyCompactionContinuations(snapshot),
+  );
   if (!validated.ok) {
     throw new Error(validated.error.message);
   }
@@ -956,5 +959,73 @@ export function createSubagentStateDocument(state: AgentState) {
 export function parseSubagentStateDocument(value: unknown): AgentState {
   const version = z.object({ version: z.number().int() }).parse(value).version;
   if (version !== 1) throw new UnsupportedStoredSessionVersionError(version);
-  return subagentStateDocumentSchema.parse(value).state as AgentState;
+  const { state } = subagentStateDocumentSchema.parse(value);
+  return {
+    ...state,
+    historyEntries: state.historyEntries.filter(
+      (entry) => !isLegacyCompactionContinuation(entry.message),
+    ),
+  } as AgentState;
+}
+
+/**
+ * Older Tau added a hidden continuation message after each automatic compaction. Nothing reads
+ * them now, so they are dropped before a stored conversation reaches the runtime.
+ */
+function removeLegacyCompactionContinuations(snapshot: unknown): unknown {
+  if (!isRecord(snapshot) || !Array.isArray(snapshot.messages)) return snapshot;
+  const removed = new Set(
+    snapshot.messages.flatMap((entry) =>
+      isRecord(entry) && isLegacyCompactionContinuation(entry.message) ? [entry.id] : [],
+    ),
+  );
+  if (removed.size === 0) return snapshot;
+  const timeline = snapshot.timeline;
+  return {
+    ...snapshot,
+    messages: snapshot.messages.filter((entry) => !isRecord(entry) || !removed.has(entry.id)),
+    ...(isRecord(timeline) && Array.isArray(timeline.items)
+      ? {
+          timeline: {
+            ...timeline,
+            items: timeline.items.filter(
+              (item) =>
+                !isRecord(item) ||
+                !(
+                  (item.type === "message" && removed.has(item.messageId)) ||
+                  (item.type === "notice" &&
+                    isRecord(item.notice) &&
+                    isRecord(item.notice.subject) &&
+                    item.notice.subject.type === "message" &&
+                    removed.has(item.notice.subject.id))
+                ),
+            ),
+          },
+        }
+      : {}),
+  };
+}
+
+function isLegacyCompactionContinuation(message: unknown): boolean {
+  if (!isRecord(message)) return false;
+  if (message.role === "system")
+    return isRecord(message.metadata) && message.metadata.type === "auto-compaction-continuation";
+  if (message.role !== "user") return false;
+  const first = Array.isArray(message.content) ? message.content[0] : message.content;
+  const text = typeof first === "string" ? first : isRecord(first) ? first.text : undefined;
+  const prefix = "\u001eTAU_METADATA_V1:";
+  if (typeof text !== "string" || !text.startsWith(prefix)) return false;
+  const end = text.indexOf("\u001e", prefix.length);
+  if (end < 0) return false;
+  try {
+    const metadata: unknown = JSON.parse(
+      Buffer.from(text.slice(prefix.length, end), "base64url").toString("utf8"),
+    );
+    return (
+      Array.isArray(metadata) &&
+      metadata.some((record) => isRecord(record) && record.type === "auto-compaction-continuation")
+    );
+  } catch {
+    return false;
+  }
 }

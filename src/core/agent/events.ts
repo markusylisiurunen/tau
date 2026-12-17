@@ -145,7 +145,7 @@ export type AgentEvent =
   | {
       type: "compaction_end";
       reason: "threshold" | "manual";
-      outcome: "skipped" | "aborted";
+      outcome: "aborted";
     }
   | {
       type: "compaction_end";

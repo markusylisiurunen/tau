@@ -14,7 +14,7 @@ Exiting a local TUI shuts down its host and interrupts running work. Detaching f
 
 Compaction clears the model’s context window. The model writes a short handoff for itself through the last complete exchange. Its next call gets the same instructions and tools, the handoff, and any input it has yet to answer, including attachments. If the handoff fails, the current window stays intact.
 
-Use `/compact` to request this at the next safe point. A running turn continues, steering keeps its usual timing, and queued messages wait for the next turn. Compacting while idle leaves the session idle.
+Use `/compact` while no turn is running. The session stays idle afterwards.
 
 Tau also checks the context size between model calls. The automatic threshold is the first of these that is set:
 

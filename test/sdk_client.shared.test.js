@@ -136,7 +136,6 @@ class FakeSessionProtocolTransport {
                 },
               ],
             }),
-            status: "compacted",
           };
         case "session.interruptSubagent":
           return { found: params.subagentId === "subagent-1" };
@@ -535,7 +534,6 @@ describe("sdk_client", () => {
         sessionId: "session-1",
         revision: 2,
       }),
-      status: "compacted",
     });
     expect(transport.requests.at(-1)).toEqual({
       method: "session.compact",

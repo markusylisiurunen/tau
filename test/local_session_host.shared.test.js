@@ -1667,9 +1667,6 @@ describe("LocalSessionHost", () => {
         retainedMessageCount: 0,
       },
     ]);
-    const continuationText = prependTauUserMetadata("", [
-      { type: "auto-compaction-continuation", version: 1 },
-    ]);
     const revision = previousState.revision + 1;
     session.runtime.agent.restoreState({
       ...previousState,
@@ -1681,14 +1678,6 @@ describe("LocalSessionHost", () => {
             role: "user",
             content: [{ type: "text", text: summaryText }],
             timestamp: 1,
-          },
-        },
-        {
-          id: "split-turn-continuation",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: continuationText }],
-            timestamp: 2,
           },
         },
       ],
@@ -2686,6 +2675,61 @@ describe("LocalSessionHost", () => {
         data: { reason: failure.reason },
       },
     });
+    await host.shutdown();
+  });
+
+  it("keeps a retained message and all of its notices after compaction", async () => {
+    const host = createHost(new MemorySessionStore());
+    const hostedSession = await host.createSession(localCreateInput);
+    const earlier = await hostedSession.session.commitUserText("earlier request");
+    const request = await hostedSession.session.commitUserText("blocked request");
+    for (const message of ["first failure", "second failure"]) {
+      await hostedSession.enqueueRuntimeEvent({
+        type: "turn_finished",
+        turnId: message,
+        historyEntryId: request,
+        outcome: "blocked",
+        failure: { reason: "auto-compaction-failed", message },
+      });
+    }
+    const state = hostedSession.runtime.agent.snapshot();
+    const revision = state.revision + 1;
+    hostedSession.runtime.agent.restoreState({
+      ...state,
+      revision,
+      historyEntries: [
+        {
+          id: "summary",
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: prependTauUserMetadata("summary", [
+                  { type: "compaction", version: 1, summary: "summary" },
+                ]),
+              },
+            ],
+            timestamp: 1,
+          },
+        },
+        state.historyEntries.find((entry) => entry.id === request),
+      ],
+    });
+    await hostedSession.enqueueRuntimeEvent({
+      type: "compaction_end",
+      reason: "manual",
+      outcome: "compacted",
+      result: { summaryHistoryEntryId: "summary", through: earlier },
+      revision,
+    });
+
+    const { timeline } = await hostedSession.snapshot();
+    expect(
+      timeline.items.map((item) =>
+        item.type === "message" ? item.messageId : item.notice.presentation.content[0],
+      ),
+    ).toEqual(["summary", request, "first failure", "second failure"]);
     await host.shutdown();
   });
 
@@ -4088,6 +4132,8 @@ describe("LocalSessionHost", () => {
       { command: "printf done" },
       { id: "finished-tool" },
     );
+    // Saved after its assistant message but before its card was linked.
+    const savedToolCall = fauxToolCall("bash", { command: "ls" }, { id: "saved-tool" });
     const storedSnapshot = createStoredSnapshot({
       sessionId: "dangling-tool-session",
       historyEntries: [
@@ -4101,12 +4147,23 @@ describe("LocalSessionHost", () => {
         {
           id: "assistant-1",
           message: {
-            ...assistantMessageWithToolCalls([toolCall, finishedToolCall]),
+            ...assistantMessageWithToolCalls([toolCall, finishedToolCall, savedToolCall]),
             stopReason: "toolUse",
           },
         },
+        {
+          id: "saved-result",
+          message: {
+            role: "toolResult",
+            toolCallId: savedToolCall.id,
+            toolName: savedToolCall.name,
+            content: [{ type: "text", text: "README.md" }],
+            isError: false,
+            timestamp: 3,
+          },
+        },
       ],
-      agentState: { revision: 2, modelContextKey: "stored-context" },
+      agentState: { revision: 3, modelContextKey: "stored-context" },
       tools: {
         [toolCall.id]: {
           id: toolCall.id,
@@ -4127,6 +4184,15 @@ describe("LocalSessionHost", () => {
           finishedAt: 2,
           facetIds: [],
         },
+        [savedToolCall.id]: {
+          id: savedToolCall.id,
+          toolCallId: savedToolCall.id,
+          toolName: savedToolCall.name,
+          status: "running",
+          call: { messageId: "assistant-1", contentIndex: 2 },
+          startedAt: 1,
+          facetIds: [],
+        },
       },
     });
     await store.commitSessionSnapshot(storedSnapshot);
@@ -4145,8 +4211,14 @@ describe("LocalSessionHost", () => {
       "assistant",
       "toolResult",
       "toolResult",
+      "toolResult",
       "user",
     ]);
+    expect(recoveredSnapshot.tools[savedToolCall.id]).toMatchObject({
+      status: "succeeded",
+      resultMessageId: "saved-result",
+      finishedAt: 3,
+    });
     expect(recoveredSnapshot.tools[toolCall.id]).toMatchObject({
       status: "cancelled",
       resultMessageId: expect.any(String),
@@ -4177,6 +4249,12 @@ describe("LocalSessionHost", () => {
           arguments: { command: "printf done" },
           outcome: "succeeded",
         },
+        {
+          id: savedToolCall.id,
+          type: "tool",
+          arguments: { command: "ls" },
+          outcome: "succeeded",
+        },
       ],
     });
 
@@ -4199,6 +4277,7 @@ describe("LocalSessionHost", () => {
     expect(contexts[0].messages.map((message) => message.role)).toEqual([
       "user",
       "assistant",
+      "toolResult",
       "toolResult",
       "toolResult",
       "user",
@@ -5289,9 +5368,7 @@ describe("LocalSessionHost", () => {
   it("aborts a recovered running receipt after its initiating message was removed", async () => {
     const store = new MemorySessionStore();
     const host = createHost(store);
-    const continuationText = prependTauUserMetadata("", [
-      { type: "auto-compaction-continuation", version: 1 },
-    ]);
+    const continuationText = "continue after compaction";
     await store.commitSessionSnapshot(
       createStoredSnapshot({
         sessionId: "stored-running",

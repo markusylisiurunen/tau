@@ -1743,14 +1743,11 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
   async compact(): Promise<SessionProtocolCompactResult> {
     this.assertActive();
-    if (this.runtime.isTurnRunning) {
-      this.runtime.agent.requestCompaction();
-      return { status: "scheduled" };
-    }
+    if (this.isTurnRunning) throw new Error("cannot compact while a turn is running");
     return await this.runAgentStateMutation(() =>
       this.runMaintenance(async (signal) => {
         await this.session.compact({ signal });
-        return { status: "compacted" as const, snapshot: await this.snapshot() };
+        return { snapshot: await this.snapshot() };
       }),
     );
   }
@@ -1933,6 +1930,32 @@ class LocalHostedSessionHandle implements LocalHostedSession {
             : { ...tool, resultMessageId: recovered.historyEntryId };
         this.tools.set(tool.id, nextTool);
         recoveredTools.push({ tool: nextTool, result: recovered });
+      }
+      // A result saved after its assistant message but before the card was linked is already in
+      // the conversation, so only the card and searchable history still need it.
+      const unlinkedResults = new Map(
+        this.session.rawHistoryEntries.flatMap(({ id, message }) =>
+          message.role === "toolResult" ? [[message.toolCallId, { id, message }] as const] : [],
+        ),
+      );
+      for (const tool of this.tools.values()) {
+        if (tool.status === "streaming" || tool.resultMessageId !== undefined) continue;
+        const result = unlinkedResults.get(tool.toolCallId);
+        if (!result) continue;
+        const nextTool: Exclude<SessionProtocolToolRun, { status: "streaming" }> =
+          tool.status === "queued" || tool.status === "running"
+            ? {
+                ...tool,
+                status: result.message.isError ? "failed" : "succeeded",
+                finishedAt: result.message.timestamp,
+                resultMessageId: result.id,
+              }
+            : { ...tool, resultMessageId: result.id };
+        this.tools.set(tool.id, nextTool);
+        recoveredTools.push({
+          tool: nextTool,
+          result: { historyEntryId: result.id, message: result.message },
+        });
       }
       await this.commitSnapshot({ removeMissingAgents: true });
       for (const { tool, result } of recoveredTools) {
@@ -2971,19 +2994,12 @@ class LocalHostedSessionHandle implements LocalHostedSession {
                   finishedAt,
                   error: event.errorMessage,
                 }
-              : event.outcome === "skipped"
-                ? {
-                    ...operation,
-                    status: "skipped",
-                    finishedAt,
-                    reason: "no-eligible-history",
-                  }
-                : {
-                    ...operation,
-                    status: "cancelled",
-                    finishedAt,
-                    reason: "interrupted",
-                  };
+              : {
+                  ...operation,
+                  status: "cancelled",
+                  finishedAt,
+                  reason: "interrupted",
+                };
           this.operations.set(operation.id, finishedOperation);
           await this.emitPatch("maintenance", [
             { type: "operation.set", operation: structuredClone(finishedOperation) },
@@ -2995,21 +3011,31 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         }
 
         const previousEpoch = this.timeline.epoch;
-        const notices = new Map(
-          this.timeline.items.flatMap((item) =>
-            item.type === "notice" && item.notice.subject.type === "message"
-              ? [[item.notice.subject.id, item] as const]
-              : [],
-          ),
-        );
+        // Retained messages keep how they appeared before: the message, its notices, or both.
+        const messageItems = new Map<string, SessionProtocolTimelineItem[]>();
+        for (const item of this.timeline.items) {
+          const messageId =
+            item.type === "message"
+              ? item.messageId
+              : item.type === "notice" && item.notice.subject.type === "message"
+                ? item.notice.subject.id
+                : undefined;
+          if (messageId !== undefined)
+            messageItems.set(messageId, [...(messageItems.get(messageId) ?? []), item]);
+        }
         this.timeline = { epoch: previousEpoch + 1, sequence: 0, items: [] };
         this.tools.clear();
         this.operations.clear();
         this.facets.clear();
         this.draftAssistantMessage = undefined;
         for (const entry of this.session.rawHistoryEntries) {
-          const notice = notices.get(entry.id);
-          if (notice) this.appendNoticeTimelineItem(notice.id, notice.createdAt, notice.notice);
+          const items = messageItems.get(entry.id);
+          if (items)
+            for (const item of items)
+              this.timeline.items.push({
+                ...item,
+                ...this.nextTimelineItemBase(item.id, item.createdAt),
+              });
           else if (!hasToolRecoveryMetadata(entry.message))
             this.appendMessageTimelineItem(entry.id, entry.message.timestamp);
         }

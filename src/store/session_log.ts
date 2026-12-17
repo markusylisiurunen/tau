@@ -6,10 +6,9 @@ import type { Message, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai
 import { z } from "zod";
 import type { AgentState, HistoryEntry } from "../core/agent/agent_runtime.js";
 import { buildToolRecoveryUserMessage, completeToolResults } from "../core/agent/tool_recovery.js";
-import { isNotLegacyContinuation } from "../core/session/compaction.js";
 import { Transcript } from "../core/session/transcript.js";
 import {
-  getSummaryCompactionMetadataFromMessage,
+  getCompactionMetadataFromMessage,
   hasToolRecoveryMetadata,
 } from "../core/utils/user_metadata.js";
 import {
@@ -173,12 +172,9 @@ function applyHandoff<T extends { id: string; message: unknown }>(
   note: T,
 ): T[] {
   const at = previous.findIndex((item) => item.id === through);
-  if (at < 0 || !getSummaryCompactionMetadataFromMessage(note.message as Message))
+  if (at < 0 || !getCompactionMetadataFromMessage(note.message as Message))
     throw new Error("invalid handoff boundary or note");
-  return [
-    note,
-    ...previous.slice(at + 1).filter((item) => isNotLegacyContinuation(item as HistoryEntry)),
-  ];
+  return [note, ...previous.slice(at + 1)];
 }
 
 function sessionChange(
@@ -595,7 +591,8 @@ export class SessionLog {
     await this.append(line);
   }
 
-  async initialize(next: Snapshot, legacy = false) {
+  /** `incomplete` names the agents whose earlier conversation was already discarded. */
+  async initialize(next: Snapshot, incomplete: ReadonlySet<string> = new Set()) {
     if (this.snapshot) throw new Error("session log already initialized");
     const path = `${this.path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
     const fresh = new SessionLog(this.sessionId, this.path);
@@ -617,23 +614,12 @@ export class SessionLog {
           fresh.prepare(recordSchema.parse(line), bytes.length)();
         };
         const line = sessionChange(undefined, next);
-        if (
-          legacy &&
-          (next.timeline.epoch > 1 ||
-            conversationEntries(next).some((e) =>
-              getSummaryCompactionMetadataFromMessage(e.message),
-            ))
-        )
-          line.incomplete = true;
+        if (incomplete.has(this.sessionId)) line.incomplete = true;
         await write(line);
         for (const [agentId, state] of this.workers) {
           if (!Object.hasOwn(next.agents, agentId)) continue;
           const worker = workerChange(undefined, state);
-          if (
-            legacy &&
-            state.historyEntries.some((e) => getSummaryCompactionMetadataFromMessage(e.message))
-          )
-            worker.incomplete = true;
+          if (incomplete.has(agentId)) worker.incomplete = true;
           await write(worker);
         }
         await file.sync();

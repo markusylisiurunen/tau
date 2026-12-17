@@ -33,5 +33,3 @@ export function createMemorySubagentStateStore(): SubagentStateStore {
     },
   };
 }
-
-export class InvalidSubagentStateError extends Error {}

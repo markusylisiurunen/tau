@@ -2612,9 +2612,7 @@ export class SessionChatController {
 
     try {
       const result = await this.session.compact();
-      if (result.status === "scheduled") {
-        this.view.showFooterNotice("compaction requested for the next step", "default");
-      } else if (result.snapshot.revision > this.snapshot.revision) {
+      if (result.snapshot.revision > this.snapshot.revision) {
         this.renderCompactedSnapshot(result.snapshot);
       }
     } catch (error) {

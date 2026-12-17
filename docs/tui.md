@@ -29,7 +29,7 @@ Escape interrupts the session, and Ctrl+C does not. Pressing Enter twice on an e
 | --- | --- |
 | `/new` | Start another session in the same environment. |
 | `/diff [git diff args]` | Review changes in the browser. |
-| `/compact` | Start a fresh context window at the next safe point. |
+| `/compact` | Start a fresh context window while no turn is running. |
 | `/auto-compact [tokens\|default]` | Show or set the automatic-compaction threshold. |
 | `/reload` | Reload configuration and content from the execution environment. |
 | `/persona:<id>`, `/prompt:<id>`, `/theme:<id>` | Switch persona, fill the editor from a prompt, or switch theme for this run. |

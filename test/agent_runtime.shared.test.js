@@ -1026,35 +1026,6 @@ describe("AgentRuntime", () => {
     ).toEqual([expect.stringContaining("note"), "second", "wait for approval"]);
   });
 
-  it("keeps a completed response when a scheduled handoff fails", async () => {
-    const { runtime, persona, events } = createRuntime();
-    const started = deferred();
-    const gate = deferred();
-    setStreams(runtime, [
-      {
-        async *[Symbol.asyncIterator]() {
-          started.resolve();
-          await gate.promise;
-          yield* [];
-        },
-        async result() {
-          return createAssistant(persona, "finished");
-        },
-      },
-      ...Array.from({ length: 2 }, () => createStream([], undefined, new Error("no summary"))),
-    ]);
-    const running = runtime.submit("task");
-    await started.promise;
-    runtime.requestCompaction();
-    gate.resolve();
-    const result = await running;
-    expect(result.finalMessage.content[0].text).toBe("finished");
-    expect(events).toContainEqual(
-      expect.objectContaining({ type: "compaction_end", reason: "manual", outcome: "failed" }),
-    );
-    expect(runtime.rawHistory).toHaveLength(2);
-  });
-
   it("rejects instruction insertion during manual compaction and accepts it afterwards", async () => {
     const { runtime, persona } = createRuntime();
     setStreams(runtime, [createStream([], createAssistant(persona, "answer"))]);
@@ -1111,10 +1082,6 @@ describe("AgentRuntime", () => {
     ]);
     await runtime.submit("investigate");
     await runtime.commitSystemMessage("keep validating", { type: "instruction", version: 1 });
-    await runtime.commitSystemMessage("obsolete", {
-      type: "auto-compaction-continuation",
-      version: 1,
-    });
     const userId = runtime.rawHistoryEntriesSnapshot[0].id;
     const before = structuredClone(runtime.rawHistory);
     await runtime.compact();
@@ -1178,6 +1145,7 @@ describe("AgentRuntime", () => {
       await expect(runtime.compact({ signal: controller.signal })).rejects.toThrow();
       expect(runtime.snapshot()).toEqual(before);
       expect(execute).not.toHaveBeenCalled();
+      if (failure === "tool-call") expect(stream).toHaveBeenCalledTimes(2);
       expect(stream.mock.calls[0][0].tools).toEqual(runtime.spec.tools.schemas);
     },
   );

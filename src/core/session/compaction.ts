@@ -1,6 +1,4 @@
-import { isSystemCompactionContinuation } from "../../protocol/system_message.js";
 import type { HistoryEntry } from "../agent/agent_runtime.js";
-import { hasAutoCompactionContinuationMetadata } from "../utils/user_metadata.js";
 
 export const COMPACTION_CONTINUATION_GUIDANCE = `You are continuing the same session in a fresh context window. The note below is your own handoff, not a new request. Follow any newer input. Recover enough context to finish the work without repeating actions.
 
@@ -44,14 +42,5 @@ export function prepareSessionCompaction(entries: readonly HistoryEntry[]) {
       message.role === "toolResult",
   );
   if (last < 0) return undefined;
-  return {
-    covered: entries.slice(0, last + 1).filter(isNotLegacyContinuation),
-    pending: entries.slice(last + 1).filter(isNotLegacyContinuation),
-  };
-}
-
-export function isNotLegacyContinuation({ message }: HistoryEntry): boolean {
-  return (
-    !hasAutoCompactionContinuationMetadata(message) && !isSystemCompactionContinuation(message)
-  );
+  return { covered: entries.slice(0, last + 1), pending: entries.slice(last + 1) };
 }

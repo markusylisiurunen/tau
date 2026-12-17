@@ -2,7 +2,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import { z } from "zod";
 
 export type SystemMessageMetadata = {
-  type: "instruction" | "auto-compaction-continuation";
+  type: "instruction";
   version: 1;
 };
 
@@ -18,7 +18,7 @@ const intermediateSystemMessageSchema = z.strictObject({
   content: z.string(),
   timestamp: z.number().finite(),
   metadata: z.strictObject({
-    type: z.enum(["instruction", "auto-compaction-continuation"]),
+    type: z.literal("instruction"),
     version: z.literal(1),
   }),
 });
@@ -29,12 +29,6 @@ export function parseIntermediateSystemMessage(value: unknown): IntermediateSyst
 
 export function isIntermediateSystemMessage(value: unknown): value is IntermediateSystemMessage {
   return intermediateSystemMessageSchema.safeParse(value).success;
-}
-
-export function isSystemCompactionContinuation(message: Message): boolean {
-  return (
-    isIntermediateSystemMessage(message) && message.metadata.type === "auto-compaction-continuation"
-  );
 }
 
 export function projectSystemMessage(message: Message): Message {

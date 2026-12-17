@@ -20,11 +20,6 @@ export type TauAutoCompactionUserMetadata = {
   retainedMessageCount: number;
 };
 
-export type TauAutoCompactionContinuationUserMetadata = {
-  type: "auto-compaction-continuation";
-  version: 1;
-};
-
 export type TauToolRecoveryUserMetadata = {
   type: "tool-recovery";
   version: 1;
@@ -41,7 +36,6 @@ export type TauSummaryCompactionUserMetadata =
 export type TauUserMetadata =
   | TauCompactionUserMetadata
   | TauAutoCompactionUserMetadata
-  | TauAutoCompactionContinuationUserMetadata
   | TauToolRecoveryUserMetadata
   | TauDiffReviewUserMetadata;
 
@@ -96,8 +90,6 @@ function parseMetadataRecord(value: unknown): TauUserMetadata {
       return parseCompactionMetadataRecord(record);
     case "auto-compaction":
       return parseAutoCompactionMetadataRecord(record);
-    case "auto-compaction-continuation":
-      return parseAutoCompactionContinuationMetadataRecord(record);
     case "tool-recovery":
       return parseToolRecoveryMetadataRecord(record);
     case "diff-review":
@@ -150,20 +142,6 @@ function parseAutoCompactionMetadataRecord(
     summary: record.summary,
     cutType: record.cutType,
     retainedMessageCount: record.retainedMessageCount,
-  };
-}
-
-function parseAutoCompactionContinuationMetadataRecord(
-  record: Record<string, unknown>,
-): TauAutoCompactionContinuationUserMetadata {
-  if (record.version !== 1) {
-    throw new Error(
-      "invalid tau user metadata: unsupported auto-compaction continuation metadata version",
-    );
-  }
-  return {
-    type: "auto-compaction-continuation",
-    version: 1,
   };
 }
 
@@ -368,12 +346,6 @@ export function getSummaryCompactionMetadataFromMessage(
         metadata.type === "compaction" || metadata.type === "auto-compaction",
     )
     .at(-1);
-}
-
-export function hasAutoCompactionContinuationMetadata(message: Message): boolean {
-  return getTauUserMetadataFromMessage(message).some(
-    (metadata) => metadata.type === "auto-compaction-continuation",
-  );
 }
 
 export function hasToolRecoveryMetadata(message: Message): boolean {

@@ -12,7 +12,6 @@ import type {
 } from "@earendil-works/pi-ai";
 import {
   type IntermediateSystemMessage,
-  isSystemCompactionContinuation,
   parseIntermediateSystemMessage,
   projectSystemMessage,
   type SystemMessageMetadata,
@@ -41,7 +40,6 @@ import type { TauStreamOptions } from "../utils/streaming_settings.js";
 import { bytesToTokens, estimateMessageTokens } from "../utils/token.js";
 import {
   formatTauUserText,
-  hasAutoCompactionContinuationMetadata,
   isTauUserMessageHidden,
   prependTauHiddenSystemMessages,
   stripTauUserMetadataFromMessage,
@@ -332,7 +330,6 @@ export class AgentRuntime {
   private submitPending = false;
   private historyCommitPending?: "user" | "system" | "assistant";
   private manualCompactionPending = false;
-  private compactionRequested = false;
   private stopAtBoundaryRequested = false;
   private pendingSteering: Array<{
     id: string;
@@ -594,11 +591,7 @@ export class AgentRuntime {
   }
 
   private get visibleHistoryEntries(): readonly HistoryEntry[] {
-    return this.historyEntries.filter(
-      (entry) =>
-        !hasAutoCompactionContinuationMetadata(entry.message) &&
-        !isTauUserMessageHidden(entry.message),
-    );
+    return this.historyEntries.filter((entry) => !isTauUserMessageHidden(entry.message));
   }
 
   get rawHistory(): readonly Message[] {
@@ -887,8 +880,6 @@ export class AgentRuntime {
             this.rejectPendingSteering(new Error("steering was not applied before the turn ended"));
           }
           await this.commitPendingRecords({ final: true });
-          if (this.compactionRequested && !controller.signal.aborted && !result.blocked)
-            await this.compactAtBoundary(controller.signal, turnSpec, true);
           return { ...initialResult, terminalResult: result };
         }
 
@@ -907,7 +898,6 @@ export class AgentRuntime {
       if (this.activeAbortController === controller) {
         this.activeAbortController = undefined;
         this.recordsJoinTurn = false;
-        this.compactionRequested = false;
         this.stopAtBoundaryRequested = false;
       }
     }
@@ -922,11 +912,6 @@ export class AgentRuntime {
 
   private async deliver(event: AgentEvent): Promise<void> {
     await this.eventSink(event);
-  }
-
-  requestCompaction(): void {
-    if (this.status !== "running") throw new Error("agent is not running");
-    this.compactionRequested = true;
   }
 
   async compact(options: { signal?: AbortSignal } = {}): Promise<void> {
@@ -992,7 +977,6 @@ export class AgentRuntime {
       message: { role: "user", content: [{ type: "text", text }], timestamp: this.clock.now() },
     };
     const result = { summaryHistoryEntryId: id, through: covered.at(-1)!.id };
-    this.compactionRequested = false;
     this.replaceHistoryEntries([entry, ...pending]);
     await this.deliver({
       type: "compaction_end",
@@ -1078,21 +1062,20 @@ export class AgentRuntime {
           throw new Error(final.errorMessage || "summarization was aborted.");
         }
 
-        if (
+        const toolCall =
           final.content.some((block) => block.type === "toolCall") ||
-          final.stopReason === "toolUse"
-        ) {
-          throw new Error("compaction returned a tool call instead of a checkpoint");
-        }
+          final.stopReason === "toolUse";
         const summary = extractAssistantText(final).trim();
-        if (final.stopReason === "stop" && summary) {
+        if (!toolCall && final.stopReason === "stop" && summary) {
           return summary;
         }
 
         if (attempt === COMPACTION_MAX_ATTEMPTS) {
           throw new Error(
-            final.errorMessage ||
-              (summary ? "summarization failed." : "summarization returned an empty response."),
+            toolCall
+              ? "compaction returned a tool call instead of a checkpoint"
+              : final.errorMessage ||
+                  (summary ? "summarization failed." : "summarization returned an empty response."),
           );
         }
       }
@@ -1178,7 +1161,7 @@ export class AgentRuntime {
 
     while (subturns < turnSettings.maxModelSubturns && !signal.aborted) {
       needsAnotherSubturn = false;
-      if (this.compactionRequested || this.shouldRunAutoCompaction(turnSettings)) {
+      if (this.shouldRunAutoCompaction(turnSettings)) {
         const failure = await this.compactAtBoundary(signal, turnSettings);
         if (failure) return failure;
         if (signal.aborted) break;
@@ -1212,10 +1195,6 @@ export class AgentRuntime {
       }
     }
 
-    if (this.compactionRequested && !signal.aborted) {
-      const failure = await this.compactAtBoundary(signal, turnSettings, true);
-      if (failure) return failure;
-    }
     const limitReached =
       needsAnotherSubturn && subturns >= turnSettings.maxModelSubturns && !signal.aborted;
     const limitMessage = limitReached
@@ -1233,24 +1212,12 @@ export class AgentRuntime {
   private async compactAtBoundary(
     signal: AbortSignal,
     settings: AgentTurnSpec,
-    finishing = false,
   ): Promise<AgentSubturnResult | undefined> {
-    const reason = this.compactionRequested ? "manual" : "threshold";
-    this.compactionRequested = false;
     try {
-      const handoff = await this.compactWindow(reason, signal, settings);
-      if (!handoff && reason === "manual") {
-        if (!finishing) this.compactionRequested = true;
-        else {
-          await this.deliver({ type: "compaction_start", reason });
-          await this.deliver({ type: "compaction_end", reason, outcome: "skipped" });
-        }
-      }
+      await this.compactWindow("threshold", signal, settings);
     } catch (error) {
       if (!(error instanceof CompactionSummaryError)) throw error;
       if (signal.aborted) return { aborted: true };
-      if (reason === "manual" && (finishing || !this.shouldRunAutoCompaction(settings)))
-        return undefined;
       return {
         aborted: false,
         blocked: {
@@ -1288,7 +1255,7 @@ export class AgentRuntime {
       return undefined;
     }
     const checkpointIndex = entries.findIndex((entry) => entry.id === checkpoint.historyEntryId);
-    if (checkpointIndex <= this.findLatestAutoCompactionContinuationIndex()) {
+    if (checkpointIndex < 0) {
       return undefined;
     }
 
@@ -1302,19 +1269,6 @@ export class AgentRuntime {
       }
       return total + estimateMessageTokens(message);
     }, checkpoint.tokens);
-  }
-
-  private findLatestAutoCompactionContinuationIndex(): number {
-    for (let index = this.historyEntries.length - 1; index >= 0; index -= 1) {
-      if (
-        hasAutoCompactionContinuationMetadata(this.historyEntries[index]!.message) ||
-        isSystemCompactionContinuation(this.historyEntries[index]!.message)
-      ) {
-        return index;
-      }
-    }
-
-    return -1;
   }
 
   private async *runSingleSubturn(

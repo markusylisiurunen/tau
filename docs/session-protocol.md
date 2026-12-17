@@ -146,7 +146,7 @@ Every request has `params`, even if empty. All `session.*` methods take `session
 | `session.resolvePrompt` | Load a prompt body. |
 | `session.autocompletePaths` | Suggest paths from the execution environment. |
 | `session.reload` | Reload configuration and content. |
-| `session.compact` | Pass only `sessionId`. Returns `{ status: "scheduled" }` during a turn or `{ status: "compacted", snapshot }` while idle. Watch for the compaction reset. |
+| `session.compact` | Pass only `sessionId`. Works only while no turn is running and returns `{ snapshot }`. Watch for the compaction reset. |
 | `session.interruptSubagent` | Interrupt one subagent's run. |
 | `session.ephemeral.create` | Create an unsaved agent context. |
 | `session.ephemeral.submit` | Run or continue an ephemeral thread. |

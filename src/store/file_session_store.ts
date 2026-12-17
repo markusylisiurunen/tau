@@ -120,10 +120,6 @@ export class FileSessionStore implements SessionStore {
             throw new Error("missing parent session or mismatched worker id");
           await log.saveWorker(state, through);
         }),
-      remove: (id) =>
-        this.withLog(sessionId, async (log) => {
-          if (log.workers.delete(id)) await log.replace(log.snapshot!);
-        }),
     };
   }
 
@@ -150,7 +146,7 @@ export class FileSessionStore implements SessionStore {
     const validated = validateSessionStoreSnapshot(snapshot);
     await this.withLog(validated.sessionId, async (log) => {
       assertExpectedSessionRevision(validated.sessionId, options.expectedRevision, log.snapshot);
-      await log.commit(validated, options.window);
+      await log.commit(validated, options.through);
     });
   }
 
@@ -226,8 +222,7 @@ export class FileSessionStore implements SessionStore {
         throw new InvalidSubagentStateError(`invalid subagent state: ${id}`, { cause: error });
       }
     }
-    await log.replace(snapshot, true);
-    // The synced log now owns these messages. A later rewind must not leave a second copy.
+    await log.initialize(snapshot, true);
     await rm(legacyPath);
     for (const id of log.workers.keys())
       await rm(join(`${legacyPath}.subagents`, snapshotFilename(id)));

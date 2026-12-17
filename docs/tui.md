@@ -28,7 +28,6 @@ Escape interrupts the session, and Ctrl+C does not. Pressing Enter twice on an e
 | Command | Behavior |
 | --- | --- |
 | `/new` | Start another session in the same environment. |
-| `/rewind` | Remove an earlier message and everything after it. |
 | `/diff [git diff args]` | Review changes in the browser. |
 | `/compact` | Start a fresh context window at the next safe point. |
 | `/auto-compact [tokens\|default]` | Show or set the automatic-compaction threshold. |

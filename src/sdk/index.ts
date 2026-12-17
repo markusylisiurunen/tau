@@ -120,7 +120,6 @@ export type {
   TauSdkSessionRecordResult,
   TauSdkSessionReloadResult,
   TauSdkSessionRetryResult,
-  TauSdkSessionRewindResult,
   TauSdkSessionSampleInput,
   TauSdkSessionSampleResult,
   TauSdkSessionSetAutoCompactThresholdResult,

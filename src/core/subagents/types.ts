@@ -71,7 +71,6 @@ export type SubagentStateSnapshot = {
   };
   workingDirectory: string;
   createdAt: number;
-  originHistoryEntryId: string;
   externalSessionId?: string;
   run: SubagentRunSnapshot;
   costTotal: number;

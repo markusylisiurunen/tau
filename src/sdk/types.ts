@@ -26,7 +26,6 @@ import type {
   SessionProtocolRequestId,
   SessionProtocolResolvePromptResult,
   SessionProtocolRetryResult,
-  SessionProtocolRewindResult,
   SessionProtocolSampleParams,
   SessionProtocolSampleResult,
   SessionProtocolSessionSummary,
@@ -69,7 +68,6 @@ export type TauSdkSessionSetAutoCompactThresholdResult = SessionProtocolSettings
 export type TauSdkSessionSetReasoningResult = SessionProtocolSettingsUpdateResult;
 export type TauSdkSessionSetPersonaResult = SessionProtocolSnapshot;
 export type TauSdkSessionCompactResult = SessionProtocolCompactResult;
-export type TauSdkSessionRewindResult = SessionProtocolRewindResult;
 export type TauSdkSessionReloadResult = SessionProtocolReloadResult;
 export type TauSdkResolvePromptResult = SessionProtocolResolvePromptResult;
 export type TauSdkAutocompletePathsResult = SessionProtocolAutocompletePathsResult;
@@ -227,7 +225,6 @@ export type TauSdkSession = {
   }): Promise<TauSdkAutocompletePathsResult>;
   reload(): Promise<TauSdkSessionReloadResult>;
   compact(): Promise<TauSdkSessionCompactResult>;
-  rewindToHistoryEntryId(historyEntryId: string): Promise<TauSdkSessionRewindResult>;
   interruptSubagent(subagentId: string): Promise<TauSdkSessionInterruptSubagentResult>;
   createEphemeralContext(options: {
     workingDirectory?: string;

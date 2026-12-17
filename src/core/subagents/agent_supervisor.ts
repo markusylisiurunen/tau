@@ -32,7 +32,6 @@ type RegisterOptions = {
   notifyOnCompletion: boolean;
   agents: AgentsPackageOptions;
   title: string;
-  originHistoryEntryId: string;
   config: SessionRuntimeSettings;
   backend: ToolExecutionBackend;
   jobs: AgentJobRegistry;
@@ -64,7 +63,6 @@ type SubagentRecord = {
   model: SubagentStateSnapshot["model"];
   workingDirectory: string;
   createdAt: number;
-  originHistoryEntryId: string;
   externalSessionId?: string;
   personaId?: string;
   runtime: SubagentRuntime;
@@ -102,7 +100,6 @@ export class AgentSupervisor {
     SubagentRecord | { kind: "main"; id: string; parentId: null; depth: 0; runtime: AgentRuntime }
   >();
   private readonly deps: CoreDeps;
-  private mainLaunchEpoch = 0;
   private disposed = false;
 
   constructor(
@@ -161,7 +158,7 @@ export class AgentSupervisor {
 
   prepareSpawn(callerId: string): number {
     if (this.disposed) throw new AgentRequestError("operation_failed", "Agent pool is disposed");
-    if (callerId === this.mainAgentId) return this.mainLaunchEpoch;
+    if (callerId === this.mainAgentId) return 0;
     const parent = this.requireRecord(callerId);
     if (!parent.canDelegate || parent.subtreeStops > 0 || parent.run.interruptRequested)
       throw new AgentRequestError("operation_failed", "Agent cannot delegate");
@@ -171,28 +168,8 @@ export class AgentSupervisor {
   /** Stops the workers in memory. Their saved state stays for the next time the session opens. */
   dispose(): void {
     this.disposed = true;
-    this.mainLaunchEpoch++;
     for (const record of this.records.values()) record.runtime.dispose();
     this.records.clear();
-  }
-
-  /** Drops workers whose origin is gone and returns their IDs for {@link forget}. */
-  removeOrigins(originHistoryEntryIds: ReadonlySet<string>): string[] {
-    const removed: string[] = [];
-    this.mainLaunchEpoch++;
-    for (const record of this.delegatedRecords()) {
-      const id = record.id;
-      if (!originHistoryEntryIds.has(record.originHistoryEntryId)) continue;
-      removed.push(id);
-      this.records.delete(id);
-      record.runtime.dispose();
-    }
-    return removed;
-  }
-
-  /** Deletes the saved state of removed workers, after the parent has committed their removal. */
-  async forget(ids: readonly string[]): Promise<void> {
-    for (const id of ids) await this.options.store.remove(id);
   }
 
   getCapacity(): SubagentCapacitySnapshot {
@@ -293,7 +270,6 @@ export class AgentSupervisor {
       model: runtime.model,
       workingDirectory,
       createdAt,
-      originHistoryEntryId: parent?.originHistoryEntryId ?? options.originHistoryEntryId,
       ...(saved?.externalSessionId ? { externalSessionId: saved.externalSessionId } : {}),
       personaId: options.personaId,
       runtime,
@@ -339,7 +315,6 @@ export class AgentSupervisor {
           agents,
           parentId: state.parentId,
           title: state.title,
-          originHistoryEntryId: state.originHistoryEntryId,
           notifyOnCompletion: state.parentId === this.mainAgentId && options.notifyOnCompletion,
           personaId: agents.persona.id,
         },
@@ -730,7 +705,6 @@ export class AgentSupervisor {
       model: { ...record.model },
       workingDirectory: record.workingDirectory,
       createdAt: record.createdAt,
-      originHistoryEntryId: record.originHistoryEntryId,
       ...(record.externalSessionId ? { externalSessionId: record.externalSessionId } : {}),
       run: structuredClone(record.run),
       costTotal: record.costTotal,

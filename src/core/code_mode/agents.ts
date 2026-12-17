@@ -153,7 +153,6 @@ export function createUnavailableAgentsPackage(delegation: Availability): CodeMo
 export function createAgentsPackage(
   options: AgentsPackageOptions,
   capabilities: AgentCapabilities,
-  originHistoryEntryId: string,
 ): CodeModePackage {
   const supervisor = options.supervisor.scope(options.callerId);
   const notifications = capabilities.completionNotifications;
@@ -204,7 +203,6 @@ export function createAgentsPackage(
         agents: options,
         prompt,
         title: input.title,
-        originHistoryEntryId,
         personaId: options.persona.id,
       });
     }),

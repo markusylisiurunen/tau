@@ -252,7 +252,6 @@ it("gives each ephemeral thread and fork its own jobs", async () => {
       {
         agentId: thread.runtime.agentIdValue,
         turnId: "turn",
-        assistantMessageId: "message",
         signal: new AbortController().signal,
         emitActivity: async () => {},
       },

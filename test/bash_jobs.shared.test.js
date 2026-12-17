@@ -8,7 +8,6 @@ const context = (signal = new AbortController().signal) => ({
   emitActivity: async () => {},
   agentId: "agent",
   turnId: "turn",
-  assistantMessageId: "message",
 });
 const outputMetadata = (text) => [
   `~${Math.floor(Buffer.byteLength(text, "utf8") / 6)} tokens`,

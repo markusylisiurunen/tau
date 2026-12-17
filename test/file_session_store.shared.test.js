@@ -107,8 +107,6 @@ describe("FileSessionStore", () => {
       };
       await states.save("child", state);
       await expect(store.subagentStates("session-1").read("child")).resolves.toEqual(state);
-      await states.remove("child");
-      await expect(states.read("child")).resolves.toBeUndefined();
     });
   });
 
@@ -611,7 +609,6 @@ describe("FileSessionStore", () => {
         workingDirectory: "/tmp/project",
         availability: "idle",
         createdAt: 1,
-        originHistoryEntryId: "entry-1",
         run: {
           revision: 1,
           status: "succeeded",
@@ -633,7 +630,11 @@ describe("FileSessionStore", () => {
       const expected = createSnapshot("session-1", "hello");
       expected.agents["agent-1"] = { ...baseAgent, externalSessionId: sessionId };
       const legacy = createSnapshot("session-1", "hello");
-      legacy.agents["agent-1"] = { ...baseAgent, claudeCodeSessionId: sessionId };
+      legacy.agents["agent-1"] = {
+        ...baseAgent,
+        originHistoryEntryId: "entry-1",
+        claudeCodeSessionId: sessionId,
+      };
       await mkdir(directory, { recursive: true });
       await writeFile(
         join(directory, "c2Vzc2lvbi0x.json"),

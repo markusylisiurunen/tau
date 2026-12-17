@@ -49,7 +49,7 @@ The in-process client accepts `persona`, `reasoning`, `noAgentContextFiles`, `re
 | Stop work | `interrupt`, `interruptSubagent` |
 | Read state | `snapshot`, `pendingUserMessages`, `subagentActivities` |
 | Change settings | `setPersona`, `setReasoning`, `setAutoCompactThreshold`, `reload` |
-| Manage context | `compact`, `rewindToHistoryEntryId` |
+| Manage context | `compact` |
 | Use the environment | `exec`, `autocompletePaths`, `resolvePrompt` |
 | Call a model | `sample`, `createEphemeralContext`, `submitEphemeralThread`, `closeEphemeralContext` |
 | Finish | `unobserve` |

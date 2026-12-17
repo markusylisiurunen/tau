@@ -10,7 +10,6 @@ export type Command = (
   | { type: "copyCode" }
   | { type: "exit" }
   | { type: "new" }
-  | { type: "rewind" }
   | { type: "diff"; argsText: string }
   | { type: "compact" }
   | { type: "reload" }
@@ -50,7 +49,6 @@ export interface CommandDispatchContext {
   copyCode: () => Promise<void>;
   exit: () => void;
   newSession: () => Promise<void>;
-  rewind: () => void;
   diff: (argsText: string) => Promise<void> | void;
   compact: () => Promise<void>;
   reload: () => Promise<void>;
@@ -228,20 +226,6 @@ export function createCommandRegistry(): CommandRegistry<CommandDispatchContext>
       return { type: "new", extra };
     },
     run: (ctx) => ctx.newSession(),
-  });
-
-  registry.register({
-    id: "rewind",
-    usage: "/rewind",
-    description: "rewind context to an earlier user message",
-    autocompleteDescription: "choose an earlier user message",
-    argument: "none",
-    parse: (raw) => {
-      const { command, extra } = splitCommandInput(raw);
-      if (command !== "/rewind") return null;
-      return { type: "rewind", extra };
-    },
-    run: (ctx) => ctx.rewind(),
   });
 
   registry.register({

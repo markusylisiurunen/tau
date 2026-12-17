@@ -8,8 +8,6 @@ import {
   type CancelledSteeringSubmission,
   createAgentSpec,
   type HistoryEntry,
-  type RewindCandidate,
-  type RewindResult,
   type SteeringSubmission,
 } from "../agent/agent_runtime.js";
 import { type AgentCapabilities, mainAgentCapabilities } from "../agent/capabilities.js";
@@ -180,12 +178,6 @@ export class ChatRuntime {
             event.historyEntryId,
             event.toolCall,
           );
-        if (event.type === "history_rewound") {
-          const removed = this.supervisor.removeOrigins(new Set(event.removedEntryIds));
-          // Commit the removal before deleting saved state that recovery would otherwise need.
-          await options.eventSink(event);
-          return await this.supervisor.forget(removed);
-        }
         await options.eventSink(event);
       },
       clock: this.deps.clock,
@@ -295,17 +287,6 @@ export class ChatRuntime {
     if (state.availability === "running") this.userInterruptedSubagents.add(id);
     await this.supervisor.interrupt(id);
     return true;
-  }
-
-  listRewindCandidates(): RewindCandidate[] {
-    return this.agent.listRewindCandidates();
-  }
-
-  async rewindToHistoryEntryId(historyEntryId: string): Promise<RewindResult | undefined> {
-    if (this.supervisor.getActiveCount() > 0) {
-      throw new Error("cannot rewind while subagents are running");
-    }
-    return await this.agent.rewindToHistoryEntryId(historyEntryId);
   }
 
   async sample(input: ModelSampleInput): Promise<AssistantMessage> {

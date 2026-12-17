@@ -30,7 +30,6 @@ async function runTool(tool, code, abortSignal = signal()) {
     {
       agentId: "mcp-test-agent",
       turnId: "turn",
-      assistantMessageId: "assistant",
       signal: abortSignal,
       emitActivity: async (activity) => activities.push(activity),
     },

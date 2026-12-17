@@ -62,4 +62,4 @@ if (answer.type === "choice" && Object.hasOwn(criteria, answer.choice)) {
 }
 ```
 
-An unknown or rewound ID fails with `unknown_entry`. An invalid content cursor fails with `invalid_cursor`.
+An unknown ID fails with `unknown_entry`. An invalid content cursor fails with `invalid_cursor`.

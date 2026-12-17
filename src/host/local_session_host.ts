@@ -75,7 +75,6 @@ import type {
   SessionProtocolReloadResult,
   SessionProtocolResolvePromptParams,
   SessionProtocolResolvePromptResult,
-  SessionProtocolRewindResult,
   SessionProtocolSampleParams,
   SessionProtocolSampleResult,
   SessionProtocolSessionSummary,
@@ -108,7 +107,7 @@ import {
   isIntermediateSystemMessage,
 } from "../protocol/system_message.js";
 import { LEGACY_SESSION_MODEL_CONTEXT_KEY } from "../store/session_snapshot_migrations.js";
-import type { SessionStore, SessionWindowChange } from "../store/session_store.js";
+import type { SessionStore } from "../store/session_store.js";
 import { ClientToolBroker } from "./client_tool_broker.js";
 import {
   createExecutionEnvironmentSubagentPromptResolver,
@@ -898,7 +897,7 @@ type ActiveLogicalTurn = {
 
 type SessionProtocolSimpleDeltaCause = Exclude<
   SessionProtocolDeltaCause,
-  { type: "compaction" | "rewind" | "resync" }
+  { type: "compaction" | "resync" }
 >["type"];
 
 type LocalDeltaCause = SessionProtocolSimpleDeltaCause | SessionProtocolDeltaCause;
@@ -1811,30 +1810,6 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     }
   }
 
-  async rewindToHistoryEntryId(historyEntryId: string): Promise<SessionProtocolRewindResult> {
-    this.assertActive();
-    if (this.isTurnRunning || this.pendingAcceptedTurnHistoryEntryIds.size)
-      throw new Error("cannot rewind with active or pending input");
-    if (
-      !this.timeline.items.some(
-        (item) => item.type === "message" && item.messageId === historyEntryId,
-      )
-    ) {
-      throw new Error("rewind failed");
-    }
-    return await this.runAgentStateMutation(async () => {
-      const result = await this.session.rewindToHistoryEntryId(historyEntryId);
-      if (!result) {
-        throw new Error("rewind failed");
-      }
-
-      return {
-        snapshot: await this.snapshot(),
-        ...result,
-      };
-    });
-  }
-
   async interruptSubagent(subagentId: string): Promise<SessionProtocolInterruptSubagentResult> {
     this.assertActive();
     return { found: await this.session.interruptSubagent(subagentId) };
@@ -2033,7 +2008,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   }
 
   private async commitSnapshot(
-    options: { removeMissingAgents?: boolean; window?: SessionWindowChange } = {},
+    options: { removeMissingAgents?: boolean; through?: string } = {},
   ): Promise<SessionProtocolSnapshot> {
     this.assertNotDisposed();
     this.reconcileProjections(options);
@@ -2052,7 +2027,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
     await this.store.commitSessionSnapshot(snapshot, {
       expectedRevision: this.persistedSnapshot?.revision ?? 0,
-      window: options.window,
+      through: options.through,
     });
     this.persistedSnapshot = cloneSessionProtocolSnapshot(snapshot);
     this.committedSnapshot = cloneSessionProtocolSnapshot(snapshot);
@@ -2763,25 +2738,6 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         );
         return;
       }
-      case "history_rewound": {
-        const rewindItem = this.timeline.items.find(
-          (item) => item.type === "message" && item.messageId === event.historyEntryId,
-        );
-        if (!rewindItem) {
-          throw new Error(`missing timeline item for rewind message '${event.historyEntryId}'`);
-        }
-        const cutoffSequence = rewindItem.sequence - 1;
-        this.timeline.items = this.timeline.items.filter((item) => item.sequence <= cutoffSequence);
-        const snapshot = await this.commitSnapshot({
-          removeMissingAgents: true,
-          window: { type: "rewind", id: event.historyEntryId },
-        });
-        this.emitSnapshotReset(
-          { type: "rewind", epoch: this.timeline.epoch, cutoffSequence },
-          snapshot,
-        );
-        return;
-      }
       case "assistant_final": {
         if (this.activeLogicalTurn) {
           this.activeLogicalTurn.response = event.message.content
@@ -3058,7 +3014,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
             this.appendMessageTimelineItem(entry.id, entry.message.timestamp);
         }
         const snapshot = await this.commitSnapshot({
-          window: { type: "handoff", through: event.result.through },
+          through: event.result.through,
         });
         this.emitSnapshotReset(
           {

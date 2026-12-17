@@ -73,7 +73,6 @@ export const SESSION_PROTOCOL_METHODS = [
   "session.autocompletePaths",
   "session.reload",
   "session.compact",
-  "session.rewind",
   "session.interruptSubagent",
   "session.ephemeral.create",
   "session.ephemeral.submit",
@@ -243,9 +242,6 @@ export type SessionProtocolAutocompletePathsParams = SessionProtocolSessionIdPar
 };
 export type SessionProtocolReloadParams = SessionProtocolSessionIdParams;
 export type SessionProtocolCompactParams = SessionProtocolSessionIdParams;
-export type SessionProtocolRewindParams = SessionProtocolSessionIdParams & {
-  historyEntryId: string;
-};
 export type SessionProtocolInterruptSubagentParams = SessionProtocolSessionIdParams & {
   subagentId: string;
 };
@@ -319,7 +315,6 @@ export type SessionProtocolParamsByMethod = {
   "session.autocompletePaths": SessionProtocolAutocompletePathsParams;
   "session.reload": SessionProtocolReloadParams;
   "session.compact": SessionProtocolCompactParams;
-  "session.rewind": SessionProtocolRewindParams;
   "session.interruptSubagent": SessionProtocolInterruptSubagentParams;
   "session.ephemeral.create": SessionProtocolEphemeralCreateParams;
   "session.ephemeral.submit": SessionProtocolEphemeralSubmitParams;
@@ -795,7 +790,7 @@ export type SessionProtocolTimeline = {
 
 type SessionProtocolOperationBase = {
   id: string;
-  kind: "auto-compaction" | "manual-compaction" | "reload" | "rewind";
+  kind: "auto-compaction" | "manual-compaction" | "reload";
   startedAt: number;
 };
 
@@ -1036,8 +1031,6 @@ export type SessionProtocolAgentRun = {
   };
   workingDirectory: string;
   createdAt: number;
-  /** The main-agent history entry whose turn started this subagent's tree. */
-  originHistoryEntryId: string;
   /** The external CLI session an external subagent resumes, once reported. */
   externalSessionId?: string;
   run: SessionProtocolAgentRunState;
@@ -1069,13 +1062,6 @@ export type SessionProtocolInterruptResult = {
 
 export type SessionProtocolCompactResult =
   { status: "scheduled" } | { status: "compacted"; snapshot: SessionProtocolSnapshot };
-export type SessionProtocolRewindResult = {
-  snapshot: SessionProtocolSnapshot;
-  historyEntryId: string;
-  text: string;
-  removedEntryIds: string[];
-};
-
 export type SessionProtocolReloadResult = {
   snapshot: SessionProtocolSnapshot;
   warnings: string[];
@@ -1149,7 +1135,6 @@ export type SessionProtocolResultByMethod = {
   "session.autocompletePaths": SessionProtocolAutocompletePathsResult;
   "session.reload": SessionProtocolReloadResult;
   "session.compact": SessionProtocolCompactResult;
-  "session.rewind": SessionProtocolRewindResult;
   "session.interruptSubagent": SessionProtocolInterruptSubagentResult;
   "session.ephemeral.create": SessionProtocolEphemeralCreateResult;
   "session.ephemeral.submit": SessionProtocolEphemeralSubmitResult;
@@ -1223,7 +1208,6 @@ export type SessionProtocolDeltaCause =
       epoch: number;
       kind: "auto" | "manual";
     }
-  | { type: "rewind"; epoch: number; cutoffSequence: number }
   | { type: "resync" };
 
 export type SessionProtocolChange =
@@ -1865,13 +1849,6 @@ const sessionProtocolAutocompletePathsParamsSchema = z
   })
   .strip();
 
-const sessionProtocolRewindParamsSchema = z
-  .object({
-    sessionId: nonEmptyStringSchema,
-    historyEntryId: historyEntryIdSchema,
-  })
-  .strip();
-
 const sessionProtocolInterruptSubagentParamsSchema = z
   .object({
     sessionId: nonEmptyStringSchema,
@@ -2304,7 +2281,7 @@ const sessionProtocolNoticeSchema = z
 
 const sessionProtocolOperationBaseSchema = {
   id: nonEmptyStringSchema,
-  kind: z.enum(["auto-compaction", "manual-compaction", "reload", "rewind"]),
+  kind: z.enum(["auto-compaction", "manual-compaction", "reload"]),
   startedAt: z.number().finite(),
 };
 
@@ -2523,7 +2500,6 @@ const sessionProtocolAgentRunSchema = z
       .strip(),
     workingDirectory: nonEmptyStringSchema,
     createdAt: z.number().finite(),
-    originHistoryEntryId: nonEmptyStringSchema,
     externalSessionId: nonEmptyStringSchema.optional(),
     run: sessionProtocolAgentRunStateSchema,
     costTotal: z.number().finite(),
@@ -2911,13 +2887,6 @@ const sessionProtocolDeltaCauseSchema = z.union([
       kind: z.enum(["auto", "manual"]),
     })
     .strip(),
-  z
-    .object({
-      type: z.literal("rewind"),
-      epoch: z.number().int().positive(),
-      cutoffSequence: z.number().int().nonnegative(),
-    })
-    .strip(),
   z.object({ type: z.literal("resync") }).strip(),
 ]);
 
@@ -3122,20 +3091,6 @@ const sessionProtocolDeltaMessageSchema = z
           code: "custom",
           path: ["cause"],
           message: "compaction cause must reset the snapshot to the next timeline epoch",
-        });
-      }
-    }
-    if (message.cause.type === "rewind") {
-      const { cutoffSequence, epoch } = message.cause;
-      if (
-        message.delta.type !== "snapshot.reset" ||
-        message.delta.snapshot.timeline.epoch !== epoch ||
-        message.delta.snapshot.timeline.items.some((item) => item.sequence > cutoffSequence)
-      ) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["cause"],
-          message: "rewind cause must reset and truncate the active timeline epoch",
         });
       }
     }
@@ -3468,15 +3423,6 @@ const sessionProtocolCompactResultSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("compacted"), snapshot: sessionProtocolSnapshotSchema }),
 ]);
 
-const sessionProtocolRewindResultSchema = z
-  .object({
-    snapshot: sessionProtocolSnapshotSchema,
-    historyEntryId: nonEmptyStringSchema,
-    text: z.string(),
-    removedEntryIds: z.array(nonEmptyStringSchema),
-  })
-  .strip();
-
 const sessionProtocolReloadResultSchema = z
   .object({
     snapshot: sessionProtocolSnapshotSchema,
@@ -3727,24 +3673,6 @@ function validateSnapshotResetCause(
   ) {
     throw new Error(
       `compaction delta previous epoch ${message.cause.previousEpoch} does not match current timeline epoch ${snapshot.timeline.epoch}`,
-    );
-  }
-  if (message.cause.type !== "rewind") {
-    return;
-  }
-  if (message.cause.epoch !== snapshot.timeline.epoch) {
-    throw new Error(
-      `rewind delta epoch ${message.cause.epoch} does not match current timeline epoch ${snapshot.timeline.epoch}`,
-    );
-  }
-  if (message.cause.cutoffSequence > snapshot.timeline.sequence) {
-    throw new Error(
-      `rewind delta cutoff sequence ${message.cause.cutoffSequence} exceeds current timeline sequence ${snapshot.timeline.sequence}`,
-    );
-  }
-  if (message.delta.snapshot.timeline.sequence !== snapshot.timeline.sequence) {
-    throw new Error(
-      `rewind delta timeline sequence ${message.delta.snapshot.timeline.sequence} does not preserve current timeline sequence ${snapshot.timeline.sequence}`,
     );
   }
 }
@@ -4623,10 +4551,6 @@ export function validateSessionProtocolParams(
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolCompactParams>;
 export function validateSessionProtocolParams(
-  method: "session.rewind",
-  params: unknown,
-): SessionProtocolParamsValidationResult<SessionProtocolRewindParams>;
-export function validateSessionProtocolParams(
   method: "session.interruptSubagent",
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolInterruptSubagentParams>;
@@ -4708,8 +4632,6 @@ export function validateSessionProtocolParams(
       return validateAutocompletePathsParams(params);
     case "session.compact":
       return validateSessionIdParams("session.compact", params);
-    case "session.rewind":
-      return validateRewindParams(params);
     case "session.interruptSubagent":
       return validateInterruptSubagentParams(params);
     case "session.ephemeral.create":
@@ -4760,8 +4682,6 @@ export function validateSessionProtocolResult(
       return validateResult(method, result, sessionProtocolReloadResultSchema);
     case "session.compact":
       return validateResult(method, result, sessionProtocolCompactResultSchema);
-    case "session.rewind":
-      return validateResult(method, result, sessionProtocolRewindResultSchema);
     case "session.interruptSubagent":
       return validateResult(method, result, sessionProtocolInterruptSubagentResultSchema);
     case "session.ephemeral.create":
@@ -5128,30 +5048,6 @@ function validateAutocompletePathsParams(
       sessionId: parsed.data.sessionId,
       query: parsed.data.query,
       limit: parsed.data.limit,
-    },
-  };
-}
-
-function validateRewindParams(
-  params: unknown,
-): SessionProtocolParamsValidationResult<SessionProtocolRewindParams> {
-  const parsed = sessionProtocolRewindParamsSchema.safeParse(params);
-  if (!parsed.success) {
-    const message = hasIssue(parsed.error, [], "invalid_type")
-      ? "session.rewind params must be an object"
-      : hasIssue(parsed.error, ["sessionId"])
-        ? "session.rewind params.sessionId must be a non-empty string"
-        : hasIssue(parsed.error, ["historyEntryId"])
-          ? "session.rewind params.historyEntryId must be a non-empty string"
-          : `session.rewind params are invalid: ${formatZodError(parsed.error)}`;
-    return invalidParams(message);
-  }
-
-  return {
-    ok: true,
-    value: {
-      sessionId: parsed.data.sessionId,
-      historyEntryId: parsed.data.historyEntryId,
     },
   };
 }

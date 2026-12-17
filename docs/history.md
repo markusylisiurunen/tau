@@ -8,9 +8,7 @@ Each host records its sessions in `~/.config/tau/history.sqlite`, in the host us
 
 A recording failure leaves a gap in history, but the session keeps running and later entries are still recorded. When the session closes, Tau reports the failure and keeps the session locked until that Tau process exits. `tau run` exits nonzero if its session's history is incomplete.
 
-Compaction keeps history as it is, so earlier work stays searchable. Rewind deletes entries from the rewind point on.
-
-Each [subagent](subagents.md) gets its own child session, which stays after a rewind.
+Compaction keeps history as it is, so earlier work stays searchable. Each [subagent](subagents.md) gets its own child session.
 
 ## Agent access
 

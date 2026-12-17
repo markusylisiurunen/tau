@@ -88,7 +88,7 @@ Render from `timeline.items`, because some model-visible messages have no timeli
 }
 ```
 
-`fromRevision` must match your revision. Apply all changes in order as one unit. A `snapshot.reset` carries a complete new snapshot, and its cause is `compaction`, `rewind`, or `resync`. If a revision is unexpected, stop applying and call `session.snapshot`.
+`fromRevision` must match your revision. Apply all changes in order as one unit. A `snapshot.reset` carries a complete new snapshot, and its cause is `compaction` or `resync`. If a revision is unexpected, stop applying and call `session.snapshot`.
 
 Three other channels are separate from the snapshot, are not saved, and are empty after recovery:
 
@@ -147,7 +147,6 @@ Every request has `params`, even if empty. All `session.*` methods take `session
 | `session.autocompletePaths` | Suggest paths from the execution environment. |
 | `session.reload` | Reload configuration and content. |
 | `session.compact` | Pass only `sessionId`. Returns `{ status: "scheduled" }` during a turn or `{ status: "compacted", snapshot }` while idle. Watch for the compaction reset. |
-| `session.rewind` | Remove a user message and everything after it. |
 | `session.interruptSubagent` | Interrupt one subagent's run. |
 | `session.ephemeral.create` | Create an unsaved agent context. |
 | `session.ephemeral.submit` | Run or continue an ephemeral thread. |

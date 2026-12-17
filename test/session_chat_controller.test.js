@@ -19,7 +19,6 @@ import { buildProjectContextBlock } from "../dist/core/utils/context_builder.js"
 import { SPEECH_TO_TEXT_CLIENT_MAX_DURATION_MS } from "../dist/core/utils/speech_to_text.js";
 import {
   formatTauUserText,
-  hasAutoCompactionContinuationMetadata,
   prependTauUserMetadata,
   splitTauUserText,
   stripTauUserDisplayText,
@@ -411,38 +410,6 @@ class FakeSession {
     };
   });
 
-  rewindToHistoryEntryId = vi.fn(async (historyEntryId) => {
-    const historyEntries = historyEntriesFromSnapshot(this.snapshotValue);
-    const historyIndex = historyEntries.findIndex((entry) => entry.id === historyEntryId);
-    const entry = historyEntries[historyIndex];
-    if (
-      historyIndex < 0 ||
-      entry.message.role !== "user" ||
-      hasAutoCompactionContinuationMetadata(entry.message)
-    ) {
-      throw new Error("rewind failed");
-    }
-    const removedEntryIds = historyEntries.slice(historyIndex).map((item) => item.id);
-    this.snapshotValue = updateSnapshot(this.snapshotValue, {
-      revision: this.snapshotValue.revision + 1,
-      historyEntries: historyEntries.slice(0, historyIndex),
-    });
-    const text =
-      typeof entry.message.content === "string"
-        ? stripTauUserDisplayText(entry.message.content)
-        : stripTauUserDisplayText(
-            entry.message.content
-              .filter((block) => typeof block === "string" || block.type === "text")
-              .map((block) => (typeof block === "string" ? block : block.text))
-              .join("\n\n"),
-          );
-    return {
-      snapshot: this.snapshotValue,
-      historyEntryId,
-      text,
-      removedEntryIds,
-    };
-  });
   interruptSubagent = vi.fn(async (subagentId) => ({
     found: subagentId === "subagent-1",
   }));
@@ -615,9 +582,6 @@ class FakeView {
   transcriptNotices = [];
   toolModels = [];
   localToolModels = [];
-  rewindPickerShows = [];
-  rewindPickerHideCount = 0;
-  removeMessagesFromCalls = [];
   status;
   statusUpdates = [];
   editorText = "";
@@ -643,9 +607,6 @@ class FakeView {
     this.toolModels = this.messages.flatMap((message) =>
       message.model.type === "tool" ? [structuredClone(message.model.tool)] : [],
     );
-  }
-  removeMessagesFrom(id) {
-    this.removeMessagesFromCalls.push(id);
   }
   addMessage(model, id = `view-${this.messages.length + 1}`) {
     if (model.type === "tool") {
@@ -766,12 +727,6 @@ class FakeView {
   }
   setEditorInputEnabled(enabled) {
     this.editorEnabledUpdates.push(enabled);
-  }
-  showRewindPicker(options) {
-    this.rewindPickerShows.push(options);
-  }
-  hideRewindPicker() {
-    this.rewindPickerHideCount += 1;
   }
   getEditorCursor() {
     return { line: 0, col: 0 };
@@ -1122,7 +1077,7 @@ describe("SessionChatController", () => {
     }
   });
 
-  it("merges ephemeral timeline items by sequence and truncates them on rewind", async () => {
+  it("merges ephemeral timeline items by sequence", async () => {
     const snapshot = createSnapshot([
       {
         id: "user-1",
@@ -1211,28 +1166,6 @@ describe("SessionChatController", () => {
       "ephemeral-2",
       "durable-3",
     ]);
-
-    const rewoundSnapshot = createProtocolSnapshot({
-      ...snapshot,
-      revision: 4,
-      messages: snapshot.messages,
-      timeline: {
-        epoch: 1,
-        sequence: 3,
-        items: snapshot.timeline.items,
-      },
-    });
-    for (const listener of session.listeners) {
-      listener(
-        createResetDelta(session.id, 3, rewoundSnapshot, {
-          type: "rewind",
-          epoch: 1,
-          cutoffSequence: 1,
-        }),
-      );
-    }
-
-    expect(view.messages.map((message) => message.id)).toEqual(["view-1", "user-1"]);
   });
 
   it("freezes the old transcript from auto-compaction metadata when the start delta was missed", async () => {
@@ -3768,84 +3701,5 @@ describe("SessionChatController", () => {
       tone: "error",
       content: ["snapshot unavailable"],
     });
-  });
-
-  it("rewinds session history from the selected user message", async () => {
-    const now = 10 * 24 * 60 * 60 * 1000;
-    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(now);
-    const session = new FakeSession(
-      createSnapshot([
-        {
-          id: "history-1",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: "first message" }],
-            timestamp: now - 2 * 60_000,
-          },
-        },
-        {
-          id: "assistant-1",
-          message: {
-            role: "assistant",
-            provider: "openai",
-            model: "gpt-5.5",
-            stopReason: "stop",
-            content: [{ type: "text", text: "first reply" }],
-          },
-        },
-        {
-          id: "history-2",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: "second message" }],
-            timestamp: now - 30_000,
-          },
-        },
-        {
-          id: "history-continuation",
-          message: {
-            role: "user",
-            content: prependTauUserMetadata("", [
-              { type: "auto-compaction-continuation", version: 1 },
-            ]),
-            timestamp: 1,
-          },
-        },
-        {
-          id: "history-3",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: "third message" }],
-            timestamp: now - 2 * 60 * 60_000,
-          },
-        },
-      ]),
-    );
-    const view = new FakeView();
-    const { controller } = await createControllerHarness({
-      view,
-      session,
-    });
-    controller.start();
-
-    controller.getInputHandlers().onSubmit("/rewind");
-    await flush();
-
-    expect(view.rewindPickerShows).toHaveLength(1);
-    expect(view.rewindPickerShows[0].items).toEqual([
-      { id: "history-1", label: "first message", description: "2m ago" },
-      { id: "history-2", label: "second message", description: "now" },
-      { id: "history-3", label: "third message", description: "2h ago" },
-    ]);
-
-    view.rewindPickerShows[0].onSelect("history-2");
-    await flush();
-
-    expect(session.rewindToHistoryEntryId).toHaveBeenCalledWith("history-2");
-    expect(view.rewindPickerHideCount).toBe(1);
-    expect(view.removeMessagesFromCalls).toEqual(["history-2"]);
-    expect(view.removed).toEqual(expect.arrayContaining(["history-2", "history-3"]));
-    expect(view.editorText).toBe("second message");
-    nowSpy.mockRestore();
   });
 });

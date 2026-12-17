@@ -93,8 +93,6 @@ export type {
   SessionProtocolResultValidationResult,
   SessionProtocolRetryParams,
   SessionProtocolRetryResult,
-  SessionProtocolRewindParams,
-  SessionProtocolRewindResult,
   SessionProtocolSampleContext,
   SessionProtocolSampleOptions,
   SessionProtocolSampleParams,

@@ -50,11 +50,7 @@ import {
 } from "../core/utils/speech_to_text.js";
 import { collectSpeechToTextContext } from "../core/utils/speech_to_text_context.js";
 import { composeSpeechVocabulary } from "../core/utils/speech_to_text_keywords.js";
-import {
-  formatTauUserText,
-  hasAutoCompactionContinuationMetadata,
-  splitTauUserText,
-} from "../core/utils/user_metadata.js";
+import { formatTauUserText, splitTauUserText } from "../core/utils/user_metadata.js";
 import { APP_VERSION } from "../core/version.js";
 import { launchBuiltInDiffTool } from "../diff_tool/launcher.js";
 import type {
@@ -90,14 +86,7 @@ import {
   DiffReviewService,
 } from "./chat_controller/diff_review_service.js";
 import { formatDiffReviewUserMessage } from "./chat_controller/diff_review_user_message.js";
-import {
-  formatRewindCandidateAge,
-  formatRewindCandidateLabel,
-} from "./chat_controller/history_labels.js";
-import {
-  buildHistoryMessageModel,
-  extractHistoryUserText,
-} from "./chat_controller/history_message_model.js";
+import { buildHistoryMessageModel } from "./chat_controller/history_message_model.js";
 import { InterruptLifecycle } from "./chat_controller/interrupt_lifecycle.js";
 import {
   formatDurationMs,
@@ -255,7 +244,6 @@ export class SessionChatController {
       copyCode: () => this.copyLastAssistantCode(),
       exit: () => options.onExit?.(),
       newSession: () => this.createNewSession(),
-      rewind: () => this.startRewindFlow(),
       diff: (argsText) => this.startDiffReview(argsText),
       compact: () => this.compactSession(),
       reload: () => this.reloadContent(),
@@ -1661,10 +1649,7 @@ export class SessionChatController {
     }
 
     if (delta.toRevision <= this.snapshot.revision) return;
-    const invalidatesSpeech =
-      delta.cause.type === "rewind" ||
-      delta.cause.type === "compaction" ||
-      delta.cause.type === "resync";
+    const invalidatesSpeech = delta.cause.type === "compaction" || delta.cause.type === "resync";
     if (invalidatesSpeech) this.pendingAutoSpeak = undefined;
     const previousSnapshot = this.snapshot;
     const previousLifecycle = this.snapshot.lifecycle;
@@ -1740,13 +1725,7 @@ export class SessionChatController {
       if (delta.cause.type === "compaction" && delta.delta.type === "snapshot.reset") {
         this.renderCompactedSnapshot(nextSnapshot);
       } else {
-        if (delta.cause.type === "rewind") {
-          for (const [id, item] of this.ephemeralTimelineItems) {
-            if (item.sequence > delta.cause.cutoffSequence) {
-              this.ephemeralTimelineItems.delete(id);
-            }
-          }
-        } else if (nextSnapshot.timeline.epoch !== this.snapshot.timeline.epoch) {
+        if (nextSnapshot.timeline.epoch !== this.snapshot.timeline.epoch) {
           this.ephemeralTimelineItems.clear();
         }
         this.syncRenderedHistory(nextSnapshot);
@@ -3194,75 +3173,6 @@ export class SessionChatController {
       if (!reviewWasCommitted) {
         throw error;
       }
-    }
-  }
-
-  private startRewindFlow(): void {
-    if (this.isSessionOperationActive()) {
-      return;
-    }
-
-    const now = Date.now();
-    const candidates = this.snapshot.messages.flatMap((entry) => {
-      if (
-        !entry.modelVisible ||
-        !this.isMessageProjected(entry.id) ||
-        entry.message.role !== "user" ||
-        hasAutoCompactionContinuationMetadata(entry.message)
-      ) {
-        return [];
-      }
-      const text = extractHistoryUserText(entry.message);
-      if (!text.trim()) {
-        return [];
-      }
-      return [
-        {
-          id: entry.id,
-          text,
-          label: formatRewindCandidateLabel(text),
-          description: formatRewindCandidateAge(entry.message.timestamp, now),
-        },
-      ];
-    });
-
-    if (candidates.length === 0) {
-      this.view.showFooterNotice("no user messages available to rewind.", "default");
-      return;
-    }
-
-    this.view.showRewindPicker({
-      items: candidates.map(({ id, label, description }) => ({ id, label, description })),
-      onSelect: (id) => {
-        const selected = candidates.find((candidate) => candidate.id === id);
-        if (!selected) {
-          this.view.hideRewindPicker();
-          this.view.addTranscriptNotice("failed to select rewind point", "error");
-          return;
-        }
-        void this.applyRewindSelection(selected.id);
-      },
-      onCancel: () => {
-        this.view.hideRewindPicker();
-      },
-    });
-  }
-
-  private async applyRewindSelection(historyEntryId: string): Promise<void> {
-    this.view.hideRewindPicker();
-
-    this.pendingEditorMutations++;
-    try {
-      const rewound = await this.session.rewindToHistoryEntryId(historyEntryId);
-      this.syncRenderedHistory(rewound.snapshot);
-      this.view.removeMessagesFrom(rewound.historyEntryId);
-      this.view.removeMessages(rewound.removedEntryIds);
-      this.view.setEditorText(rewound.text);
-      this.refreshStatus();
-    } catch {
-      this.view.addTranscriptNotice("failed to rewind session", "error");
-    } finally {
-      this.pendingEditorMutations--;
     }
   }
 

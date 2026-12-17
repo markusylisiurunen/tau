@@ -19,7 +19,6 @@ async function runTool(tool, toolCall, signal = new AbortController().signal, em
   const outcome = await tool.execute(toolCall, {
     agentId: "test-agent",
     turnId: "test-turn",
-    assistantMessageId: "test-assistant",
     signal,
     emitActivity: async (activity) => {
       activities.push(activity);
@@ -419,7 +418,6 @@ describe("ClientToolBroker", () => {
         const execution = definition.execute(createToolCall({ choice: "a" }), {
           agentId: "test-agent",
           turnId: "test-turn",
-          assistantMessageId: "test-assistant",
           signal: new AbortController().signal,
           emitActivity: async () => {},
         });

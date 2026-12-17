@@ -34,7 +34,6 @@ async function withTool(test) {
       },
       {
         agentId: "agent",
-        assistantMessageId: "message",
         turnId: "turn",
         signal: new AbortController().signal,
         emitActivity: async () => {},

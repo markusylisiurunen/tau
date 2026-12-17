@@ -35,7 +35,6 @@ import {
   SESSION_PROTOCOL_MAX_SUBAGENT_TOOL_DETAILS_BYTES,
   SESSION_PROTOCOL_MAX_SUBAGENT_TOOL_METADATA_BYTES,
   SESSION_PROTOCOL_MAX_SUBAGENT_TOOL_SUBJECT_BYTES,
-  SESSION_PROTOCOL_VERSION,
 } from "../dist/protocol/session_protocol.js";
 import { createTauSdkClientFromTransport } from "../dist/sdk/session.js";
 import { FileSessionStore } from "../dist/store/file_session_store.js";
@@ -216,7 +215,6 @@ function createRunningSubagentState(id = "child-1") {
     },
     workingDirectory: "/repo",
     createdAt: 1,
-    originHistoryEntryId: "origin",
     run: {
       revision: 1,
       status: "running",
@@ -596,7 +594,6 @@ describe("LocalSessionHost", () => {
         {
           agentId: agent.agentIdValue,
           turnId: "turn",
-          assistantMessageId: "message",
           signal: new AbortController().signal,
           emitActivity: async () => {},
         },
@@ -864,7 +861,6 @@ describe("LocalSessionHost", () => {
         {
           agentId: session.runtime.agent.agentIdValue,
           turnId: "turn",
-          assistantMessageId: "message",
           signal: new AbortController().signal,
           emitActivity: async () => {},
         },
@@ -1741,40 +1737,35 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("preserves rewound turn receipts and rejects explicit id reuse", async () => {
+  it("preserves interrupted turn receipts and rejects explicit id reuse", async () => {
     const host = createHost(new MemorySessionStore());
     const session = await host.createSession(localCreateInput);
-    await session.acceptTurn({ text: "rewind this turn", historyEntryId: "rewound-turn" });
+    await session.acceptTurn({ text: "interrupt this turn", historyEntryId: "interrupted-turn" });
 
-    await expect(session.rewindToHistoryEntryId("rewound-turn")).rejects.toThrow(
-      "active or pending input",
-    );
     session.interruptTurn();
-    await session.runAcceptedTurn("rewound-turn");
-    await session.rewindToHistoryEntryId("rewound-turn");
+    await session.runAcceptedTurn("interrupted-turn");
 
     await expect(session.snapshot()).resolves.toMatchObject({
       turns: {
-        "rewound-turn": {
-          userHistoryEntryId: "rewound-turn",
+        "interrupted-turn": {
+          userHistoryEntryId: "interrupted-turn",
           state: "settled",
           outcome: { status: "aborted" },
         },
       },
     });
     await expect(
-      session.acceptTurn({ text: "repeat work", historyEntryId: "rewound-turn" }),
-    ).rejects.toThrow("turn 'rewound-turn' was already accepted");
+      session.acceptTurn({ text: "repeat work", historyEntryId: "interrupted-turn" }),
+    ).rejects.toThrow("turn 'interrupted-turn' was already accepted");
     await expect(
-      session.record({ text: "reuse message id", historyEntryId: "rewound-turn" }),
-    ).rejects.toThrow("history entry id 'rewound-turn' belongs to an accepted turn");
+      session.record({ text: "reuse message id", historyEntryId: "interrupted-turn" }),
+    ).rejects.toThrow("history entry id 'interrupted-turn' belongs to an accepted turn");
     await host.shutdown();
   });
 
   it("continues retry from completed tool results without truncating history", async () => {
     const cwd = "/repo";
     const historyStore = new LocalHistoryStore(":memory:");
-    const truncateHistory = vi.spyOn(historyStore, "truncateFromSources");
     const toolBackend = createLocalToolExecutionBackend();
     const runBash = vi.spyOn(toolBackend, "runBash").mockResolvedValue(executionResult("once"));
     const executionEnvironment = createTestExecutionEnvironment(
@@ -1877,7 +1868,6 @@ describe("LocalSessionHost", () => {
       expect(transcriptAfterRetry.entries.slice(0, transcriptBeforeRetry.entries.length)).toEqual(
         transcriptBeforeRetry.entries,
       );
-      expect(truncateHistory).not.toHaveBeenCalled();
       expect(runBash).toHaveBeenCalledOnce();
       expect(contexts[2].messages.map((message) => message.role)).toEqual([
         "user",
@@ -2434,7 +2424,7 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("reopens logical windows, then rewinds only the selected suffix without freeing receipts", async () => {
+  it("reopens logical windows and preserves turn receipts across compactions", async () => {
     const directory = mkdtempSync(join(tmpdir(), "tau-windows-"));
     let store = new FileSessionStore({ directory });
     let host = createHost(store);
@@ -2485,7 +2475,7 @@ describe("LocalSessionHost", () => {
       const handoff = lines.find((line) => line.handoff).handoff;
       expect(handoff.entry.message.content[0].text).toContain("first handoff");
       await session.compact();
-      await session.acceptTurn({ text: "remove this request", historyEntryId: "three" });
+      await session.acceptTurn({ text: "third request", historyEntryId: "three" });
       await session.runAcceptedTurn("three");
       const restart = async () => {
         await host.shutdown();
@@ -2507,7 +2497,6 @@ describe("LocalSessionHost", () => {
         {
           agentId: id,
           turnId: "turn",
-          assistantMessageId: "assistant",
           signal: new AbortController().signal,
           emitActivity: async () => {},
         },
@@ -2517,11 +2506,6 @@ describe("LocalSessionHost", () => {
       expect(log.items[1].id).toBe(handoff.through);
       expect(log.items[3].id).toBe("two");
       expect((await log.items[3].load()).content[0].text).toBe("don’t push");
-      await session.rewindToHistoryEntryId("three");
-      const after = await restart();
-      expect(after.items.map((i) => i.id)).toEqual(log.items.slice(0, 6).map((i) => i.id));
-      expect((await after.items[2].load()).content[0].text).toContain("first handoff");
-      expect(readFileSync(path, "utf8")).not.toContain("remove this request");
       await expect(session.acceptTurn({ historyEntryId: "three", text: "repeat" })).rejects.toThrow(
         "already accepted",
       );
@@ -2702,64 +2686,6 @@ describe("LocalSessionHost", () => {
         data: { reason: failure.reason },
       },
     });
-    await host.shutdown();
-  });
-
-  it("rejects rewind targets outside the active timeline before mutating history", async () => {
-    const store = new MemorySessionStore();
-    const historyEntries = [
-      {
-        id: "summary",
-        message: { role: "user", content: [{ type: "text", text: "summary" }], timestamp: 1 },
-      },
-      {
-        id: "retained-user",
-        message: { role: "user", content: [{ type: "text", text: "retained" }], timestamp: 2 },
-      },
-    ];
-    await store.commitSessionSnapshot(
-      createStoredSnapshot({
-        historyEntries,
-        timeline: [{ type: "message", id: "timeline-summary", messageId: "summary" }],
-      }),
-    );
-    const host = createHost(store);
-    const hostedSession = await host.observeSession("stored-session");
-    expect(hostedSession).toBeDefined();
-    const originalHistoryIds = hostedSession.session.rawHistoryEntries.map((entry) => entry.id);
-
-    await expect(hostedSession.rewindToHistoryEntryId("retained-user")).rejects.toThrow(
-      "rewind failed",
-    );
-    expect(hostedSession.session.rawHistoryEntries.map((entry) => entry.id)).toEqual(
-      originalHistoryIds,
-    );
-
-    await host.shutdown();
-  });
-
-  it("invalidates the session when rewind persistence fails after runtime mutation", async () => {
-    const store = new MemorySessionStore();
-    const host = createHost(store);
-    const hostedSession = await host.createSession(localCreateInput);
-    const historyEntryId = await hostedSession.session.commitUserText("rewind me");
-    const persisted = await hostedSession.snapshot();
-    const commitSessionSnapshot = vi.spyOn(store, "commitSessionSnapshot");
-
-    commitSessionSnapshot.mockRejectedValueOnce(new Error("rewind persistence failed"));
-    await expect(hostedSession.rewindToHistoryEntryId(historyEntryId)).rejects.toThrow(
-      "rewind persistence failed",
-    );
-
-    expect(hostedSession.runtime.rawHistoryEntries).toEqual([]);
-    await expect(hostedSession.snapshot()).rejects.toThrow(
-      "session state is inconsistent after a failed mutation",
-    );
-    await expect(hostedSession.record({ text: "must not persist" })).rejects.toThrow(
-      "session state is inconsistent after a failed mutation",
-    );
-    await expect(store.loadSession(hostedSession.sessionId)).resolves.toEqual(persisted);
-    await hostedSession.dispose();
     await host.shutdown();
   });
 
@@ -3442,7 +3368,7 @@ describe("LocalSessionHost", () => {
       });
       const supervisor = session.runtime.supervisor;
       expect(supervisor.records.get(session.sessionId).runtime).toBe(session.runtime.agent);
-      const origin = await session.record({ text: "start delegation" });
+      await session.record({ text: "start delegation" });
       expect(await session.runTurn()).toMatchObject({ status: "completed" });
       const [parent, leaf] = supervisor.list();
       expect(parent).toMatchObject({
@@ -3495,10 +3421,6 @@ describe("LocalSessionHost", () => {
       expect(snapshot.agents[leaf.id]).toMatchObject({ parentId: parent.id, depth: 2 });
       expect(Object.keys(snapshot.agents)).toHaveLength(2);
       expect(requests.length).toBeGreaterThanOrEqual(3);
-      await session.rewindToHistoryEntryId(origin.userHistoryEntryId);
-      expect((await session.snapshot()).agents).toEqual({});
-      expect(projected).toEqual(await session.snapshot());
-      expect(supervisor.list()).toEqual([]);
       expect(
         (await historyStore.read({ sessionId: leaf.id, limit: 10 })).entries.length,
       ).toBeGreaterThan(0);
@@ -3557,7 +3479,6 @@ describe("LocalSessionHost", () => {
           },
           workingDirectory: "/repo",
           createdAt: 1,
-          originHistoryEntryId: "origin",
           run: {
             revision: 1,
             status: "running",
@@ -3736,70 +3657,6 @@ describe("LocalSessionHost", () => {
     expect(Buffer.byteLength(noticeActivity.content.join("\n"), "utf8")).toBeLessThanOrEqual(
       SESSION_PROTOCOL_MAX_SUBAGENT_NOTICE_CONTENT_BYTES,
     );
-  });
-
-  it("publishes explicit subagent activity removals after rewind persistence succeeds", async () => {
-    const store = new MemorySessionStore();
-    const host = createHost(store);
-    const hostedSession = await host.createSession(localCreateInput);
-    const historyEntryId = await hostedSession.session.commitUserText("rewind me");
-    await hostedSession.snapshot();
-    const hasSubagent = vi.spyOn(hostedSession.session, "hasSubagent").mockReturnValue(true);
-    const state = createRunningSubagentState();
-    await hostedSession.recordSubagentEvent({ type: "subagent_spawned", state });
-    const messages = [];
-    hostedSession.onSubagentActivities((message) => messages.push(message));
-    hasSubagent.mockReturnValue(false);
-
-    await hostedSession.rewindToHistoryEntryId(historyEntryId);
-
-    expect(hostedSession.subagentActivities()).toEqual({ revision: 3, agents: {} });
-    expect(messages).toEqual([
-      {
-        version: SESSION_PROTOCOL_VERSION,
-        type: "session.subagentActivities",
-        sessionId: hostedSession.sessionId,
-        revision: 3,
-        changes: [{ type: "agent.remove", agentId: state.id }],
-      },
-    ]);
-  });
-
-  it("does not publish subagent activity cleanup when rewind persistence fails", async () => {
-    const store = new MemorySessionStore();
-    const host = createHost(store);
-    const hostedSession = await host.createSession(localCreateInput);
-    const historyEntryId = await hostedSession.session.commitUserText("rewind me");
-    await hostedSession.snapshot();
-
-    const hasSubagent = vi.spyOn(hostedSession.session, "hasSubagent").mockReturnValue(true);
-    const state = createRunningSubagentState();
-    await hostedSession.recordSubagentEvent({ type: "subagent_spawned", state });
-    await hostedSession.recordSubagentEvent({
-      type: "subagent_activity",
-      state,
-      activity: { type: "assistant", text: "still visible" },
-    });
-    const activityState = hostedSession.subagentActivities();
-    const activityMessages = [];
-    hostedSession.onSubagentActivities((message) => activityMessages.push(message));
-    hasSubagent.mockReturnValue(false);
-
-    const commitSessionSnapshot = store.commitSessionSnapshot.bind(store);
-    let failNextCommit = true;
-    store.commitSessionSnapshot = vi.fn(async (snapshot, options) => {
-      if (failNextCommit) {
-        failNextCommit = false;
-        throw new Error("rewind persistence failed");
-      }
-      await commitSessionSnapshot(snapshot, options);
-    });
-
-    await expect(hostedSession.rewindToHistoryEntryId(historyEntryId)).rejects.toThrow(
-      "rewind persistence failed",
-    );
-    expect(hostedSession.subagentActivities()).toEqual(activityState);
-    expect(activityMessages).toEqual([]);
   });
 
   it("invalidates the session when configuration persistence fails after runtime mutation", async () => {
@@ -3990,7 +3847,6 @@ describe("LocalSessionHost", () => {
         {
           agentId: "main",
           turnId: "turn-1",
-          assistantMessageId: "assistant-1",
           signal: new AbortController().signal,
           emitActivity: async () => {},
         },
@@ -4070,7 +3926,6 @@ describe("LocalSessionHost", () => {
           },
           workingDirectory: "/repo",
           createdAt: 1,
-          originHistoryEntryId: "origin",
           run: {
             revision: 1,
             status: "succeeded",
@@ -4905,15 +4760,15 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("rewinds a newer worker while preserving one launched in an earlier window that finished last", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "tau-worker-rewind-"));
+  it("restores separate worker transcripts when workers finish out of order across a handoff", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "tau-worker-handoff-"));
     const store = new FileSessionStore({ directory });
     let host = createHost(store);
     const gate = deferred();
     try {
       const session = await host.createSession(localCreateInput);
       const supervisor = session.runtime.supervisor;
-      function launch(origin, name) {
+      function launch(name) {
         const child = supervisor.spawn({
           parentId: supervisor.mainAgentId,
           notifyOnCompletion: false,
@@ -4928,7 +4783,6 @@ describe("LocalSessionHost", () => {
           },
           prompt: `task ${name}`,
           title: "child",
-          originHistoryEntryId: origin,
           config: {},
           backend: createLocalToolExecutionBackend(),
           jobs: session.runtime.jobs,
@@ -4948,8 +4802,8 @@ describe("LocalSessionHost", () => {
         });
         return child.id;
       }
-      const first = await session.record({ text: "keep" });
-      const a = launch(first.userHistoryEntryId, "A");
+      await session.record({ text: "first task" });
+      const a = launch("A");
       const answers = ["launched", "handoff"];
       session.runtime.agent.spec.model.stream = () => ({
         async *[Symbol.asyncIterator]() {},
@@ -4959,29 +4813,22 @@ describe("LocalSessionHost", () => {
       });
       await session.runTurn();
       await session.compact();
-      const second = await session.record({ text: "remove" });
-      const b = launch(second.userHistoryEntryId, "B");
+      await session.record({ text: "second task" });
+      const b = launch("B");
       await supervisor.waitForAgents([b]);
-      await expect(session.rewindToHistoryEntryId(second.userHistoryEntryId)).rejects.toThrow(
-        "subagents are running",
-      );
       gate.resolve();
       await supervisor.waitForIdle();
-      await session.rewindToHistoryEntryId(second.userHistoryEntryId);
       await host.shutdown();
       const reopenedStore = new FileSessionStore({ directory });
       host = createHost(reopenedStore);
       const reopened = await host.observeSession(session.sessionId);
       await expect(reopened.runtime.supervisor.getLastResponse(a)).resolves.toBe("reply A");
-      expect(reopened.runtime.supervisor.list().map((agent) => agent.id)).toEqual([a]);
+      await expect(reopened.runtime.supervisor.getLastResponse(b)).resolves.toBe("reply B");
       const states = reopenedStore.subagentStates(session.sessionId);
       expect(states.transcript(a).items.map((item) => item.role)).toEqual(["user", "assistant"]);
       expect(
         states.transcript(session.sessionId).positions.has(states.transcript(a).items[0].id),
       ).toBe(false);
-      await expect(states.read(b)).resolves.toBeUndefined();
-      const path = join(directory, `${Buffer.from(session.sessionId).toString("base64url")}.jsonl`);
-      expect(readFileSync(path, "utf8")).not.toContain("reply B");
     } finally {
       gate.resolve();
       await host.shutdown();
@@ -4997,7 +4844,7 @@ describe("LocalSessionHost", () => {
     const gate = deferred();
     try {
       const session = await host.createSession(localCreateInput);
-      const origin = await session.record({ text: "delegate" });
+      await session.record({ text: "delegate" });
       const supervisor = session.runtime.supervisor;
       const child = supervisor.spawn({
         parentId: supervisor.mainAgentId,
@@ -5013,7 +4860,6 @@ describe("LocalSessionHost", () => {
         },
         prompt: "task",
         title: "child",
-        originHistoryEntryId: origin.userHistoryEntryId,
         config: {},
         backend: createLocalToolExecutionBackend(),
         jobs: session.runtime.jobs,
@@ -5046,8 +4892,6 @@ describe("LocalSessionHost", () => {
       expect(supervisor.read(child.id).status).toBe("idle");
       const priorTotal = (await session.snapshot()).costTotal;
       expect(priorTotal).toBe(0.01);
-      // A failed parent rewind leaves the committed worker recoverable.
-      expect(supervisor.removeOrigins(new Set([origin.userHistoryEntryId]))).toEqual([child.id]);
       host.setRetention(session.sessionId, null);
       host.releaseSession(session);
       expect(await host.collectSession(session.sessionId)).toEqual({ disposed: true });
@@ -5066,13 +4910,13 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("records one linked native conversation across steering, follow-ups, and parent rewind", async () => {
+  it("records one linked native conversation across steering and follow-ups", async () => {
     const history = new HistoryManager(new LocalHistoryStore(":memory:"));
     const host = createHost(new MemorySessionStore(), { history });
     const gate = deferred();
     try {
       const parent = await host.createSession(localCreateInput);
-      const origin = await parent.record({ text: "delegate work" });
+      await parent.record({ text: "delegate work" });
       const supervisor = parent.runtime.supervisor;
       const child = supervisor.spawn({
         parentId: supervisor.mainAgentId,
@@ -5087,7 +4931,6 @@ describe("LocalSessionHost", () => {
         },
         prompt: "first task",
         title: "child task",
-        originHistoryEntryId: origin.userHistoryEntryId,
         config: {},
         backend: createLocalToolExecutionBackend(),
         jobs: parent.runtime.jobs,
@@ -5138,11 +4981,6 @@ describe("LocalSessionHost", () => {
           await history.query().search({ parent: { sessionId: parent.sessionId }, limit: 10 })
         ).sessions.map((item) => item.sessionId),
       ).toEqual([child.id]);
-      await parent.rewindToHistoryEntryId(origin.userHistoryEntryId);
-      expect(supervisor.list()).toEqual([]);
-      expect((await history.query().read({ sessionId: child.id, limit: 100 })).entries).toEqual(
-        transcript.entries,
-      );
     } finally {
       gate.resolve();
       await host.shutdown();
@@ -5230,14 +5068,11 @@ describe("LocalSessionHost", () => {
       expect(reopened).not.toBe(session);
       await session.dispose();
 
-      const removed = await reopened.record({ text: "after disposal" });
+      const last = await reopened.record({ text: "after disposal" });
       const readIds = async () =>
         (await history.query().read({ sessionId: session.sessionId, limit: 10 })).entries.map(
           (entry) => entry.id,
         );
-      expect(await readIds()).toEqual([first.userHistoryEntryId, removed.userHistoryEntryId]);
-      await reopened.rewindToHistoryEntryId(removed.userHistoryEntryId);
-      const last = await reopened.record({ text: "after rewind" });
       expect(await readIds()).toEqual([first.userHistoryEntryId, last.userHistoryEntryId]);
 
       await reopened.dispose();
@@ -5754,7 +5589,6 @@ describe("session-owned MCP tools", () => {
         {
           agentId: "main",
           turnId: "turn",
-          assistantMessageId: "assistant",
           signal: new AbortController().signal,
           emitActivity: async () => {},
         },
@@ -5823,7 +5657,6 @@ describe("session-owned MCP tools", () => {
         {
           agentId: "main",
           turnId: "turn",
-          assistantMessageId: "assistant",
           signal: new AbortController().signal,
           emitActivity: async () => {},
         },

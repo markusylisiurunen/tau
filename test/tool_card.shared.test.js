@@ -105,7 +105,6 @@ describe("tool cards", () => {
       const result = await tool.execute(toolCall, {
         agentId: "agent",
         turnId: "turn",
-        assistantMessageId: "message",
         signal: new AbortController().signal,
         emitActivity: async (activity) => activities.push(activity),
       });

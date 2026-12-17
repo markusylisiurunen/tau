@@ -122,9 +122,6 @@ export function snapshotToHistoryEntries(snapshot) {
     append: (batch) => {
       entries.push(...batch);
     },
-    truncateFromSources: () => {
-      throw new Error("snapshot imports do not rewind");
-    },
   });
   for (const wrapped of snapshot.messages) {
     if (wrapped.message.role !== "assistant") continue;

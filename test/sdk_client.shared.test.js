@@ -138,17 +138,6 @@ class FakeSessionProtocolTransport {
             }),
             status: "compacted",
           };
-        case "session.rewind":
-          return {
-            snapshot: createProtocolSnapshot({
-              sessionId: params.sessionId,
-              revision: 5,
-              historyEntries: [],
-            }),
-            historyEntryId: params.historyEntryId,
-            text: "rewound text",
-            removedEntryIds: [params.historyEntryId, "assistant-1"],
-          };
         case "session.interruptSubagent":
           return { found: params.subagentId === "subagent-1" };
         case "session.list":
@@ -553,26 +542,6 @@ describe("sdk_client", () => {
       params: {
         sessionId: "session-1",
       },
-    });
-
-    await expect(readySession.rewindToHistoryEntryId("history-1")).resolves.toEqual({
-      snapshot: expect.objectContaining({
-        sessionId: "session-1",
-        revision: 5,
-        messages: [
-          expect.objectContaining({
-            id: "system",
-            message: expect.objectContaining({ role: "system" }),
-          }),
-        ],
-      }),
-      historyEntryId: "history-1",
-      text: "rewound text",
-      removedEntryIds: ["history-1", "assistant-1"],
-    });
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.rewind",
-      params: { sessionId: "session-1", historyEntryId: "history-1" },
     });
 
     await expect(readySession.interruptSubagent("subagent-1")).resolves.toEqual({ found: true });

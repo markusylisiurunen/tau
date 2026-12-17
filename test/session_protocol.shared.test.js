@@ -845,16 +845,6 @@ describe("session_protocol", () => {
       },
     });
 
-    expect(
-      validateSessionProtocolParams("session.rewind", {
-        sessionId: "session-1",
-        historyEntryId: " history-1 ",
-      }),
-    ).toEqual({
-      ok: true,
-      value: { sessionId: "session-1", historyEntryId: "history-1" },
-    });
-
     for (const method of ["session.queue", "session.steer"]) {
       expect(
         validateSessionProtocolParams(method, {
@@ -1448,15 +1438,6 @@ describe("session_protocol", () => {
       ],
       ["session.snapshot", createProtocolSnapshot({ bootstrap, catalog })],
       [
-        "session.rewind",
-        {
-          snapshot: createProtocolSnapshot({ bootstrap, catalog, revision: 2 }),
-          historyEntryId: "history-1",
-          text: "rewound text",
-          removedEntryIds: ["history-1", "assistant-1"],
-        },
-      ],
-      [
         "session.interruptSubagent",
         {
           found: true,
@@ -1652,7 +1633,6 @@ describe("session_protocol", () => {
       model: { provider: "anthropic", id: "claude-opus-4-8", reasoning: "medium" },
       workingDirectory: "/repo",
       createdAt: 1,
-      originHistoryEntryId: "origin",
       run: {
         revision: 1,
         status: "succeeded",
@@ -2974,48 +2954,6 @@ describe("session_protocol", () => {
     });
     expect(() => applySessionProtocolDelta(nextEpochSnapshot, staleCompaction)).toThrow(
       "compaction delta previous epoch 1 does not match current timeline epoch 2",
-    );
-
-    const wrongEpochRewind = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: null,
-      toRevision: 2,
-      cause: { type: "rewind", epoch: 2, cutoffSequence: 0 },
-      delta: { type: "snapshot.reset", snapshot: nextEpochSnapshot },
-    });
-    expect(() => applySessionProtocolDelta(current, wrongEpochRewind)).toThrow(
-      "rewind delta epoch 2 does not match current timeline epoch 1",
-    );
-
-    const rewoundSnapshot = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 2,
-    });
-    const invalidCutoffRewind = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: null,
-      toRevision: 2,
-      cause: { type: "rewind", epoch: 1, cutoffSequence: 2 },
-      delta: { type: "snapshot.reset", snapshot: rewoundSnapshot },
-    });
-    expect(() => applySessionProtocolDelta(current, invalidCutoffRewind)).toThrow(
-      "rewind delta cutoff sequence 2 exceeds current timeline sequence 1",
-    );
-
-    const loweredSequenceSnapshot = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 2,
-    });
-    loweredSequenceSnapshot.timeline.sequence = 0;
-    const loweredSequenceRewind = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: null,
-      toRevision: 2,
-      cause: { type: "rewind", epoch: 1, cutoffSequence: 0 },
-      delta: { type: "snapshot.reset", snapshot: loweredSequenceSnapshot },
-    });
-    expect(() => applySessionProtocolDelta(current, loweredSequenceRewind)).toThrow(
-      "rewind delta timeline sequence 0 does not preserve current timeline sequence 1",
     );
   });
 });

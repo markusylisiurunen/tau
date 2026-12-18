@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { mainAgent } from "../dist/protocol/session_protocol.js";
 import { MemorySessionStore } from "../dist/store/memory_session_store.js";
-import { SessionStoreConflictError } from "../dist/store/session_store.js";
+import { durableSnapshot, SessionStoreConflictError } from "../dist/store/session_store.js";
 import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
 
 function createSnapshot(sessionId, text, revision = 1) {
@@ -28,14 +29,14 @@ describe("MemorySessionStore", () => {
       expect.objectContaining({ sessionId: "session-1" }),
     ]);
     await expect(store.loadSession("session-1")).resolves.toEqual(
-      createSnapshot("session-1", "hello"),
+      durableSnapshot(createSnapshot("session-1", "hello")),
     );
 
     await expect(
       store.commitSessionSnapshot(createSnapshot("session-1", "updated", 7)),
     ).resolves.toBeUndefined();
     await expect(store.loadSession("session-1")).resolves.toEqual(
-      createSnapshot("session-1", "updated", 7),
+      durableSnapshot(createSnapshot("session-1", "updated", 7)),
     );
 
     await store.commitSessionSnapshot(createSnapshot("session-2", "hi"));
@@ -50,7 +51,7 @@ describe("MemorySessionStore", () => {
     const snapshot = createSnapshot("session-1", "hello");
 
     await store.commitSessionSnapshot(snapshot);
-    snapshot.messages.push({
+    mainAgent(snapshot).messages.push({
       id: "entry-2",
       state: "committed",
       modelVisible: true,
@@ -58,16 +59,18 @@ describe("MemorySessionStore", () => {
     });
 
     const loaded = await store.loadSession("session-1");
-    expect(loaded?.messages.filter((entry) => entry.id !== "system")).toHaveLength(1);
+    expect(mainAgent(loaded).messages.filter((entry) => entry.id !== "system")).toHaveLength(1);
 
-    loaded?.messages.push({
+    mainAgent(loaded).messages.push({
       id: "entry-3",
       state: "committed",
       modelVisible: true,
       message: { role: "user", content: [{ type: "text", text: "loaded" }] },
     });
     expect(
-      (await store.loadSession("session-1"))?.messages.filter((entry) => entry.id !== "system"),
+      mainAgent(await store.loadSession("session-1")).messages.filter(
+        (entry) => entry.id !== "system",
+      ),
     ).toHaveLength(1);
   });
 
@@ -88,7 +91,7 @@ describe("MemorySessionStore", () => {
       }),
     ).resolves.toBeUndefined();
     await expect(store.loadSession("session-1")).resolves.toEqual(
-      createSnapshot("session-1", "updated", 2),
+      durableSnapshot(createSnapshot("session-1", "updated", 2)),
     );
   });
 

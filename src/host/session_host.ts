@@ -25,6 +25,7 @@ import type {
   SessionProtocolReloadResult,
   SessionProtocolResolvePromptParams,
   SessionProtocolResolvePromptResult,
+  SessionProtocolResultByMethod,
   SessionProtocolSampleParams,
   SessionProtocolSampleResult,
   SessionProtocolSendParams,
@@ -87,7 +88,7 @@ export type TauHostedSession = {
   setPersona(
     personaId: SessionProtocolSetPersonaParams["personaId"],
     overrides?: SessionProtocolPersonaOverrides,
-  ): Promise<SessionProtocolSnapshot>;
+  ): Promise<SessionProtocolResultByMethod["session.setPersona"]>;
   resolvePrompt(
     promptId: SessionProtocolResolvePromptParams["promptId"],
   ): Promise<SessionProtocolResolvePromptResult>;

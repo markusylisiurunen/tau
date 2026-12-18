@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  mainAgent,
   SESSION_PROTOCOL_METHODS,
   SESSION_PROTOCOL_VERSION,
 } from "../dist/protocol/session_protocol.js";
@@ -49,28 +50,26 @@ function createNoticeDelta(sessionId, revision, text) {
     fromRevision: revision,
     toRevision: revision + 1,
     cause: { type: "notice" },
-    delta: {
-      type: "snapshot.patch",
-      changes: [
-        {
-          type: "timeline.append",
-          item: {
-            type: "notice",
-            id: `notice-${revision}`,
-            sequence: revision,
-            createdAt: revision,
-            notice: {
-              kind: "tau.test.notice",
-              version: 1,
-              severity: "info",
-              subject: { type: "session" },
-              presentation: { title: text },
-              data: {},
-            },
+    changes: [
+      {
+        type: "notice",
+        agentId: sessionId,
+        item: {
+          type: "notice",
+          id: `notice-${revision}`,
+          sequence: revision,
+          createdAt: revision,
+          notice: {
+            kind: "tau.test.notice",
+            version: 1,
+            severity: "info",
+            subject: { type: "session" },
+            presentation: { title: text },
+            data: {},
           },
         },
-      ],
-    },
+      },
+    ],
   };
 }
 
@@ -111,30 +110,9 @@ class FakeSessionProtocolTransport {
         case "session.ephemeral.close":
           return { closed: true };
         case "session.reload":
-          return {
-            snapshot: {
-              ...createSnapshot(params.sessionId),
-              revision: 4,
-            },
-            warnings: [],
-            counts: { personas: 1, prompts: 1, skills: 0 },
-          };
+          return { revision: 4, warnings: [], counts: { personas: 1, prompts: 1, skills: 0 } };
         case "session.compact":
-          return {
-            snapshot: createProtocolSnapshot({
-              sessionId: params.sessionId,
-              revision: 2,
-              historyEntries: [
-                {
-                  id: "summary-entry",
-                  message: {
-                    role: "user",
-                    content: [{ type: "text", text: "compacted summary" }],
-                  },
-                },
-              ],
-            }),
-          };
+          return { revision: 2 };
         case "session.interruptSubagent":
           return { found: params.subagentId === "subagent-1" };
         case "session.list":
@@ -296,7 +274,7 @@ describe("sdk_client", () => {
     expect(transport.connectTimeoutMs).toBe(42);
 
     const readySession = await client.sessions.observe("session-1");
-    expect(readySession.subagentActivities()).toEqual({ revision: 1, agents: {} });
+    expect(readySession.subagentActivities).toEqual({ revision: 1, agents: {} });
     const subagentActivityMessages = [];
     readySession.onSubagentActivities((message) => subagentActivityMessages.push(message));
     const agentState = {
@@ -305,20 +283,21 @@ describe("sdk_client", () => {
     };
     const agentSet = { type: "agent.set", agentId: "agent-1", state: agentState };
     transport.emitSubagentActivities(createSubagentActivitiesMessage("session-1", 2, [agentSet]));
-    expect(readySession.subagentActivities()).toEqual({
+    expect(readySession.subagentActivities).toEqual({
       revision: 2,
       agents: { "agent-1": agentState },
     });
-    expect(subagentActivityMessages.at(-1)).toEqual(
-      createSubagentActivitiesMessage("session-1", 2, [agentSet]),
-    );
+    expect(subagentActivityMessages).toEqual([
+      { revision: 1, agents: {} },
+      readySession.subagentActivities,
+    ]);
 
     transport.emitSubagentActivities(
       createSubagentActivitiesMessage("session-1", 3, [
         { type: "agent.remove", agentId: "agent-1" },
       ]),
     );
-    expect(readySession.subagentActivities()).toEqual({ revision: 3, agents: {} });
+    expect(readySession.subagentActivities).toEqual({ revision: 3, agents: {} });
 
     await expect(readySession.send("hello", { clientKey: "entry-custom" })).resolves.toEqual({
       messageId: "entry-1",
@@ -403,12 +382,7 @@ describe("sdk_client", () => {
       params: { sessionId: "session-1", promptId: "fix" },
     });
 
-    await expect(readySession.compact()).resolves.toEqual({
-      snapshot: expect.objectContaining({
-        sessionId: "session-1",
-        revision: 2,
-      }),
-    });
+    await expect(readySession.compact()).resolves.toEqual({ revision: 2 });
     expect(transport.requests.at(-1)).toEqual({
       method: "session.compact",
       params: {
@@ -460,75 +434,52 @@ describe("sdk_client", () => {
       },
     });
 
-    const unobservedSession = await client.sessions.observe("session-1");
-    await expect(unobservedSession.unobserve()).resolves.toEqual({ unobserved: true });
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.unobserve",
-      params: { sessionId: "session-1" },
-    });
-    await expect(unobservedSession.snapshot()).rejects.toMatchObject({
-      message: "tau sdk session is unobserved",
-    });
+    expect(await client.sessions.observe(readySession.id)).toBe(readySession);
+    await expect(readySession.unobserve()).resolves.toEqual({ unobserved: true });
+    expect(() => readySession.state).toThrow(TauSessionClientError);
+    expect(transport.listeners.size).toBe(0);
+    await client.close();
+  });
 
-    const createdSession = await client.sessions.create(localCreateInput);
-    const receivedDeltas = [];
-    const unsubscribe = createdSession.onDelta((delta) => receivedDeltas.push(delta));
-    const matchingDelta = createNoticeDelta("session-2", 1, "hi");
-
-    transport.emitDelta({
-      ...matchingDelta,
-      sessionId: "session-2",
-    });
-    transport.emitDelta({
-      ...matchingDelta,
-      sessionId: "session-1",
-    });
-
-    expect(createdSession.id).toBe("session-2");
-    expect(receivedDeltas).toEqual([matchingDelta]);
-
-    await expect(createdSession.unobserve()).resolves.toEqual({ unobserved: true });
-    await expect(createdSession.snapshot()).rejects.toBeInstanceOf(TauSessionClientError);
-    await expect(createdSession.snapshot()).rejects.toMatchObject({
-      message: "tau sdk session is unobserved",
-    });
-
-    transport.emitDelta(matchingDelta);
-    expect(receivedDeltas).toEqual([matchingDelta]);
-    unsubscribe();
-
-    const bufferedDelta = createNoticeDelta("session-1", 7, "buffered before listener");
-    const bufferedActivityState = {
-      runRevision: 1,
-      activities: [{ type: "assistant", text: "buffered activity" }],
-    };
+  it("applies updates racing observation and gives each subscriber only the current state and future changes", async () => {
+    const transport = new FakeSessionProtocolTransport();
+    const client = await createTauSdkClientFromTransport(transport);
+    const id = "session-1";
+    const activity = { runRevision: 1, activities: [{ type: "assistant", text: "working" }] };
     transport.onRequest = (method) => {
       if (method === "session.observe") {
-        transport.emitDelta(bufferedDelta);
+        transport.emitDelta(createNoticeDelta(id, 1, "early"));
         transport.emitSubagentActivities(
-          createSubagentActivitiesMessage("session-1", 2, [
-            { type: "agent.set", agentId: "agent-buffered", state: bufferedActivityState },
+          createSubagentActivitiesMessage(id, 2, [
+            { type: "agent.set", agentId: "worker", state: activity },
           ]),
         );
       }
     };
-    const bufferedSession = await client.sessions.observe("session-1");
-    transport.onRequest = undefined;
-
-    const bufferedDeltas = [];
-    bufferedSession.onDelta((delta) => bufferedDeltas.push(delta));
-    expect(bufferedDeltas).toEqual([bufferedDelta]);
-    expect(bufferedSession.subagentActivities()).toEqual({
-      revision: 2,
-      agents: { "agent-buffered": bufferedActivityState },
-    });
-
-    const afterListenerDelta = createNoticeDelta("session-1", 8, "after listener");
-    transport.emitDelta(afterListenerDelta);
-    expect(bufferedDeltas).toEqual([bufferedDelta, afterListenerDelta]);
-
+    const session = await client.sessions.observe(id);
+    expect(session.subagentActivities.agents.worker).toEqual(activity);
+    const first = session.state;
+    expect(first.revision).toBe(2);
+    const changes = vi.fn();
+    const stop = session.subscribe(changes);
+    transport.emitDelta(createNoticeDelta("other", 2, "unrelated"));
+    transport.emitDelta(createNoticeDelta(id, 1, "stale"));
+    transport.emitDelta(createNoticeDelta(id, 2, "new"));
+    expect(changes.mock.calls).toEqual([
+      [first, null],
+      [session.state, { previous: first, cause: { type: "notice" } }],
+    ]);
+    expect(mainAgent(first).timeline.items).toHaveLength(1);
+    stop();
+    for (let revision = 3; revision < 100; revision++)
+      transport.emitDelta(createNoticeDelta(id, revision, "more"));
+    const late = vi.fn();
+    session.subscribe(late);
+    expect(late).toHaveBeenCalledExactlyOnceWith(session.state, null);
+    expect(session.state.revision).toBe(100);
+    expect(transport.requests.map((request) => request.method)).toEqual(["session.observe"]);
     await client.close();
-    expect(transport.closed).toBe(true);
+    expect(transport.listeners.size).toBe(0);
   });
 
   it("cancels only the in-flight exec whose abort signal fires", async () => {
@@ -618,49 +569,82 @@ describe("sdk_client", () => {
     await client.close();
   });
 
-  it("waits through the snapshot race without consuming buffered observer deltas", async () => {
+  it("waits for the main agent locally and rejects on detach or transport loss", async () => {
     const transport = new FakeSessionProtocolTransport();
     const client = await createTauSdkClientFromTransport(transport);
     const session = await client.sessions.observe("session-1");
     await expect(session.waitForIdle()).resolves.toBeNull();
-    const reason = { status: "blocked", message: "compaction failed" };
-    const idle = createNoticeDelta(session.id, 1, "idle");
-    idle.delta.changes = [
-      { type: "lifecycle.set", lifecycle: "idle" },
-      { type: "idle-reason.set", idleReason: reason },
-    ];
-    transport.onRequest = (method) => {
-      if (method === "session.snapshot") {
-        transport.emitDelta(idle);
-        return createProtocolSnapshot({ lifecycle: "running" });
-      }
+    const publish = (change) => {
+      const delta = createNoticeDelta(session.id, session.state.revision, "");
+      delta.changes = [{ agentId: session.id, ...change }];
+      transport.emitDelta(delta);
     };
-    await expect(session.waitForIdle()).resolves.toEqual(reason);
-    const listener = vi.fn();
-    session.onDelta(listener);
-    expect(listener).toHaveBeenCalledExactlyOnceWith(idle);
-    await client.close();
-  });
-
-  it("resynchronizes an idle waiter across a gap and rejects it on detach or transport loss", async () => {
-    const transport = new FakeSessionProtocolTransport();
-    const client = await createTauSdkClientFromTransport(transport);
-    const session = await client.sessions.observe("session-1");
-    const running = createProtocolSnapshot({ lifecycle: "running" });
-    let snapshot = running;
-    transport.onRequest = (method) => (method === "session.snapshot" ? snapshot : undefined);
-    const waiting = session.waitForIdle();
-    snapshot = createProtocolSnapshot({ revision: 6, idleReason: { status: "interrupted" } });
-    transport.emitDelta(createNoticeDelta(session.id, 5, "after gap"));
-    await expect(waiting).resolves.toEqual(snapshot.idleReason);
-    snapshot = running;
+    publish({ type: "agent.started" });
+    const waiting = [session.waitForIdle(), session.waitForIdle()];
+    const reason = { status: "blocked", message: "compaction failed" };
+    publish({ type: "agent.idle", reason });
+    publish({ type: "agent.started" });
+    expect(await Promise.all(waiting)).toEqual([reason, reason]);
     const detached = expect(session.waitForIdle()).rejects.toBeInstanceOf(TauSessionClientError);
     await session.unobserve();
     await detached;
-    const other = await client.sessions.observe("session-1");
+    transport.onRequest = (method) =>
+      method === "session.observe"
+        ? createObserveResult(session.id, createProtocolSnapshot({ lifecycle: "running" }))
+        : undefined;
+    const other = await client.sessions.observe(session.id);
     const lost = expect(other.waitForIdle()).rejects.toBeInstanceOf(TauTransportError);
     transport.emitFailure(new TauTransportError("disconnected"));
     await lost;
+    expect(transport.requests.map((request) => request.method)).toEqual([
+      "session.observe",
+      "session.unobserve",
+      "session.observe",
+    ]);
+    await client.close();
+  });
+
+  it("repairs a revision gap once for subscribers and idle waiters, including changes racing the snapshot", async () => {
+    const transport = new FakeSessionProtocolTransport();
+    const client = await createTauSdkClientFromTransport(transport);
+    const session = await client.sessions.observe("session-1");
+    const repair = Promise.withResolvers();
+    transport.onRequest = (method) => (method === "session.snapshot" ? repair.promise : undefined);
+    const listener = vi.fn();
+    session.subscribe(listener);
+    const before = session.state;
+    transport.emitDelta(createNoticeDelta(session.id, 5, "gap"));
+    const idle = session.waitForIdle();
+    transport.emitDelta(createNoticeDelta(session.id, 6, "concurrent"));
+    const done = createNoticeDelta(session.id, 7, "");
+    const reason = { status: "interrupted" };
+    done.changes = [{ type: "agent.idle", agentId: session.id, reason }];
+    transport.emitDelta(done);
+    repair.resolve(createProtocolSnapshot({ revision: 6, lifecycle: "running" }));
+    expect(await idle).toEqual(reason);
+    expect(session.state.revision).toBe(8);
+    expect(mainAgent(session.state).timeline.items.at(-1).id).toBe("notice-6");
+    expect(listener.mock.calls).toEqual([
+      [before, null],
+      [session.state, { previous: before, cause: { type: "resync" } }],
+    ]);
+    expect(transport.requests.map((request) => request.method)).toEqual([
+      "session.observe",
+      "session.snapshot",
+    ]);
+    await client.close();
+  });
+
+  it("ends the observation instead of reporting a stale idle state if repair fails", async () => {
+    const transport = new FakeSessionProtocolTransport();
+    const client = await createTauSdkClientFromTransport(transport);
+    const session = await client.sessions.observe("session-1");
+    const failed = vi.fn();
+    session.subscribe(vi.fn(), failed);
+    transport.emitDelta(createNoticeDelta(session.id, 5, "gap"));
+    await expect(session.waitForIdle()).rejects.toBeInstanceOf(TauSessionClientError);
+    expect(failed).toHaveBeenCalledTimes(1);
+    expect(transport.listeners.size).toBe(0);
     await client.close();
   });
 
@@ -1064,98 +1048,6 @@ describe("sdk_client", () => {
     expect(
       transport.requests.some((request) => request.method === "session.clientTool.result"),
     ).toBe(false);
-  });
-
-  it("drops buffered deltas already covered by the cached sdk snapshot", async () => {
-    const transport = new FakeSessionProtocolTransport();
-    transport.onRequest = (method, params) => {
-      if (method === "session.observe") {
-        return createObserveResult(params.sessionId, {
-          ...createSnapshot(params.sessionId),
-          revision: 3,
-        });
-      }
-      return undefined;
-    };
-    const client = await createTauSdkClientFromTransport(transport);
-    const session = await client.sessions.observe("session-1");
-    const coveredDelta = createNoticeDelta("session-1", 2, "already in cached snapshot");
-    transport.emitDelta(coveredDelta);
-
-    await expect(session.snapshot()).resolves.toMatchObject({
-      sessionId: "session-1",
-      revision: 3,
-    });
-    const deltas = [];
-    session.onDelta((delta) => deltas.push(delta));
-
-    expect(deltas).toEqual([]);
-    expect(transport.requests).toEqual([
-      { method: "session.observe", params: { sessionId: "session-1" } },
-    ]);
-
-    await client.close();
-  });
-
-  it("fetches a fresh sdk snapshot when buffered deltas make the initial snapshot stale", async () => {
-    const transport = new FakeSessionProtocolTransport();
-    const client = await createTauSdkClientFromTransport(transport);
-    const session = await client.sessions.observe("session-1");
-    const bufferedDelta = createNoticeDelta("session-1", 1, "arrived before first snapshot");
-    transport.emitDelta(bufferedDelta);
-
-    transport.onRequest = (method, params) => {
-      if (method === "session.snapshot") {
-        return {
-          ...createSnapshot(params.sessionId),
-          revision: bufferedDelta.toRevision,
-        };
-      }
-      return undefined;
-    };
-
-    await expect(session.snapshot()).resolves.toMatchObject({
-      sessionId: "session-1",
-      revision: bufferedDelta.toRevision,
-    });
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.snapshot",
-      params: { sessionId: "session-1" },
-    });
-
-    await client.close();
-  });
-
-  it("invalidates the initial sdk snapshot when delivered deltas advance the revision", async () => {
-    const transport = new FakeSessionProtocolTransport();
-    const client = await createTauSdkClientFromTransport(transport);
-    const session = await client.sessions.create(localCreateInput);
-    const deliveredDeltas = [];
-    session.onDelta((delta) => deliveredDeltas.push(delta));
-    const deliveredDelta = createNoticeDelta("session-2", 1, "delivered before first snapshot");
-    transport.emitDelta(deliveredDelta);
-
-    transport.onRequest = (method, params) => {
-      if (method === "session.snapshot") {
-        return {
-          ...createSnapshot(params.sessionId),
-          revision: deliveredDelta.toRevision,
-        };
-      }
-      return undefined;
-    };
-
-    await expect(session.snapshot()).resolves.toMatchObject({
-      sessionId: "session-2",
-      revision: deliveredDelta.toRevision,
-    });
-    expect(deliveredDeltas).toEqual([deliveredDelta]);
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.snapshot",
-      params: { sessionId: "session-2" },
-    });
-
-    await client.close();
   });
 
   it("closes transport when transport-backed sdk initialization fails", async () => {

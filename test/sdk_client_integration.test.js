@@ -56,14 +56,14 @@ describe("sdk client integration", () => {
           ...localCreateInput,
           executionEnvironment: { kind: "local", cwd: home },
         });
-        const before = await session.snapshot();
+        const before = session.state;
         expect(
           (await client.sessions.setRetention(session.id, 259_200_000)).retainedUntil,
         ).toBeGreaterThan(Date.now());
         await session.unobserve();
         expect(await client.sessions.collect(session.id)).toEqual({ disposed: false });
         const observed = await client.sessions.observe(session.id);
-        expect(await observed.snapshot()).toEqual(before);
+        expect(observed.state).toEqual(before);
         await client.sessions.setRetention(session.id, null);
         expect(await client.sessions.collect(session.id)).toEqual({ disposed: false });
         await observed.unobserve();
@@ -116,23 +116,30 @@ describe("sdk client integration", () => {
           attributes: { source: "test" },
         });
         sessionId = a.id;
-        expect((await a.snapshot()).catalog).toMatchObject({
+        expect(a.state.catalog).toMatchObject({
           mcp: { status: "available", servers: ["ProjectA", "global"] },
           speechVocabulary: ["ProjectA", "Personal"],
         });
-        expect((await b.snapshot()).catalog).toMatchObject({
+        expect(b.state.catalog).toMatchObject({
           mcp: { status: "available", servers: ["ProjectB", "global"] },
           speechVocabulary: ["ProjectB", "Personal"],
         });
         await writeConfig(projectA, "Changed");
         const reloaded = await a.reload();
-        expect(reloaded.snapshot.catalog).toMatchObject({
+        expect(a.state.catalog).toMatchObject({
           mcp: { status: "available", servers: ["ProjectA", "global"] },
           speechVocabulary: ["Changed", "Personal"],
         });
-        snapshot = reloaded.snapshot;
+        const { agents, unavailable: _unavailable, ...shared } = a.state;
+        const {
+          id: _id,
+          parentId: _parent,
+          pendingCalls: _calls,
+          ...conversation
+        } = agents[sessionId];
+        snapshot = structuredClone({ ...shared, ...conversation, agents: {} });
         expect(reloaded.warnings).toHaveLength(1);
-        expect((await b.snapshot()).catalog.speechVocabulary).toEqual(["ProjectB", "Personal"]);
+        expect(b.state.catalog.speechVocabulary).toEqual(["ProjectB", "Personal"]);
       } finally {
         await client.close();
       }
@@ -155,7 +162,7 @@ describe("sdk client integration", () => {
       });
       try {
         const recovered = await recoveredClient.sessions.observe(sessionId);
-        expect((await recovered.snapshot()).catalog).toMatchObject({
+        expect(recovered.state.catalog).toMatchObject({
           mcp: { status: "available", servers: ["Changed", "global"] },
           speechVocabulary: ["Changed", "Personal"],
         });
@@ -232,15 +239,15 @@ Test persona ${id}.
           attributes: { source: "test" },
         });
         const id = session.id;
-        expect((await session.snapshot()).settings).toMatchObject({
+        expect(session.state.settings).toMatchObject({
           personaId: "preset-test",
           reasoning: "medium",
           autoCompactThresholdTokens: 80000,
         });
         await session.setReasoning("low");
         await session.reload();
-        expect((await session.snapshot()).settings.reasoning).toBe("low");
-        const before = await session.snapshot();
+        expect(session.state.settings.reasoning).toBe("low");
+        const before = session.state;
         await expect(
           session.setPersona("workspace-test", { reasoning: "xhigh" }),
         ).rejects.toMatchObject({
@@ -251,14 +258,14 @@ Test persona ${id}.
           code: "invalid_request",
           message: expect.stringContaining("missing"),
         });
-        expect(await session.snapshot()).toEqual(before);
+        expect(session.state).toEqual(before);
         await session.setPersona("preset-test");
-        expect((await session.snapshot()).settings).toMatchObject({
+        expect(session.state.settings).toMatchObject({
           reasoning: "high",
           autoCompactThresholdTokens: null,
         });
         await session.setPersona(null);
-        expect((await session.snapshot()).settings).toMatchObject({
+        expect(session.state.settings).toMatchObject({
           personaId: "workspace-test",
           reasoning: "low",
         });
@@ -277,7 +284,7 @@ Test persona ${id}.
           },
         );
         session = await client.sessions.observe(id);
-        expect((await session.snapshot()).settings).toMatchObject({
+        expect(session.state.settings).toMatchObject({
           personaId: "preset-test",
           reasoning: "low",
           autoCompactThresholdTokens: 90000,

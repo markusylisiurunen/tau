@@ -1,4 +1,3 @@
-import type { AgentState } from "../agent/agent_runtime.js";
 import type { Availability } from "../agent/capabilities.js";
 import type { AgentsPackageOptions } from "../code_mode/agents.js";
 import type { SessionRuntimeSettings } from "../config/index.js";
@@ -9,18 +8,12 @@ import type { CoreDeps } from "../runtime/deps.js";
 import type { AgentJobRegistry } from "../tools/agent_jobs.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import type { AgentSupervisor } from "./agent_supervisor.js";
-import { type AntigravityRestore, AntigravityRuntime } from "./antigravity_runtime.js";
-import { type ClaudeCodeRestore, ClaudeCodeRuntime } from "./claude_code_runtime.js";
+import { AntigravityRuntime } from "./antigravity_runtime.js";
+import { ClaudeCodeRuntime } from "./claude_code_runtime.js";
 import type { SubagentRuntimeEvent } from "./events.js";
 import { NativeSubagentRuntime } from "./native_subagent_runtime.js";
 import type { TraceAnswers, TraceRequest } from "./trace.js";
-import type {
-  AntigravitySubagentConfig,
-  ClaudeCodeSubagentConfig,
-  NativeSubagentConfig,
-  SubagentRunFailure,
-  SubagentStateSnapshot,
-} from "./types.js";
+import type { SubagentRunFailure, SubagentRuntimeConfig, SubagentStateSnapshot } from "./types.js";
 
 export type SubagentRuntimeOutcome =
   | { status: "succeeded"; response: string }
@@ -63,35 +56,38 @@ export type SubagentRuntimeOptions = {
   onEvent: (event: SubagentRuntimeEvent) => Promise<void>;
 };
 
-/** A reopened worker continues from its saved conversation. */
-export type SubagentLaunch =
-  | { kind: "native"; config: NativeSubagentConfig; restored?: AgentState }
-  | { kind: "claude-code"; config: ClaudeCodeSubagentConfig; restored?: ClaudeCodeRestore }
-  | { kind: "antigravity"; config: AntigravitySubagentConfig; restored?: AntigravityRestore };
-
 export function createSubagentRuntime(
-  launch: SubagentLaunch,
+  config: SubagentRuntimeConfig,
   options: SubagentRuntimeOptions,
+  saved?: SubagentStateSnapshot,
 ): NativeSubagentRuntime | ClaudeCodeRuntime | AntigravityRuntime {
-  if (launch.kind === "native") {
-    return new NativeSubagentRuntime(launch.config, options, launch.restored);
+  if (config.kind === "native") {
+    if (saved && !options.store.read(saved.id))
+      throw new Error("native conversation is unavailable");
+    return new NativeSubagentRuntime(config, options);
   }
-  if (launch.kind === "antigravity") {
-    return new AntigravityRuntime({
-      config: launch.config,
-      restored: launch.restored,
-      history: options.openHistory?.(),
-      backend: options.backend,
-      onEvent: options.onEvent,
-      now: () => options.deps.clock.now(),
-    });
-  }
-  return new ClaudeCodeRuntime({
-    config: launch.config,
-    restored: launch.restored,
+  const restored = saved ? externalConversation(saved) : undefined;
+  const external = {
+    restored,
     history: options.openHistory?.(),
     backend: options.backend,
     onEvent: options.onEvent,
     now: () => options.deps.clock.now(),
-  });
+  };
+  return config.kind === "claude-code"
+    ? new ClaudeCodeRuntime({ config, ...external })
+    : new AntigravityRuntime({ config, ...external });
+}
+
+function externalConversation(saved: SubagentStateSnapshot) {
+  if (!saved.externalSessionId) throw new Error("external conversation is unavailable");
+  const { input, output, cacheRead, cacheWrite, contextWindowUsageTokens, contextWindow } =
+    saved.usage;
+  return {
+    sessionId: saved.externalSessionId,
+    usage: { input, output, cacheRead, cacheWrite },
+    cost: saved.costTotal,
+    contextTokens: contextWindowUsageTokens,
+    contextSize: contextWindow,
+  };
 }

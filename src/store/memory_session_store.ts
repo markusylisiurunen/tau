@@ -1,6 +1,11 @@
-import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
+import {
+  applySessionProtocolDelta,
+  mainAgent,
+  type SessionProtocolSnapshot,
+} from "../protocol/session_protocol.js";
 import {
   assertExpectedSessionRevision,
+  durableSnapshot,
   type SessionHeader,
   type SessionStore,
   type SessionStoreCommitOptions,
@@ -23,29 +28,26 @@ export class MemorySessionStore implements SessionStore {
     snapshot: SessionProtocolSnapshot,
     options: SessionStoreCommitOptions = {},
   ): Promise<void> {
-    const validated = validateSessionStoreSnapshot(snapshot);
-    assertExpectedSessionRevision(
-      validated.sessionId,
-      options.expectedRevision,
-      this.snapshots.get(validated.sessionId),
-    );
-    this.snapshots.set(validated.sessionId, cloneSessionSnapshot(validated));
+    const previous = this.snapshots.get(snapshot.sessionId);
+    assertExpectedSessionRevision(snapshot.sessionId, options.expectedRevision, previous);
+    if (options.event && (!previous || options.event.toRevision !== snapshot.revision))
+      throw new Error("session event does not match stored state");
+    const next =
+      previous && options.event
+        ? applySessionProtocolDelta(previous, options.event)
+        : durableSnapshot(validateSessionStoreSnapshot(snapshot));
+    this.snapshots.set(snapshot.sessionId, next);
   }
 
   async loadSession(sessionId: string): Promise<SessionProtocolSnapshot | undefined> {
-    const snapshot = this.snapshots.get(sessionId);
-    return snapshot ? cloneSessionSnapshot(snapshot) : undefined;
+    return structuredClone(this.snapshots.get(sessionId));
   }
 
   async listSessionHeaders(): Promise<SessionHeader[]> {
-    return [...this.snapshots.values()].map(({ sessionId, executionEnvironment, lifecycle }) => ({
-      sessionId,
-      executionEnvironment: structuredClone(executionEnvironment),
-      lifecycle,
+    return [...this.snapshots.values()].map((snapshot) => ({
+      sessionId: snapshot.sessionId,
+      executionEnvironment: structuredClone(snapshot.executionEnvironment),
+      lifecycle: mainAgent(snapshot).lifecycle,
     }));
   }
-}
-
-function cloneSessionSnapshot(snapshot: SessionProtocolSnapshot): SessionProtocolSnapshot {
-  return structuredClone(snapshot);
 }

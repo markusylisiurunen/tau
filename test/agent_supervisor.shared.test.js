@@ -100,11 +100,11 @@ describe("AgentSupervisor", () => {
     await supervisor.waitForAgents([child.id]);
     expect(completions.map((state) => state.run.revision)).toEqual([1]);
     supervisor.setCompletionNotification("main", child.id, false);
-    supervisor.sendInput({ id: child.id, prompt: "again", mode: "queue" });
+    await supervisor.sendInput({ id: child.id, prompt: "again", mode: "queue" });
     await supervisor.waitForAgents([child.id]);
     expect(completions).toHaveLength(1);
     supervisor.setCompletionNotification("main", child.id, true);
-    supervisor.sendInput({ id: child.id, prompt: "again", mode: "queue" });
+    await supervisor.sendInput({ id: child.id, prompt: "again", mode: "queue" });
     await supervisor.waitForAgents([child.id]);
     expect(completions.map((state) => state.run.revision)).toEqual([1, 3]);
     let release;
@@ -112,14 +112,14 @@ describe("AgentSupervisor", () => {
       release = resolve;
     });
     record.runtime.agent.spec.model.stream = () => createStream(createAssistant("slow"), gate);
-    supervisor.sendInput({ id: child.id, prompt: "slow", mode: "queue" });
+    await supervisor.sendInput({ id: child.id, prompt: "slow", mode: "queue" });
     await vi.waitFor(() => expect(supervisor.getSnapshot(child.id).availability).toBe("running"));
     const interrupted = supervisor.scope("main").interrupt(child.id);
     release();
     await interrupted;
     expect(completions).toHaveLength(2);
     record.runtime.agent.spec.model.stream = () => createStream(createAssistant("done"));
-    supervisor.sendInput({ id: child.id, prompt: "again", mode: "queue" });
+    await supervisor.sendInput({ id: child.id, prompt: "again", mode: "queue" });
     await supervisor.waitForAgents([child.id]);
     expect(completions).toHaveLength(3);
     record.canDelegate = true;
@@ -151,23 +151,9 @@ describe("AgentSupervisor", () => {
     getRecord(supervisor, done.id).runtime.agent.spec.model.stream = () =>
       createStream(createAssistant("first answer"));
     await supervisor.waitForAgents([done.id]);
-    let release;
-    const gate = new Promise((resolve) => {
-      release = resolve;
-    });
-    const cut = supervisor.spawn(createSpawnOptions());
-    const cutRecord = getRecord(supervisor, cut.id);
-    cutRecord.runtime.agent.spec.model.stream = () => createStream(createAssistant("late"), gate);
-    await vi.waitFor(() => expect(cutRecord.runtime.agent.status).toBe("running"));
-    await supervisor.scope("main").sendInput({ id: cut.id, prompt: "queued", mode: "queue" });
-    await supervisor.scope("main").sendInput({ id: cut.id, prompt: "steer", mode: "steer" });
-    const saved = [done, cut].map(({ id }) => supervisor.getSnapshot(id));
-    // Simulate a restart after saving the first input but before clearing it from pending.
-    const first = (await store.read(cut.id)).historyEntries[0];
-    saved[1].pendingInput.unshift({ id: first.id, mode: "steer", text: "do work" });
+    const saved = [supervisor.getSnapshot(done.id)];
     saved.push({ ...saved[0], id: "missing" });
     supervisor.dispose();
-    release();
 
     const reopened = new AgentSupervisor(options);
     const launch = createSpawnOptions();
@@ -179,28 +165,23 @@ describe("AgentSupervisor", () => {
       autoCompactThresholdTokens: 80000,
       modelResolver: () => personas[0].model,
     };
-    const restored = await reopened.restore(agents, saved, { notifyOnCompletion: true });
-    expect(restored.map(({ id }) => id)).toEqual([done.id, cut.id]);
+    const { unavailable, modelContextKeys } = await reopened.restore(agents, saved, {
+      notifyOnCompletion: true,
+    });
+    expect(Object.keys(unavailable)).toEqual(["missing"]);
+    expect(modelContextKeys[done.id]).toBe(
+      getRecord(reopened, done.id).runtime.agent.modelContextKey,
+    );
     expect(reopened.read(done.id)).toMatchObject({
       status: "idle",
       reason: "completed",
       notifyOnCompletion: true,
     });
-    expect(reopened.read(cut.id)).toMatchObject({
-      status: "idle",
-      reason: "interrupted",
-      pending: { queue: 0, steer: 0 },
-    });
-    expect(saved[1].pendingInput.map(({ text }) => text)).toEqual(["do work", "steer", "queued"]);
-    expect((await store.read(cut.id)).historyEntries.map(({ id }) => id)).toEqual(
-      saved[1].pendingInput.map(({ id }) => id),
-    );
-    expect(reopened.getSnapshot(cut.id).pendingInput).toBeUndefined();
     await expect(reopened.getLastResponse(done.id)).resolves.toBe("first answer");
 
     const record = getRecord(reopened, done.id);
     record.runtime.agent.spec.model.stream = () => createStream(createAssistant("second answer"));
-    reopened.sendInput({ id: done.id, prompt: "continue", mode: "queue" });
+    await reopened.sendInput({ id: done.id, prompt: "continue", mode: "queue" });
     await reopened.waitForAgents([done.id]);
     expect(
       (await reopened.readTrace(done.id, { type: "trace", options: {} })).entries.map(
@@ -210,7 +191,7 @@ describe("AgentSupervisor", () => {
     reopened.dispose();
   });
 
-  it("fails the reopen when a worker's configuration cannot be rebuilt, keeping its state", async () => {
+  it("keeps native history readable and other workers runnable when a directory is unavailable", async () => {
     const store = createMemorySubagentStateStore();
     const options = {
       store,
@@ -227,8 +208,11 @@ describe("AgentSupervisor", () => {
     });
     getRecord(supervisor, elsewhere.id).runtime.agent.spec.model.stream = () =>
       createStream(createAssistant("done"));
+    const nested = supervisor.spawn(createSpawnOptions({ parentId: elsewhere.id }));
+    getRecord(supervisor, nested.id).runtime.agent.spec.model.stream = () =>
+      createStream(createAssistant("nested reply"));
     await supervisor.waitForIdle();
-    const saved = [supervisor.getSnapshot(elsewhere.id)];
+    const saved = [supervisor.getSnapshot(elsewhere.id), supervisor.getSnapshot(nested.id)];
     supervisor.dispose();
     const agents = {
       ...spawnOptions,
@@ -238,10 +222,22 @@ describe("AgentSupervisor", () => {
       autoCompactThresholdTokens: 80000,
       modelResolver: () => personas[0].model,
     };
-    await expect(
-      new AgentSupervisor(options).restore(agents, saved, { notifyOnCompletion: false }),
-    ).rejects.toThrow(elsewhere.id);
-    await expect(store.read(elsewhere.id)).resolves.toBeDefined();
+    const reopened = new AgentSupervisor(options);
+    const { unavailable } = await reopened.restore(agents, saved, {
+      notifyOnCompletion: false,
+    });
+    expect(Object.keys(unavailable)).toEqual([elsewhere.id]);
+    const scope = reopened.scope("main");
+    await expect(scope.getLastResponse(elsewhere.id)).resolves.toBe("done");
+    expect(() => scope.sendInput({ id: elsewhere.id, mode: "queue", prompt: "blocked" })).toThrow(
+      expect.objectContaining({ code: "unavailable" }),
+    );
+    getRecord(reopened, nested.id).runtime.agent.spec.model.stream = () =>
+      createStream(createAssistant("new answer"));
+    await scope.sendInput({ id: nested.id, mode: "queue", prompt: "continue" });
+    await reopened.waitForIdle();
+    await expect(scope.getLastResponse(nested.id)).resolves.toBe("new answer");
+    reopened.dispose();
   });
 
   it("opens native history only after runtime construction succeeds", () => {
@@ -378,7 +374,7 @@ describe("AgentSupervisor", () => {
       await supervisor.waitForAgents([child.id]);
       expect(supervisor.getSnapshot(child.id).run.status).toBe("succeeded");
       expect(
-        supervisor.sendInput({ mode: "queue", id: child.id, prompt: "follow up" }).status,
+        (await supervisor.sendInput({ mode: "queue", id: child.id, prompt: "follow up" })).status,
       ).toBe("working");
       await supervisor.waitForAgents([child.id]);
       expect(supervisor.getSnapshot(child.id).run.status).toBe("succeeded");
@@ -396,7 +392,10 @@ describe("AgentSupervisor", () => {
       store: createMemorySubagentStateStore(),
       mainAgentId: "main",
       onEvent: async (event) => {
-        if (event.state.pendingInput?.some(({ text }) => text === "rejected"))
+        if (
+          event.input?.text === "rejected" ||
+          event.state.pendingInput?.some(({ text }) => text === "rejected")
+        )
           throw new Error("save failed");
       },
       recordUsage: () => {},
@@ -441,7 +440,6 @@ describe("AgentSupervisor", () => {
     record.runtime.agent.spec.model.stream = stream;
 
     const interruption = supervisor.interrupt(spawned.id);
-    await vi.waitFor(() => expect(record.run.interruptRequested).toBe(true));
     releaseSpawn();
 
     await expect(interruption).resolves.toMatchObject({
@@ -468,7 +466,8 @@ describe("AgentSupervisor", () => {
     });
     const spawned = supervisor.spawn(createSpawnOptions());
     const record = getRecord(supervisor, spawned.id);
-    const submit = vi.spyOn(record.runtime, "submit");
+    const submit = vi.spyOn(record.runtime, "runTurn");
+    await vi.waitFor(() => expect(events.length).toBe(1));
     const waiting = expect(supervisor.waitForAgents([spawned.id])).rejects.toMatchObject({
       code: "unknown_agent",
     });
@@ -477,7 +476,6 @@ describe("AgentSupervisor", () => {
     releaseSpawn();
 
     await waiting;
-    expect(record.run.status).toBe("interrupted");
     expect(submit).not.toHaveBeenCalled();
     expect(events.map((event) => event.type)).toEqual(["subagent_spawned"]);
     expect(supervisor.list()).toEqual([]);
@@ -545,7 +543,8 @@ describe("AgentSupervisor", () => {
       settled = true;
     });
     await vi.waitFor(() => expect(finishedEventSeen).toBe(true));
-    expect(record.run.status).toBe("succeeded");
+    expect(supervisor.read(spawned.id).status).toBe("working");
+    expect(supervisor.getActiveCount()).toBe(1);
     expect(settled).toBe(false);
 
     releaseFinished();
@@ -676,7 +675,8 @@ it("isolates main and sibling jobs while retaining child jobs across follow-ups"
         }
         if (owner === 1) {
           expect(
-            supervisor.sendInput({ mode: "queue", id: children[0], prompt: "follow up" }).status,
+            (await supervisor.sendInput({ mode: "queue", id: children[0], prompt: "follow up" }))
+              .status,
           ).toBe("working");
           await supervisor.waitForAgents([children[0]]);
           expect(
@@ -723,8 +723,8 @@ describe("worker conversation scheduling", () => {
     record.runtime.agent.spec.model.stream = vi.fn(() =>
       createStream(createAssistant(answers.shift()), gate),
     );
-    supervisor.sendInput({ id: record.id, prompt: "second input", mode: "queue" });
-    supervisor.sendInput({ id: record.id, prompt: "third input", mode: "queue" });
+    await supervisor.sendInput({ id: record.id, prompt: "second input", mode: "queue" });
+    await supervisor.sendInput({ id: record.id, prompt: "third input", mode: "queue" });
     expect(supervisor.read(record.id).pending.queue).toBe(2);
     const wait = supervisor.waitForAgents([record.id]);
     release();
@@ -760,7 +760,7 @@ describe("worker conversation scheduling", () => {
       createStream(createAssistant(answers.shift()), gate),
     );
     await vi.waitFor(() => expect(record.runtime.agent.status).toBe("running"));
-    supervisor.sendInput({ id: record.id, prompt: "change focus", mode: "steer" });
+    await supervisor.sendInput({ id: record.id, prompt: "change focus", mode: "steer" });
     release();
     await supervisor.waitForAgents([record.id]);
     expect(record.run.response).toBe("steered answer");
@@ -782,8 +782,7 @@ describe("worker conversation scheduling", () => {
       mainAgentId: "main",
       onEvent: async (event) => {
         if (event.type === "subagent_event") events.push(event.event);
-        if (event.type === "subagent_updated" && event.state.pendingInput?.length)
-          await admission.promise;
+        if (event.type === "subagent_updated" && event.input) await admission.promise;
       },
       recordUsage: () => {},
     });
@@ -809,10 +808,10 @@ describe("worker conversation scheduling", () => {
       const sent = supervisor
         .scope("main")
         .sendInput({ id, mode: "queue", prompt: "remember this" });
-      const pending = supervisor.getSnapshot(id).pendingInput[0];
+      expect(supervisor.getSnapshot(id).pendingInput).toBeUndefined();
       stream.resolve();
-      await vi.waitFor(async () =>
-        expect((await store.read(id)).historyEntries.at(-1).message.role).toBe("assistant"),
+      await vi.waitFor(() =>
+        expect(store.read(id).historyEntries.at(-1).message.role).toBe("assistant"),
       );
       admission.resolve();
       await sent;
@@ -822,8 +821,7 @@ describe("worker conversation scheduling", () => {
         reason: "failed",
         pending: { queue: 0, steer: 0 },
       });
-      expect((await store.read(id)).historyEntries.at(-1)).toMatchObject({
-        id: pending.id,
+      expect(store.read(id).historyEntries.at(-1)).toMatchObject({
         message: { role: "user" },
       });
       expect(agent.spec.model.stream).toHaveBeenCalledOnce();
@@ -848,7 +846,7 @@ describe("worker conversation scheduling", () => {
       record.runtime.agent.spec.model.stream = vi.fn(() => createStream(answers.shift()));
       await supervisor.waitForAgents([spawned.id]);
       await expect(supervisor.getLastResponse(spawned.id)).resolves.toBe("first answer");
-      supervisor.sendInput({ id: spawned.id, prompt: "continue", mode: "queue" });
+      await supervisor.sendInput({ id: spawned.id, prompt: "continue", mode: "queue" });
       await expect(supervisor.getLastResponse(spawned.id)).resolves.toBeUndefined();
       await supervisor.waitForAgents([spawned.id]);
       await expect(supervisor.getLastResponse(spawned.id)).resolves.toBeUndefined();
@@ -873,7 +871,7 @@ describe("worker conversation scheduling", () => {
     record.runtime.agent.spec.model.stream = vi.fn(() =>
       createStream(createAssistant("done"), gate),
     );
-    supervisor.sendInput({ id: record.id, prompt: "queued", mode: "queue" });
+    await supervisor.sendInput({ id: record.id, prompt: "queued", mode: "queue" });
     await expect(supervisor.waitForAgents([record.id], AbortSignal.abort())).rejects.toThrow();
     expect(supervisor.read(record.id).status).toBe("working");
     await supervisor.interrupt(record.id, undefined, false);
@@ -890,11 +888,14 @@ it("cancels a background program’s wait without stopping its worker", async ()
   const gate = new Promise((resolve) => {
     release = resolve;
   });
+  const spawned = Promise.withResolvers();
   const supervisor = new AgentSupervisor({
     store: createMemorySubagentStateStore(),
     onCompletion: () => {},
     mainAgentId: "main",
-    onEvent: () => {},
+    onEvent: (event) => {
+      if (event.type === "subagent_spawned") spawned.resolve(event.state);
+    },
     recordUsage: () => {},
   });
   const jobs = new AgentJobRegistry();
@@ -937,8 +938,7 @@ it("cancels a background program’s wait without stopping its worker", async ()
       },
     );
     expect(launched.outcome).toBe("succeeded");
-    await vi.waitFor(() => expect(supervisor.list()).toHaveLength(1));
-    const [worker] = supervisor.list();
+    const worker = await spawned.promise;
     await codeJobs.dispose();
     expect(supervisor.read(worker.id).status).toBe("working");
     release();
@@ -1084,7 +1084,7 @@ describe("nested supervision", () => {
       expect(() =>
         supervisor.scope(a.id).spawn({ ...createSpawnOptions(), launchEpoch: epoch }),
       ).toThrow();
-      supervisor.sendInput({ id: a.id, mode: "queue", prompt: "retry" });
+      await supervisor.sendInput({ id: a.id, mode: "queue", prompt: "retry" });
       await supervisor.waitForAgents([a.id]);
       expect(spawn(a.id).depth).toBe(2);
     } finally {
@@ -1126,9 +1126,9 @@ describe("nested supervision", () => {
       );
       release();
       await Promise.all(supervisor.list().map(({ id }) => supervisor.waitForAgents([id])));
-      expect(supervisor.sendInput({ id: idle.id, mode: "queue", prompt: "more" }).status).toBe(
-        "working",
-      );
+      expect(
+        (await supervisor.sendInput({ id: idle.id, mode: "queue", prompt: "more" })).status,
+      ).toBe("working");
     } finally {
       release();
       supervisor.dispose();

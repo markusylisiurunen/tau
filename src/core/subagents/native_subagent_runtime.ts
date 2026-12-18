@@ -1,11 +1,5 @@
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
-import {
-  type AgentRunOptions,
-  AgentRuntime,
-  type AgentState,
-  type AgentTurnResult,
-  createAgentSpec,
-} from "../agent/agent_runtime.js";
+import { type AgentRunOptions, AgentRuntime, createAgentSpec } from "../agent/agent_runtime.js";
 import {
   type AgentCapabilities,
   formatCapabilitiesForPrompt,
@@ -17,6 +11,7 @@ import { NativeHistoryAdapter } from "../history/agent_history_recorder.js";
 import type { HistoryRecordSink } from "../history/recorder.js";
 import { resolveAgentModel } from "../runtime/agent_model.js";
 import { formatModelPromptNotes } from "../runtime/model_prompt_notes.js";
+import type { Transcript } from "../session/transcript.js";
 import type { AgentJobs } from "../tools/agent_jobs.js";
 import { ToolCatalog } from "../tools/catalog.js";
 import type { ToolRunPresentation } from "../tools/presentation.js";
@@ -24,11 +19,10 @@ import type { Persona } from "../types.js";
 import { getUsageCostTotal, getUsageTotals } from "../usage/logs.js";
 import { extractAssistantText } from "../utils/messages.js";
 import { isTauUserMessageHidden, stripTauUserMetadataFromMessage } from "../utils/user_metadata.js";
-import { runtimeFailure } from "./errors.js";
 import type { ContentBlock, TraceItem } from "./events.js";
 import { buildSubagentSystemPrompt } from "./prompt.js";
 import { formatSubagentsForPrompt } from "./registry.js";
-import type { SubagentRuntime, SubagentRuntimeOptions, SubagentRuntimeOutcome } from "./runtime.js";
+import type { SubagentRuntime, SubagentRuntimeOptions } from "./runtime.js";
 import { answerTraceRequest, type TraceAnswers, type TraceRequest } from "./trace.js";
 import type { NativeSubagentConfig } from "./types.js";
 
@@ -40,21 +34,75 @@ function nativeContent(content: (TextContent | ImageContent)[]): ContentBlock[] 
   );
 }
 
+export function readNativeTrace<R extends TraceRequest>(
+  transcript: Transcript,
+  request: R,
+): TraceAnswers[R["type"]] {
+  const items = transcript.items.flatMap(({ id, message: raw }): TraceItem[] => {
+    if (isTauUserMessageHidden(raw)) return [];
+    const message = stripTauUserMetadataFromMessage(raw);
+    if (message.role === "user")
+      return [
+        {
+          key: id,
+          kind: "input",
+          content:
+            typeof message.content === "string"
+              ? [{ type: "text", text: message.content }]
+              : nativeContent(message.content),
+        },
+      ];
+    if (message.role === "toolResult")
+      return [
+        {
+          key: `${id}/${message.toolCallId}`,
+          kind: "tool_result",
+          callId: message.toolCallId,
+          toolName: message.toolName,
+          outcome: message.isError ? "failed" : "succeeded",
+          content: nativeContent(message.content),
+        },
+      ];
+    if (message.role !== "assistant") return [];
+    // Adjacent text blocks form one entry, and calls keep their place between them.
+    const items: TraceItem[] = [];
+    for (const [index, block] of message.content.entries()) {
+      const last = items.at(-1);
+      if (block.type === "text") {
+        if (last?.kind === "assistant") last.content.push({ type: "text", text: block.text });
+        else
+          items.push({
+            key: `${id}#${index}`,
+            kind: "assistant",
+            content: [{ type: "text", text: block.text }],
+          });
+      } else if (block.type === "toolCall") {
+        items.push({
+          key: `${id}/${block.id}`,
+          kind: "tool_call",
+          callId: block.id,
+          toolName: block.name,
+          arguments: [{ type: "json", value: JSON.parse(JSON.stringify(block.arguments)) }],
+        });
+      }
+    }
+    return items;
+  });
+  return answerTraceRequest(items, request);
+}
+
 export class NativeSubagentRuntime implements SubagentRuntime {
-  private readonly agent: AgentRuntime;
+  readonly agent: AgentRuntime;
   private readonly jobs: AgentJobs;
   private readonly historySink?: HistoryRecordSink;
   private readonly historyAdapter = new NativeHistoryAdapter();
   private readonly toolPresentations = new Map<string, ToolRunPresentation>();
   private readonly blockedToolCalls = new Map<string, string>();
-  private savedRevision?: number;
 
   constructor(
     private readonly config: NativeSubagentConfig,
     private readonly options: SubagentRuntimeOptions,
-    restored?: AgentState,
   ) {
-    this.jobs = options.jobs.create();
     const persona: Persona = {
       ...options.agents.persona,
       id: options.personaId ?? "agent",
@@ -81,123 +129,54 @@ export class NativeSubagentRuntime implements SubagentRuntime {
           autoCompactThresholdTokens: config.autoCompactThresholdTokens,
         }
       : undefined;
-    this.agent = new AgentRuntime({
-      ...(restored ? { state: restored } : {}),
-      agentId: options.id,
-      spec: createAgentSpec({
-        autoCompactThresholdTokens: config.autoCompactThresholdTokens,
-        ...resolveAgentModel(persona, options.config, {
-          includeModelNotice: true,
-          deps: options.deps,
+    this.jobs = options.jobs.create();
+    try {
+      this.agent = new AgentRuntime({
+        readState: () => options.store.read(options.id),
+        agentId: options.id,
+        spec: createAgentSpec({
+          autoCompactThresholdTokens: config.autoCompactThresholdTokens,
+          ...resolveAgentModel(persona, options.config, {
+            includeModelNotice: true,
+            deps: options.deps,
+          }),
+          systemPrompt:
+            buildSubagentSystemPrompt(config.systemPrompt, { sessionIds: options.sessionIds }) +
+            (agents ? formatSubagentsForPrompt(persona) : "") +
+            formatAppendedCapabilities(capabilities) +
+            formatAppendedModelNotes(config.model),
+          tools: ToolCatalog.createSubagentRegistry({
+            backend: options.backend,
+            cwd: config.workingDirectory,
+            config: options.config,
+            bashJobs: this.jobs.bashJobs,
+            codeJobs: this.jobs.codeJobs,
+            history: options.history,
+            transcript: () => options.store.transcript(options.id),
+            mcp: options.mcp,
+            notifications: new NotificationInbox(),
+            capabilities,
+            ...(agents ? { agents } : {}),
+          }),
         }),
-        systemPrompt:
-          buildSubagentSystemPrompt(config.systemPrompt, { sessionIds: options.sessionIds }) +
-          (agents ? formatSubagentsForPrompt(persona) : "") +
-          formatAppendedCapabilities(capabilities) +
-          formatAppendedModelNotes(config.model),
-        tools: ToolCatalog.createSubagentRegistry({
-          backend: options.backend,
-          cwd: config.workingDirectory,
-          config: options.config,
-          bashJobs: this.jobs.bashJobs,
-          codeJobs: this.jobs.codeJobs,
-          history: options.history,
-          transcript: () => options.store.transcript(options.id),
-          mcp: options.mcp,
-          notifications: new NotificationInbox(),
-          capabilities,
-          ...(agents ? { agents } : {}),
-        }),
-      }),
-      eventSink: async (event) => {
-        if ("revision" in event && event.revision !== this.savedRevision) {
-          const state = this.agent.snapshot();
-          await options.onEvent({
-            type: "native_state",
-            state,
-            ...(event.type === "compaction_end" && event.outcome === "compacted"
-              ? { through: event.result.through }
-              : {}),
-          });
-          this.savedRevision = state.revision;
-        }
-        switch (event.type) {
-          case "assistant_start":
-          case "assistant_partial":
-          case "assistant_text_completed":
-          case "tool_call_admitted":
-          case "tool_result_buffered":
-          case "tool_run_started":
-            await options.onEvent({ type: "native_event", event });
-        }
-        await this.recordEvent(event);
-        if (this.historySink) {
-          for (const input of this.historyAdapter.translate(event)) await this.historySink(input);
-        }
-      },
-      clock: options.deps.clock,
-    });
-    this.historySink = options.openHistory?.();
-    this.savedRevision = restored?.revision;
+        eventSink: async (event) => {
+          await options.onEvent({ type: "native_event", event });
+          await this.recordEvent(event);
+          if (this.historySink) {
+            for (const input of this.historyAdapter.translate(event)) await this.historySink(input);
+          }
+        },
+        clock: options.deps.clock,
+      });
+      this.historySink = options.openHistory?.();
+    } catch (error) {
+      this.jobs.release();
+      throw error;
+    }
   }
 
   async readTrace<R extends TraceRequest>(request: R): Promise<TraceAnswers[R["type"]]> {
-    return answerTraceRequest(this.traceItems(), request);
-  }
-
-  private traceItems(): TraceItem[] {
-    return this.options.store
-      .transcript(this.options.id)
-      .items.flatMap(({ id, message: raw }): TraceItem[] => {
-        if (isTauUserMessageHidden(raw)) return [];
-        const message = stripTauUserMetadataFromMessage(raw);
-        if (message.role === "user")
-          return [
-            {
-              key: id,
-              kind: "input",
-              content:
-                typeof message.content === "string"
-                  ? [{ type: "text", text: message.content }]
-                  : nativeContent(message.content),
-            },
-          ];
-        if (message.role === "toolResult")
-          return [
-            {
-              key: `${id}/${message.toolCallId}`,
-              kind: "tool_result",
-              callId: message.toolCallId,
-              toolName: message.toolName,
-              outcome: message.isError ? "failed" : "succeeded",
-              content: nativeContent(message.content),
-            },
-          ];
-        if (message.role !== "assistant") return [];
-        // Adjacent text blocks form one entry, and calls keep their place between them.
-        const items: TraceItem[] = [];
-        for (const [index, block] of message.content.entries()) {
-          const last = items.at(-1);
-          if (block.type === "text") {
-            if (last?.kind === "assistant") last.content.push({ type: "text", text: block.text });
-            else
-              items.push({
-                key: `${id}#${index}`,
-                kind: "assistant",
-                content: [{ type: "text", text: block.text }],
-              });
-          } else if (block.type === "toolCall") {
-            items.push({
-              key: `${id}/${block.id}`,
-              kind: "tool_call",
-              callId: block.id,
-              toolName: block.name,
-              arguments: [{ type: "json", value: JSON.parse(JSON.stringify(block.arguments)) }],
-            });
-          }
-        }
-        return items;
-      });
+    return readNativeTrace(this.options.store.transcript(this.options.id), request);
   }
 
   get model() {
@@ -212,20 +191,10 @@ export class NativeSubagentRuntime implements SubagentRuntime {
   get contextWindow(): number {
     return this.config.model.contextWindow;
   }
-  async record(id: string, text: string): Promise<void> {
-    await this.agent.commitUserText(text, { historyEntryId: id });
-  }
-
-  async submit(
-    pendingInput: NonNullable<AgentRunOptions["pendingInput"]>,
-  ): Promise<SubagentRuntimeOutcome> {
+  runTurn(options: AgentRunOptions) {
     this.toolPresentations.clear();
     this.blockedToolCalls.clear();
-    try {
-      return this.turnOutcome(await this.agent.runTurn({ pendingInput }));
-    } catch (error) {
-      return runtimeFailure(error);
-    }
+    return this.agent.runTurn(options);
   }
 
   interrupt(): void {
@@ -236,33 +205,6 @@ export class NativeSubagentRuntime implements SubagentRuntime {
     this.interrupt();
     this.agent.dispose();
     this.jobs.release();
-  }
-
-  private turnOutcome(result: AgentTurnResult): SubagentRuntimeOutcome {
-    if (result.aborted || result.finalMessage?.stopReason === "aborted")
-      return { status: "interrupted" };
-    if (result.blocked)
-      return {
-        status: "failed",
-        failure: { kind: result.blocked.reason, message: result.blocked.message },
-      };
-    if (result.limitReached)
-      return {
-        status: "failed",
-        failure: { kind: result.limitReached.reason, message: result.limitReached.message },
-      };
-    if (!result.finalMessage)
-      return runtimeFailure(new Error("Subagent run completed without a final assistant message."));
-    if (result.finalMessage.stopReason === "error")
-      return {
-        status: "failed",
-        failure: {
-          kind: "provider-error",
-          message: result.finalMessage.errorMessage ?? "model returned an unspecified error.",
-          stopReason: result.finalMessage.stopReason,
-        },
-      };
-    return { status: "succeeded", response: extractAssistantText(result.finalMessage).trim() };
   }
 
   private async recordEvent(event: AgentEvent): Promise<void> {

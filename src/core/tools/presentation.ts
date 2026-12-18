@@ -58,7 +58,7 @@ export type ToolRunPresentation = {
   metadata: string[];
 };
 
-export const TOOL_UI_FACET_VERSION = 3;
+export { TOOL_UI_FACET_VERSION } from "../../protocol/session_reducer.js";
 export const TOOL_RUN_PRESENTATION_MAX_BYTES =
   SESSION_PROTOCOL_MAX_CLIENT_TOOL_PRESENTATION_BYTES * 2;
 export const TOOL_CARD_SUBJECT_MAX_LINES = 8;

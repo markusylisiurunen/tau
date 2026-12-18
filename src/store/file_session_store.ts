@@ -15,12 +15,13 @@ import {
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { getSummaryCompactionMetadataFromMessage } from "../core/utils/user_metadata.js";
-import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
+import { mainAgent, type SessionProtocolSnapshot } from "../protocol/session_protocol.js";
 import { currentProcessIdentity, isProcessAlive, readProcessIdentity } from "./process_identity.js";
 import { readSessionHeader, SessionLog } from "./session_log.js";
 import {
   parseStoredSessionDocument,
   parseSubagentStateDocument,
+  repairImportedConversation,
   UnsupportedStoredSessionVersionError,
 } from "./session_snapshot_migrations.js";
 import {
@@ -153,7 +154,7 @@ export class FileSessionStore implements SessionStore {
         headers.push({
           sessionId: id,
           executionEnvironment: structuredClone(snapshot.executionEnvironment),
-          lifecycle: snapshot.lifecycle,
+          lifecycle: "agents" in snapshot ? mainAgent(snapshot).lifecycle : snapshot.lifecycle,
         });
     }
     return headers;
@@ -183,6 +184,7 @@ export class FileSessionStore implements SessionStore {
     }
     const workers = new Map<string, import("../core/agent/agent_runtime.js").AgentState>();
     for (const id of Object.keys(snapshot.agents)) {
+      if (id === sessionId) continue;
       const path = join(`${legacyPath}.subagents`, snapshotFilename(id));
       const raw = await readFile(path, "utf8").catch((error) => {
         if (isNotFound(error)) return undefined;
@@ -201,25 +203,31 @@ export class FileSessionStore implements SessionStore {
       if (state?.agentId === id) workers.set(id, state);
     }
     // A summary in an older conversation means its earlier windows were discarded.
-    const incomplete = new Set(snapshot.incompleteTranscripts);
-    if (
-      conversationEntries(snapshot).some((entry) =>
-        getSummaryCompactionMetadataFromMessage(entry.message),
-      )
-    )
-      incomplete.add(sessionId);
-    for (const [id, state] of workers)
-      if (
-        state.historyEntries.some((entry) => getSummaryCompactionMetadataFromMessage(entry.message))
-      )
-        incomplete.add(id);
     for (const [id, { historyEntries, agentId: _, ...agentState }] of workers) {
-      snapshot.conversations[id] = {
-        agentState,
-        messages: historyEntries.map(storedMessage),
-      };
+      const agent = snapshot.agents[id]!;
+      delete agent.missingHistory;
+      agent.agentState = agentState;
+      agent.messages = historyEntries.map(storedMessage);
+      for (const { id: messageId, message } of historyEntries) {
+        if (message.role !== "user" && message.role !== "assistant") continue;
+        agent.timeline.items.push({
+          id: `timeline-message-${messageId}`,
+          type: "message",
+          messageId,
+          sequence: ++agent.timeline.sequence,
+          createdAt: message.timestamp,
+        });
+      }
     }
-    if (incomplete.size) snapshot.incompleteTranscripts = [...incomplete];
+    for (const agent of Object.values(snapshot.agents)) {
+      repairImportedConversation(agent);
+      if (
+        conversationEntries(agent).some((entry) =>
+          getSummaryCompactionMetadataFromMessage(entry.message),
+        )
+      )
+        agent.incompleteTranscript = true;
+    }
     await log.initialize(snapshot);
     await rm(legacyPath);
     for (const id of workers.keys())

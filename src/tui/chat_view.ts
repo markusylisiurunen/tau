@@ -2,7 +2,6 @@ import type { AutocompleteProvider, ProgramStatus } from "@earendil-works/pi-tui
 import { Spacer, TuiMainScreen } from "@earendil-works/pi-tui";
 import { resolveThemeTokensForAppearance, type ThemeDefinition } from "../core/config/index.js";
 import type { RecordingShortcut } from "../core/config/schema.js";
-import type { SubagentEvent } from "../core/subagents/types.js";
 import type { ReasoningEffort } from "../core/types.js";
 import type { SpeechCleanupStyle } from "../core/utils/speech_cleanup.js";
 import type {
@@ -84,7 +83,6 @@ export interface ChatView {
   startWorkingIcon(): void;
   stopWorkingIcon(): void;
   updateLocalToolUi(model: ToolUiModel): void;
-  handleSubagentEvent(event: SubagentEvent): void;
   resetToolUiSession(): void;
   reconcileToolUiSession(models: readonly ToolUiModel[]): void;
   reconcileSubagentUiSession(snapshots: readonly SubagentPanelSnapshot[]): void;
@@ -251,11 +249,6 @@ export class TuiChatView implements ChatView {
 
   updateLocalToolUi(model: ToolUiModel): void {
     this.toolUiRouter.updateLocal(model);
-  }
-
-  handleSubagentEvent(event: SubagentEvent): void {
-    this.subagentPanel.handleEvent(event);
-    this.ui.requestRender();
   }
 
   resetToolUiSession(): void {

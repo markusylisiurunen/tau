@@ -1,4 +1,3 @@
-import type { ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentEvent } from "../agent/events.js";
 import type { HistorySessionWriter } from "./history_manager.js";
 import { type HistoryRecordEvent, HistoryRecorder } from "./recorder.js";
@@ -77,30 +76,6 @@ export class AgentHistoryRecorder {
   private readonly recorder: HistoryRecorder;
   constructor(writer: HistorySessionWriter) {
     this.recorder = new HistoryRecorder(writer);
-  }
-
-  recordTool(options: {
-    callHistoryEntryId: string;
-    resultHistoryEntryId: string;
-    call: ToolCall;
-    result: ToolResultMessage;
-    outcome: HistoryToolEntry["outcome"];
-  }): string | undefined {
-    this.recorder.record({
-      type: "toolCall",
-      callId: options.call.id,
-      sourceId: options.callHistoryEntryId,
-      name: options.call.name,
-      arguments: options.call.arguments,
-    });
-    return this.recorder.record({
-      type: "toolResult",
-      callId: options.call.id,
-      sourceId: options.resultHistoryEntryId,
-      timestamp: options.result.timestamp,
-      result: options.result.content,
-      outcome: options.outcome,
-    });
   }
 
   record(event: AgentEvent): string | undefined {

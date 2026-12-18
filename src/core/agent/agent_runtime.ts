@@ -11,7 +11,6 @@ import type {
   UserMessage,
 } from "@earendil-works/pi-ai";
 import {
-  type IntermediateSystemMessage,
   parseIntermediateSystemMessage,
   projectSystemMessage,
   type SystemMessageMetadata,
@@ -46,10 +45,12 @@ import {
 } from "../utils/user_metadata.js";
 import type {
   AgentCompactionResult,
+  AgentContext,
   AgentEvent,
   AgentEventSink,
   CompletedToolRun,
 } from "./events.js";
+import { memoryConversation } from "./memory.js";
 import {
   createNotificationDelivery,
   formatNotificationDelivery,
@@ -74,20 +75,9 @@ export type AgentUsageCheckpoint = {
   tokens: number;
 };
 
-export type AgentState = {
+export type AgentState = AgentContext & {
   agentId: string;
-  revision: number;
   historyEntries: HistoryEntry[];
-  modelContextKey: string;
-  usageCheckpoint?: AgentUsageCheckpoint;
-};
-
-export type AgentStateRecovery = {
-  state: AgentState;
-  recoveredToolResults: Array<{
-    historyEntryId: string;
-    message: ToolResultMessage;
-  }>;
 };
 
 export type AgentSpec = {
@@ -110,12 +100,13 @@ export type AgentSpec = {
 
 type AgentRuntimeOptions = {
   notifications?: NotificationInbox;
-  agentId?: string;
   spec: AgentSpec;
   eventSink: AgentEventSink;
   clock: CoreClock;
-  state?: AgentState;
-};
+} & (
+  | { agentId: string; readState: () => AgentState | undefined; state?: never }
+  | { agentId?: string; state?: AgentState; readState?: never }
+);
 
 class CompactionSummaryError extends Error {}
 
@@ -191,146 +182,48 @@ function getModelContextKey(spec: AgentSpec): string {
     .digest("hex");
 }
 
-export function recoverAgentState(state: AgentState, timestamp: number): AgentStateRecovery {
-  const sourceEntries = structuredClone(state.historyEntries);
-  for (const entry of sourceEntries) {
-    if (entry.message.role === "system") {
-      entry.message = parseIntermediateSystemMessage(entry.message);
-    }
-  }
-  const historyEntries: HistoryEntry[] = [];
-  const recoveredToolResults: AgentStateRecovery["recoveredToolResults"] = [];
-  const historyEntryIds = new Set(sourceEntries.map((entry) => entry.id));
-  const createRecoveryHistoryEntryId = () => {
-    let id: string;
-    do {
-      id = `history-${randomUUID()}`;
-    } while (historyEntryIds.has(id));
-    historyEntryIds.add(id);
-    return id;
-  };
-
-  for (let index = 0; index < sourceEntries.length; index += 1) {
-    const entry = sourceEntries[index]!;
-    historyEntries.push(entry);
-    if (
-      entry.message.role !== "assistant" ||
-      entry.message.stopReason === "error" ||
-      entry.message.stopReason === "aborted"
-    ) {
-      continue;
-    }
-
-    const toolCalls = entry.message.content.filter(
-      (content): content is ToolCall => content.type === "toolCall",
-    );
-    if (toolCalls.length === 0) {
-      continue;
-    }
-
-    const toolCallIds = new Set(toolCalls.map((toolCall) => toolCall.id));
-    const toolResultsByCallId = new Map<string, ToolResultMessage>();
-    while (sourceEntries[index + 1]?.message.role === "toolResult") {
-      const resultEntry = sourceEntries[index + 1]!;
-      const toolResult = resultEntry.message as ToolResultMessage;
-      if (!toolCallIds.has(toolResult.toolCallId)) {
-        break;
-      }
-      index += 1;
-      historyEntries.push(resultEntry);
-      toolResultsByCallId.set(toolResult.toolCallId, toolResult);
-    }
-
-    const missingToolCalls = toolCalls.filter((toolCall) => !toolResultsByCallId.has(toolCall.id));
-    if (missingToolCalls.length === 0) {
-      continue;
-    }
-
-    for (const toolCall of missingToolCalls) {
-      const message: ToolResultMessage = {
-        role: "toolResult",
-        toolCallId: toolCall.id,
-        toolName: toolCall.name,
-        content: [
-          {
-            type: "text",
-            text: "Tool execution was interrupted before a result was persisted; completion status is unknown.",
-          },
-        ],
-        isError: true,
-        timestamp,
-      };
-      const historyEntryId = createRecoveryHistoryEntryId();
-      historyEntries.push({ id: historyEntryId, message });
-      recoveredToolResults.push({ historyEntryId, message });
-      toolResultsByCallId.set(toolCall.id, message);
-    }
-
-    historyEntries.push({
-      id: createRecoveryHistoryEntryId(),
-      message: buildToolRecoveryUserMessage({
-        errorMessage: "Session recovery found tool calls without persisted results.",
-        toolCalls,
-        toolResults: toolCalls.map((toolCall) => toolResultsByCallId.get(toolCall.id)!),
-        continueOriginalRequest: false,
-        timestamp,
-      }),
-    });
-  }
-
-  if (recoveredToolResults.length === 0) {
-    return { state: { ...state, historyEntries: sourceEntries }, recoveredToolResults };
-  }
-
-  return {
-    state: {
-      agentId: state.agentId,
-      revision: state.revision + historyEntries.length - sourceEntries.length,
-      historyEntries,
-      modelContextKey: state.modelContextKey,
-      ...(state.usageCheckpoint ? { usageCheckpoint: { ...state.usageCheckpoint } } : {}),
-    },
-    recoveredToolResults,
-  };
-}
-
 export class AgentRuntime {
   private currentSpec: AgentSpec;
   private readonly clock: CoreClock;
   private readonly eventSink: AgentEventSink;
-  private historyEntries: HistoryEntry[];
-  private revision: number;
-  private modelContextKey: string;
-  private usageCheckpoint?: AgentUsageCheckpoint;
+  private readonly readState: () => AgentState | undefined;
+  private currentModelContextKey: string;
   private activeAbortController?: AbortController;
-  private historyCommitPending?: "user" | "system" | "assistant";
+  private historyCommitPending?: "user" | "system";
   private manualCompactionPending = false;
   private readonly notifications?: NotificationInbox;
   private disposed = false;
-  private agentId: string;
+  private readonly agentId: string;
 
   constructor(options: AgentRuntimeOptions) {
     this.notifications = options.notifications;
     this.currentSpec = options.spec;
-    this.eventSink = options.eventSink;
     this.clock = options.clock;
-    const modelContextKey = getModelContextKey(options.spec);
-    if (options.state) {
-      const recovered = recoverAgentState(options.state, this.clock.now()).state;
-      this.agentId = recovered.agentId;
-      this.revision = recovered.revision;
-      this.historyEntries = recovered.historyEntries;
-      this.modelContextKey = modelContextKey;
-      this.usageCheckpoint =
-        recovered.modelContextKey === modelContextKey && recovered.usageCheckpoint
-          ? { ...recovered.usageCheckpoint }
-          : undefined;
-    } else {
-      this.agentId = options.agentId ?? randomUUID();
-      this.revision = 0;
-      this.historyEntries = [];
-      this.modelContextKey = modelContextKey;
-    }
+    this.currentModelContextKey = getModelContextKey(options.spec);
+    this.agentId = options.state?.agentId ?? options.agentId ?? randomUUID();
+    const conversation = options.readState
+      ? { read: options.readState, emit: options.eventSink }
+      : memoryConversation(this.agentId, options.eventSink, options.state);
+    this.readState = conversation.read;
+    this.eventSink = conversation.emit;
+  }
+
+  get modelContextKey(): string {
+    return this.currentModelContextKey;
+  }
+
+  private get historyEntries(): readonly HistoryEntry[] {
+    return this.readState()?.historyEntries ?? [];
+  }
+
+  private nextContext(): AgentContext {
+    const state = this.readState();
+    const usageCheckpoint = state?.usageCheckpoint;
+    return {
+      revision: (state?.revision ?? 0) + 1,
+      modelContextKey: this.modelContextKey,
+      ...(usageCheckpoint?.modelContextKey === this.modelContextKey ? { usageCheckpoint } : {}),
+    };
   }
 
   get status(): "idle" | "running" {
@@ -346,46 +239,23 @@ export class AgentRuntime {
   }
 
   snapshot(): AgentState {
+    const state = this.readState();
+    const usageCheckpoint = state?.usageCheckpoint;
     return {
       agentId: this.agentId,
-      revision: this.revision,
-      historyEntries: structuredClone(this.historyEntries),
+      revision: state?.revision ?? 0,
+      historyEntries: structuredClone(state?.historyEntries ?? []),
       modelContextKey: this.modelContextKey,
-      ...(this.usageCheckpoint ? { usageCheckpoint: { ...this.usageCheckpoint } } : {}),
+      ...(usageCheckpoint?.modelContextKey === this.modelContextKey
+        ? { usageCheckpoint: { ...usageCheckpoint } }
+        : {}),
     };
   }
 
   updateSpec(spec: AgentSpec): void {
     this.assertActive();
     this.currentSpec = spec;
-    this.modelContextKey = getModelContextKey(spec);
-    if (this.usageCheckpoint?.modelContextKey !== this.modelContextKey) {
-      this.usageCheckpoint = undefined;
-    }
-  }
-
-  restoreState(state: AgentState): AgentStateRecovery {
-    this.assertHistoryMutable();
-    if (this.status === "running") {
-      throw new Error("cannot restore a running agent");
-    }
-    this.closeProviderSessions();
-    const recovery = recoverAgentState(state, this.clock.now());
-    this.agentId = recovery.state.agentId;
-    this.revision = recovery.state.revision;
-    this.historyEntries = recovery.state.historyEntries;
-    this.usageCheckpoint =
-      recovery.state.modelContextKey === this.modelContextKey && recovery.state.usageCheckpoint
-        ? { ...recovery.state.usageCheckpoint }
-        : undefined;
-    return recovery;
-  }
-
-  private replaceHistoryEntries(entries: readonly HistoryEntry[]): void {
-    this.closeProviderSessions();
-    this.historyEntries = entries.map((entry) => structuredClone(entry));
-    this.revision += 1;
-    this.usageCheckpoint = undefined;
+    this.currentModelContextKey = getModelContextKey(spec);
   }
 
   dispose(): void {
@@ -426,96 +296,43 @@ export class AgentRuntime {
       metadata,
       timestamp: this.clock.now(),
     });
-    return await this.commitHistoryMessage(message, undefined, (historyEntryId, revision) => ({
+    return await this.commitHistoryMessage({
       type: "system_message",
-      historyEntryId,
+      historyEntryId: this.createHistoryEntryId(),
       message,
-      revision,
-    }));
+      ...this.nextContext(),
+    });
   }
 
   async commitUserText(
     textForModel: string,
-    options?: { historyEntryId?: string },
-  ): Promise<string> {
-    return await this.commitUserTextWithModelNotice(
-      textForModel,
-      this.currentSpec.modelNotice,
-      options,
-    );
-  }
-
-  private async commitUserTextWithModelNotice(
-    textForModel: string,
-    modelNotice: string | undefined,
-    options?: { historyEntryId?: string; origin?: "input" | "steering" },
+    options?: { historyEntryId?: string; clientKey?: string; origin?: "input" | "steering" },
   ): Promise<string> {
     this.assertHistoryMutable();
     const message: UserMessage = {
       role: "user",
       content: [
-        {
-          type: "text",
-          text: prependModelNotice(textForModel, modelNotice),
-        },
+        { type: "text", text: prependModelNotice(textForModel, this.currentSpec.modelNotice) },
       ],
       timestamp: this.clock.now(),
     };
-    return await this.commitHistoryMessage(
+    return await this.commitHistoryMessage({
+      type: "user_message",
+      historyEntryId: this.createHistoryEntryId(options?.historyEntryId),
       message,
-      options?.historyEntryId,
-      (historyEntryId, revision) => ({
-        type: "user_message",
-        historyEntryId,
-        message,
-        origin: options?.origin ?? "input",
-        revision,
-      }),
-    );
-  }
-
-  private addMessage(message: Message, options?: { historyEntryId?: string }): string {
-    return this.appendHistoryEntry(message, options?.historyEntryId).id;
-  }
-
-  async commitInterruptedAssistant(
-    message: AssistantMessage,
-    historyEntryId: string,
-  ): Promise<void> {
-    this.assertHistoryMutable();
-    if (this.status !== "idle" || message.stopReason !== "aborted") {
-      throw new Error("only an idle agent can commit an interrupted assistant message");
-    }
-    await this.commitHistoryMessage(message, historyEntryId, (id, revision) => ({
-      type: "assistant_final",
-      historyEntryId: id,
-      message,
-      personaId: this.currentSpec.attribution.personaId,
-      reasoningEffort: this.currentSpec.attribution.reasoningEffort,
-      revision,
-    }));
+      origin: options?.origin ?? "input",
+      ...(options?.clientKey !== undefined ? { clientKey: options.clientKey } : {}),
+      ...this.nextContext(),
+    });
   }
 
   private async commitHistoryMessage(
-    message: UserMessage | IntermediateSystemMessage | AssistantMessage,
-    preferredId: string | undefined,
-    createEvent: (historyEntryId: string, revision: number) => AgentEvent,
+    event: Extract<AgentEvent, { type: "user_message" | "system_message" }>,
   ): Promise<string> {
-    const previousRevision = this.revision;
-    const entry = this.appendHistoryEntry(message, preferredId);
-    this.historyCommitPending = message.role;
+    this.historyCommitPending = event.message.role;
     try {
-      await this.deliver(createEvent(entry.id, this.revision));
-      return entry.id;
-    } catch (error) {
-      if (this.historyEntries.at(-1) !== entry || this.revision !== previousRevision + 1) {
-        throw new Error(`cannot roll back uncommitted history entry '${entry.id}'`, {
-          cause: error,
-        });
-      }
-      this.historyEntries.pop();
-      this.revision = previousRevision;
-      throw error;
+      await this.deliver(event);
+      return event.historyEntryId;
     } finally {
       this.historyCommitPending = undefined;
     }
@@ -528,10 +345,6 @@ export class AgentRuntime {
   }
 
   private get modelHistory(): readonly Message[] {
-    return this.modelHistoryEntries.map((entry) => entry.message);
-  }
-
-  private get modelHistoryEntries(): readonly HistoryEntry[] {
     return this.historyEntries.flatMap((entry) => {
       const message = projectSystemMessage(stripTauUserMetadataFromMessage(entry.message));
       if (
@@ -540,7 +353,7 @@ export class AgentRuntime {
       ) {
         return [];
       }
-      return [{ id: entry.id, message }];
+      return [message];
     });
   }
 
@@ -553,10 +366,7 @@ export class AgentRuntime {
   }
 
   get rawHistoryEntriesSnapshot(): readonly HistoryEntry[] {
-    return this.historyEntries.map((entry) => ({
-      id: entry.id,
-      message: structuredClone(entry.message),
-    }));
+    return structuredClone(this.historyEntries);
   }
 
   get historyEntriesSnapshot(): readonly HistoryEntry[] {
@@ -594,15 +404,15 @@ export class AgentRuntime {
       content: [{ type: "text", text: formatNotificationDelivery(delivery) }],
       timestamp: this.clock.now(),
     };
-    await this.commitHistoryMessage(message, historyEntryId, (id, revision) => ({
+    await this.commitHistoryMessage({
       type: "user_message",
-      historyEntryId: id,
+      historyEntryId: this.createHistoryEntryId(historyEntryId),
       message,
       origin: "notification",
       notificationTitles: delivery.listed.map((entry) => entry.title),
       omittedNotifications: delivery.omitted,
-      revision,
-    }));
+      ...this.nextContext(),
+    });
     inbox.delivered(notifications);
     return true;
   }
@@ -662,7 +472,7 @@ export class AgentRuntime {
   ): Promise<AgentCompactionResult | undefined> {
     const preparation = prepareSessionCompaction(this.historyEntries);
     if (!preparation) return undefined;
-    const { covered, pending } = preparation;
+    const { covered } = preparation;
     await this.deliver({ type: "compaction_start", reason });
     let summary: string;
     try {
@@ -705,14 +515,15 @@ export class AgentRuntime {
       id,
       message: { role: "user", content: [{ type: "text", text }], timestamp: this.clock.now() },
     };
-    const result = { summaryHistoryEntryId: id, through: covered.at(-1)!.id };
-    this.replaceHistoryEntries([entry, ...pending]);
+    const result = { summary: entry, through: covered.at(-1)!.id };
+    this.closeProviderSessions();
     await this.deliver({
       type: "compaction_end",
       reason,
       outcome: "compacted",
       result,
-      revision: this.revision,
+      modelContextKey: this.modelContextKey,
+      revision: this.nextContext().revision,
     });
     return result;
   }
@@ -815,14 +626,6 @@ export class AgentRuntime {
     }
   }
 
-  private appendHistoryEntry(message: Message, preferredId?: string): HistoryEntry {
-    const id = this.createHistoryEntryId(preferredId);
-    const entry: HistoryEntry = { id, message: structuredClone(message) };
-    this.historyEntries.push(entry);
-    this.revision += 1;
-    return entry;
-  }
-
   private createHistoryEntryId(preferredId?: string): string {
     if (preferredId !== undefined) {
       const preferred = preferredId.trim();
@@ -835,11 +638,7 @@ export class AgentRuntime {
       return preferred;
     }
 
-    let generated = `history-${randomUUID()}`;
-    while (this.historyEntries.some((entry) => entry.id === generated)) {
-      generated = `history-${randomUUID()}`;
-    }
-    return generated;
+    return `history-${randomUUID()}`;
   }
 
   private async runModelLoop(
@@ -871,11 +670,10 @@ export class AgentRuntime {
       const hasInput = inputs.some((input) => !input.record);
       for (const { text, historyEntryId, record } of inputs) {
         const steering = step > 0 && !record;
-        await this.commitUserTextWithModelNotice(
-          steering ? formatSteeringUserMessage(text) : text,
-          this.currentSpec.modelNotice,
-          { historyEntryId, origin: steering ? "steering" : "input" },
-        );
+        await this.commitUserText(steering ? formatSteeringUserMessage(text) : text, {
+          historyEntryId,
+          origin: steering ? "steering" : "input",
+        });
       }
       const notified = await this.commitNotifications(
         step === 0 ? notificationHistoryEntryId : undefined,
@@ -985,7 +783,7 @@ export class AgentRuntime {
     modelContextKey: string,
     entries: readonly HistoryEntry[] = this.historyEntries,
   ): number | undefined {
-    const checkpoint = this.usageCheckpoint;
+    const checkpoint = this.readState()?.usageCheckpoint;
     if (!checkpoint || checkpoint.modelContextKey !== modelContextKey) {
       return undefined;
     }
@@ -1129,14 +927,13 @@ export class AgentRuntime {
               ...pendingToolResults.splice(0).map((result) => result.message),
             );
           }
-          this.addMessage(finalMessage, { historyEntryId });
           yield {
             type: "assistant_final",
             historyEntryId,
             message: finalMessage,
             personaId: settings.attribution.personaId,
             reasoningEffort: settings.attribution.reasoningEffort,
-            revision: this.revision,
+            ...this.nextContext(),
           };
           continue;
         }
@@ -1165,7 +962,7 @@ export class AgentRuntime {
               );
             }
 
-            this.addMessage(finalMessage, { historyEntryId });
+            const context = this.nextContext();
             const usage = finalMessage.usage;
             if (
               finalMessage.stopReason !== "error" &&
@@ -1175,7 +972,7 @@ export class AgentRuntime {
               finalMessage.provider === settings.model.model.provider &&
               finalMessage.model === settings.model.model.id
             ) {
-              this.usageCheckpoint = {
+              context.usageCheckpoint = {
                 historyEntryId,
                 modelContextKey: settings.modelContextKey,
                 tokens:
@@ -1191,27 +988,18 @@ export class AgentRuntime {
               message: finalMessage,
               personaId: settings.attribution.personaId,
               reasoningEffort: settings.attribution.reasoningEffort,
-              revision: this.revision,
+              ...context,
             };
-            if (this.usageCheckpoint?.historyEntryId === historyEntryId) {
-              yield {
-                type: "usage_checkpoint",
-                historyEntryId,
-                modelContextKey: this.usageCheckpoint.modelContextKey,
-                tokens: this.usageCheckpoint.tokens,
-                revision: this.revision,
-              };
-            }
 
             if (!toolRecoveryMode) {
               for (const toolResult of pendingToolResults.splice(0)) {
-                const toolHistoryEntryId = this.addMessage(toolResult.message);
+                const toolHistoryEntryId = this.createHistoryEntryId();
                 const toolEvent: AgentEvent = {
                   type: "tool_result",
                   historyEntryId: toolHistoryEntryId,
                   message: toolResult.message,
                   outcome: toolResult.outcome,
-                  revision: this.revision,
+                  ...this.nextContext(),
                 };
                 yield toolEvent;
               }
@@ -1269,66 +1057,37 @@ export class AgentRuntime {
               yield discardedEvent;
               continue;
             }
+            if (event.type === "tool_call_completed") {
+              if (signal.aborted) continue;
+              const { contentIndex, toolCall: candidate } = event;
+              streamingToolCallIdsByContentIndex.delete(contentIndex);
+              const invalid = !candidate.id.trim()
+                ? "model returned a tool call with an empty ID"
+                : admittedToolCallIds.has(candidate.id)
+                  ? `model returned duplicate tool call ID '${candidate.id}'`
+                  : undefined;
+              const toolCall = invalid
+                ? { ...candidate, id: `invalid-tool-call-${randomUUID()}` }
+                : candidate;
+              admittedToolCallIds.add(toolCall.id);
+              admittedToolCalls.push(toolCall);
+              const admission = invalid
+                ? toolRunner.prepareRejected(toolCall, invalid)
+                : toolRunner.prepare(toolCall);
+              yield { type: "tool_call_admitted", historyEntryId, contentIndex, toolCall };
+              yield admission.lifecycleEvent;
+              yield admission.activityEvent;
+              admission.start();
+              continue;
+            }
             if (event.type === "assistant_partial") {
-              if (signal.aborted) {
-                continue;
-              }
-              const admissions: Array<{ events: AgentEvent[]; start: () => void }> = [];
-              for (const admittedToolCall of event.snapshot.toolCalls.slice(
-                admittedToolCalls.length,
-              )) {
-                const invalidId = !admittedToolCall.id.trim();
-                const duplicateId = admittedToolCallIds.has(admittedToolCall.id);
-                if (!invalidId && !duplicateId) {
-                  admittedToolCallIds.add(admittedToolCall.id);
-                  admittedToolCalls.push(admittedToolCall);
-                  for (const [contentIndex, toolCallId] of streamingToolCallIdsByContentIndex) {
-                    if (toolCallId === admittedToolCall.id) {
-                      streamingToolCallIdsByContentIndex.delete(contentIndex);
-                      break;
-                    }
-                  }
-                  const admission = toolRunner.prepare(admittedToolCall);
-                  yield { type: "tool_call_admitted", historyEntryId, toolCall: admittedToolCall };
-                  admissions.push({
-                    events: [admission.lifecycleEvent, admission.activityEvent],
-                    start: admission.start,
-                  });
-                  continue;
-                }
-
-                const toolCall = {
-                  ...admittedToolCall,
-                  id: `invalid-tool-call-${randomUUID()}`,
-                };
-                const message = invalidId
-                  ? "model returned a tool call with an empty ID"
-                  : `model returned duplicate tool call ID '${admittedToolCall.id}'`;
-                admittedToolCalls.push(toolCall);
-                admittedToolCallIds.add(toolCall.id);
-                const admission = toolRunner.prepareRejected(toolCall, message);
-                yield { type: "tool_call_admitted", historyEntryId, toolCall };
-                admissions.push({
-                  events: [admission.lifecycleEvent, admission.activityEvent],
-                  start: admission.start,
-                });
-              }
-              latestAssistantSnapshot = {
-                ...event.snapshot,
-                toolCalls: [...admittedToolCalls],
-              };
-              const partialEvent: AgentEvent = {
+              if (signal.aborted) continue;
+              latestAssistantSnapshot = { ...event.snapshot, toolCalls: [...admittedToolCalls] };
+              yield {
                 type: "assistant_partial",
                 historyEntryId,
                 snapshot: latestAssistantSnapshot,
               };
-              yield partialEvent;
-              for (const admission of admissions) {
-                for (const admissionEvent of admission.events) {
-                  yield admissionEvent;
-                }
-                admission.start();
-              }
               continue;
             }
             yield event;
@@ -1365,6 +1124,7 @@ export class AgentRuntime {
             ) {
               yield {
                 type: "tool_result_buffered",
+                activity: event.activity,
                 historyEntryId,
                 message: event.message,
                 outcome: event.outcome,
@@ -1379,11 +1139,11 @@ export class AgentRuntime {
               continue;
             }
 
-            const toolHistoryEntryId = this.addMessage(event.message);
+            const toolHistoryEntryId = this.createHistoryEntryId();
             const toolEvent: AgentEvent = {
               ...event,
               historyEntryId: toolHistoryEntryId,
-              revision: this.revision,
+              ...this.nextContext(),
             };
             yield toolEvent;
             continue;
@@ -1401,20 +1161,25 @@ export class AgentRuntime {
           recoveryToolResults,
           timestamp,
         );
+        const continueOriginalRequest = toolRecoveryMode === "continue" && !signal.aborted;
         const recoveryMessage = buildToolRecoveryUserMessage({
           errorMessage: finalMessage.errorMessage,
           toolCalls: admittedToolCalls,
           toolResults: completeRecoveryToolResults,
-          continueOriginalRequest: toolRecoveryMode === "continue" && !signal.aborted,
+          continueOriginalRequest,
           timestamp,
         });
-        const recoveryHistoryEntryId = this.addMessage(recoveryMessage);
+        const recoveryHistoryEntryId = this.createHistoryEntryId();
         const recoveryEvent: AgentEvent = {
           type: "tool_recovery",
           historyEntryId: recoveryHistoryEntryId,
           message: recoveryMessage,
+          continueOriginalRequest,
+          ...(finalMessage.errorMessage !== undefined
+            ? { errorMessage: finalMessage.errorMessage }
+            : {}),
           toolResults: completeRecoveryToolResults,
-          revision: this.revision,
+          ...this.nextContext(),
         };
         yield recoveryEvent;
       }

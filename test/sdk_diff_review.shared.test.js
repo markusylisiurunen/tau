@@ -37,11 +37,9 @@ function createSession(cwd) {
   return {
     session: {
       id: "session-1",
-      async snapshot() {
-        return {
-          executionEnvironment: { kind: "local", cwd },
-          bootstrap: { model: { contextWindow: 200_000 } },
-        };
+      state: {
+        executionEnvironment: { kind: "local", cwd },
+        bootstrap: { model: { contextWindow: 200_000 } },
       },
       async exec(command, options = {}) {
         const result = spawnSync("/bin/bash", ["-lc", command, ...(options.args ?? [])], {

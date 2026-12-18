@@ -1,6 +1,6 @@
 # Sessions
 
-A session is one conversation and the execution environment it works in. The host saves it as it goes, so it can continue after you detach or the host restarts.
+A session includes the main agent and the workers it starts. Each native agent has its own conversation. The host saves their work in one event log, so you can pick up where you left off after you detach or the host restarts.
 
 ## Sending messages
 
@@ -39,7 +39,9 @@ Background [Bash and code jobs](tools.md) belong to the agent that started them 
 
 Detaching from `tau serve` leaves work and pending messages in place. Exiting a local TUI shuts down its host. After a restart, the session opens idle and unfinished work is marked interrupted. Tau keeps completed tool results. It distinguishes calls that never started from calls that may have had effects and never reruns either automatically.
 
-After a restart, failure, or block, pending messages move into the conversation without starting work. The host can list and recover a session only if it can reconnect its environment. A missing directory or Sprite connection makes recovery fail, so restore it and try again.
+After a restart, failure, or block, pending messages move into the conversation without starting work. This applies to every native agent.
+
+You can list and read saved sessions even if the working directory is gone or a Sprite is offline. Restore the environment, disconnect all readers and reopen the session to resume work. If only a worker’s directory or model is missing, the other agents can still run.
 
 Once the last client detaches and work has finished, the host unloads the session from memory. The session stays saved. Newer Tau versions open sessions saved by older ones, but older versions cannot read newer sessions, so do not downgrade a host.
 

@@ -37,7 +37,6 @@ export type SessionConfigWarningsDiagnostic = {
 export function resolveSessionBootstrap(options: {
   cwd: string;
   runtime: SessionRuntimeConfigResult;
-  recovering: boolean;
   recoveredPersona?: Persona;
   hostProviders: HostProviderConfig;
   personaRequest?: SessionPersonaRequest;
@@ -61,8 +60,7 @@ export function resolveSessionBootstrap(options: {
     );
   }
 
-  // A recovered session keeps its stored persona; the host applies it after bootstrap.
-  const request = options.recovering ? {} : (options.personaRequest ?? {});
+  const request = options.recoveredPersona ? {} : (options.personaRequest ?? {});
   const selection = "selection" in request ? request.selection : undefined;
   return {
     persona:

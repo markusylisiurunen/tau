@@ -134,7 +134,7 @@ When your instructions list completion notifications as unavailable, `notifyOnCo
 
 `waitUntilIdle` returns once the worker has no active turn or pending input, also after a failed or interrupted turn. It does not wait for the worker's descendants or jobs, and cancelling the wait leaves the worker running.
 
-Workers keep their conversation when Tau restarts and come back idle. A run cut off by the restart ends as interrupted. Native workers keep pending input as conversation history without acting on it.
+Workers keep their conversation when Tau restarts and come back idle. A run cut off by the restart ends as interrupted. Native workers keep pending input as conversation history without acting on it. If a native worker cannot run, you can still read its saved conversation with `trace`.
 
 ## Responses and traces
 
@@ -150,4 +150,4 @@ Workers keep their conversation when Tau restarts and come back idle. A run cut 
 | `operation_failed` | The request cannot be done now, such as a full capacity, a stopping worker, a model you may not use, or a turn that did not complete. |
 | `expired_content` | The content is no longer available or not complete. |
 | `invalid_cursor` | The cursor does not belong to this query. |
-| `unavailable` | The call needs a capability you lack: starting and managing subagents, which every function needs, or completion notifications. |
+| `unavailable` | The worker cannot run, or you lack the capability to manage workers or request completion notifications. |

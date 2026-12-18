@@ -12,7 +12,7 @@ import {
   buildToolRunPresentation,
   TOOL_UI_FACET_VERSION,
 } from "../dist/core/tools/presentation.js";
-import { SESSION_PROTOCOL_VERSION } from "../dist/protocol/session_protocol.js";
+import { mainAgent, SESSION_PROTOCOL_VERSION } from "../dist/protocol/session_protocol.js";
 import { TauSessionProtocolResponseError } from "../dist/transport/errors.js";
 import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
 
@@ -46,42 +46,55 @@ async function waitFor(predicate, timeoutMs = 2000) {
 
 function createClientHarness() {
   let eventListener;
-  let revision = 1;
   let nextId = 1;
-  function emitDelta(delta) {
-    if (delta.delta.type === "snapshot.patch") {
-      delta.fromRevision = revision;
-      delta.toRevision = revision + 1;
-    }
-    revision = delta.toRevision;
-    eventListener?.(delta);
+  function publish(state) {
+    const previous = session.state;
+    session.state = state;
+    eventListener?.(state, { previous, cause: { type: "resync" } });
+  }
+  function update(agent, shared = {}) {
+    publish({
+      ...session.state,
+      revision: session.state.revision + 1,
+      agents: { ...session.state.agents, [session.id]: { ...mainAgent(session.state), ...agent } },
+      ...shared,
+    });
   }
   function finish(idleReason = { status: "completed" }) {
-    emitDelta(
-      createPatchDelta([
-        { type: "lifecycle.set", lifecycle: "idle" },
-        { type: "idle-reason.set", idleReason },
-      ]),
-    );
+    update({ lifecycle: "idle", idleReason });
+  }
+  function reply(message) {
+    const { messages } = mainAgent(session.state);
+    update({ messages: [...messages.filter((entry) => entry.id !== message.id), message] });
+  }
+  function toolActivity(id, events) {
+    update({
+      facets: {
+        [id]: {
+          id,
+          subject: { type: "tool", id },
+          kind: "tau.tool-ui-events",
+          version: TOOL_UI_FACET_VERSION,
+          data: { events },
+        },
+      },
+    });
   }
   const session = {
     id: "session-1",
     send: vi.fn(async (_text, options) => {
       const messageId = `host-message-${nextId++}`;
       if (options.mode !== "record") {
-        emitDelta(
-          createPatchDelta([
-            { type: "lifecycle.set", lifecycle: "running" },
-            { type: "idle-reason.set", idleReason: null },
-            { type: "client-key.set", clientKey: options.clientKey, messageId },
-          ]),
+        update(
+          { lifecycle: "running", idleReason: null },
+          { clientKeys: { ...session.state.clientKeys, [options.clientKey]: messageId } },
         );
       }
       return { messageId };
     }),
     resolvePrompt: vi.fn(async (promptId) => ({ promptId, text: "Saved prompt body" })),
     interrupt: vi.fn(async () => ({ interrupted: true, cancelled: [] })),
-    setPersona: vi.fn(async () => createProtocolSnapshot()),
+    setPersona: vi.fn(async () => ({ revision: 2 })),
     setReasoning: vi.fn(async (reasoning) => ({
       revision: 2,
       settings: { personaId: "default", reasoning },
@@ -93,16 +106,15 @@ function createClientHarness() {
       exitCode: 0,
       truncated: false,
     })),
-    snapshot: vi.fn(async () =>
-      createProtocolSnapshot({
-        sessionId: "session-1",
-        revision: 1,
-        executionEnvironment: { kind: "local", cwd: "/tmp/ws/demo", home: "/home/user" },
-      }),
-    ),
+    state: createProtocolSnapshot({
+      sessionId: "session-1",
+      revision: 1,
+      executionEnvironment: { kind: "local", cwd: "/tmp/ws/demo", home: "/home/user" },
+    }),
     unobserve: vi.fn(async () => ({ unobserved: true })),
-    onDelta: vi.fn((listener) => {
+    subscribe: vi.fn((listener) => {
       eventListener = listener;
+      listener(session.state, null);
       return () => {
         if (eventListener === listener) {
           eventListener = undefined;
@@ -130,33 +142,10 @@ function createClientHarness() {
     client,
     session,
     finish,
-    emitDelta,
-  };
-}
-
-function createPatchDelta(changes, revision = 1, reason = "tool-run") {
-  return {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.delta",
-    sessionId: "session-1",
-    fromRevision: revision,
-    toRevision: revision + 1,
-    cause: { type: reason },
-    delta: { type: "snapshot.patch", changes },
-  };
-}
-
-function createToolUiFacetChange(toolCallId, eventOrEvents) {
-  const events = Array.isArray(eventOrEvents) ? eventOrEvents : [eventOrEvents];
-  return {
-    type: "facet.set",
-    facet: {
-      id: `tool-ui-${toolCallId}`,
-      subject: { type: "session" },
-      kind: "tau.tool-ui-events",
-      version: TOOL_UI_FACET_VERSION,
-      data: { events },
-    },
+    publish,
+    update,
+    reply,
+    toolActivity,
   };
 }
 
@@ -368,7 +357,7 @@ describe("telegram session manager", () => {
       }),
     );
     const harness = createClientHarness();
-    harness.session.snapshot.mockResolvedValue(
+    harness.publish(
       createProtocolSnapshot({
         sessionId: "session-1",
         executionEnvironment: {
@@ -551,15 +540,8 @@ describe("telegram session manager", () => {
       clientKey: expect.stringMatching(/^telegram-input-/),
     });
     expect(manager.getSession(created.id)?.state).toBe("running");
-    harness.emitDelta(
-      createPatchDelta([
-        {
-          type: "message.append",
-          message: createAssistantProtocolMessage("assistant-stale", [
-            { type: "text", text: "earlier answer" },
-          ]),
-        },
-      ]),
+    harness.reply(
+      createAssistantProtocolMessage("assistant-stale", [{ type: "text", text: "earlier answer" }]),
     );
     harness.finish({ status: "failed", message: "OpenAI is unavailable" });
     await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
@@ -567,6 +549,25 @@ describe("telegram session manager", () => {
     expect(events.filter((event) => event.type === "session-response-completed")).toEqual([]);
     expect(events.filter((event) => event.type === "session-turn-failed")).toHaveLength(1);
     await manager.close();
+  });
+
+  it("keeps an unavailable agent readable and rejects input before creating a Telegram turn", async () => {
+    const harness = createClientHarness();
+    const manager = createDemoSessionManager(harness);
+    try {
+      const created = await manager.createSession({ projectId: "demo" });
+      await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
+      harness.update({}, { unavailable: { [harness.session.id]: "missing model" } });
+      expect(manager.getSessionSnapshot(created.id)).toBe(harness.session.state);
+      await expect(manager.sendMessage(created.id, "task")).rejects.toMatchObject({
+        code: "not_ready",
+      });
+      expect(harness.session.send).not.toHaveBeenCalled();
+      expect(manager.getSession(created.id)?.state).toBe("waiting-input");
+      expect(manager.getPendingTurnNotifications(created.id)).toEqual([]);
+    } finally {
+      await manager.close();
+    }
   });
 
   it("records a saved prompt while idle without starting work", async () => {
@@ -683,7 +684,7 @@ describe("telegram session manager", () => {
     async (lifecycle) => {
       const clientHarness = createClientHarness();
       clientHarness.session.send = vi.fn(async (_text, options) => {
-        clientHarness.session.snapshot.mockResolvedValue(
+        clientHarness.publish(
           createProtocolSnapshot({
             sessionId: "session-1",
             revision: 3,
@@ -699,29 +700,15 @@ describe("telegram session manager", () => {
       const events = [];
       manager.onEvent((event) => events.push(event));
       const { created } = await startRunningSession(manager);
-      await waitFor(() => clientHarness.session.snapshot.mock.calls.length === 2);
+      await waitFor(() => clientHarness.session.send.mock.calls.length === 1);
       if (lifecycle === "running") {
         expect(manager.getSession(created.id)?.state).toBe("running");
         expect((await manager.interruptSession(created.id)).interrupted).toBe(true);
-        clientHarness.emitDelta({
-          version: SESSION_PROTOCOL_VERSION,
-          type: "session.delta",
-          sessionId: "session-1",
-          fromRevision: null,
-          toRevision: 4,
-          cause: { type: "resync" },
-          delta: {
-            type: "snapshot.reset",
-            snapshot: createProtocolSnapshot({
-              revision: 4,
-              idleReason: { status: "failed", message: "provider unavailable" },
-            }),
-          },
-        });
+        clientHarness.finish({ status: "failed", message: "provider unavailable" });
       }
       await waitFor(() => events.some((event) => event.type === "session-turn-failed"));
       expect(clientHarness.session.send).toHaveBeenCalledTimes(1);
-      expect(manager.getSession(created.id)?.state).toBe("waiting-input");
+      await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
       expect(manager.getSession(created.id)?.error).toBeUndefined();
       expect(clientHarness.client.close).not.toHaveBeenCalled();
       await manager.close();
@@ -869,7 +856,7 @@ describe("telegram session manager", () => {
     );
 
     const clientHarness = createClientHarness();
-    clientHarness.session.snapshot.mockResolvedValue(
+    clientHarness.publish(
       createProtocolSnapshot({
         sessionId: "session-1",
         revision: 1,
@@ -988,6 +975,11 @@ describe("telegram session manager", () => {
     const workspaceRoot = join(tempRoot, "workspaces");
     const clientHarness = createClientHarness();
     clientHarness.session.send = vi.fn(async () => {
+      Object.defineProperty(clientHarness.session, "state", {
+        get() {
+          throw new Error("observation unavailable");
+        },
+      });
       throw new TauSessionProtocolResponseError({
         requestId: "submit-1",
         error: {
@@ -1013,7 +1005,6 @@ describe("telegram session manager", () => {
     try {
       const created = await manager.createSession({ projectId: "demo" });
       await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
-      clientHarness.session.snapshot.mockRejectedValueOnce(new Error("snapshot unavailable"));
       await manager.sendMessage(created.id, "fail");
       await waitFor(() => manager.getSession(created.id)?.state === "failed");
       await waitFor(() => clientHarness.client.close.mock.calls.length === 1);
@@ -1161,7 +1152,7 @@ describe("telegram session manager", () => {
           },
         ],
       });
-      recoveredClientHarness.session.snapshot.mockResolvedValue(recoveredSnapshot);
+      recoveredClientHarness.publish(recoveredSnapshot);
       const prepareWorkspace = vi.fn(async () => {
         await mkdir(workspacePath, { recursive: true });
         return {
@@ -1196,18 +1187,7 @@ describe("telegram session manager", () => {
         ),
       ).toEqual([]);
 
-      recoveredClientHarness.emitDelta({
-        version: SESSION_PROTOCOL_VERSION,
-        type: "session.delta",
-        sessionId: "session-1",
-        fromRevision: null,
-        toRevision: 2,
-        cause: { type: "assistant-message" },
-        delta: {
-          type: "snapshot.reset",
-          snapshot: { ...recoveredSnapshot, revision: 2 },
-        },
-      });
+      recoveredClientHarness.publish({ ...recoveredSnapshot, revision: 2 });
       expect(
         recoveredEvents.filter(
           (event) => event.type === "session-notice" || event.type === "session-progress",
@@ -1218,7 +1198,7 @@ describe("telegram session manager", () => {
       expect(prepareWorkspace).toHaveBeenCalledWith(
         expect.objectContaining({ sessionId: created.id, projectId: "demo" }),
       );
-      await expect(recoveredManager.getSessionSnapshot(created.id)).resolves.toEqual(
+      expect(recoveredManager.getSessionSnapshot(created.id)).toEqual(
         expect.objectContaining({ sessionId: "session-1" }),
       );
       await recoveredManager.close();
@@ -1254,7 +1234,7 @@ describe("telegram session manager", () => {
     );
 
     const clientHarness = createClientHarness();
-    clientHarness.session.snapshot.mockResolvedValue(
+    clientHarness.publish(
       createProtocolSnapshot({
         sessionId: "session-1",
         revision: 3,
@@ -1367,27 +1347,16 @@ describe("telegram session manager", () => {
     const created = await manager.createSession({ projectId: "demo" });
     await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
     try {
-      harness.emitDelta(
-        createPatchDelta([{ type: "lifecycle.set", lifecycle: "running" }], 1, "user-message"),
-      );
+      harness.update({ lifecycle: "running" });
       expect(manager.getSession(created.id).state).toBe("running");
       expect((await manager.interruptSession(created.id)).interrupted).toBe(true);
       expect(harness.session.interrupt).toHaveBeenCalledTimes(1);
       await manager.sendMessage(created.id, "correction", { mode: "auto" });
       await waitFor(() => harness.session.send.mock.calls.length === 1);
-      harness.emitDelta(
-        createPatchDelta(
-          [
-            {
-              type: "message.append",
-              message: createAssistantProtocolMessage("automatic-answer", [
-                { type: "text", text: "worker result" },
-              ]),
-            },
-          ],
-          2,
-          "assistant-message",
-        ),
+      harness.reply(
+        createAssistantProtocolMessage("automatic-answer", [
+          { type: "text", text: "worker result" },
+        ]),
       );
       expect(assistantProgressTexts(events)).toEqual(["worker result"]);
       expect(events.filter((event) => event.type === "session-response-completed")).toHaveLength(0);
@@ -1416,66 +1385,28 @@ describe("telegram session manager", () => {
     });
     const { created, sendPromise } = await startRunningSession(manager);
 
-    clientHarness.emitDelta(
-      createPatchDelta(
+    clientHarness.reply({
+      id: "assistant-1",
+      state: "draft",
+      modelVisible: false,
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "streaming draft" }],
+        timestamp: 0,
+      },
+    });
+    clientHarness.reply(
+      createAssistantProtocolMessage(
+        "assistant-1",
         [
-          {
-            type: "message.append",
-            message: {
-              id: "assistant-1",
-              state: "draft",
-              modelVisible: false,
-              message: {
-                role: "assistant",
-                content: [{ type: "text", text: "streaming draft" }],
-                timestamp: 0,
-              },
-            },
-          },
+          { type: "text", text: "I’ll inspect that now." },
+          { type: "toolCall", id: "tool-1", name: "bash", arguments: { command: "npm test" } },
         ],
-        1,
-        "assistant-stream",
+        "toolUse",
       ),
     );
-
-    clientHarness.emitDelta(
-      createPatchDelta(
-        [
-          {
-            type: "message.replace",
-            message: createAssistantProtocolMessage(
-              "assistant-1",
-              [
-                { type: "text", text: "I’ll inspect that now." },
-                {
-                  type: "toolCall",
-                  id: "tool-1",
-                  name: "bash",
-                  arguments: { command: "npm test" },
-                },
-              ],
-              "toolUse",
-            ),
-          },
-        ],
-        2,
-        "assistant-message",
-      ),
-    );
-
-    clientHarness.emitDelta(
-      createPatchDelta(
-        [
-          {
-            type: "message.append",
-            message: createAssistantProtocolMessage("assistant-2", [
-              { type: "text", text: "final answer" },
-            ]),
-          },
-        ],
-        3,
-        "assistant-message",
-      ),
+    clientHarness.reply(
+      createAssistantProtocolMessage("assistant-2", [{ type: "text", text: "final answer" }]),
     );
 
     clientHarness.finish();
@@ -1520,10 +1451,9 @@ describe("telegram session manager", () => {
       presentation: buildToolRunPresentation({ toolName: "write", subject: "docs/telegram.md" }),
     };
 
-    clientHarness.emitDelta(createPatchDelta([createToolUiFacetChange("1", bashStarted)]));
-    clientHarness.emitDelta(
-      createPatchDelta([createToolUiFacetChange("1", [bashStarted, writeSuccess])]),
-    );
+    clientHarness.toolActivity("1", [bashStarted]);
+    clientHarness.toolActivity("1", [bashStarted]);
+    clientHarness.toolActivity("1", [writeSuccess]);
 
     clientHarness.finish();
     await sendPromise;
@@ -1657,19 +1587,10 @@ describe("telegram session manager", () => {
     await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
 
     await manager.sendMessage(created.id, "start work");
-    clientHarness.emitDelta(
-      createPatchDelta(
-        [
-          {
-            type: "message.append",
-            message: createAssistantProtocolMessage("assistant-cancelled", [
-              { type: "text", text: "answer before cancellation" },
-            ]),
-          },
-        ],
-        1,
-        "assistant-message",
-      ),
+    clientHarness.reply(
+      createAssistantProtocolMessage("assistant-cancelled", [
+        { type: "text", text: "answer before cancellation" },
+      ]),
     );
 
     const close = manager.closeSession(created.id);

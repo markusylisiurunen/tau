@@ -31,7 +31,6 @@ export interface ExecutionEnvironment {
 
 export interface ExecutionEnvironmentResolver {
   resolve(input: SessionProtocolExecutionEnvironmentInput): Promise<ExecutionEnvironment>;
-  canRestore(snapshot: SessionProtocolExecutionEnvironmentSnapshot): boolean;
   restore(snapshot: SessionProtocolExecutionEnvironmentSnapshot): Promise<ExecutionEnvironment>;
 }
 
@@ -48,11 +47,6 @@ export class CompositeExecutionEnvironmentResolver implements ExecutionEnvironme
 
   resolve(input: SessionProtocolExecutionEnvironmentInput): Promise<ExecutionEnvironment> {
     return this.getResolver(input.kind).resolve(input);
-  }
-
-  canRestore(snapshot: SessionProtocolExecutionEnvironmentSnapshot): boolean {
-    const resolver = this.resolvers[snapshot.kind];
-    return resolver ? resolver.canRestore(snapshot) : false;
   }
 
   restore(snapshot: SessionProtocolExecutionEnvironmentSnapshot): Promise<ExecutionEnvironment> {

@@ -43,13 +43,13 @@ The in-process client accepts `persona`, `reasoning`, `noAgentContextFiles`, `re
 
 ## Use a session
 
-`client.sessions` has `create`, `list`, `observe`, `setRetention`, and `collect`. A session object has these groups of methods:
+`client.sessions` has `create`, `list`, `observe`, `setRetention`, and `collect`. Use the session object to control an observed session:
 
-| Purpose | Methods |
+| Purpose | Members |
 | --- | --- |
 | Send input | `send`, `retry`, `cancelPendingMessages` |
 | Stop work | `interrupt`, `interruptSubagent` |
-| Read state | `snapshot`, `waitForIdle`, `subagentActivities` |
+| Read state | `state`, `subscribe`, `waitForIdle`, `subagentActivities` |
 | Change settings | `setPersona`, `setReasoning`, `setAutoCompactThreshold`, `reload` |
 | Manage context | `compact` |
 | Use the environment | `exec`, `autocompletePaths`, `resolvePrompt` |
@@ -70,11 +70,23 @@ To retry after a disconnect, pass the same `clientKey` in the same session, for 
 
 ## Follow live state
 
+`session.state` is local. The SDK keeps it up to date and repairs gaps. Treat it as read-only. `subscribe` calls you immediately with the current state and then on each change:
+
 ```ts
-const stop = session.onDelta((delta) => render(delta));
+import { mainAgent } from "@markusylisiurunen/tau/sdk";
+
+const session = await client.sessions.observe(id);
+const stop = session.subscribe((state, change) => {
+  const main = mainAgent(state);
+  console.log(main.lifecycle, main.pendingUserMessages.messages);
+});
 ```
 
-Apply deltas to your snapshot with `applySessionProtocolDelta`, and fetch `session.snapshot()` if a revision is missing. Read waiting input from `snapshot.pendingUserMessages.messages`. `onSubagentActivities` sends the current state right away and then each change. `onEphemeral` carries live notices that are not guaranteed to arrive. The [session protocol](session-protocol.md) explains these channels.
+`change` is `null` at subscription, then contains `previous` and `cause`. Pass a second callback to `subscribe` to handle a lost connection or failed resync. `state.unavailable[agentId]` explains why an agent cannot run. You can still read its messages.
+
+Calling `stop()` removes just that listener. Observing the same ID twice on one client returns the same session, so `unobserve()` ends both observations.
+
+`onSubagentActivities` sends the current activity state and each update. `onEphemeral` carries live notices that are not guaranteed to arrive.
 
 Before showing user text from a snapshot, use `getTauUserDisplayText`, which removes Tau metadata and hidden `<system>` blocks.
 

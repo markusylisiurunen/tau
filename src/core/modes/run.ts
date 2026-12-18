@@ -1,6 +1,7 @@
 import type { Readable } from "node:stream";
 import { ReadStream } from "node:tty";
 import { inspect, parseArgs } from "node:util";
+import { mainAgent } from "../../protocol/session_protocol.js";
 import { createTauSdkClient } from "../../sdk/client.js";
 import type { TauSdkClient, TauSdkSession, TauSdkSessionIdleReason } from "../../sdk/types.js";
 import { parsePersonaOption } from "../cli.js";
@@ -114,7 +115,7 @@ export async function runHeadlessCommand(
     const idleReason = await session.waitForIdle();
     if (!idleReason) throw new Error("the main agent stopped without an idle reason");
     await interrupt;
-    const { messages } = await session.snapshot();
+    const { messages } = mainAgent(session.state);
     const inputIndex = messages.findIndex((entry) => entry.id === messageId);
     const last = messages.findLast(
       (entry, index) =>

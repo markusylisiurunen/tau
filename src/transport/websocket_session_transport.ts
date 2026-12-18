@@ -12,14 +12,9 @@ import {
   PendingSessionProtocolRequests,
 } from "./pending_session_protocol_requests.js";
 import {
-  createDeferred,
   handleSessionProtocolTransportParseFailure,
   handleSessionProtocolTransportResponse,
-  notifySessionProtocolClientToolListeners,
-  notifySessionProtocolDeltaListeners,
-  notifySessionProtocolEphemeralListeners,
-  notifySessionProtocolFailureListeners,
-  notifySessionProtocolSubagentActivitiesListeners,
+  notifyListeners,
   waitForPromiseOrTimeout,
   withTimeout,
 } from "./session_protocol_transport_helpers.js";
@@ -64,9 +59,9 @@ export class WebSocketSessionProtocolTransport implements SessionProtocolTranspo
   private readonly clientToolListeners = new Set<SessionProtocolClientToolListener>();
   private readonly failureListeners = new Set<SessionProtocolFailureListener>();
   private readonly pendingRequests = new PendingSessionProtocolRequests();
-  private readonly readyDeferred = createDeferred<SessionProtocolReadyMessage>();
-  private readonly openDeferred = createDeferred<void>();
-  private readonly closeDeferred = createDeferred<void>();
+  private readonly readyDeferred = Promise.withResolvers<SessionProtocolReadyMessage>();
+  private readonly openDeferred = Promise.withResolvers<void>();
+  private readonly closeDeferred = Promise.withResolvers<void>();
 
   private socket?: WebSocketLike;
   private readyValue?: SessionProtocolReadyMessage;
@@ -238,7 +233,6 @@ export class WebSocketSessionProtocolTransport implements SessionProtocolTranspo
     this.ephemeralListeners.clear();
     this.subagentActivitiesListeners.clear();
     this.clientToolListeners.clear();
-    this.failureListeners.clear();
 
     this.closePromise = (async () => {
       const socket = this.socket;
@@ -253,6 +247,8 @@ export class WebSocketSessionProtocolTransport implements SessionProtocolTranspo
       }
     })();
 
+    if (!this.fatalError) notifyListeners(this.failureListeners, closeError);
+    this.failureListeners.clear();
     return this.closePromise;
   }
 
@@ -308,23 +304,17 @@ export class WebSocketSessionProtocolTransport implements SessionProtocolTranspo
     }
 
     if (message.type === "session.delta") {
-      notifySessionProtocolDeltaListeners(this.deltaListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.deltaListeners, message);
       return;
     }
 
     if (message.type === "session.ephemeral") {
-      notifySessionProtocolEphemeralListeners(this.ephemeralListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.ephemeralListeners, message);
       return;
     }
 
     if (message.type === "session.subagentActivities") {
-      notifySessionProtocolSubagentActivitiesListeners(this.subagentActivitiesListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.subagentActivitiesListeners, message);
       return;
     }
 
@@ -332,9 +322,7 @@ export class WebSocketSessionProtocolTransport implements SessionProtocolTranspo
       message.type === "session.clientTool.call" ||
       message.type === "session.clientTool.cancel"
     ) {
-      notifySessionProtocolClientToolListeners(this.clientToolListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.clientToolListeners, message);
       return;
     }
 
@@ -349,7 +337,7 @@ export class WebSocketSessionProtocolTransport implements SessionProtocolTranspo
     }
 
     this.fatalError = error;
-    notifySessionProtocolFailureListeners(this.failureListeners, error);
+    notifyListeners(this.failureListeners, error);
     this.pendingRequests.rejectAll(error);
     this.rejectReadyIfPending(error);
   }

@@ -89,11 +89,6 @@ export function createProtocolSnapshot(overrides = {}) {
     attributes: overrides.attributes ?? { source: "test" },
     createdAt: overrides.createdAt ?? 0,
     revision: overrides.revision ?? 1,
-    agentState: overrides.agentState ?? {
-      revision: historyEntries.length,
-      modelContextKey: "fixture-context",
-    },
-    lifecycle: overrides.lifecycle ?? "idle",
     costTotal: overrides.costTotal ?? 0,
     settings: {
       autoCompactThresholdTokens: null,
@@ -144,28 +139,47 @@ export function createProtocolSnapshot(overrides = {}) {
       cwd: "/repo",
       home: "/home/user",
     },
-    messages,
-    pendingUserMessages: overrides.pendingUserMessages ?? { revision: 0, messages: [] },
-    idleReason: overrides.idleReason ?? null,
     clientKeys: overrides.clientKeys ?? {},
-    conversations: overrides.conversations ?? {},
-    pendingCalls: overrides.pendingCalls ?? {},
+    unavailable: overrides.unavailable ?? {},
+    agents: {},
+  };
+  const { sessionId } = snapshot;
+  snapshot.agents[sessionId] = {
+    id: sessionId,
+    parentId: null,
+    agentState: overrides.agentState ?? {
+      revision: historyEntries.length,
+      modelContextKey: "fixture-context",
+    },
+    lifecycle: overrides.lifecycle ?? "idle",
+    messages,
     timeline,
     tools,
     operations,
-    agents: overrides.agents ?? {},
+    pendingUserMessages: overrides.pendingUserMessages ?? { revision: 0, messages: [] },
+    idleReason: overrides.idleReason ?? null,
+    pendingCalls: overrides.pendingCalls ?? [],
     facets: overrides.facets ?? {},
   };
-
-  Object.defineProperty(snapshot, "historyEntries", {
-    enumerable: false,
-    get() {
-      return snapshot.messages
-        .filter((entry) => entry.id !== "system")
-        .map((entry) => ({ id: entry.id, message: entry.message }));
-    },
-  });
-
+  for (const { id, parentId, availability, pendingInput, ...worker } of Object.values(
+    overrides.agents ?? {},
+  )) {
+    snapshot.agents[id] = {
+      id,
+      parentId,
+      worker,
+      agentState: { revision: 0, modelContextKey: "fixture-context" },
+      lifecycle: availability,
+      idleReason: null,
+      pendingUserMessages: { revision: 0, messages: pendingInput ?? [] },
+      messages: [],
+      timeline: { sequence: 0, items: [] },
+      tools: {},
+      operations: {},
+      pendingCalls: [],
+      facets: {},
+    };
+  }
   return snapshot;
 }
 
@@ -304,4 +318,17 @@ export function createProtocolImage(overrides = {}) {
     data: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEUlEQVQImWMQMgkTMgljgFAAEA4CcV2GZ44AAAAASUVORK5CYII=",
     ...overrides,
   };
+}
+
+export function legacySessionSnapshot(snapshot) {
+  const { agents, unavailable: _, clientKeys: __, ...session } = structuredClone(snapshot);
+  const {
+    id: _id,
+    parentId: _parent,
+    pendingCalls: _calls,
+    pendingUserMessages: _pending,
+    idleReason: _reason,
+    ...main
+  } = agents[session.sessionId];
+  return { ...session, ...main, agents: {}, turns: {} };
 }

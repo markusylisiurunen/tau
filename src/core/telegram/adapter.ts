@@ -7,6 +7,7 @@ import type {
   SessionProtocolReasoningEffort,
   SessionProtocolSnapshot,
 } from "../../protocol/session_protocol.js";
+import { mainAgent } from "../../protocol/session_protocol.js";
 import { TauSessionProtocolResponseError } from "../../transport/errors.js";
 import { formatAutoCompactThreshold, parseAutoCompactThreshold } from "../commands/auto_compact.js";
 import type { TelegramBotConfig, TelegramProjectConfig } from "../config/schema.js";
@@ -677,6 +678,9 @@ function formatSessionStatus(
     return `${status}${preferenceStatus}`;
   }
 
+  const unavailable = snapshot.unavailable[snapshot.sessionId];
+  if (unavailable)
+    return `your ${sessionName} cannot run. ${ensureTerminalPunctuation(unavailable)}${preferenceStatus}`;
   const model = snapshot.bootstrap.model.name || snapshot.bootstrap.model.id;
   const reasoning = snapshot.settings.reasoning ?? "none";
   const context = formatTelegramContextUsage(snapshot);
@@ -737,8 +741,8 @@ function formatTelegramSessionCost(total: number): string {
 }
 
 function getLastAssistantMessage(snapshot: SessionProtocolSnapshot): AssistantMessage | undefined {
-  for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
-    const message = snapshot.messages[index];
+  for (let index = mainAgent(snapshot).messages.length - 1; index >= 0; index -= 1) {
+    const message = mainAgent(snapshot).messages[index];
     if (
       message?.modelVisible &&
       message.state === "committed" &&
@@ -2319,7 +2323,7 @@ class TelegramAdapterImpl {
     const session = await this.requireActiveSession(chatId);
     if (!session) return;
     try {
-      const snapshot = await this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
+      const snapshot = this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
       if (!snapshot) {
         await this.reply(chatId, "the session is still preparing.");
         return;
@@ -2461,7 +2465,7 @@ class TelegramAdapterImpl {
     const session = await this.requireActiveSession(chatId);
     if (!session) return;
     try {
-      const snapshot = await this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
+      const snapshot = this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
       if (!snapshot) {
         await this.reply(chatId, "the session is still preparing.");
         return;
@@ -2578,7 +2582,7 @@ class TelegramAdapterImpl {
       return;
     }
     try {
-      const snapshot = await this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
+      const snapshot = this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
       if (!snapshot) {
         await this.reply(chatId, "the session is still preparing.");
         return;
@@ -2639,7 +2643,7 @@ class TelegramAdapterImpl {
   ): Promise<void> {
     try {
       const sessionManager = this.getSessionManagerForChat(chatId);
-      const snapshot = await sessionManager.getSessionSnapshot(sessionId);
+      const snapshot = sessionManager.getSessionSnapshot(sessionId);
       if (!snapshot) {
         await this.reply(chatId, "the session is still preparing.");
         return;
@@ -2677,7 +2681,7 @@ class TelegramAdapterImpl {
       const manager = this.getSessionManagerForChat(chatId);
       const result =
         threshold === undefined
-          ? await manager.getSessionSnapshot(session.id)
+          ? manager.getSessionSnapshot(session.id)
           : await manager.setAutoCompactThreshold(session.id, threshold);
       if (!result) throw new TelegramSessionManagerError("not_ready", "session is still preparing");
       await this.reply(
@@ -2735,7 +2739,7 @@ class TelegramAdapterImpl {
     const sessionManager = this.getSessionManagerForChat(chatId);
     let snapshot: SessionProtocolSnapshot | undefined;
     try {
-      snapshot = await sessionManager.getSessionSnapshot(session.id);
+      snapshot = sessionManager.getSessionSnapshot(session.id);
     } catch {
       snapshot = undefined;
     }
@@ -3028,7 +3032,7 @@ class TelegramAdapterImpl {
     let transcript: string;
     try {
       const snapshot = options.sessionId
-        ? await this.getSessionManagerForChat(chatId).getSessionSnapshot(options.sessionId)
+        ? this.getSessionManagerForChat(chatId).getSessionSnapshot(options.sessionId)
         : undefined;
       if (options.sessionId && !snapshot) {
         throw new Error("session is not ready for speech input");
@@ -3041,7 +3045,7 @@ class TelegramAdapterImpl {
         mode: "file",
         apiKey,
         openAIApiKey: this.openAIApiKey,
-        context: snapshot ? collectSpeechToTextContext(snapshot) : undefined,
+        context: snapshot ? collectSpeechToTextContext(mainAgent(snapshot)) : undefined,
         vocabulary,
         deps: {
           ...this.speechToTextDeps,
@@ -3060,7 +3064,7 @@ class TelegramAdapterImpl {
           transcript = await cleanupSpeechTranscript({
             transcript,
             style: this.speechCleanupStyle,
-            context: snapshot ? collectSpeechToTextContext(snapshot) : undefined,
+            context: snapshot ? collectSpeechToTextContext(mainAgent(snapshot)) : undefined,
             apiKey: this.openAIApiKey,
             vocabulary,
             signal: this.abortController.signal,

@@ -187,7 +187,10 @@ export class SessionProtocolHandler {
           return;
       }
     } catch (error) {
-      if (error instanceof SessionRuntimeNotLoadedError) {
+      if (
+        error instanceof SessionRuntimeNotLoadedError &&
+        request.method === "session.setRetention"
+      ) {
         this.sendMessage(
           createSessionProtocolErrorResponse(
             request.id,
@@ -207,7 +210,11 @@ export class SessionProtocolHandler {
         );
         return;
       }
-      if (error instanceof PersonaSelectionError || error instanceof SessionRetryUnavailableError) {
+      if (
+        error instanceof PersonaSelectionError ||
+        error instanceof SessionRetryUnavailableError ||
+        error instanceof SessionRuntimeNotLoadedError
+      ) {
         this.sendMessage(
           createSessionProtocolErrorResponse(
             request.id,
@@ -635,12 +642,12 @@ export class SessionProtocolHandler {
     request: Extract<SessionProtocolRequestMessage, { method: "session.setPersona" }>,
   ): Promise<void> {
     await this.withSession(request, async (state) => {
-      const snapshot = await state.session.setPersona(request.params.personaId, {
+      const result = await state.session.setPersona(request.params.personaId, {
         reasoning: request.params.reasoning,
         autoCompactThresholdTokens: request.params.autoCompactThresholdTokens,
       });
       this.sendMessage(
-        createSessionProtocolSuccessResponse(request.id, "session.setPersona", snapshot),
+        createSessionProtocolSuccessResponse(request.id, "session.setPersona", result),
       );
     });
   }

@@ -1,10 +1,15 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
-import type { SessionProtocolPendingUserMessage } from "../../protocol/session_protocol.js";
+import type {
+  SessionProtocolAgentRun,
+  SessionProtocolAgentRunFailure,
+  SessionProtocolIdleReason,
+  SessionProtocolPendingUserMessage,
+} from "../../protocol/session_protocol.js";
+import type { AgentEvent } from "../agent/events.js";
 import type { ToolCardLine, ToolCardWrap } from "../tools/presentation.js";
 import type { Persona, PersonaSettings, ReasoningEffort } from "../types.js";
 import type { AntigravityEffort, AntigravityModel } from "./antigravity_models.js";
 import type { ClaudeCodeEffort, ClaudeCodeModel } from "./claude_code_models.js";
-import type { NativeStreamEvent } from "./events.js";
 
 export type SubagentLaunchModel = (
   | { kind: "native"; model: Model<Api>; reasoning: ReasoningEffort }
@@ -12,73 +17,9 @@ export type SubagentLaunchModel = (
   | { kind: "antigravity"; model: AntigravityModel; reasoning: AntigravityEffort }
 ) & { normalized: string };
 
-export type SubagentUsageSnapshot = {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  contextWindowUsageTokens: number;
-  contextWindow: number;
-};
-
-export type SubagentRunFailure =
-  | { kind: "interrupted"; message: string }
-  | {
-      kind: "auto-compaction-failed" | "model-subturn-limit" | "runtime-error";
-      message: string;
-    }
-  | {
-      kind: "provider-error";
-      message: string;
-      stopReason: string;
-    };
-
-type SubagentFailedRunFailure = Exclude<SubagentRunFailure, { kind: "interrupted" }>;
-type SubagentInterruptedRunFailure = Extract<SubagentRunFailure, { kind: "interrupted" }>;
-
-type SubagentRunSnapshotBase = {
-  revision: number;
-  startedAt: number;
-  interruptRequested: boolean;
-};
-
-export type SubagentRunSnapshot =
-  | (SubagentRunSnapshotBase & { status: "running" })
-  | (SubagentRunSnapshotBase & {
-      status: "succeeded";
-      finishedAt: number;
-      response: string;
-    })
-  | (SubagentRunSnapshotBase & {
-      status: "failed";
-      finishedAt: number;
-      failure: SubagentFailedRunFailure;
-    })
-  | (SubagentRunSnapshotBase & {
-      status: "interrupted";
-      finishedAt: number;
-      failure: SubagentInterruptedRunFailure;
-    });
-
-export type SubagentStateSnapshot = {
-  id: string;
-  parentId: string;
-  depth: number;
-  title: string;
-  availability: "running" | "idle";
-  model: {
-    provider: string;
-    id: string;
-    reasoning: ReasoningEffort;
-  };
-  workingDirectory: string;
-  createdAt: number;
-  externalSessionId?: string;
-  pendingInput?: SessionProtocolPendingUserMessage[];
-  run: SubagentRunSnapshot;
-  costTotal: number;
-  usage: SubagentUsageSnapshot;
-};
+export type SubagentStateSnapshot = SessionProtocolAgentRun;
+export type SubagentUsageSnapshot = SessionProtocolAgentRun["usage"];
+export type SubagentRunFailure = SessionProtocolAgentRunFailure;
 
 export type SubagentCapacitySnapshot = {
   running: number;
@@ -111,17 +52,25 @@ export type SubagentActivity =
     };
 
 export type SubagentEvent =
-  | { type: "subagent_event"; state: SubagentStateSnapshot; event: NativeStreamEvent }
-  | { type: "subagent_spawned"; state: SubagentStateSnapshot }
-  | { type: "subagent_run_started"; state: SubagentStateSnapshot }
-  | { type: "subagent_updated"; state: SubagentStateSnapshot }
+  | { type: "subagent_event"; state: SubagentStateSnapshot; event: AgentEvent }
+  | { type: "subagent_spawned"; state: SubagentStateSnapshot; modelContextKey?: string }
+  | {
+      type: "subagent_run_started";
+      state: SubagentStateSnapshot;
+      input?: SessionProtocolPendingUserMessage;
+    }
+  | {
+      type: "subagent_updated";
+      state: SubagentStateSnapshot;
+      input?: SessionProtocolPendingUserMessage;
+    }
   | {
       type: "subagent_activity";
       state: SubagentStateSnapshot;
       activity: SubagentActivity;
     }
-  | { type: "subagent_interrupt_requested"; state: SubagentStateSnapshot }
-  | { type: "subagent_finished"; state: SubagentStateSnapshot };
+  | { type: "subagent_interrupt_requested"; state: SubagentStateSnapshot; cancelled: string[] }
+  | { type: "subagent_finished"; state: SubagentStateSnapshot; reason: SessionProtocolIdleReason };
 
 export type NativeSubagentConfig = {
   kind: "native";

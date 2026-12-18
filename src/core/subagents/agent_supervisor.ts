@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import type { SessionProtocolPendingUserMessage } from "../../protocol/session_protocol.js";
-import { AgentRuntime } from "../agent/agent_runtime.js";
+import type { SessionProtocolIdleReason } from "../../protocol/session_protocol.js";
+import { AgentRuntime, type AgentTurnResult } from "../agent/agent_runtime.js";
 import { AVAILABLE, unavailable } from "../agent/capabilities.js";
+import { AgentScheduler, formatErrorDiagnostic } from "../agent/scheduler.js";
 import { type AgentsPackageOptions, resolveSavedSubagentConfig } from "../code_mode/agents.js";
 import type { SessionRuntimeSettings } from "../config/index.js";
 import type { OpenSubagentHistory } from "../history/recorder.js";
@@ -11,23 +12,20 @@ import { type CoreDeps, createDefaultCoreDeps } from "../runtime/deps.js";
 import type { AgentJobRegistry } from "../tools/agent_jobs.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import { appendUsageLogEntry, type UsageRecorder } from "../usage/logs.js";
-import { AgentRequestError } from "./errors.js";
+import { extractAssistantText } from "../utils/messages.js";
+import { ANTIGRAVITY_PROVIDER } from "./antigravity_models.js";
+import { CLAUDE_CODE_PROVIDER } from "./claude_code_models.js";
+import { AgentRequestError, runtimeFailure } from "./errors.js";
 import type { SubagentRuntimeEvent } from "./events.js";
 
-import { NativeSubagentRuntime } from "./native_subagent_runtime.js";
-import {
-  createSubagentRuntime,
-  type SubagentLaunch,
-  type SubagentRuntimeOutcome,
-} from "./runtime.js";
+import { NativeSubagentRuntime, readNativeTrace } from "./native_subagent_runtime.js";
+import { createSubagentRuntime, type SubagentRuntimeOutcome } from "./runtime.js";
 import type { SubagentStateStore } from "./state_store.js";
 import type { TraceAnswers, TraceRequest } from "./trace.js";
 import type {
   SubagentCapacitySnapshot,
   SubagentConversationState,
   SubagentEvent,
-  SubagentRunFailure,
-  SubagentRunSnapshot,
   SubagentRuntimeConfig,
   SubagentStateSnapshot,
   SubagentUsageSnapshot,
@@ -54,7 +52,20 @@ type SpawnOptions = RegisterOptions & {
 
 const MAX_ACTIVE_SUBAGENTS = 16;
 
-type SubagentRecord = {
+type ExternalWorker = {
+  scheduler: undefined;
+  runtime: Exclude<ReturnType<typeof createSubagentRuntime>, NativeSubagentRuntime>;
+  pending: string[];
+  completion: Promise<void>;
+};
+
+type SubagentRecord = (
+  | ExternalWorker
+  | {
+      scheduler: AgentScheduler;
+      runtime: NativeSubagentRuntime;
+    }
+) & {
   id: string;
   parentId: string;
   depth: number;
@@ -71,13 +82,10 @@ type SubagentRecord = {
   createdAt: number;
   externalSessionId?: string;
   personaId?: string;
-  runtime: ReturnType<typeof createSubagentRuntime>;
-  run: SubagentRunSnapshot;
+  run: SubagentStateSnapshot["run"];
   costTotal: number;
   usage: SubagentUsageSnapshot;
-  completion: Promise<void>;
   admission: Promise<void>;
-  pending: SessionProtocolPendingUserMessage[];
 };
 
 async function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -105,6 +113,10 @@ export class AgentSupervisor {
   private readonly records = new Map<
     string,
     SubagentRecord | { kind: "main"; id: string; parentId: null; depth: 0; runtime: AgentRuntime }
+  >();
+  private readonly unavailable = new Map<
+    string,
+    { state: SubagentStateSnapshot; reason: string }
   >();
   private readonly deps: CoreDeps;
   private disposed = false;
@@ -151,10 +163,10 @@ export class AgentSupervisor {
   }
 
   isDescendant(id: string, callerId: string): boolean {
-    let record = this.records.get(id);
+    let record = this.records.get(id) ?? this.unavailable.get(id)?.state;
     while (record?.parentId) {
       if (record.parentId === callerId) return true;
-      record = this.records.get(record.parentId);
+      record = this.records.get(record.parentId) ?? this.unavailable.get(record.parentId)?.state;
     }
     return false;
   }
@@ -177,6 +189,7 @@ export class AgentSupervisor {
     this.disposed = true;
     for (const record of this.records.values()) record.runtime.dispose();
     this.records.clear();
+    this.unavailable.clear();
   }
 
   getCapacity(): SubagentCapacitySnapshot {
@@ -184,9 +197,9 @@ export class AgentSupervisor {
   }
 
   async waitForIdle(): Promise<void> {
-    while (this.getActiveCount() > 0) {
-      await Promise.allSettled(this.delegatedRecords().map((record) => record.completion));
-    }
+    do {
+      await Promise.all(this.delegatedRecords().map(({ id }) => this.waitForRecord(id)));
+    } while (this.getActiveCount() > 0);
   }
 
   getActiveCount(): number {
@@ -206,34 +219,37 @@ export class AgentSupervisor {
     const epoch = this.prepareSpawn(options.parentId);
     if (options.launchEpoch !== epoch)
       throw new AgentRequestError("operation_failed", "Delegation was interrupted");
-    const launch: SubagentLaunch =
-      options.runtimeConfig.kind === "native"
-        ? { kind: "native", config: options.runtimeConfig }
-        : options.runtimeConfig.kind === "antigravity"
-          ? { kind: "antigravity", config: options.runtimeConfig }
-          : { kind: "claude-code", config: options.runtimeConfig };
-    const record = this.register(options, launch);
-    record.pending.push({ id: `history-${randomUUID()}`, mode: "steer", text: options.prompt });
-    this.startRun(record, "subagent_spawned");
+    const record = this.register(options, options.runtimeConfig);
+    if (record.scheduler) {
+      record.admission = record.scheduler.admit(async () => {
+        await record.scheduler.send(options.prompt, "steer");
+      });
+    } else {
+      record.pending.push(options.prompt);
+      this.startExternal(record, "subagent_spawned");
+    }
+    void record.admission.catch(() => {
+      this.records.delete(record.id);
+      record.runtime.dispose();
+    });
     return this.read(record.id);
   }
 
   private register(
     options: RegisterOptions,
-    launch: SubagentLaunch,
+    config: SubagentRuntimeConfig,
     saved?: SubagentStateSnapshot,
   ): SubagentRecord {
     const parentId = options.parentId;
-    const parent = parentId === this.mainAgentId ? undefined : this.requireRecord(parentId);
-    const depth = (parent?.depth ?? 0) + 1;
-    const workingDirectory = launch.config.workingDirectory.trim();
+    const depth =
+      saved?.depth ?? (parentId === this.mainAgentId ? 1 : this.requireRecord(parentId).depth + 1);
+    const workingDirectory = config.workingDirectory.trim();
     if (!workingDirectory) {
       throw new AgentRequestError(
         "invalid_arguments",
         "Subagent workingDirectory must not be blank.",
       );
     }
-    launch.config = { ...launch.config, workingDirectory };
 
     const id = saved?.id ?? randomUUID();
     const delegation =
@@ -244,26 +260,30 @@ export class AgentSupervisor {
     let ancestorId = parentId;
     while (ancestorId !== this.mainAgentId) {
       sessionIds.unshift(ancestorId);
-      ancestorId = this.requireRecord(ancestorId).parentId;
+      ancestorId =
+        this.unavailable.get(ancestorId)?.state.parentId ?? this.requireRecord(ancestorId).parentId;
     }
     sessionIds.unshift(this.mainAgentId);
     const createdAt = saved?.createdAt ?? this.deps.clock.now();
     const openHistory = this.options.openHistory;
-    const runtime = createSubagentRuntime(launch, {
-      ...options,
-      id,
-      sessionIds,
-      store: this.options.store,
-      supervisor: this,
-      delegation,
-      agents: options.agents,
-      deps: this.deps,
-      openHistory: openHistory
-        ? () =>
-            openHistory({ sessionId: id, parentSessionId: parentId, workingDirectory, createdAt })
-        : undefined,
-      onEvent: async (event) => await this.recordRuntimeEvent(id, event),
-    });
+    const runtime = createSubagentRuntime(
+      { ...config, workingDirectory },
+      {
+        ...options,
+        id,
+        sessionIds,
+        store: this.options.store,
+        supervisor: this,
+        delegation,
+        deps: this.deps,
+        openHistory: openHistory
+          ? () =>
+              openHistory({ sessionId: id, parentSessionId: parentId, workingDirectory, createdAt })
+          : undefined,
+        onEvent: (event) => this.recordRuntimeEvent(id, event),
+      },
+      saved,
+    );
     const record: SubagentRecord = {
       id,
       parentId,
@@ -271,7 +291,7 @@ export class AgentSupervisor {
       launchEpoch: 0,
       notifyOnCompletion: options.notifyOnCompletion,
       interruptedByMain: false,
-      canDelegate: launch.kind === "native" && delegation.available,
+      canDelegate: config.kind === "native" && delegation.available,
       subtreeStops: 0,
       kind: "delegated",
       title: options.title,
@@ -280,7 +300,9 @@ export class AgentSupervisor {
       createdAt,
       ...(saved?.externalSessionId ? { externalSessionId: saved.externalSessionId } : {}),
       personaId: options.personaId,
-      runtime,
+      ...(runtime instanceof NativeSubagentRuntime
+        ? { runtime, scheduler: this.nativeScheduler(id, runtime, !saved) }
+        : { runtime, scheduler: undefined, pending: [], completion: Promise.resolve() }),
       run: saved
         ? structuredClone(saved.run)
         : { revision: 1, status: "running", startedAt: createdAt, interruptRequested: false },
@@ -295,110 +317,44 @@ export class AgentSupervisor {
             contextWindowUsageTokens: 0,
             contextWindow: runtime.contextWindow,
           },
-      completion: Promise.resolve(),
       admission: Promise.resolve(),
-      pending: [],
     };
     this.records.set(id, record);
     return record;
   }
 
-  /**
-   * Reopens the saved workers of a recovered session as idle workers, parents first.
-   * Returns the workers it reopened; the others have no saved conversation. A worker whose
-   * configuration cannot be rebuilt fails the reopen.
-   */
+  /** Recovery has already settled input and tool calls for every agent before we bind runtimes. */
   async restore(
     agents: AgentsPackageOptions,
     saved: readonly SubagentStateSnapshot[],
     options: { notifyOnCompletion: boolean },
-  ): Promise<SubagentStateSnapshot[]> {
-    const restored: SubagentStateSnapshot[] = [];
+  ) {
+    const unavailable: Record<string, string> = {};
+    const modelContextKeys: Record<string, string> = {};
     for (const state of saved.toSorted((a, b) => a.depth - b.depth)) {
-      if (state.parentId !== this.mainAgentId && !this.records.has(state.parentId)) continue;
-      const launch = await this.savedLaunch(agents, state);
-      if (!launch) continue;
-      const record = this.register(
-        {
-          ...agents,
-          agents,
-          parentId: state.parentId,
-          title: state.title,
-          notifyOnCompletion: state.parentId === this.mainAgentId && options.notifyOnCompletion,
-          personaId: agents.persona.id,
-        },
-        launch,
-        state,
-      );
-      if (record.runtime instanceof NativeSubagentRuntime && state.pendingInput?.length) {
-        // A crash between saving the user message and publishing the shorter queue must not duplicate it.
-        const savedIds = this.transcript(record.id).positions;
-        for (const { id, text } of state.pendingInput) {
-          if (!savedIds.has(id)) await record.runtime.record(id, text);
-        }
+      try {
+        const config = await resolveSavedSubagentConfig(agents, state);
+        const record = this.register(
+          {
+            ...agents,
+            agents,
+            parentId: state.parentId,
+            title: state.title,
+            notifyOnCompletion: state.parentId === this.mainAgentId && options.notifyOnCompletion,
+            personaId: agents.persona.id,
+          },
+          config,
+          state,
+        );
+        this.unavailable.delete(state.id);
+        if (record.scheduler) modelContextKeys[state.id] = record.runtime.agent.modelContextKey;
+      } catch (error) {
+        const reason = `subagent ${state.id} could not be reopened: ${error instanceof Error ? error.message : String(error)}`;
+        unavailable[state.id] = reason;
+        this.unavailable.set(state.id, { state, reason });
       }
-      if (record.run.status === "running")
-        this.finishInterrupted(record, "Subagent run was interrupted by a restart.");
-      restored.push(this.toSnapshot(record));
     }
-    return restored;
-  }
-
-  private async savedLaunch(
-    agents: AgentsPackageOptions,
-    state: SubagentStateSnapshot,
-  ): Promise<SubagentLaunch | undefined> {
-    let config: SubagentRuntimeConfig;
-    try {
-      config = await resolveSavedSubagentConfig(agents, state);
-    } catch (error) {
-      // The conversation is intact, so the session must stay openable once this is fixed.
-      throw new Error(
-        `subagent ${state.id} could not be reopened: ${error instanceof Error ? error.message : String(error)}`,
-        { cause: error },
-      );
-    }
-    if (config.kind === "claude-code") {
-      if (!state.externalSessionId) return undefined;
-      return {
-        kind: "claude-code",
-        config,
-        restored: {
-          sessionId: state.externalSessionId,
-          usage: {
-            input: state.usage.input,
-            output: state.usage.output,
-            cacheRead: state.usage.cacheRead,
-            cacheWrite: state.usage.cacheWrite,
-          },
-          cost: state.costTotal,
-          contextTokens: state.usage.contextWindowUsageTokens,
-          contextSize: state.usage.contextWindow,
-        },
-      };
-    }
-    if (config.kind === "antigravity") {
-      if (!state.externalSessionId) return undefined;
-      return {
-        kind: "antigravity",
-        config,
-        restored: {
-          sessionId: state.externalSessionId,
-          usage: {
-            input: state.usage.input,
-            output: state.usage.output,
-            cacheRead: state.usage.cacheRead,
-            cacheWrite: state.usage.cacheWrite,
-          },
-          contextTokens: state.usage.contextWindowUsageTokens,
-          contextSize: state.usage.contextWindow,
-        },
-      };
-    }
-    const restored = await this.options.store.read(state.id);
-    return restored || state.pendingInput?.length
-      ? { kind: "native", config, restored }
-      : undefined;
+    return { unavailable, modelContextKeys };
   }
 
   /** Only a direct child of main can notify, and only while it runs. */
@@ -424,8 +380,26 @@ export class AgentSupervisor {
     id: string;
     prompt: string;
     mode: "queue" | "steer";
-  }): SubagentConversationState {
+  }): Promise<SubagentConversationState> {
     const record = this.requireRecord(options.id);
+    this.assertCanSend(record);
+    if (record.scheduler) {
+      return record.scheduler.admit(async () => {
+        this.assertCanSend(record);
+        await record.scheduler.send(options.prompt, options.mode);
+        return this.read(record.id);
+      });
+    }
+    if (record.run.status === "running" && options.mode === "steer")
+      record.runtime.steer(options.prompt);
+    else {
+      record.pending.push(options.prompt);
+      if (record.run.status !== "running") this.startExternal(record, "subagent_run_started");
+    }
+    return this.accepted(this.read(record.id));
+  }
+
+  private assertCanSend(record: SubagentRecord) {
     if (
       record.subtreeStops > 0 ||
       (record.run.interruptRequested && record.run.status === "running")
@@ -433,62 +407,29 @@ export class AgentSupervisor {
       throw new AgentRequestError("operation_failed", "Subagent is stopping");
     if (record.run.status !== "running" && this.getActiveCount() >= MAX_ACTIVE_SUBAGENTS)
       throw new AgentRequestError("operation_failed", "Subagent capacity reached");
-    const externalSteering =
-      record.runtime instanceof NativeSubagentRuntime ? 0 : record.runtime.pendingSteering;
-    if (record.pending.length + externalSteering >= 64)
+    const queued = record.scheduler
+      ? this.options.store.pending(record.id).length
+      : record.pending.length + record.runtime.pendingSteering;
+    if (queued >= 64)
       throw new AgentRequestError("operation_failed", "Subagent input queue is full");
-    if (
-      record.run.status === "running" &&
-      options.mode === "steer" &&
-      !(record.runtime instanceof NativeSubagentRuntime)
-    ) {
-      record.runtime.steer(options.prompt);
-    } else {
-      const input = { id: `history-${randomUUID()}`, text: options.prompt, mode: options.mode };
-      if (input.mode === "steer") {
-        const queue = record.pending.findIndex((entry) => entry.mode === "queue");
-        record.pending.splice(queue < 0 ? record.pending.length : queue, 0, input);
-      } else record.pending.push(input);
-      if (record.run.status !== "running") this.beginFollowup(record, input);
-      else if (record.runtime instanceof NativeSubagentRuntime) {
-        record.admission = this.admitInput(record, "subagent_updated", input);
-        void record.admission.catch(() => record.runtime.interrupt());
-      }
-    }
-    return this.read(record.id);
   }
 
   async accepted(state: SubagentConversationState): Promise<SubagentConversationState> {
     await this.requireRecord(state.id).admission;
-    return state;
-  }
-
-  private async admitInput(
-    record: SubagentRecord,
-    type: "subagent_spawned" | "subagent_run_started" | "subagent_updated",
-    input?: SessionProtocolPendingUserMessage,
-  ): Promise<void> {
-    try {
-      await this.emit({ type, state: this.toSnapshot(record) });
-    } catch (error) {
-      if (input) record.pending = record.pending.filter((entry) => entry !== input);
-      throw error;
-    }
-  }
-
-  private beginFollowup(record: SubagentRecord, input?: SessionProtocolPendingUserMessage): void {
-    record.run = {
-      revision: record.run.revision + 1,
-      status: "running",
-      startedAt: this.deps.clock.now(),
-      interruptRequested: false,
-    };
-    this.startRun(record, "subagent_run_started", input);
+    return this.read(state.id);
   }
 
   read(id: string): SubagentConversationState {
-    const record = this.requireRecord(id);
+    const available = this.records.get(id);
+    const record = this.unavailable.get(id)?.state ?? this.requireRecord(id);
     const { run } = record;
+    const pending =
+      available?.kind === "delegated" && !available.scheduler
+        ? { queue: available.pending.length, steer: available.runtime.pendingSteering }
+        : {
+            queue: this.options.store.pending(id).filter((input) => input.mode === "queue").length,
+            steer: this.options.store.pending(id).filter((input) => input.mode === "steer").length,
+          };
     return {
       id,
       parentId: record.parentId,
@@ -496,7 +437,7 @@ export class AgentSupervisor {
       title: record.title,
       model: `${record.model.provider}/${record.model.id}:${record.model.reasoning}`,
       workingDirectory: record.workingDirectory,
-      notifyOnCompletion: record.notifyOnCompletion,
+      notifyOnCompletion: available?.kind === "delegated" && available.notifyOnCompletion,
       ...(run.status === "running"
         ? { status: run.interruptRequested ? "stopping" : "working" }
         : run.status === "failed"
@@ -506,12 +447,7 @@ export class AgentSupervisor {
               error: { code: run.failure.kind, message: run.failure.message },
             }
           : { status: "idle", reason: run.status === "succeeded" ? "completed" : "interrupted" }),
-      pending: {
-        queue: record.pending.filter((input) => input.mode === "queue").length,
-        steer:
-          (record.runtime instanceof NativeSubagentRuntime ? 0 : record.runtime.pendingSteering) +
-          record.pending.filter((input) => input.mode === "steer").length,
-      },
+      pending,
       usage: {
         input: record.usage.input,
         output: record.usage.output,
@@ -530,11 +466,20 @@ export class AgentSupervisor {
     request: R,
     signal?: AbortSignal,
   ): Promise<TraceAnswers[R["type"]]> {
+    const saved = this.unavailable.get(id)?.state;
+    if (
+      saved &&
+      saved.model.provider !== CLAUDE_CODE_PROVIDER &&
+      saved.model.provider !== ANTIGRAVITY_PROVIDER &&
+      this.options.store.read(id)
+    ) {
+      return Promise.resolve(readNativeTrace(this.transcript(id), request));
+    }
     return this.requireRecord(id).runtime.readTrace(request, signal);
   }
 
   async waitForAgents(ids: string[], signal?: AbortSignal): Promise<SubagentConversationState[]> {
-    const missing = ids.filter((id) => !this.records.has(id));
+    const missing = ids.filter((id) => !this.records.has(id) && !this.unavailable.has(id));
     if (missing.length > 0)
       throw new AgentRequestError("unknown_agent", `Unknown subagent ID(s): ${missing.join(", ")}`);
     await raceWithAbort(Promise.race(ids.map((id) => this.waitForRecord(id))), signal);
@@ -556,31 +501,33 @@ export class AgentSupervisor {
         target.launchEpoch++;
         target.subtreeStops++;
       }
-      const stopping = Promise.allSettled(
-        targets.map(async (target) => {
-          try {
-            await this.interrupt(target.id, undefined, false);
-          } finally {
-            await this.waitForRecord(target.id);
-          }
-        }),
-      )
-        .then((results) => {
-          const failure = results.find((result) => result.status === "rejected");
-          if (failure?.status === "rejected") throw failure.reason;
-        })
-        .finally(() => {
-          for (const target of targets) target.subtreeStops--;
-        });
-      if (wait) await raceWithAbort(stopping, signal);
-      else void stopping.catch(() => {});
+      const requested = Promise.all(
+        targets.map((target) => this.interrupt(target.id, undefined, false)),
+      );
+      const stopped = requested.finally(async () => {
+        await Promise.allSettled(targets.map((target) => this.waitForRecord(target.id)));
+        for (const target of targets) target.subtreeStops--;
+      });
+      if (wait) await raceWithAbort(stopped, signal);
+      else {
+        void stopped.catch(() => {});
+        await raceWithAbort(requested, signal);
+      }
       return this.read(id);
     }
-    if (record.run.status === "running") {
+    if (record.scheduler) {
+      await record.scheduler.admit(async () => {
+        await record.scheduler.cancel(true);
+      });
+    } else if (record.run.status === "running") {
       record.pending = [];
       record.run.interruptRequested = true;
       record.runtime.interrupt();
-      await this.emit({ type: "subagent_interrupt_requested", state: this.toSnapshot(record) });
+      await this.emit({
+        type: "subagent_interrupt_requested",
+        state: this.toSnapshot(record),
+        cancelled: [],
+      });
     }
     if (wait) await raceWithAbort(this.waitForRecord(id), signal);
     return this.read(id);
@@ -591,143 +538,172 @@ export class AgentSupervisor {
    * one, because the conversation of a failed turn may not show where that turn began.
    */
   async getLastResponse(id: string, signal?: AbortSignal): Promise<string | undefined> {
-    const record = this.requireRecord(id);
+    const record = this.unavailable.get(id)?.state ?? this.requireRecord(id);
     if (record.run.status !== "succeeded") return undefined;
-    return await record.runtime.readTrace({ type: "reply" }, signal);
+    return await this.readTrace(id, { type: "reply" }, signal);
+  }
+
+  hasRuntime(id: string): boolean {
+    return this.records.get(id)?.kind === "delegated";
   }
 
   getSnapshot(id: string): SubagentStateSnapshot | undefined {
     const record = this.records.get(id);
-    return record?.kind === "delegated" ? this.toSnapshot(record) : undefined;
+    if (record?.kind !== "delegated") return this.unavailable.get(id)?.state;
+    const snapshot = this.toSnapshot(record);
+    const pending = this.options.store.pending(id);
+    if (pending.length) snapshot.pendingInput = structuredClone([...pending]);
+    return snapshot;
   }
 
-  private async runWorker(record: SubagentRecord): Promise<SubagentRuntimeOutcome> {
-    const { runtime } = record;
-    if (!(runtime instanceof NativeSubagentRuntime)) {
-      const { outcome, unconsumed } = await runtime.submit(record.pending.shift()!.text);
-      if (!record.run.interruptRequested) {
-        for (const text of unconsumed)
-          record.pending.push({ id: `history-${randomUUID()}`, mode: "steer", text });
-      }
-      return outcome;
-    }
-    let allowQueue = true;
-    const peek = () => {
-      const inputs =
-        allowQueue && record.pending[0]?.mode === "queue"
-          ? record.pending.slice(0, 1)
-          : record.pending.filter(({ mode }) => mode === "steer");
-      return inputs.map(({ id, text }) => ({ historyEntryId: id, text }));
-    };
-    return await runtime.submit({
-      peek,
-      take: async () => {
-        const inputs = peek();
-        allowQueue = false;
-        await record.admission;
-        return record.run.interruptRequested ? [] : inputs;
+  private nativeScheduler(id: string, runtime: NativeSubagentRuntime, spawning: boolean) {
+    const { store } = this.options;
+    return new AgentScheduler({
+      pending: () => store.pending(id),
+      accept: async (input) => {
+        const record = this.requireRecord(id);
+        if (spawning) {
+          await this.emit({
+            type: "subagent_spawned",
+            state: { ...this.toSnapshot(record), pendingInput: [input] },
+            modelContextKey: runtime.agent.modelContextKey,
+          });
+          if (this.disposed)
+            throw new AgentRequestError("operation_failed", "Agent pool is disposed");
+          spawning = false;
+          return;
+        }
+        const previous = record.run;
+        const starting = previous.status !== "running";
+        if (starting) record.run = this.nextRun(record);
+        try {
+          await this.emit({
+            type: starting ? "subagent_run_started" : "subagent_updated",
+            state: this.toSnapshot(record),
+            input,
+          });
+        } catch (error) {
+          record.run = previous;
+          throw error;
+        }
+      },
+      cancel: async (cancelled) => {
+        const record = this.requireRecord(id);
+        await this.emit({
+          type: "subagent_interrupt_requested",
+          state: { ...this.toSnapshot(record), run: { ...record.run, interruptRequested: true } },
+          cancelled,
+        });
+        record.run.interruptRequested = true;
+      },
+      runTurn: (options) => runtime.runTurn(options),
+      interrupt: () => runtime.interrupt(),
+      record: async ({ id, text }) => {
+        await runtime.agent.commitUserText(text, { historyEntryId: id });
+      },
+      recover: () => store.recover(id),
+      idle: async (reason, result) => {
+        if (!this.disposed)
+          await this.finish(this.requireRecord(id), nativeOutcome(reason, result), reason);
+      },
+      failure: (error) => {
+        if (this.disposed) return;
+        const record = this.requireRecord(id);
+        record.run = this.finishedRun(record, runtimeFailure(error));
       },
     });
   }
 
-  private startRun(
-    record: SubagentRecord,
-    eventType: "subagent_spawned" | "subagent_run_started",
-    input?: SessionProtocolPendingUserMessage,
-  ): void {
-    record.admission = this.admitInput(record, eventType, input);
+  private nextRun(record: SubagentRecord): SubagentStateSnapshot["run"] {
+    return {
+      revision: record.run.revision + 1,
+      startedAt: this.deps.clock.now(),
+      interruptRequested: false,
+      status: "running",
+    };
+  }
+
+  private startExternal(
+    record: SubagentRecord & ExternalWorker,
+    type: "subagent_spawned" | "subagent_run_started",
+  ) {
+    const previous = record.run;
+    if (type === "subagent_run_started") record.run = this.nextRun(record);
+    record.admission = this.emit({ type, state: this.toSnapshot(record) });
     record.completion = (async () => {
-      let admitted = false;
       try {
         await record.admission;
-        admitted = true;
-        if (this.records.get(record.id) !== record || record.run.interruptRequested) {
-          this.finishInterrupted(record);
-        } else {
-          const outcome = await this.runWorker(record);
-          if (record.runtime instanceof NativeSubagentRuntime && outcome.status !== "succeeded") {
-            while (record.pending.length && !record.run.interruptRequested && !this.disposed) {
-              const { id, text } = record.pending[0]!;
-              await record.admission;
-              if (!record.run.interruptRequested && !this.disposed)
-                await record.runtime.record(id, text);
-            }
-          }
-          if (record.run.interruptRequested || outcome.status === "interrupted")
-            this.finishInterrupted(record);
-          else if (outcome.status === "failed") this.finishFailed(record, outcome.failure);
-          else this.finishSucceeded(record, outcome.response);
+      } catch (error) {
+        record.pending = [];
+        record.run = previous;
+        if (type === "subagent_spawned" || previous.status !== "running") return;
+        await this.finish(record, runtimeFailure(error), {
+          status: "failed",
+          message: formatErrorDiagnostic(error),
+        });
+        return;
+      }
+      if (this.disposed) return;
+      let outcome: SubagentRuntimeOutcome;
+      try {
+        if (record.run.interruptRequested) outcome = { status: "interrupted" };
+        else {
+          const result = await record.runtime.submit(record.pending.shift()!);
+          if (!record.run.interruptRequested) record.pending.push(...result.unconsumed);
+          outcome = result.outcome;
         }
       } catch (error) {
-        if (record.run.interruptRequested) this.finishInterrupted(record);
-        else
-          this.finishFailed(record, {
-            kind: "runtime-error",
-            message: error instanceof Error ? error.message : String(error),
-          });
+        outcome = runtimeFailure(error);
       }
-      if (this.records.get(record.id) === record) {
-        if (!admitted && eventType === "subagent_spawned") {
-          this.records.delete(record.id);
-          record.runtime.dispose();
-          return;
-        }
-        if (
-          admitted &&
-          record.pending.length &&
-          !record.run.interruptRequested &&
-          (record.run.status === "succeeded" || !(record.runtime instanceof NativeSubagentRuntime))
-        ) {
-          this.beginFollowup(record);
-          return await record.completion;
-        }
-        const interruptedByMain = record.interruptedByMain && record.run.status === "interrupted";
-        record.interruptedByMain = false;
-        if (record.notifyOnCompletion && !interruptedByMain) {
-          this.options.onCompletion(this.toSnapshot(record));
-        }
-        await this.emit({ type: "subagent_finished", state: this.toSnapshot(record) });
+      if (this.disposed) return;
+      if (record.run.interruptRequested) outcome = { status: "interrupted" };
+      if (record.pending.length && !record.run.interruptRequested) {
+        this.startExternal(record, "subagent_run_started");
+        return;
       }
+      await this.finish(
+        record,
+        outcome,
+        outcome.status === "failed"
+          ? { status: "failed", message: outcome.failure.message }
+          : { status: outcome.status === "succeeded" ? "completed" : "interrupted" },
+      );
     })();
   }
 
-  private finishSucceeded(record: SubagentRecord, response: string): void {
-    record.run = {
-      revision: record.run.revision,
-      status: "succeeded",
-      startedAt: record.run.startedAt,
-      finishedAt: this.deps.clock.now(),
-      interruptRequested: false,
-      response,
-    };
-  }
-
-  private finishInterrupted(
+  private finishedRun(
     record: SubagentRecord,
-    message = "Subagent run was interrupted.",
-  ): void {
-    record.run = {
+    outcome: SubagentRuntimeOutcome,
+  ): SubagentStateSnapshot["run"] {
+    const base = {
       revision: record.run.revision,
-      status: "interrupted",
-      startedAt: record.run.startedAt,
-      finishedAt: this.deps.clock.now(),
-      interruptRequested: true,
-      failure: { kind: "interrupted", message },
-    };
-  }
-
-  private finishFailed(
-    record: SubagentRecord,
-    failure: Exclude<SubagentRunFailure, { kind: "interrupted" }>,
-  ): void {
-    record.run = {
-      revision: record.run.revision,
-      status: "failed",
       startedAt: record.run.startedAt,
       finishedAt: this.deps.clock.now(),
       interruptRequested: record.run.interruptRequested,
-      failure,
     };
+    return outcome.status === "interrupted"
+      ? {
+          ...base,
+          status: "interrupted",
+          interruptRequested: true,
+          failure: { kind: "interrupted", message: "Subagent run was interrupted." },
+        }
+      : { ...base, ...outcome };
+  }
+
+  private async finish(
+    record: SubagentRecord,
+    outcome: SubagentRuntimeOutcome,
+    reason: SessionProtocolIdleReason,
+  ) {
+    const run = this.finishedRun(record, outcome);
+    const state = { ...this.toSnapshot(record), availability: "idle" as const, run };
+    if (!record.scheduler) record.run = run;
+    await this.emit({ type: "subagent_finished", state, reason });
+    if (record.scheduler) record.run = run;
+    const ignored = record.interruptedByMain && outcome.status === "interrupted";
+    record.interruptedByMain = false;
+    if (record.notifyOnCompletion && !ignored) this.options.onCompletion(state);
   }
 
   private async recordRuntimeEvent(id: string, event: SubagentRuntimeEvent): Promise<void> {
@@ -739,16 +715,6 @@ export class AgentSupervisor {
         state: this.toSnapshot(record),
         event: event.event,
       });
-    } else if (event.type === "native_state") {
-      await this.options.store.save(id, event.state, event.through);
-      const last = event.state.historyEntries.at(-1);
-      if (last?.message.role === "user") {
-        const index = record.pending.findIndex((input) => input.id === last.id);
-        if (index >= 0) {
-          record.pending.splice(index, 1);
-          await this.emit({ type: "subagent_updated", state: this.toSnapshot(record) });
-        }
-      }
     } else if (event.type === "external_session") {
       record.externalSessionId = event.id;
       await this.emit({ type: "subagent_updated", state: this.toSnapshot(record) });
@@ -775,11 +741,15 @@ export class AgentSupervisor {
         personaId: record.personaId ?? event.entry.personaId,
         agent: { type: "subagent" },
       });
-      await this.emit({ type: "subagent_updated", state: this.toSnapshot(record) });
+      // Native usage is committed with the assistant response.
+      if (!record.scheduler)
+        await this.emit({ type: "subagent_updated", state: this.toSnapshot(record) });
     }
   }
 
   private requireRecord(id: string): SubagentRecord {
+    const failure = this.unavailable.get(id);
+    if (failure) throw new AgentRequestError("unavailable", failure.reason);
     const record = this.records.get(id);
     if (record?.kind !== "delegated")
       throw new AgentRequestError("unknown_agent", `Unknown subagent ID: ${id}`);
@@ -787,15 +757,19 @@ export class AgentSupervisor {
   }
 
   list(): SubagentConversationState[] {
-    return this.delegatedRecords().map((record) => this.read(record.id));
+    return [
+      ...this.delegatedRecords().map((record) => this.read(record.id)),
+      ...Array.from(this.unavailable.keys(), (id) => this.read(id)),
+    ];
   }
 
-  private async waitForRecord(id: string): Promise<SubagentRecord> {
+  private async waitForRecord(id: string): Promise<void> {
+    if (this.unavailable.has(id)) return;
     const record = this.requireRecord(id);
+    if (record.scheduler) return await record.scheduler.waitForIdle();
     do {
       await record.completion;
-    } while (record.run.status === "running");
-    return record;
+    } while (record.run.status === "running" && !this.disposed);
   }
 
   private toSnapshot(record: SubagentRecord): SubagentStateSnapshot {
@@ -809,9 +783,6 @@ export class AgentSupervisor {
       workingDirectory: record.workingDirectory,
       createdAt: record.createdAt,
       ...(record.externalSessionId ? { externalSessionId: record.externalSessionId } : {}),
-      ...(record.runtime instanceof NativeSubagentRuntime && record.pending.length
-        ? { pendingInput: structuredClone(record.pending) }
-        : {}),
       run: structuredClone(record.run),
       costTotal: record.costTotal,
       usage: { ...record.usage },
@@ -820,7 +791,32 @@ export class AgentSupervisor {
 
   private async emit(event: SubagentEvent): Promise<void> {
     await this.options.onEvent(event);
+    this.options.store.observe?.(event);
   }
+}
+
+function nativeOutcome(
+  reason: SessionProtocolIdleReason,
+  result: AgentTurnResult | undefined,
+): SubagentRuntimeOutcome {
+  if (reason.status === "completed")
+    return {
+      status: "succeeded",
+      response: result?.finalMessage ? extractAssistantText(result.finalMessage).trim() : "",
+    };
+  if (!("message" in reason)) return { status: "interrupted" };
+  if (result?.finalMessage?.stopReason === "error")
+    return {
+      status: "failed",
+      failure: { kind: "provider-error", stopReason: "error", message: reason.message },
+    };
+  return {
+    status: "failed",
+    failure: {
+      kind: result?.blocked?.reason ?? result?.limitReached?.reason ?? "runtime-error",
+      message: reason.message,
+    },
+  };
 }
 
 export class ScopedAgentSupervisor {
@@ -855,7 +851,7 @@ export class ScopedAgentSupervisor {
   }
   sendInput(options: Parameters<AgentSupervisor["sendInput"]>[0]) {
     this.check(options.id);
-    return this.supervisor.accepted(this.supervisor.sendInput(options));
+    return this.supervisor.sendInput(options);
   }
   interrupt(id: string, signal?: AbortSignal, wait = true, scope: "agent" | "subtree" = "agent") {
     this.check(id);

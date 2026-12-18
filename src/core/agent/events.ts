@@ -10,6 +10,8 @@ import type { ToolActivity } from "../tools/activity.js";
 import type { ToolExecutionOutcome } from "../tools/registry.js";
 import type { ReasoningEffort } from "../types.js";
 
+import type { AgentUsageCheckpoint, HistoryEntry } from "./agent_runtime.js";
+
 export type AgentRunOutcome = "completed" | "interrupted" | "blocked" | "failed";
 
 export type AgentRunFailure =
@@ -17,7 +19,7 @@ export type AgentRunFailure =
   | { reason: "auto-compaction-failed"; message: string };
 
 export type AgentCompactionResult = {
-  summaryHistoryEntryId: string;
+  summary: HistoryEntry;
   through: string;
 };
 
@@ -36,27 +38,33 @@ export type AgentFeedback =
     };
 
 export type CompletedToolRun = {
+  activity?: ToolActivity;
   message: ToolResultMessage;
   outcome: ToolExecutionOutcome["outcome"];
 };
 
+export type AgentContext = {
+  revision: number;
+  modelContextKey: string;
+  usageCheckpoint?: AgentUsageCheckpoint;
+};
+
 export type AgentEvent =
   | { type: "run_finished"; outcome: AgentRunOutcome; failure?: AgentRunFailure }
-  | ({
+  | (AgentContext & {
       type: "user_message";
+      clientKey?: string;
       historyEntryId: string;
       message: UserMessage;
-      revision: number;
     } & (
-      | { origin: "input" | "steering" }
-      | { origin: "notification"; notificationTitles: string[]; omittedNotifications: number }
-    ))
-  | {
+        | { origin: "input" | "steering" }
+        | { origin: "notification"; notificationTitles: string[]; omittedNotifications: number }
+      ))
+  | (AgentContext & {
       type: "system_message";
       historyEntryId: string;
       message: IntermediateSystemMessage;
-      revision: number;
-    }
+    })
   | { type: "assistant_start"; historyEntryId: string }
   | { type: "assistant_text_completed"; historyEntryId: string; contentIndex: number; text: string }
   | {
@@ -82,6 +90,7 @@ export type AgentEvent =
       type: "tool_call_admitted";
       historyEntryId: string;
       toolCall: ToolCall;
+      contentIndex: number;
     }
   | ({ type: "tool_result_buffered"; historyEntryId: string } & CompletedToolRun)
   | { type: "tool_activity"; activity: ToolActivity }
@@ -111,32 +120,31 @@ export type AgentEvent =
       outcome: "succeeded" | "failed" | "blocked" | "cancelled";
       timestamp: number;
     }
-  | {
+  | (AgentContext & {
       type: "assistant_final";
       historyEntryId: string;
       message: AssistantMessage;
       personaId: string;
       reasoningEffort: ReasoningEffort | "none";
-      revision: number;
-    }
-  | ({ type: "tool_result"; historyEntryId: string; revision: number } & CompletedToolRun)
-  | {
+    })
+  | ({ type: "tool_result"; historyEntryId: string } & CompletedToolRun & AgentContext)
+  | (AgentContext & {
       type: "tool_recovery";
       historyEntryId: string;
       message: UserMessage;
       toolResults: ToolResultMessage[];
-      revision: number;
-    }
+      continueOriginalRequest: boolean;
+      errorMessage?: string;
+    })
   | { type: "model_retry_scheduled"; attempt: number; delayMs: number }
   | { type: "model_retry_started"; attempt: number }
   | { type: "compaction_start"; reason: "threshold" | "manual" }
-  | {
+  | (AgentContext & {
       type: "compaction_end";
       reason: "threshold" | "manual";
       outcome: "compacted";
       result: AgentCompactionResult;
-      revision: number;
-    }
+    })
   | {
       type: "compaction_end";
       reason: "threshold" | "manual";
@@ -147,13 +155,6 @@ export type AgentEvent =
       reason: "threshold" | "manual";
       outcome: "failed";
       errorMessage: string;
-    }
-  | {
-      type: "usage_checkpoint";
-      historyEntryId: string;
-      modelContextKey: string;
-      tokens: number;
-      revision: number;
     }
   | ({ type: "feedback" } & AgentFeedback);
 

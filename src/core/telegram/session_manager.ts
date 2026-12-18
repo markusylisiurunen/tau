@@ -7,22 +7,18 @@ import { z } from "zod";
 import type {
   SessionProtocolCompactResult,
   SessionProtocolCreateParams,
-  SessionProtocolDeltaMessage,
   SessionProtocolExecResult,
   SessionProtocolFacet,
   SessionProtocolIdleReason,
-  SessionProtocolInterruptResult,
   SessionProtocolMessage,
   SessionProtocolPersonaOverrides,
   SessionProtocolReasoningEffort,
-  SessionProtocolResolvePromptResult,
   SessionProtocolSettingsUpdateResult,
   SessionProtocolSnapshot,
   SessionProtocolTimelineNotice,
-  SessionProtocolUnobserveResult,
 } from "../../protocol/session_protocol.js";
-import { applySessionProtocolDelta } from "../../protocol/session_protocol.js";
-import type { TauSdkClientTool, TauSdkSession, TauSdkSessionExecOptions } from "../../sdk/types.js";
+import { mainAgent } from "../../protocol/session_protocol.js";
+import type { TauSdkClientTool, TauSdkSession } from "../../sdk/types.js";
 import { TauSessionProtocolResponseError } from "../../transport/errors.js";
 import type { TelegramDirectoryProjectConfig, TelegramProjectConfig } from "../config/schema.js";
 import type { AutoCompactDefaults } from "../session/auto_compaction_threshold.js";
@@ -344,14 +340,12 @@ type SessionEntry = {
   initializePromise?: Promise<void>;
   provisionPromise?: Promise<void>;
   workspaceCleanupPromise?: Promise<void>;
-  consumedFacetEventCounts: Map<string, number>;
+  emittedToolEvents: Set<string>;
   emittedAssistantMessageIds: Set<string>;
   emittedNoticeIds: Set<string>;
   finalAssistantResponse?: { messageId: string; text: string };
   turnSequenceUnsuccessful: boolean;
   pendingClientKeys: Set<string>;
-  snapshot?: SessionProtocolSnapshot;
-  resyncBuffer?: TelegramSessionClientEvent[];
   pendingTurnNotifications: Map<string, PersistedTelegramTurnNotification>;
   emittedTurnNotificationIds: Set<string>;
 };
@@ -456,29 +450,21 @@ export type TelegramSessionClientOptions = {
   personaSelection?: { personaId: string | null } & SessionProtocolPersonaOverrides;
 };
 
-export type TelegramSessionClientEvent = SessionProtocolDeltaMessage;
-
-export type TelegramTauSession = {
-  readonly id: string;
-  onDelta(listener: (event: TelegramSessionClientEvent) => void): () => void;
-  send: TauSdkSession["send"];
-  interrupt(): Promise<SessionProtocolInterruptResult>;
-  resolvePrompt(promptId: string): Promise<SessionProtocolResolvePromptResult>;
-  compact(): Promise<SessionProtocolCompactResult>;
-  setPersona(
-    personaId: string | null,
-    overrides?: SessionProtocolPersonaOverrides,
-  ): Promise<SessionProtocolSnapshot>;
-  setAutoCompactThreshold(
-    thresholdTokens: number | null,
-  ): Promise<SessionProtocolSettingsUpdateResult>;
-  setReasoning(
-    reasoning: SessionProtocolReasoningEffort,
-  ): Promise<SessionProtocolSettingsUpdateResult>;
-  exec(command: string, options?: TauSdkSessionExecOptions): Promise<SessionProtocolExecResult>;
-  snapshot(): Promise<SessionProtocolSnapshot>;
-  unobserve(): Promise<SessionProtocolUnobserveResult>;
-};
+export type TelegramTauSession = Pick<
+  TauSdkSession,
+  | "id"
+  | "state"
+  | "subscribe"
+  | "send"
+  | "interrupt"
+  | "resolvePrompt"
+  | "compact"
+  | "setPersona"
+  | "setAutoCompactThreshold"
+  | "setReasoning"
+  | "exec"
+  | "unobserve"
+>;
 
 export type TelegramSessionClient = {
   sessions: {
@@ -502,7 +488,7 @@ export type TelegramSessionManager = {
   getProvisionFailures(sessionId: string): TelegramSessionProvisionFailure[];
   getPendingTurnNotifications(sessionId: string): TelegramSessionTurnNotification[];
   acknowledgeTurnNotification(sessionId: string, historyEntryId: string): Promise<void>;
-  getSessionSnapshot(sessionId: string): Promise<SessionProtocolSnapshot | undefined>;
+  getSessionSnapshot(sessionId: string): SessionProtocolSnapshot | undefined;
   storeAttachment(
     sessionId: string,
     fileName: string,
@@ -628,7 +614,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
       project,
       abortController: new AbortController(),
       cancelRequested: false,
-      consumedFacetEventCounts: new Map(),
+      emittedToolEvents: new Set(),
       emittedAssistantMessageIds: new Set(),
       emittedNoticeIds: new Set(),
       turnSequenceUnsuccessful: false,
@@ -706,13 +692,13 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     await this.persistSessions();
   }
 
-  async getSessionSnapshot(sessionId: string): Promise<SessionProtocolSnapshot | undefined> {
+  getSessionSnapshot(sessionId: string): SessionProtocolSnapshot | undefined {
     const entry = this.getEntryBySessionId(sessionId);
     if (!entry?.tauSession) {
       return undefined;
     }
 
-    return await entry.tauSession.snapshot();
+    return entry.tauSession.state;
   }
 
   onEvent(listener: (event: TelegramSessionManagerEvent) => void): () => void {
@@ -757,6 +743,8 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
       throw new TelegramSessionManagerError("not_ready", "session is still preparing");
     }
 
+    const reason = entry.tauSession.state.unavailable[entry.tauSession.id];
+    if (reason) throw new TelegramSessionManagerError("not_ready", reason);
     const requestedMode = options?.mode ?? "submit";
     const running = entry.record.state === "running" || Boolean(entry.activeSubmit);
     const mode = requestedMode === "auto" ? (running ? "steer" : "submit") : requestedMode;
@@ -810,10 +798,12 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     };
     const session = requireIdleSession();
     const prompt = await session.resolvePrompt(promptId);
-    const snapshot = await session.snapshot();
+    const snapshot = session.state;
     if (
-      snapshot.lifecycle !== "idle" ||
-      Object.values(snapshot.operations).some((operation) => operation.status === "running")
+      mainAgent(snapshot).lifecycle !== "idle" ||
+      Object.values(mainAgent(snapshot).operations).some(
+        (operation) => operation.status === "running",
+      )
     ) {
       throw new TelegramSessionManagerError(
         "busy",
@@ -845,7 +835,9 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     if (!entry.tauSession) {
       throw new TelegramSessionManagerError("not_ready", "session is still preparing");
     }
-    return await entry.tauSession.setPersona(personaId, overrides);
+    const session = entry.tauSession;
+    await session.setPersona(personaId, overrides);
+    return session.state;
   }
 
   async setAutoCompactThreshold(
@@ -940,7 +932,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
         project,
         abortController: new AbortController(),
         cancelRequested: false,
-        consumedFacetEventCounts: new Map(),
+        emittedToolEvents: new Set(),
         emittedAssistantMessageIds: new Set(),
         emittedNoticeIds: new Set(),
         turnSequenceUnsuccessful: false,
@@ -1081,7 +1073,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     entry.client = client;
     const tauSession = await client.sessions.observe(tauSessionId);
     entry.tauSession = tauSession;
-    const snapshot = await tauSession.snapshot();
+    const snapshot = tauSession.state;
     if (
       snapshot.executionEnvironment.kind !== "local" ||
       !isDeepStrictEqual(snapshot.executionEnvironment.env ?? {}, env)
@@ -1208,7 +1200,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
         durationMs: clientConnectDurationMs,
       });
 
-      const snapshot = await tauSession.snapshot();
+      const snapshot = tauSession.state;
       this.observeSession(entry, tauSession, snapshot, false);
 
       this.log(entry, "info", "session preparation complete", {
@@ -1361,7 +1353,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
           if (entry.cancelRequested) return;
           let snapshot: SessionProtocolSnapshot;
           try {
-            snapshot = await tauSession.snapshot();
+            snapshot = tauSession.state;
           } catch (recoveryError) {
             this.log(entry, "warn", "failed to inspect rejected submit", {
               clientKey,
@@ -1374,7 +1366,6 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
           } else {
             this.log(entry, "warn", "send response recovered from client key", { clientKey });
           }
-          this.reconcileSnapshot(entry, snapshot);
         }
         entry.pendingClientKeys.delete(clientKey);
         await this.persistSessions();
@@ -1423,7 +1414,8 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
           if (
             !entry.cancelRequested &&
             entry.record.state === "running" &&
-            entry.snapshot?.lifecycle === "idle"
+            entry.tauSession &&
+            mainAgent(entry.tauSession.state).lifecycle === "idle"
           ) {
             this.setState(entry, "waiting-input");
           }
@@ -1849,15 +1841,12 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     snapshot: SessionProtocolSnapshot,
     recovering: boolean,
   ): void {
-    entry.snapshot = snapshot;
     this.initializeSnapshotMessageDeliveryState(entry, snapshot);
-    for (const facet of Object.values(snapshot.facets)) {
-      if (facet.kind === "tau.tool-ui-events" && Array.isArray(facet.data.events)) {
-        entry.consumedFacetEventCounts.set(facet.id, facet.data.events.length);
-      }
+    for (const facet of Object.values(mainAgent(snapshot).facets)) {
+      this.handleFacetProgress(entry, facet, true);
     }
     if (recovering) {
-      for (const item of snapshot.timeline.items) {
+      for (const item of mainAgent(snapshot).timeline.items) {
         if (item.type === "notice") entry.emittedNoticeIds.add(item.id);
       }
     } else {
@@ -1870,89 +1859,41 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     }
     const wasRunning = entry.record.state === "running" && entry.pendingClientKeys.size === 0;
     entry.pendingClientKeys.clear();
-    if (snapshot.lifecycle === "idle" && (accepted || wasRunning)) {
-      this.handleIdle(entry, snapshot.idleReason, snapshot.revision);
+    if (mainAgent(snapshot).lifecycle === "idle" && (accepted || wasRunning)) {
+      this.handleIdle(entry, mainAgent(snapshot).idleReason, snapshot.revision);
     } else {
-      this.setState(entry, snapshot.lifecycle === "running" ? "running" : "waiting-input");
+      this.setState(
+        entry,
+        mainAgent(snapshot).lifecycle === "running" ? "running" : "waiting-input",
+      );
     }
-    entry.unsubscribeClientEvents = session.onDelta((event) =>
-      this.handleClientEvent(entry, event),
-    );
-  }
-
-  private handleClientEvent(entry: SessionEntry, event: TelegramSessionClientEvent): void {
-    const previous = entry.snapshot;
-    if (!previous || entry.cancelRequested || event.toRevision <= previous.revision) return;
-    if (entry.resyncBuffer) {
-      entry.resyncBuffer.push(event);
-      return;
-    }
-    if (event.delta.type === "snapshot.patch" && event.fromRevision !== previous.revision) {
-      void this.resyncSession(entry, event);
-      return;
-    }
-    let snapshot: SessionProtocolSnapshot;
-    try {
-      snapshot = applySessionProtocolDelta(previous, event);
-    } catch (error) {
-      this.log(entry, "warn", "failed to apply session delta", {
-        cause: formatErrorDiagnostic(error),
-      });
-      void this.resyncSession(entry, event);
-      return;
-    }
-    if (event.delta.type === "snapshot.reset") {
-      this.reconcileSnapshot(entry, snapshot);
-      return;
-    }
-    entry.snapshot = snapshot;
-    for (const change of event.delta.changes) {
-      if (change.type === "facet.set") {
-        this.handleFacetProgress(entry, change.facet);
-      } else if (change.type === "timeline.append" && change.item.type === "notice") {
-        this.handleNotice(entry, change.item.id, change.item.notice);
-      } else if (change.type === "message.append" || change.type === "message.replace") {
-        this.handleAssistantMessageProgress(entry, change.message);
-      }
-    }
-    this.updateLifecycle(entry, previous, snapshot);
-  }
-
-  private async resyncSession(
-    entry: SessionEntry,
-    event: TelegramSessionClientEvent,
-  ): Promise<void> {
-    const session = entry.tauSession;
-    if (!session) return;
-    const buffer = [event];
-    entry.resyncBuffer = buffer;
-    try {
-      const snapshot = await session.snapshot();
-      if (entry.cancelRequested || entry.tauSession !== session) return;
-      if (snapshot.revision < event.toRevision)
-        throw new Error("session snapshot is behind the observed revision");
-      this.reconcileSnapshot(entry, snapshot);
-    } catch (error) {
-      if (!entry.cancelRequested) {
+    entry.unsubscribeClientEvents = session.subscribe(
+      (state, change) => {
+        if (!change || entry.cancelRequested) return;
+        const previous = mainAgent(change.previous);
+        const current = mainAgent(state);
+        if (current.timeline.items !== previous.timeline.items)
+          this.handleSnapshotNotices(entry, state);
+        if (current.messages !== previous.messages) {
+          for (const [index, message] of current.messages.entries()) {
+            if (message !== previous.messages[index])
+              this.handleAssistantMessageProgress(entry, message);
+          }
+        }
+        if (current.facets !== previous.facets) {
+          for (const facet of Object.values(current.facets)) {
+            if (facet !== previous.facets[facet.id]) this.handleFacetProgress(entry, facet);
+          }
+        }
+        this.updateLifecycle(entry, change.previous, state);
+      },
+      (error) => {
+        if (entry.cancelRequested) return;
         entry.record.error = formatErrorDiagnostic(error);
         this.setState(entry, "failed");
-        await this.stopClient(entry, "session resync failed");
-      }
-      return;
-    } finally {
-      entry.resyncBuffer = undefined;
-    }
-    for (const delta of buffer) this.handleClientEvent(entry, delta);
-  }
-
-  private reconcileSnapshot(entry: SessionEntry, snapshot: SessionProtocolSnapshot): void {
-    const previous = entry.snapshot;
-    if (!previous || snapshot.revision <= previous.revision) return;
-    entry.snapshot = snapshot;
-    this.handleSnapshotNotices(entry, snapshot);
-    for (const message of snapshot.messages) this.handleAssistantMessageProgress(entry, message);
-    for (const facet of Object.values(snapshot.facets)) this.handleFacetProgress(entry, facet);
-    this.updateLifecycle(entry, previous, snapshot);
+        void this.stopClient(entry, "session observation failed");
+      },
+    );
   }
 
   private updateLifecycle(
@@ -1960,8 +1901,8 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     previous: SessionProtocolSnapshot,
     snapshot: SessionProtocolSnapshot,
   ): void {
-    if (snapshot.lifecycle === "running") {
-      if (previous.lifecycle === "running") return;
+    if (mainAgent(snapshot).lifecycle === "running") {
+      if (mainAgent(previous).lifecycle === "running") return;
       entry.turnSequenceUnsuccessful = false;
       entry.finalAssistantResponse = undefined;
       this.setState(entry, "running");
@@ -1969,13 +1910,13 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     }
     // A lost send response can hide both transitions of a short run.
     if (
-      previous.lifecycle === "running" ||
+      mainAgent(previous).lifecycle === "running" ||
       [...entry.pendingClientKeys].some(
         (key) =>
           Object.hasOwn(snapshot.clientKeys, key) && !Object.hasOwn(previous.clientKeys, key),
       )
     ) {
-      this.handleIdle(entry, snapshot.idleReason, snapshot.revision);
+      this.handleIdle(entry, mainAgent(snapshot).idleReason, snapshot.revision);
     }
   }
 
@@ -1983,7 +1924,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     entry: SessionEntry,
     snapshot: SessionProtocolSnapshot,
   ): void {
-    for (const message of snapshot.messages) {
+    for (const message of mainAgent(snapshot).messages) {
       if (message.state === "committed" && isAssistantMessage(message.message)) {
         entry.emittedAssistantMessageIds.add(message.id);
       }
@@ -1991,7 +1932,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
   }
 
   private handleSnapshotNotices(entry: SessionEntry, snapshot: SessionProtocolSnapshot): void {
-    for (const item of snapshot.timeline.items) {
+    for (const item of mainAgent(snapshot).timeline.items) {
       if (item.type === "notice") {
         this.handleNotice(entry, item.id, item.notice);
       }
@@ -2045,20 +1986,20 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     }
   }
 
-  private handleFacetProgress(entry: SessionEntry, facet: SessionProtocolFacet): void {
+  private handleFacetProgress(
+    entry: SessionEntry,
+    facet: SessionProtocolFacet,
+    historical = false,
+  ): void {
     if (facet.kind !== "tau.tool-ui-events" || !Array.isArray(facet.data.events)) {
       return;
     }
-    const consumed = Math.min(
-      entry.consumedFacetEventCounts.get(facet.id) ?? 0,
-      facet.data.events.length,
-    );
-    entry.consumedFacetEventCounts.set(facet.id, facet.data.events.length);
-
-    for (const event of facet.data.events.slice(consumed)) {
-      if (!isToolUiEvent(event)) {
-        continue;
-      }
+    for (const event of facet.data.events) {
+      if (!isToolUiEvent(event)) continue;
+      const key = `${event.type}:${event.toolCallId}`;
+      if (entry.emittedToolEvents.has(key)) continue;
+      entry.emittedToolEvents.add(key);
+      if (historical) continue;
       switch (event.type) {
         case "bash_started":
           if (typeof event.command === "string") {
@@ -2091,9 +2032,10 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
   private emitCompletedResponseIfReady(entry: SessionEntry): void {
     if (
       entry.activeSubmit ||
-      entry.snapshot?.lifecycle !== "idle" ||
       entry.cancelRequested ||
       entry.record.state === "failed" ||
+      !entry.tauSession ||
+      mainAgent(entry.tauSession.state).lifecycle !== "idle" ||
       entry.turnSequenceUnsuccessful ||
       !entry.finalAssistantResponse
     ) {
@@ -2243,9 +2185,9 @@ class ScopedTelegramSessionManager implements TelegramSessionManager {
     await this.sessionManager.acknowledgeTurnNotification(sessionId, historyEntryId);
   }
 
-  async getSessionSnapshot(sessionId: string): Promise<SessionProtocolSnapshot | undefined> {
+  getSessionSnapshot(sessionId: string): SessionProtocolSnapshot | undefined {
     this.requireSession(sessionId);
-    return await this.sessionManager.getSessionSnapshot(sessionId);
+    return this.sessionManager.getSessionSnapshot(sessionId);
   }
 
   async storeAttachment(

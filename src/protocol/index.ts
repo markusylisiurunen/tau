@@ -1,4 +1,5 @@
 export type {
+  SessionProtocolAgent,
   SessionProtocolAgentRun,
   SessionProtocolAgentRunFailure,
   SessionProtocolAgentRunState,
@@ -15,7 +16,6 @@ export type {
   SessionProtocolContentCatalogSnapshot,
   SessionProtocolCreateParams,
   SessionProtocolCreateResult,
-  SessionProtocolDelta,
   SessionProtocolDeltaCause,
   SessionProtocolDeltaMessage,
   SessionProtocolDraftAssistantMessage,
@@ -133,6 +133,7 @@ export {
   createSessionProtocolSubagentActivitiesMessage,
   createSessionProtocolSuccessResponse,
   isSessionProtocolMethod,
+  mainAgent,
   parseSessionProtocolOutgoingLine,
   parseSessionProtocolRequestLine,
   projectSessionProtocolNoticePresentation,
@@ -152,4 +153,6 @@ export {
   serializeSessionProtocolMessage,
   validateSessionProtocolParams,
   validateSessionProtocolResult,
+  workerRun,
+  workerRuns,
 } from "./session_protocol.js";

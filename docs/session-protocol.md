@@ -7,14 +7,14 @@ This is the protocol that clients use to control sessions hosted by `tau serve`.
 Each WebSocket text message is one JSON object. Authentication and deployment are in [remote sessions](remote-sessions.md). The server speaks first, and the versions must match exactly:
 
 ```json
-{ "version": 23, "type": "ready", "methods": ["initialize", "session.create"] }
+{ "version": 24, "type": "ready", "methods": ["initialize", "session.create"] }
 ```
 
 Use the `version` the server sends. Then send `initialize`, optionally advertising client tools:
 
 ```json
 {
-  "version": 23,
+  "version": 24,
   "type": "request",
   "id": "init-1",
   "method": "initialize",
@@ -25,8 +25,8 @@ Use the `version` the server sends. Then send `initialize`, optionally advertisi
 Responses echo the request ID. A request can stay open while other messages arrive, so route responses by `id` and streamed messages by `sessionId`.
 
 ```json
-{ "version": 23, "type": "response", "id": "req-42", "ok": true, "result": {} }
-{ "version": 23, "type": "response", "id": "req-42", "ok": false, "error": { "code": "busy", "message": "..." } }
+{ "version": 24, "type": "response", "id": "req-42", "ok": true, "result": {} }
+{ "version": 24, "type": "response", "id": "req-42", "ok": false, "error": { "code": "busy", "message": "..." } }
 ```
 
 Error codes are `parse_error`, `invalid_request`, `method_not_found`, `invalid_params`, `not_found`, `busy`, `cancelled`, and `internal_error`. Branch on the code, never on the message.
@@ -52,17 +52,17 @@ With `notifications`, subagents and [background code jobs](code-mode.md#backgrou
 
 `session.create` does not observe a session. `session.observe` starts updates on this connection. Install the returned `snapshot` and `subagentActivities` before processing later messages. Several connections can observe and change one session.
 
-The **snapshot** includes:
+A session has one `revision`, one set of `settings` and one `agents` map. The main agent is `snapshot.agents[snapshot.sessionId]`. Its `parentId` is `null`. A worker’s `parentId` identifies the agent that started it.
 
-- `revision`, `lifecycle` (`idle` or `running`), `settings`, `costTotal`
-- `idleReason`: `null` before the first run or while running, otherwise a `status` (`completed`, `interrupted`, `failed`, or `blocked`) and a `message` for failures and blocks
-- `pendingUserMessages`: accepted input still waiting for the main agent
-- `clientKeys`: the message ID for each key the client supplied
-- `bootstrap` and `catalog`: the selected model and prompt, and available personas, prompts, skills, and MCP servers
-- `executionEnvironment`: kind, identity, `cwd`, and home
-- `messages`: the main conversation, including drafts and earlier context windows
-- `agents` and `conversations`: subagent state and native workers’ messages
-- `timeline`: what to render, in order, referencing messages, `tools`, and `operations`
+Each agent has:
+
+- `lifecycle`: `idle` or `running`. An idle main agent can have running workers.
+- `idleReason`: `null` before the first run or while running. Otherwise it reports `completed`, `interrupted`, `failed` or `blocked`, with a `message` for failures and blocks.
+- `pendingUserMessages`: accepted input waiting to enter the conversation.
+- `messages`: the conversation, including drafts and earlier context windows. External CLI workers keep their conversations outside Tau.
+- `timeline`: the order in which to show messages, tools, operations and notices.
+
+The session tracks `costTotal` and the message ID for each `clientKey`. It remembers the selected model and the identity of its execution environment. Opening the session or reloading it supplies the current prompt and `catalog` of personas, prompts, skills and MCP servers. If an agent cannot run, `unavailable[agentId]` explains why. Its saved messages are still readable.
 
 Render from `timeline.items`. A message can belong to the model’s context (`modelVisible`) without appearing on the timeline, and earlier messages stay on the timeline after compaction. Remove Tau metadata and leading `<system>...</system>` blocks from user text before showing it.
 
@@ -70,27 +70,27 @@ Render from `timeline.items`. A message can belong to the model’s context (`mo
 
 ```json
 {
-  "version": 23,
+  "version": 24,
   "type": "session.delta",
   "sessionId": "...",
   "fromRevision": 8,
   "toRevision": 9,
   "cause": { "type": "assistant-stream" },
-  "delta": {
-    "type": "snapshot.patch",
-    "changes": [
-      {
-        "type": "message.content.append",
-        "messageId": "assistant-1",
-        "text": "Done.",
-        "timestamp": 1784463600000
-      }
-    ]
-  }
+  "changes": [
+    {
+      "type": "text.completed",
+      "agentId": "...",
+      "messageId": "assistant-1",
+      "contentIndex": 0,
+      "text": "Done."
+    }
+  ]
 }
 ```
 
-Apply each patch as one unit. If `fromRevision` differs from your revision, stop applying patches and fetch `session.snapshot`. A `snapshot.reset` replaces the whole state. Compaction sends a `context.compacted` change with the last covered message ID and the handoff.
+Each change describes an event. `input.accepted` puts a message in the queue. `input.consumed` moves it into the conversation. `text.delta` previews streaming text. `text.completed` and `tool.called` save completed blocks, which `assistant.completed` can reference by index. A `tool.completed` result can arrive while the assistant is still streaming. `tool.recorded` places that result in the conversation after the assistant message.
+
+Apply each delta as one unit. If `fromRevision` differs from your revision, stop applying deltas and fetch `session.snapshot`. Compaction sends a `context.compacted` change with the last covered message ID and the handoff.
 
 Two channels carry live updates outside the snapshot:
 
@@ -101,7 +101,7 @@ Two channels carry live updates outside the snapshot:
 
 ```json
 {
-  "version": 23,
+  "version": 24,
   "type": "request",
   "id": "req-43",
   "method": "session.send",
@@ -114,7 +114,7 @@ Two channels carry live updates outside the snapshot:
 }
 ```
 
-The host returns `{ messageId }` once it has saved the input. If you lose the response, resend with the same optional `clientKey` in the same session. You get the original ID, even after cancellation, compaction, or restart. Use a new key for new input.
+The host saves the input and sends the update to observers before it returns `{ messageId }`. If you lose the response, resend with the same optional `clientKey` in the same session. You get the original ID, even after cancellation, compaction, or restart. Use a new key for new input.
 
 - `steer` adds all waiting instructions to the next model call.
 - `queue` takes one message when the agent would otherwise stop.
@@ -159,11 +159,11 @@ Every request has `params`, even if empty. All `session.*` methods take `session
 | `session.snapshot` | Return the current snapshot. |
 | `session.setAutoCompactThreshold` | Set the compaction threshold for the next model call. |
 | `session.setReasoning` | Set reasoning for the next model call. |
-| `session.setPersona` | Apply a persona and optional settings while idle. |
+| `session.setPersona` | Apply a persona and optional settings while idle. Return `{ revision }`. |
 | `session.resolvePrompt` | Load a prompt body. |
 | `session.autocompletePaths` | Suggest paths from the execution environment. |
-| `session.reload` | Reload configuration and content while idle. |
-| `session.compact` | Compact while idle and return `{ snapshot }`. |
+| `session.reload` | Reload configuration and content while idle. Return `{ revision, counts, warnings }`. |
+| `session.compact` | Compact while idle and return `{ revision }`. |
 | `session.interruptSubagent` | Interrupt one subagent's run. |
 | `session.ephemeral.create` | Create an unsaved agent context. |
 | `session.ephemeral.submit` | Run or continue an ephemeral thread. |

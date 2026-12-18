@@ -15,10 +15,7 @@ import {
 } from "./pending_session_protocol_requests.js";
 import {
   handleSessionProtocolTransportResponse,
-  notifySessionProtocolClientToolListeners,
-  notifySessionProtocolDeltaListeners,
-  notifySessionProtocolEphemeralListeners,
-  notifySessionProtocolSubagentActivitiesListeners,
+  notifyListeners,
 } from "./session_protocol_transport_helpers.js";
 import type {
   SessionProtocolClientToolListener,
@@ -41,6 +38,7 @@ export class InProcessSessionProtocolTransport implements SessionProtocolTranspo
   private readonly ephemeralListeners = new Set<SessionProtocolEphemeralListener>();
   private readonly subagentActivitiesListeners =
     new Set<SessionProtocolSubagentActivitiesListener>();
+  private readonly failureListeners = new Set<SessionProtocolFailureListener>();
   private readonly clientToolListeners = new Set<SessionProtocolClientToolListener>();
   private readonly pendingRequests = new PendingSessionProtocolRequests();
 
@@ -140,8 +138,9 @@ export class InProcessSessionProtocolTransport implements SessionProtocolTranspo
     };
   }
 
-  onFailure(_listener: SessionProtocolFailureListener): () => void {
-    return () => undefined;
+  onFailure(listener: SessionProtocolFailureListener): () => void {
+    this.failureListeners.add(listener);
+    return () => this.failureListeners.delete(listener);
   }
 
   async close(): Promise<void> {
@@ -151,6 +150,8 @@ export class InProcessSessionProtocolTransport implements SessionProtocolTranspo
 
     this.isClosed = true;
     const closeError = new TauTransportError("tau in-process transport was closed");
+    notifyListeners(this.failureListeners, closeError);
+    this.failureListeners.clear();
     this.pendingRequests.rejectAll(closeError);
     this.deltaListeners.clear();
     this.ephemeralListeners.clear();
@@ -166,23 +167,17 @@ export class InProcessSessionProtocolTransport implements SessionProtocolTranspo
     }
 
     if (message.type === "session.delta") {
-      notifySessionProtocolDeltaListeners(this.deltaListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.deltaListeners, message);
       return;
     }
 
     if (message.type === "session.ephemeral") {
-      notifySessionProtocolEphemeralListeners(this.ephemeralListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.ephemeralListeners, message);
       return;
     }
 
     if (message.type === "session.subagentActivities") {
-      notifySessionProtocolSubagentActivitiesListeners(this.subagentActivitiesListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.subagentActivitiesListeners, message);
       return;
     }
 
@@ -190,9 +185,7 @@ export class InProcessSessionProtocolTransport implements SessionProtocolTranspo
       message.type === "session.clientTool.call" ||
       message.type === "session.clientTool.cancel"
     ) {
-      notifySessionProtocolClientToolListeners(this.clientToolListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.clientToolListeners, message);
       return;
     }
 

@@ -7,6 +7,7 @@ import {
   TelegramRequestError,
 } from "../dist/core/telegram/adapter.js";
 import { splitTauUserText } from "../dist/core/utils/user_metadata.js";
+import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
 
 function createTtsPreferences(isTtsEnabled) {
   return {
@@ -186,7 +187,7 @@ function ownerIdForChat(chatId, botId = "bot-default") {
 }
 
 function createStatusSnapshot(overrides = {}) {
-  return {
+  return createProtocolSnapshot({
     sessionId: "tau-session",
     revision: 1,
     lifecycle: "idle",
@@ -254,7 +255,7 @@ function createStatusSnapshot(overrides = {}) {
     agents: {},
     facets: {},
     ...overrides,
-  };
+  });
 }
 
 function createManagedSession(overrides) {
@@ -319,7 +320,7 @@ function createSessionManagerHarness(initialSessions = [], options = {}) {
         .map((notification) => structuredClone(notification)),
     ),
     acknowledgeTurnNotification: vi.fn(async () => {}),
-    getSessionSnapshot: vi.fn(async (sessionId) => {
+    getSessionSnapshot: vi.fn((sessionId) => {
       const session = sessions.get(sessionId);
       return session?.snapshot;
     }),
@@ -358,7 +359,7 @@ function createSessionManagerHarness(initialSessions = [], options = {}) {
       const session = sessions.get(sessionId);
       if (!session) throw new Error("missing session");
       return {
-        snapshot: session.snapshot,
+        revision: session.snapshot.revision,
       };
     }),
     setAutoCompactThreshold: vi.fn(async (sessionId, thresholdTokens) => {
@@ -1945,7 +1946,7 @@ describe("telegram adapter", () => {
         () => [message(1, "/new"), message(2, "/effort")],
         async () => {
           await waitFor(() => pickers(apiHarness).length === 1);
-          managerHarness.manager.getSessionSnapshot.mockResolvedValue(snapshot(["low"]));
+          managerHarness.manager.getSessionSnapshot.mockReturnValue(snapshot(["low"]));
           return [press(3, buttons(pickers(apiHarness)[0])[1].callback_data)];
         },
       ]);

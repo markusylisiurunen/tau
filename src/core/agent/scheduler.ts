@@ -1,0 +1,183 @@
+import { randomUUID } from "node:crypto";
+import type {
+  SessionProtocolIdleReason,
+  SessionProtocolPendingUserMessage,
+} from "../../protocol/session_protocol.js";
+import type { AgentRunOptions, AgentTurnResult } from "./agent_runtime.js";
+
+type Input = SessionProtocolPendingUserMessage;
+type Source = "input" | "notification" | "retry";
+
+type Scheduling = {
+  pending(): readonly Input[];
+  accept(input: Input, clientKey?: string): Promise<void>;
+  cancel(ids: string[]): Promise<void>;
+  runTurn(options: AgentRunOptions): Promise<AgentTurnResult>;
+  interrupt(): void;
+  record(input: Input, clientKey?: string): Promise<void>;
+  recover(): Promise<void>;
+  idle(reason: SessionProtocolIdleReason, result?: AgentTurnResult): Promise<void>;
+  failure(error: unknown): void;
+};
+
+/** Each agent serializes input decisions separately from the session's durable event writes. */
+export class AgentScheduler {
+  private admissions: Promise<void> = Promise.resolve();
+  private work?: Promise<void>;
+  private readonly applying = new Set<string>();
+  private stopped = false;
+
+  constructor(private readonly agent: Scheduling) {}
+
+  get stopping(): boolean {
+    return this.work !== undefined && this.stopped;
+  }
+
+  admit<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.admissions.then(operation);
+    this.admissions = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  /** Called under admit(), along with permission checks and key deduplication. */
+  async send(text: string, mode: Input["mode"], clientKey?: string): Promise<string> {
+    const input = { id: `history-${randomUUID()}`, text, mode };
+    if (!this.work && mode === "record") {
+      await this.agent.record(input, clientKey);
+    } else {
+      await this.agent.accept(input, clientKey);
+      if (!this.work) this.start("input");
+    }
+    return input.id;
+  }
+
+  start(source: Source): void {
+    this.stopped = false;
+    this.work = this.run(source);
+    void this.work.catch((error) => this.agent.failure(error));
+  }
+
+  async cancel(interrupt: boolean): Promise<Input[]> {
+    const cancelled = this.agent
+      .pending()
+      .filter(({ id, mode }) => mode !== "record" && !this.applying.has(id));
+    if (cancelled.length || (interrupt && this.work))
+      await this.agent.cancel(cancelled.map(({ id }) => id));
+    if (interrupt) this.stop();
+    return structuredClone(cancelled);
+  }
+
+  stop(): boolean {
+    if (!this.work) return false;
+    this.stopped = true;
+    this.agent.interrupt();
+    return true;
+  }
+
+  async waitForIdle(): Promise<void> {
+    do {
+      await this.admissions;
+      await this.work;
+    } while (this.work);
+  }
+
+  private async run(source: Source): Promise<void> {
+    while (true) {
+      let reason: SessionProtocolIdleReason;
+      let result: AgentTurnResult | undefined;
+      try {
+        result = await this.agent.runTurn({
+          ...(source === "notification"
+            ? { notificationHistoryEntryId: `history-${randomUUID()}` }
+            : {}),
+          retry: source === "retry",
+          pendingInput: this.pendingInput(source === "input"),
+        });
+        reason = idleReason(result);
+      } catch (error) {
+        reason = { status: "failed", message: formatErrorDiagnostic(error) };
+      }
+      if (reason.status !== "completed") await this.agent.recover();
+      const finished = await this.admit(async () => {
+        this.applying.clear();
+        if (this.stopped) reason = { status: "interrupted" };
+        if (
+          reason.status === "completed" &&
+          this.agent.pending().some((input) => input.mode !== "record")
+        )
+          return false;
+        try {
+          await this.finish(reason, result);
+        } catch (error) {
+          await this.finish({ status: "failed", message: formatErrorDiagnostic(error) });
+        }
+        this.work = undefined;
+        return true;
+      });
+      if (finished) return;
+      source = "input";
+    }
+  }
+
+  private async finish(reason: SessionProtocolIdleReason, result?: AgentTurnResult): Promise<void> {
+    for (const input of this.agent.pending()) await this.agent.record(input);
+    await this.agent.idle(reason, result);
+  }
+
+  private pendingInput(allowQueue: boolean) {
+    const peek = () => {
+      if (this.stopped) return [];
+      const messages = this.agent.pending();
+      const selected = messages.filter((m) => m.mode !== "queue");
+      if (allowQueue && !selected.some((m) => m.mode === "steer")) {
+        const queued = messages.find((m) => m.mode === "queue");
+        if (queued) selected.push(queued);
+      }
+      return selected.map(({ id, text, mode }) => ({
+        historyEntryId: id,
+        text,
+        record: mode === "record",
+      }));
+    };
+    return {
+      peek,
+      take: () =>
+        this.admit(async () => {
+          const selected = peek();
+          allowQueue = false;
+          for (const { historyEntryId } of selected) this.applying.add(historyEntryId);
+          return selected;
+        }),
+    };
+  }
+}
+
+export function formatErrorDiagnostic(error: unknown): string {
+  const messages: string[] = [];
+  const seen = new Set<unknown>();
+  while (error !== undefined && !seen.has(error)) {
+    seen.add(error);
+    const message = error instanceof Error ? error.message : String(error);
+    if (message !== messages.at(-1)) messages.push(message);
+    error = error instanceof Error ? error.cause : undefined;
+  }
+  return messages.join(": ");
+}
+
+function idleReason(result: AgentTurnResult): SessionProtocolIdleReason {
+  if (result.blocked) return { status: "blocked", message: result.blocked.message };
+  if (result.limitReached) return { status: "failed", message: result.limitReached.message };
+  const message = result.finalMessage;
+  if (result.aborted || message?.stopReason === "aborted") return { status: "interrupted" };
+  if (result.skipped) return { status: "completed" };
+  if (!message || message.stopReason === "pending" || message.stopReason === "deferred") {
+    throw new Error("agent stopped without a final assistant message");
+  }
+  if (message.stopReason === "error") {
+    return { status: "failed", message: message.errorMessage ?? "model request failed" };
+  }
+  return { status: "completed" };
+}

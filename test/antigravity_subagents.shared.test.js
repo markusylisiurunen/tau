@@ -355,11 +355,12 @@ describe("Antigravity ACP runner and runtime", () => {
         onCompletion: vi.fn(),
       });
       const agents = { persona: personas[0], modelResolver: resolveModel, backend };
-      const reopened = await restoredSupervisor.restore(agents, [finished.state], {
+      await restoredSupervisor.restore(agents, [finished.state], {
         notifyOnCompletion: true,
       });
-      expect(reopened).toHaveLength(1);
-      expect(reopened[0].externalSessionId).toBe("f394bb70-07c3-4d70-936b-d670ba2e766d");
+      expect(restoredSupervisor.getSnapshot(spawned.id).externalSessionId).toBe(
+        "f394bb70-07c3-4d70-936b-d670ba2e766d",
+      );
 
       const reply = await restoredSupervisor.readTrace(spawned.id, { type: "reply" });
       expect(reply).toBe("all done");
@@ -371,7 +372,7 @@ describe("Antigravity ACP runner and runtime", () => {
         "assistant",
       ]);
 
-      restoredSupervisor.sendInput({ id: spawned.id, prompt: "follow up", mode: "queue" });
+      await restoredSupervisor.sendInput({ id: spawned.id, prompt: "follow up", mode: "queue" });
       await restoredSupervisor.waitForAgents([spawned.id]);
       const secondFinished = restoredEvents.findLast((e) => e.type === "subagent_finished");
       expect(secondFinished.state.run.response).toBe("reply: follow up");
@@ -810,46 +811,26 @@ describe("Antigravity ACP runner and runtime", () => {
       fromRevision: 1,
       toRevision: 2,
       cause: { type: "agent-run" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          {
-            type: "agent.set",
-            agent: {
-              id: "sub-1",
-              parentId: "main",
-              depth: 1,
-              title: "agy",
-              availability: "idle",
-              model: { provider: "antigravity", id: "gemini-4-neon", reasoning: "medium" },
-              workingDirectory: "/tmp",
-              createdAt: 1,
-              externalSessionId: "f394bb70-07c3-4d70-936b-d670ba2e766d",
-              run: {
-                revision: 1,
-                status: "succeeded",
-                startedAt: 1,
-                finishedAt: 2,
-                interruptRequested: false,
-                response: "ok",
-              },
-              costTotal: 0,
-              usage: {
-                input: 1,
-                output: 1,
-                cacheRead: 0,
-                cacheWrite: 0,
-                contextWindowUsageTokens: 2,
-                contextWindow: 1048576,
-              },
-            },
+      changes: [
+        {
+          type: "agent.usage",
+          agentId: "sub-1",
+          externalSessionId: "f394bb70-07c3-4d70-936b-d670ba2e766d",
+          costTotal: 0,
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            contextWindowUsageTokens: 2,
+            contextWindow: 1048576,
           },
-        ],
-      },
+        },
+      ],
     });
     const parsed = parseSessionProtocolOutgoingLine(JSON.stringify(message));
     expect(parsed.ok).toBe(true);
-    expect(parsed.message.delta.changes[0].agent.externalSessionId).toBe(
+    expect(parsed.message.changes[0].externalSessionId).toBe(
       "f394bb70-07c3-4d70-936b-d670ba2e766d",
     );
   });

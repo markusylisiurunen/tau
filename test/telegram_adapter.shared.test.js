@@ -231,6 +231,7 @@ function createStatusSnapshot(overrides = {}) {
       {
         id: "m1",
         state: "committed",
+        modelVisible: true,
         message: {
           role: "assistant",
           content: [{ type: "text", text: "done" }],
@@ -247,7 +248,7 @@ function createStatusSnapshot(overrides = {}) {
         },
       },
     ],
-    timeline: { epoch: 1, sequence: 0, items: [] },
+    timeline: { sequence: 0, items: [] },
     tools: {},
     operations: {},
     agents: {},
@@ -346,7 +347,6 @@ function createSessionManagerHarness(initialSessions = [], options = {}) {
       return {
         session: { ...session },
         interrupted,
-        isTurnRunning: false,
       };
     }),
     setPersona: vi.fn(async (_sessionId, personaId) => ({
@@ -2008,7 +2008,6 @@ describe("telegram adapter", () => {
     const apiHarness = createApiHarness([]);
     const snapshot = createStatusSnapshot({
       timeline: {
-        epoch: 1,
         sequence: 2,
         items: [
           {

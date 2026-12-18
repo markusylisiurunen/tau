@@ -67,6 +67,13 @@ function deferred() {
   return { promise, resolve };
 }
 
+async function run(session, text) {
+  if (text === undefined) await session.retry();
+  else await session.send({ mode: "steer", text });
+  await session.waitForActiveWork();
+  return (await session.snapshot()).idleReason;
+}
+
 function executionResult(output = "", overrides = {}) {
   return {
     output,
@@ -121,7 +128,7 @@ function createTestExecutionEnvironment(
       };
     },
     runtimeConfig: async () => ({
-      bootstrap: { modelResolver: { resolveModel } },
+      bootstrap: { modelResolver: loadModelResolver() },
       config: toSessionConfig({}),
       personas: [personas[0]],
       prompts: [],
@@ -334,6 +341,11 @@ function createStoredSnapshot(overrides = {}) {
   });
 }
 
+function mockSpawn(supervisor) {
+  vi.spyOn(supervisor, "accepted").mockImplementation(async (state) => state);
+  return vi.spyOn(supervisor, "spawn").mockReturnValue({ id: "worker", status: "working" });
+}
+
 function snapshotUserMessageCount(snapshot) {
   return snapshot.messages.filter((message) => message.message.role === "user").length;
 }
@@ -471,7 +483,8 @@ describe("HostedEphemeralAgentSession", () => {
 
 describe("LocalSessionHost", () => {
   it("records text during a running turn without interrupting it", async () => {
-    const host = createHost(new MemorySessionStore());
+    const store = new MemorySessionStore();
+    const host = createHost(store);
     const session = await host.createSession(localCreateInput);
     const client = await createTauSdkClientFromTransport(
       new InProcessSessionProtocolTransport({ host }),
@@ -496,13 +509,23 @@ describe("LocalSessionHost", () => {
       };
     };
     try {
-      const turn = observed.submit("task");
+      await observed.send("task");
       await started.promise;
-      const recorded = observed.record("command output", { historyEntryId: "command-output" });
+      const result = await observed.send("command output", {
+        mode: "record",
+        clientKey: "command-output",
+      });
+      expect(await store.loadSession(session.sessionId)).toMatchObject({
+        clientKeys: { "command-output": result.messageId },
+        pendingUserMessages: {
+          messages: [{ mode: "record", id: result.messageId, text: "command output" }],
+        },
+      });
+      expect(await session.cancelPendingMessages()).toEqual({ cancelled: [] });
       gate.resolve();
-      expect((await turn).turn.status).toBe("completed");
-      expect((await recorded).userHistoryEntryId).toBe("command-output");
-      expect(calls).toBe(2);
+      expect(await observed.waitForIdle()).toEqual({ status: "completed" });
+      expect((await session.snapshot()).messages.at(-1).id).toBe(result.messageId);
+      expect(calls).toBe(1);
     } finally {
       gate.resolve();
       await client.close();
@@ -529,11 +552,7 @@ describe("LocalSessionHost", () => {
       session.runtime.notifications.add("first", "body");
       session.runtime.notifications.add("second");
       expect(projected.timeline.items.filter((item) => item.type === "notice")).toHaveLength(0);
-      await vi.waitFor(() =>
-        expect(
-          Object.values(projected.turns).filter((turn) => turn.state === "settled"),
-        ).toHaveLength(1),
-      );
+      await vi.waitFor(() => expect(projected.idleReason).toEqual({ status: "completed" }));
       await session.waitForActiveWork();
       expect(stream).toHaveBeenCalledTimes(1);
       expect(session.runtime.notifications.list().every((entry) => !entry.read)).toBe(true);
@@ -548,7 +567,7 @@ describe("LocalSessionHost", () => {
           .every((entry) => isTauUserMessageHidden(entry.message)),
       ).toBe(true);
       expect(projected).toEqual(await session.snapshot());
-      expect(session.interruptTurn()).toBe(false);
+      expect((await session.interrupt()).interrupted).toBe(false);
       session.runtime.notifications.add("after an idle stop");
       await vi.waitFor(() => expect(stream).toHaveBeenCalledTimes(2));
       await session.waitForActiveWork();
@@ -601,7 +620,7 @@ describe("LocalSessionHost", () => {
       expect(result.outcome).toBe("succeeded");
       host.releaseSession(session);
       await vi.waitFor(() => expect(stream).toHaveBeenCalledTimes(1));
-      await session.waitForActiveTurn();
+      await session.waitForActiveWork();
       expect(backgroundJobs.codeJobs.hasRunning).toBe(true);
       const [progress] = notifications.list();
       expect(progress.body).toBe("request 42");
@@ -619,7 +638,7 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("keeps the notification message as the root of an automatic turn joined by a record", async () => {
+  it("keeps a record that arrives during notification delivery", async () => {
     const host = createHost(new MemorySessionStore());
     const session = await host.createSession(localCreateInput);
     session.runtime.agent.spec.model.stream = () => ({
@@ -632,7 +651,7 @@ describe("LocalSessionHost", () => {
     const commit = agent.commitNotifications.bind(agent);
     let recorded;
     vi.spyOn(agent, "commitNotifications").mockImplementation((id) => {
-      recorded ??= session.record({ text: "command output" });
+      recorded ??= session.send({ mode: "record", text: "command output" });
       return commit(id);
     });
     try {
@@ -640,23 +659,18 @@ describe("LocalSessionHost", () => {
       await vi.waitFor(() => expect(recorded).toBeDefined());
       await expect(recorded).resolves.toBeTruthy();
       await session.waitForActiveWork();
-      const turns = Object.values((await session.snapshot()).turns);
-      expect(turns).toEqual([
-        expect.objectContaining({
-          state: "settled",
-          outcome: expect.objectContaining({ status: "completed" }),
-        }),
-      ]);
+      expect((await session.snapshot()).idleReason).toEqual({ status: "completed" });
       const users = session.runtime.agent.rawHistoryEntriesSnapshot.filter(
         (entry) => entry.message.role === "user",
       );
-      expect(users.map((entry) => entry.id)[0]).toBe(turns[0].userHistoryEntryId);
+      expect(users).toHaveLength(2);
+      expect(users[1].id).toBe((await recorded).messageId);
     } finally {
       await host.shutdown();
     }
   });
 
-  it("settles a receipt failed by its notification continuation and pauses automatic turns", async () => {
+  it("pauses automatic wakes when notification handling fails", async () => {
     const host = createHost(new MemorySessionStore());
     const session = await host.createSession(localCreateInput);
     let calls = 0;
@@ -674,14 +688,8 @@ describe("LocalSessionHost", () => {
       };
     };
     try {
-      const accepted = await session.acceptTurn({ text: "task" });
-      const result = await session.runAcceptedTurn(accepted.userHistoryEntryId);
+      expect(await run(session, "task")).toMatchObject({ status: "failed" });
       expect(calls).toBe(2);
-      expect(result.turn).toMatchObject({ status: "failed", stopReason: "error" });
-      expect((await session.snapshot()).turns[accepted.userHistoryEntryId]).toMatchObject({
-        state: "settled",
-        outcome: result.turn,
-      });
       session.runtime.notifications.add("after the failure");
       await new Promise((resolve) => setImmediate(resolve));
       await session.waitForActiveWork();
@@ -710,18 +718,14 @@ describe("LocalSessionHost", () => {
       session.runtime.notifications.add("child finished");
       await vi.waitFor(() => expect(calls).toBe(2));
       await session.waitForActiveWork();
-      const turns = Object.values((await session.snapshot()).turns);
-      expect(turns).toHaveLength(2);
-      expect(
-        turns.every((turn) => turn.state === "settled" && turn.outcome.status === "completed"),
-      ).toBe(true);
+      expect((await session.snapshot()).idleReason).toEqual({ status: "completed" });
       expect(session.runtime.notifications.hasUndelivered()).toBe(false);
     } finally {
       await host.shutdown();
     }
   });
 
-  it("waits for automatic turn interruption and receipt settlement", async () => {
+  it("waits for interrupted automatic work to stop before reporting idle", async () => {
     const host = createHost(new MemorySessionStore());
     const session = await host.createSession(localCreateInput);
     const started = deferred();
@@ -739,33 +743,28 @@ describe("LocalSessionHost", () => {
     try {
       session.runtime.notifications.add("child finished");
       await started.promise;
-      session.interruptTurn();
+      await session.interrupt();
       let stopped = false;
-      const waiting = session.waitForActiveTurn().then(() => {
+      const waiting = session.waitForActiveWork().then(() => {
         stopped = true;
       });
       await new Promise((resolve) => setImmediate(resolve));
       expect(stopped).toBe(false);
       gate.resolve();
       await waiting;
-      expect(session.isTurnRunning).toBe(false);
-      expect(Object.values((await session.snapshot()).turns)).toEqual([
-        expect.objectContaining({
-          state: "settled",
-          outcome: expect.objectContaining({ status: "aborted" }),
-        }),
-      ]);
+      const idle = await session.snapshot();
+      expect(idle).toMatchObject({ lifecycle: "idle", idleReason: { status: "interrupted" } });
       session.runtime.notifications.add("after the interruption");
       await new Promise((resolve) => setImmediate(resolve));
       await session.waitForActiveWork();
-      expect(Object.values((await session.snapshot()).turns)).toHaveLength(1);
+      expect(await session.snapshot()).toEqual(idle);
     } finally {
       gate.resolve();
       await host.shutdown();
     }
   });
 
-  it("settles an automatic receipt as failed after a settlement write fails", async () => {
+  it("reports an idle write failure and resumes notifications after new work", async () => {
     const store = new MemorySessionStore();
     const host = createHost(store);
     const session = await host.createSession(localCreateInput);
@@ -778,10 +777,7 @@ describe("LocalSessionHost", () => {
     const commit = store.commitSessionSnapshot.bind(store);
     let failures = 0;
     vi.spyOn(store, "commitSessionSnapshot").mockImplementation(async (snapshot, options) => {
-      if (
-        Object.values(snapshot.turns).some((turn) => turn.state === "settled") &&
-        failures === 0
-      ) {
+      if (snapshot.idleReason?.status === "completed" && failures === 0) {
         failures += 1;
         throw new Error("settlement write failed");
       }
@@ -792,23 +788,13 @@ describe("LocalSessionHost", () => {
       await vi.waitFor(() => expect(failures).toBeGreaterThan(0));
       await session.waitForActiveWork();
       const snapshot = await session.snapshot();
-      expect(Object.values(snapshot.turns)).toEqual([
-        expect.objectContaining({
-          state: "settled",
-          outcome: expect.objectContaining({ status: "failed" }),
-        }),
-      ]);
+      expect(snapshot.idleReason).toMatchObject({ status: "failed" });
       expect(await store.loadSession(session.sessionId)).toEqual(snapshot);
-      const accepted = await session.acceptTurn({ text: "continue" });
-      await session.runAcceptedTurn(accepted.userHistoryEntryId);
+      expect(await run(session, "continue")).toEqual({ status: "completed" });
       session.runtime.notifications.add("another child finished");
-      await vi.waitFor(async () =>
-        expect(Object.values((await session.snapshot()).turns)).toHaveLength(3),
-      );
+      await vi.waitFor(() => expect(session.runtime.notifications.hasUndelivered()).toBe(false));
       await session.waitForActiveWork();
-      expect(
-        Object.values((await session.snapshot()).turns).every((turn) => turn.state === "settled"),
-      ).toBe(true);
+      expect((await session.snapshot()).idleReason).toEqual({ status: "completed" });
     } finally {
       await host.shutdown();
     }
@@ -825,12 +811,7 @@ describe("LocalSessionHost", () => {
       await vi.waitFor(() => expect(commit).toHaveBeenCalledTimes(1));
       await session.waitForActiveWork();
       expect(session.runtime.notifications.hasUndelivered()).toBe(true);
-      expect((await session.snapshot()).timeline.items).toContainEqual(
-        expect.objectContaining({
-          type: "notice",
-          notice: expect.objectContaining({ kind: "tau.turn.failed", severity: "error" }),
-        }),
-      );
+      expect((await session.snapshot()).idleReason).toMatchObject({ status: "failed" });
       session.runtime.notifications.add("another child finished");
       await new Promise((resolve) => setImmediate(resolve));
       expect(commit).toHaveBeenCalledTimes(1);
@@ -887,14 +868,12 @@ describe("LocalSessionHost", () => {
       },
     });
     try {
-      const release = session.holdTurnAdmission();
       session.runtime.notifications.add("pending");
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(Object.keys((await session.snapshot()).turns)).toHaveLength(0);
-      release();
+      const { messageId } = await session.send({ mode: "steer", text: "client request" });
       host.releaseSession(session);
       await started.promise;
       expect(session.isDisposed).toBe(false);
+      expect((await session.snapshot()).messages[1].id).toBe(messageId);
       gate.resolve();
       await vi.waitFor(() => expect(session.isDisposed).toBe(true));
     } finally {
@@ -1049,6 +1028,57 @@ describe("LocalSessionHost", () => {
     }
   });
 
+  it.each(["available", "missing-model", "missing-persona"])(
+    "keeps the session's selected model across catalog changes (%s)",
+    async (scenario) => {
+      const store = new MemorySessionStore();
+      const original = personas[0];
+      const alternate = { ...original, model: { ...original.model, id: "different" } };
+      let host = createHost(store);
+      const session = await host.createSession(localCreateInput);
+      const accepted = await session.send({ mode: "record", text: "keep this" });
+      await host.shutdown();
+      const environment = createTestExecutionEnvironment();
+      const load = environment.runtimeConfig;
+      const catalog = scenario === "missing-persona" ? [] : [alternate];
+      environment.runtimeConfig = async () => {
+        const config = await load();
+        config.personas = catalog;
+        config.bootstrap.modelResolver.resolveConfiguredModel = () =>
+          scenario === "available" ? original.model : undefined;
+        return config;
+      };
+      host = createHostForEnvironment(store, environment, {
+        persona: alternate,
+        personas: catalog,
+      });
+      try {
+        const recovered = await host.observeSession(session.sessionId);
+        const snapshot = await recovered.snapshot();
+        expect(snapshot.bootstrap.model.id).toBe(original.model.id);
+        expect(snapshot.messages.at(-1).id).toBe(accepted.messageId);
+        expect(recovered.runtime.persona.model.id).toBe(original.model.id);
+        if (scenario !== "available") {
+          await expect(recovered.retry()).rejects.toThrow();
+          await expect(recovered.send({ mode: "steer", text: "task" })).rejects.toThrow();
+          if (!catalog.length) catalog.push(alternate);
+          await recovered.reload();
+          await recovered.setPersona(alternate.id);
+          expect(recovered.runtime.persona.model.id).toBe(alternate.model.id);
+        }
+        recovered.runtime.agent.spec.model.stream = () => ({
+          async *[Symbol.asyncIterator]() {},
+          async result() {
+            return fauxAssistantMessage("done");
+          },
+        });
+        expect(await run(recovered)).toEqual({ status: "completed" });
+      } finally {
+        await host.shutdown();
+      }
+    },
+  );
+
   it("keeps a persona selected while reload reads instructions", async () => {
     const environment = createTestExecutionEnvironment();
     const second = { ...personas[0], id: "second" };
@@ -1097,7 +1127,7 @@ describe("LocalSessionHost", () => {
           ...localCreateInput,
           autoCompactThresholdTokens: 50000,
         });
-        await session.record({ text: "keep this conversation" });
+        await session.send({ mode: "record", text: "keep this conversation" });
         await session.reload();
         await session.setPersona(session.runtime.persona.id, { autoCompactThresholdTokens: 50000 });
         const snapshot = await session.snapshot();
@@ -1151,7 +1181,7 @@ describe("LocalSessionHost", () => {
     const host = createHost(new MemorySessionStore(), { history });
     try {
       const session = await host.createSession(localCreateInput);
-      await expect(session.record({ text: "keep working" })).resolves.toBeTruthy();
+      await expect(session.send({ mode: "record", text: "keep working" })).resolves.toBeTruthy();
       await history.flush();
       expect(reportRecording).toHaveBeenCalledWith(
         expect.objectContaining({ event: "history_recording", status: "dropped" }),
@@ -1188,8 +1218,7 @@ describe("LocalSessionHost", () => {
       const before = await session.snapshot();
       const deltas = [];
       session.onDelta((delta) => deltas.push(delta));
-      await session.record({ text: "question" });
-      await session.runTurn();
+      await run(session, "question");
       const snapshot = await session.snapshot();
       expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(snapshot);
       const stored = await store.loadSession(session.sessionId);
@@ -1211,8 +1240,7 @@ describe("LocalSessionHost", () => {
           },
         };
       };
-      await recovered.record({ text: "continue" });
-      await recovered.runTurn();
+      await run(recovered, "continue");
       expect(input.filter((item) => item.type === "configuration_update")).toEqual([
         { type: "configuration_update", reasoning: { effort: "high" } },
         { type: "configuration_update", reasoning: { effort: "low" } },
@@ -1238,7 +1266,7 @@ describe("LocalSessionHost", () => {
 
     try {
       const session = await originalHost.createSession(localCreateInput);
-      await session.record({ text: "before instructions" });
+      await session.send({ mode: "record", text: "before instructions" });
       const previous = await session.snapshot();
       const deltas = [];
       session.onDelta((delta) => deltas.push(delta));
@@ -1262,7 +1290,7 @@ describe("LocalSessionHost", () => {
 
       expect(snapshot.messages).toEqual([...previous.messages, systemEntry]);
       expect(snapshot.timeline).toEqual(previous.timeline);
-      expect(snapshot.turns).toEqual(previous.turns);
+      expect(snapshot.idleReason).toEqual(previous.idleReason);
       expect(deltas).toHaveLength(1);
       expect(deltas[0].cause.type).toBe("system-message");
       expect(deltas.reduce(applySessionProtocolDelta, previous)).toEqual(snapshot);
@@ -1314,8 +1342,9 @@ describe("LocalSessionHost", () => {
           },
         };
       };
-      await recoveredSession.record({ text: "continue" });
-      await expect(recoveredSession.runTurn()).resolves.toMatchObject({ status: "completed" });
+      await expect(run(recoveredSession, "continue")).resolves.toMatchObject({
+        status: "completed",
+      });
       expect(contexts).toHaveLength(1);
       expect(contexts[0].systemPrompt).toBe(recoveredSession.runtime.agent.spec.systemPrompt);
       expect(contexts[0].systemPrompt).toContain("instructions changed while unloaded");
@@ -1341,7 +1370,7 @@ describe("LocalSessionHost", () => {
 
     try {
       const session = await host.createSession(localCreateInput);
-      await session.record({ text: "persisted request" });
+      await session.send({ mode: "record", text: "persisted request" });
       await session.runtime.commitSystemMessage("persisted instruction", {
         type: "instruction",
         version: 1,
@@ -1381,278 +1410,256 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("persists turn acceptance atomically and settles the live outcome", async () => {
-    const store = new MemorySessionStore();
-    const commits = [];
-    const commitSessionSnapshot = store.commitSessionSnapshot.bind(store);
-    store.commitSessionSnapshot = vi.fn(async (snapshot, options) => {
-      commits.push(structuredClone(snapshot));
-      await commitSessionSnapshot(snapshot, options);
-    });
+  it("admits concurrent sends once, before model work, and rejects configuration changes that require idle", async () => {
+    const store = new BlockingCommitStore();
     const host = createHost(store);
     const session = await host.createSession(localCreateInput);
-    session.runtime.agent.spec.model.stream = () => ({
+    let projected = await session.snapshot();
+    const gate = store.blockNextCommit();
+    const started = deferred();
+    const finish = deferred();
+    const stream = vi.fn(() => ({
+      async *[Symbol.asyncIterator]() {
+        started.resolve();
+        await finish.promise;
+        yield* [];
+      },
+      async result() {
+        return fauxAssistantMessage("done");
+      },
+    }));
+    session.runtime.agent.spec.model.stream = stream;
+    const input = { mode: "steer", text: "run once", clientKey: "__proto__" };
+    try {
+      const events = [];
+      session.onDelta((delta) => {
+        projected = applySessionProtocolDelta(projected, delta);
+        events.push(projected);
+      });
+      const first = session.send(input);
+      await gate.started;
+      const duplicate = session.send(input);
+      expect(stream).not.toHaveBeenCalled();
+      expect(events).toHaveLength(0);
+      gate.release();
+      const accepted = await first;
+      expect(await duplicate).toEqual(accepted);
+      expect(events[0].lifecycle).toBe("running");
+      expect(events[0].pendingUserMessages.messages).toEqual([
+        { id: accepted.messageId, text: input.text, mode: input.mode },
+      ]);
+      expect(events[0].clientKeys[input.clientKey]).toBe(accepted.messageId);
+      await started.promise;
+      await expect(session.setPersona(personas[0].id)).rejects.toThrow();
+      await expect(session.reload()).rejects.toThrow();
+      await expect(session.retry()).rejects.toThrow();
+      await session.setReasoning("high");
+      await session.setAutoCompactThreshold(50000);
+      finish.resolve();
+      await session.waitForActiveWork();
+      expect(await session.send(input)).toEqual(accepted);
+      expect(stream).toHaveBeenCalledTimes(1);
+      expect(projected).toMatchObject({
+        lifecycle: "idle",
+        idleReason: { status: "completed" },
+        pendingUserMessages: { messages: [] },
+      });
+      expect(projected).toEqual(await session.snapshot());
+      expect(projected).toEqual(await store.loadSession(session.sessionId));
+    } finally {
+      gate.release();
+      finish.resolve();
+      await host.shutdown();
+    }
+  });
+
+  it("interrupts an input still being admitted before the model sees it", async () => {
+    const store = new BlockingCommitStore();
+    const host = createHost(store);
+    const session = await host.createSession(localCreateInput);
+    await session.snapshot();
+    const gate = store.blockNextCommit();
+    const stream = vi.fn();
+    session.runtime.agent.spec.model.stream = stream;
+    try {
+      const input = { mode: "steer", text: "task" };
+      const admission = session.send(input);
+      await gate.started;
+      const interrupt = session.interrupt();
+      gate.release();
+      const { messageId } = await admission;
+      expect(await interrupt).toEqual({
+        interrupted: true,
+        cancelled: [{ id: messageId, ...input }],
+      });
+      await session.waitForActiveWork();
+      expect(stream).not.toHaveBeenCalled();
+      expect((await session.snapshot()).idleReason).toEqual({ status: "interrupted" });
+    } finally {
+      gate.release();
+      await host.shutdown();
+    }
+  });
+
+  it("delivers all steering before queued messages and stays running until the queue drains", async () => {
+    const host = createHost(new MemorySessionStore());
+    const session = await host.createSession(localCreateInput);
+    const started = deferred();
+    const gate = deferred();
+    const userCounts = [];
+    session.runtime.agent.spec.model.stream = (context) => {
+      userCounts.push(context.messages.filter(({ role }) => role === "user").length);
+      return {
+        async *[Symbol.asyncIterator]() {
+          started.resolve();
+          await gate.promise;
+          yield* [];
+        },
+        async result() {
+          return fauxAssistantMessage("done");
+        },
+      };
+    };
+    const lifecycle = [];
+    session.onDelta(({ delta }) => {
+      for (const change of delta.changes) {
+        if (change.type === "lifecycle.set") lifecycle.push(change.lifecycle);
+      }
+    });
+    try {
+      const initial = await session.send({ mode: "steer", text: "task" });
+      await started.promise;
+      const first = await session.send({ mode: "queue", text: "first" });
+      const now = await session.send({ mode: "steer", text: "now" });
+      const second = await session.send({ mode: "queue", text: "second" });
+      const also = await session.send({ mode: "steer", text: "also" });
+      gate.resolve();
+      await session.waitForActiveWork();
+      const users = (await session.snapshot()).messages.filter(
+        ({ message }) => message.role === "user",
+      );
+      expect(users.map(({ id }) => id)).toEqual(
+        [initial, now, also, first, second].map(({ messageId }) => messageId),
+      );
+      expect(userCounts).toEqual([1, 3, 4, 5]);
+      expect(lifecycle).toEqual(["running", "idle"]);
+    } finally {
+      gate.resolve();
+      await host.shutdown();
+    }
+  });
+
+  it("rolls back a rejected admission before accepting the same client key", async () => {
+    const store = new MemorySessionStore();
+    const host = createHost(store);
+    const session = await host.createSession(localCreateInput);
+    const baseline = await session.snapshot();
+    const stream = vi.fn(() => ({
       async *[Symbol.asyncIterator]() {},
       async result() {
         return fauxAssistantMessage("done");
       },
-    });
-
-    const accepted = await session.acceptTurn({
-      text: "run durably",
-      historyEntryId: "durable-turn",
-    });
-
-    const acceptanceCommit = commits.find((snapshot) =>
-      snapshot.messages.some((message) => message.id === "durable-turn"),
-    );
-    expect(acceptanceCommit?.turns["durable-turn"]).toEqual({
-      userHistoryEntryId: "durable-turn",
-      state: "running",
-    });
-    expect(accepted.snapshot.turns["durable-turn"]).toEqual(
-      acceptanceCommit?.turns["durable-turn"],
-    );
-
-    const result = await session.runAcceptedTurn(accepted.userHistoryEntryId);
-    expect(result.turn).toEqual({ status: "completed", stopReason: "stop" });
-    await expect(session.snapshot()).resolves.toMatchObject({
-      turns: {
-        "durable-turn": {
-          userHistoryEntryId: "durable-turn",
-          state: "settled",
-          outcome: result.turn,
-        },
-      },
-    });
-    await expect(session.runAcceptedTurn(accepted.userHistoryEntryId)).rejects.toThrow(
-      "turn 'durable-turn' was already settled",
-    );
+    }));
+    session.runtime.agent.spec.model.stream = stream;
+    const input = { text: "task", mode: "queue", clientKey: "once" };
+    vi.spyOn(store, "commitSessionSnapshot").mockRejectedValueOnce(new Error("write failed"));
+    await expect(session.send(input)).rejects.toThrow();
+    expect(await session.snapshot()).toEqual(baseline);
+    expect(stream).not.toHaveBeenCalled();
+    const { messageId } = await session.send(input);
+    await session.waitForActiveWork();
+    expect(stream).toHaveBeenCalledTimes(1);
+    expect((await session.snapshot()).clientKeys.once).toBe(messageId);
     await host.shutdown();
   });
 
-  it("rolls back turn acceptance when its atomic snapshot fails to persist", async () => {
-    const store = new MemorySessionStore();
-    const host = createHost(store);
-    const session = await host.createSession(localCreateInput);
-    await session.snapshot();
-    const commitSessionSnapshot = store.commitSessionSnapshot.bind(store);
-    let rejectAcceptance = true;
-    store.commitSessionSnapshot = vi.fn(async (snapshot, options) => {
-      if (
-        rejectAcceptance &&
-        snapshot.messages.some((message) => message.id === "failed-acceptance")
-      ) {
-        rejectAcceptance = false;
-        throw new Error("acceptance persistence failed");
-      }
-      await commitSessionSnapshot(snapshot, options);
-    });
-
-    await expect(
-      session.acceptTurn({ text: "persist atomically", historyEntryId: "failed-acceptance" }),
-    ).rejects.toThrow("acceptance persistence failed");
-
-    expect(
-      session.runtime.rawHistoryEntries.some((entry) => entry.id === "failed-acceptance"),
-    ).toBe(false);
-    await expect(session.snapshot()).resolves.toMatchObject({
-      messages: [expect.objectContaining({ id: "system" })],
-      turns: {},
-    });
-    await expect(
-      session.acceptTurn({ text: "retry safely", historyEntryId: "failed-acceptance" }),
-    ).resolves.toMatchObject({
-      userHistoryEntryId: "failed-acceptance",
-      snapshot: {
-        turns: {
-          "failed-acceptance": {
-            userHistoryEntryId: "failed-acceptance",
-            state: "running",
-          },
-        },
-      },
-    });
-    await host.shutdown();
-  });
-
-  it("does not rebuild a snapshot from a user message awaiting event projection", async () => {
-    const store = new BlockingCommitStore();
-    const host = createHost(store);
-    const session = await host.createSession(localCreateInput);
-
-    const gate = store.blockNextCommit();
-    const settings = session.setReasoning("high");
-    await gate.started;
-
-    const concurrentSnapshot = session.snapshot();
-    const acceptance = session.acceptTurn({
-      text: "queue after the previous turn",
-      historyEntryId: "queued-turn",
-    });
-
-    gate.release();
-    await settings;
-
-    await expect(concurrentSnapshot).resolves.toMatchObject({
-      messages: [expect.objectContaining({ id: "system" })],
-      turns: {},
-    });
-    await expect(acceptance).resolves.toMatchObject({
-      userHistoryEntryId: "queued-turn",
-      snapshot: {
-        messages: expect.arrayContaining([expect.objectContaining({ id: "queued-turn" })]),
-        turns: {
-          "queued-turn": {
-            userHistoryEntryId: "queued-turn",
-            state: "running",
-          },
-        },
-      },
-    });
-    await host.shutdown();
-  });
-
-  it.each([
-    {
-      label: "failed",
-      runtimeResult: {
-        aborted: false,
-        limitReached: { reason: "model-subturn-limit", message: "subturn limit reached" },
-        terminalResult: {
-          aborted: false,
-          limitReached: { reason: "model-subturn-limit", message: "subturn limit reached" },
-        },
-      },
-      outcome: { status: "failed", stopReason: "error", errorMessage: "subturn limit reached" },
-    },
-    {
-      label: "blocked",
-      runtimeResult: {
-        aborted: false,
-        blocked: { reason: "auto-compaction-failed", message: "summary unavailable" },
-        terminalResult: {
-          aborted: false,
-          blocked: { reason: "auto-compaction-failed", message: "summary unavailable" },
-        },
-      },
-      outcome: {
-        status: "blocked",
-        reason: "auto-compaction-failed",
-        message: "summary unavailable",
-      },
-    },
-    {
-      label: "aborted",
-      runtimeResult: {
-        aborted: true,
-        terminalResult: { aborted: true },
-      },
-      outcome: { status: "aborted", stopReason: "aborted" },
-    },
-  ])(
-    "settles an accepted $label turn in the durable ledger",
-    async ({ runtimeResult, outcome }) => {
+  it.each(["failed", "blocked"])(
+    "moves pending input to history without restarting after a %s run",
+    async (status) => {
       const host = createHost(new MemorySessionStore());
       const session = await host.createSession(localCreateInput);
-      session.runtime.runTurn = vi.fn(async () => runtimeResult);
-
-      const accepted = await session.acceptTurn({ text: "settle durably" });
-      const result = await session.runAcceptedTurn(accepted.userHistoryEntryId);
-
-      expect(result.turn).toEqual(outcome);
-      expect((await session.snapshot()).turns[accepted.userHistoryEntryId]).toEqual({
-        userHistoryEntryId: accepted.userHistoryEntryId,
-        state: "settled",
-        outcome,
+      const gate = deferred();
+      const runTurn = vi.spyOn(session.runtime, "runTurn").mockImplementation(async () => {
+        await gate.promise;
+        return status === "failed"
+          ? { limitReached: { message: "limit" } }
+          : { blocked: { message: "summary" } };
       });
+      const first = await session.send({ mode: "queue", text: "queue" });
+      const second = await session.send({ mode: "steer", text: "steer" });
+      gate.resolve();
+      await session.waitForActiveWork();
+      const snapshot = await session.snapshot();
+      expect(snapshot).toMatchObject({
+        lifecycle: "idle",
+        idleReason: { status },
+        pendingUserMessages: { messages: [] },
+      });
+      expect(snapshot.messages.slice(1).map(({ id }) => id)).toEqual([
+        second.messageId,
+        first.messageId,
+      ]);
+      expect(runTurn).toHaveBeenCalledTimes(1);
       await host.shutdown();
     },
   );
 
-  it.each(["persisting", "accepted"])(
-    "cancels a turn interrupted while %s before model work",
-    async (stage) => {
+  it.each([true, false])(
+    "returns steer then queue to the caller, preserving keys across restart (interrupt: %s)",
+    async (interrupt) => {
       const store = new MemorySessionStore();
-      const host = createHost(store);
+      let host = createHost(store);
       const session = await host.createSession(localCreateInput);
-      const saving = deferred();
-      const resume = deferred();
-      const commit = store.commitSessionSnapshot.bind(store);
-      store.commitSessionSnapshot = async (snapshot, options) => {
-        if (snapshot.turns["accepting-turn"]) {
-          saving.resolve();
-          await resume.promise;
-        }
-        return commit(snapshot, options);
-      };
-      const run = vi.spyOn(session.runtime, "runTurn");
+      const gate = deferred();
+      const started = deferred();
+      session.runtime.agent.spec.model.stream = () => ({
+        async *[Symbol.asyncIterator]() {
+          started.resolve();
+          await gate.promise;
+          yield* [];
+        },
+        async result() {
+          return fauxAssistantMessage("done");
+        },
+      });
       try {
-        const accepting = session.acceptTurn({
-          text: "do not run",
-          historyEntryId: "accepting-turn",
-        });
-        await saving.promise;
-        if (stage === "persisting") session.interruptActiveWork();
-        resume.resolve();
-        const accepted = await accepting;
-        if (stage === "accepted") session.interruptActiveWork();
-        const result = await session.runAcceptedTurn(accepted.userHistoryEntryId);
-        expect(result).toMatchObject({ turn: { status: "aborted" }, response: "" });
-        expect(run).not.toHaveBeenCalled();
-        expect((await session.snapshot()).turns[accepted.userHistoryEntryId]).toMatchObject({
-          state: "settled",
-          outcome: { status: "aborted" },
-        });
+        await session.send({ mode: "steer", text: "task" });
+        await started.promise;
+        const queued = { mode: "queue", text: "later", clientKey: "queue" };
+        const first = await session.send(queued);
+        const second = await session.send({ mode: "steer", text: "now" });
+        const cancelled = [
+          { id: second.messageId, mode: "steer", text: "now" },
+          { id: first.messageId, mode: "queue", text: "later" },
+        ];
+        expect((await store.loadSession(session.sessionId)).pendingUserMessages.messages).toEqual(
+          cancelled,
+        );
+        if (interrupt) expect(await session.interrupt()).toEqual({ interrupted: true, cancelled });
+        else expect(await session.cancelPendingMessages()).toEqual({ cancelled });
+        gate.resolve();
+        await session.waitForActiveWork();
+        expect((await session.snapshot()).idleReason.status).toBe(
+          interrupt ? "interrupted" : "completed",
+        );
+        await host.shutdown();
+        host = createHost(store);
+        const recovered = await host.observeSession(session.sessionId);
+        expect(await recovered.send(queued)).toEqual(first);
+        expect((await recovered.snapshot()).lifecycle).toBe("idle");
+        expect(snapshotUserMessageCount(await recovered.snapshot())).toBe(1);
       } finally {
-        resume.resolve();
+        gate.resolve();
         await host.shutdown();
       }
     },
   );
 
-  it("returns a completed turn response after its user entry is compacted away", async () => {
-    const host = createHost(new MemorySessionStore());
-    const session = await host.createSession(localCreateInput);
-    const accepted = await session.acceptTurn({ text: "long task" });
-    const answer = fauxAssistantMessage("final answer");
-    session.runtime.runTurn = async () => {
-      const state = session.runtime.agent.snapshot();
-      session.runtime.agent.restoreState({
-        ...state,
-        revision: state.revision + 1,
-        historyEntries: [],
-      });
-      await session.enqueueRuntimeEvent({
-        type: "assistant_final",
-        historyEntryId: "answer",
-        message: answer,
-        personaId: "test",
-        revision: state.revision + 2,
-      });
-      return { finalMessage: answer, terminalResult: { finalMessage: answer } };
-    };
-    try {
-      const result = await session.runAcceptedTurn(accepted.userHistoryEntryId);
-      expect(result).toMatchObject({ turn: { status: "completed" }, response: "final answer" });
-      expect(
-        (await session.snapshot()).messages.some(
-          (message) => message.id === accepted.userHistoryEntryId,
-        ),
-      ).toBe(false);
-    } finally {
-      await host.shutdown();
-    }
-  });
-
-  it("persists and recovers checkpoint-only automatic compaction with its root receipt", async () => {
+  it("retains original messages outside the recovered compacted context", async () => {
     const store = new MemorySessionStore();
     const host = createHost(store);
     const session = await host.createSession(localCreateInput);
-    const accepted = await session.acceptTurn({
-      text: "compact while running",
-      historyEntryId: "split-turn-root",
-    });
+    const accepted = await session.send({ mode: "record", text: "compact while running" });
     const previousSnapshot = await session.snapshot();
     const deltas = [];
     session.onDelta((delta) => deltas.push(delta));
@@ -1689,18 +1696,14 @@ describe("LocalSessionHost", () => {
       outcome: "compacted",
       result: {
         summaryHistoryEntryId: "split-turn-summary",
-        through: "split-turn-root",
+        through: accepted.messageId,
       },
       revision,
     });
 
     const snapshot = await session.snapshot();
-    expect(snapshot.messages.some((message) => message.id === accepted.userHistoryEntryId)).toBe(
-      false,
-    );
-    expect(snapshot.turns[accepted.userHistoryEntryId]).toEqual({
-      userHistoryEntryId: accepted.userHistoryEntryId,
-      state: "running",
+    expect(snapshot.messages.find((message) => message.id === accepted.messageId)).toMatchObject({
+      modelVisible: false,
     });
     expect(deltas.reduce(applySessionProtocolDelta, previousSnapshot)).toEqual(snapshot);
     await host.shutdown();
@@ -1717,39 +1720,11 @@ describe("LocalSessionHost", () => {
         },
       }));
       recovered.runtime.agent.spec.model.stream = stream;
-      await recovered.record({ text: "continue" });
-      await expect(recovered.runTurn()).resolves.toMatchObject({ status: "completed" });
+      await expect(run(recovered, "continue")).resolves.toMatchObject({ status: "completed" });
       expect(stream.mock.calls[0][0].messages[0].content[0].text).toBe("summary");
-      expect((await recovered.snapshot()).timeline.epoch).toBe(snapshot.timeline.epoch);
     } finally {
       await recoveredHost.shutdown();
     }
-  });
-
-  it("preserves interrupted turn receipts and rejects explicit id reuse", async () => {
-    const host = createHost(new MemorySessionStore());
-    const session = await host.createSession(localCreateInput);
-    await session.acceptTurn({ text: "interrupt this turn", historyEntryId: "interrupted-turn" });
-
-    session.interruptTurn();
-    await session.runAcceptedTurn("interrupted-turn");
-
-    await expect(session.snapshot()).resolves.toMatchObject({
-      turns: {
-        "interrupted-turn": {
-          userHistoryEntryId: "interrupted-turn",
-          state: "settled",
-          outcome: { status: "aborted" },
-        },
-      },
-    });
-    await expect(
-      session.acceptTurn({ text: "repeat work", historyEntryId: "interrupted-turn" }),
-    ).rejects.toThrow("turn 'interrupted-turn' was already accepted");
-    await expect(
-      session.record({ text: "reuse message id", historyEntryId: "interrupted-turn" }),
-    ).rejects.toThrow("history entry id 'interrupted-turn' belongs to an accepted turn");
-    await host.shutdown();
   });
 
   it("continues retry from completed tool results without truncating history", async () => {
@@ -1823,12 +1798,11 @@ describe("LocalSessionHost", () => {
         };
       };
 
-      await session.record({ text: "run the tool" });
-      const firstTurn = session.runTurn();
+      const firstTurn = run(session, "run the tool");
       await secondSubturnStarted.promise;
       expect(runBash).toHaveBeenCalledOnce();
-      expect(session.interruptTurn()).toBe(true);
-      await expect(firstTurn).resolves.toMatchObject({ status: "aborted" });
+      expect((await session.interrupt()).interrupted).toBe(true);
+      await expect(firstTurn).resolves.toMatchObject({ status: "interrupted" });
 
       const snapshotBeforeRetry = await session.snapshot();
       const runtimeIdsBeforeRetry = session.runtime.rawHistoryEntries.map((entry) => entry.id);
@@ -1837,7 +1811,7 @@ describe("LocalSessionHost", () => {
         limit: 10,
       });
 
-      await expect(session.retryTurn()).resolves.toMatchObject({ status: "completed" });
+      await expect(run(session)).resolves.toMatchObject({ status: "completed" });
 
       const snapshotAfterRetry = await session.snapshot();
       const transcriptAfterRetry = await historyStore.read({
@@ -1875,7 +1849,7 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("settles accepted steering and persists runtime failures at the terminal timeline position", async () => {
+  it("publishes the same idle failure that is stored after steering", async () => {
     const store = new MemorySessionStore();
     const host = createHost(store);
     const hostedSession = await host.createSession(localCreateInput);
@@ -1923,47 +1897,21 @@ describe("LocalSessionHost", () => {
         },
       }));
 
-    const accepted = await hostedSession.acceptTurn({ text: "Fail after steering" });
-    const run = hostedSession.runAcceptedTurn(accepted.userHistoryEntryId);
-    const steering = hostedSession.steer("change direction");
+    const accepted = await hostedSession.send({ mode: "steer", text: "Fail after steering" });
+    const steering = await hostedSession.send({ mode: "steer", text: "change direction" });
     await persistenceReached.promise;
     releasePersistence.resolve();
-
-    const association = await steering.applied;
-    const [runResult] = await Promise.all([
-      run,
-      expect(steering.result).rejects.toBeInstanceOf(Error),
-    ]);
-    expect(runResult.turn).toEqual({
-      status: "failed",
-      stopReason: "error",
-      errorMessage: "steering event sink failed",
-    });
+    await hostedSession.waitForActiveWork();
     const snapshot = await hostedSession.snapshot();
-    for (const userHistoryEntryId of [
-      accepted.userHistoryEntryId,
-      association.userHistoryEntryId,
-    ]) {
-      expect(snapshot.turns[userHistoryEntryId]).toEqual({
-        userHistoryEntryId,
-        state: "settled",
-        outcome: runResult.turn,
-      });
-    }
+    expect(snapshot.idleReason).toEqual({
+      status: "failed",
+      message: "steering event sink failed",
+    });
+    expect(
+      snapshot.messages.filter(({ message }) => message.role === "user").map(({ id }) => id),
+    ).toEqual([accepted.messageId, steering.messageId]);
     expect(projected).toEqual(snapshot);
     await expect(store.loadSession(hostedSession.sessionId)).resolves.toEqual(snapshot);
-    expect(snapshot.timeline.items.at(-1)).toMatchObject({
-      type: "notice",
-      notice: {
-        kind: "tau.turn.failed",
-        severity: "error",
-        presentation: {
-          title: "turn failed",
-          content: ["steering event sink failed"],
-        },
-        data: { reason: "runtime-error" },
-      },
-    });
     await host.shutdown();
   });
 
@@ -1983,8 +1931,7 @@ describe("LocalSessionHost", () => {
       },
     });
 
-    await hostedSession.record({ text: "measure usage" });
-    await hostedSession.runTurn();
+    await run(hostedSession, "measure usage");
 
     expect(recordUsage).toHaveBeenCalledOnce();
     expect(recordUsage).toHaveBeenCalledWith(
@@ -2043,8 +1990,7 @@ describe("LocalSessionHost", () => {
             },
           };
         };
-        await session.record({ text: "sample explicitly" });
-        await session.runTurn();
+        await run(session, "sample explicitly");
         const snapshot = await session.snapshot();
         expect(snapshot.costTotal).toBe(0);
         expect(projected).toEqual(snapshot);
@@ -2138,7 +2084,7 @@ describe("LocalSessionHost", () => {
           },
         }));
         session.runtime.agent.spec.model.stream = stream;
-        await expect(session.retryTurn()).resolves.toMatchObject({ status: "completed" });
+        await expect(run(session)).resolves.toMatchObject({ status: "completed" });
         expect(stream).toHaveBeenCalledTimes(1);
         expect(stream.mock.calls[0][0].messages).toContainEqual(retirement);
         const persisted = await new FileSessionStore({ directory }).loadSession(snapshot.sessionId);
@@ -2272,11 +2218,9 @@ describe("LocalSessionHost", () => {
       },
     });
 
-    await hostedSession.record({ text: "fail after streaming" });
-    await expect(hostedSession.runTurn()).resolves.toEqual({
+    await expect(run(hostedSession, "fail after streaming")).resolves.toEqual({
       status: "failed",
-      stopReason: "error",
-      errorMessage: providerError,
+      message: providerError,
     });
 
     const persistedSnapshot = await store.loadSession(hostedSession.sessionId);
@@ -2328,11 +2272,10 @@ describe("LocalSessionHost", () => {
       },
     });
 
-    await hostedSession.record({ text: "wait" });
-    const turn = hostedSession.runTurn();
+    const turn = run(hostedSession, "wait");
     await vi.waitFor(() => expect(hostedSession.runtime.isTurnRunning).toBe(true));
-    expect(hostedSession.interruptTurn()).toBe(true);
-    await expect(turn).resolves.toEqual({ status: "aborted", stopReason: "aborted" });
+    expect((await hostedSession.interrupt()).interrupted).toBe(true);
+    await expect(turn).resolves.toEqual({ status: "interrupted" });
 
     const persistedSnapshot = await store.loadSession(hostedSession.sessionId);
     expect(persistedSnapshot?.timeline).toEqual(observedSnapshot.timeline);
@@ -2395,25 +2338,23 @@ describe("LocalSessionHost", () => {
       await expect(store.loadSession(id)).rejects.toThrow("newer Tau version");
       expect(JSON.parse(readFileSync(path, "utf8")).snapshot.sessionId).toBe(id);
       writeFileSync(childPath, JSON.stringify({ version: 1, state }));
-      const release = await store.acquireSession(id);
+      expect((await store.loadSession(id)).messages).toEqual(snapshot.messages);
+      const host = createHost(new FileSessionStore({ directory }));
       try {
-        expect((await store.loadSession(id)).messages).toEqual(snapshot.messages);
-        const states = store.subagentStates(id);
-        expect(states.transcript(id).incomplete).toBe(true);
-        expect(states.transcript("child").incomplete).toBe(false);
-        expect((await states.transcript("child").items[0].load()).content).toBe("worker input");
+        const session = await host.observeSession(id);
+        const supervisor = session.runtime.supervisor;
+        expect(supervisor.transcript(id).incomplete).toBe(true);
+        expect(supervisor.transcript("child").incomplete).toBe(false);
+        expect(supervisor.transcript("child").items[0].message.content).toBe("worker input");
       } finally {
-        await release();
+        await host.shutdown();
       }
-      await expect(
-        new FileSessionStore({ directory }).subagentStates(id).read("child"),
-      ).resolves.toEqual(state);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
   });
 
-  it("reopens logical windows and preserves turn receipts across compactions", async () => {
+  it("replays compacted windows, keeping original messages and client keys", async () => {
     const directory = mkdtempSync(join(tmpdir(), "tau-windows-"));
     let store = new FileSessionStore({ directory });
     let host = createHost(store);
@@ -2450,8 +2391,8 @@ describe("LocalSessionHost", () => {
         ["one", "first request"],
         ["two", "don’t push"],
       ]) {
-        await session.acceptTurn({ text, historyEntryId });
-        await session.runAcceptedTurn(historyEntryId);
+        await session.send({ text, mode: "steer", clientKey: historyEntryId });
+        await session.waitForActiveWork();
       }
       expect(JSON.stringify(stream.mock.calls[1][0].messages)).not.toContain("don’t push");
       const next = stream.mock.calls[2][0].messages;
@@ -2459,19 +2400,22 @@ describe("LocalSessionHost", () => {
       expect(next[0].content[0].text).toContain("first handoff");
       expect(next[1].content[0].text).toBe("don’t push");
       const lines = readFileSync(path, "utf8").trim().split("\n").map(JSON.parse);
-      const receipt = lines.find((line) => line.turns?.two?.state === "running");
-      expect(receipt.messages.map((m) => m.id)).toEqual(["two"]);
-      const handoff = lines.find((line) => line.handoff).handoff;
-      expect(handoff.entry.message.content[0].text).toContain("first handoff");
+      const changes = lines.flatMap((line) => line.delta?.changes ?? []);
+      const handoff = changes.find((change) => change.type === "context.compacted");
+      expect(handoff.summary.message.content[0].text).toContain("first handoff");
+      const two = (await session.snapshot()).clientKeys.two;
       await session.compact();
-      await session.acceptTurn({ text: "third request", historyEntryId: "three" });
-      await session.runAcceptedTurn("three");
+      const sent = await session.send({ text: "third request", mode: "steer", clientKey: "three" });
+      await session.waitForActiveWork();
+      const before = await session.snapshot();
+      expect(before.messages.filter((entry) => entry.modelVisible)).toHaveLength(4);
+      expect(before.messages).toHaveLength(9);
       const restart = async () => {
         await host.shutdown();
         store = new FileSessionStore({ directory });
         host = createHost(store);
         session = await host.observeSession(id);
-        return store.subagentStates(id).transcript(id);
+        return session.runtime.supervisor.transcript(id);
       };
       const log = await restart();
       expect(log.items.map((i) => i.epoch)).toEqual([1, 1, 2, 2, 2, 3, 3, 3]);
@@ -2480,7 +2424,7 @@ describe("LocalSessionHost", () => {
           timeout: 10000,
           code: `import {get,read} from "@tau/transcript";
         import {printText} from "@tau/core";
-        const page=await read({before:"two",limit:1});
+        const page=await read({before:"${two}",limit:1});
         printText((await get(page.entries[0].id)).content[0].text);`,
         }),
         {
@@ -2493,18 +2437,19 @@ describe("LocalSessionHost", () => {
       expect(lookup.outcome).toBe("succeeded");
       expect(JSON.stringify(lookup)).toContain("first handoff");
       expect(log.items[1].id).toBe(handoff.through);
-      expect(log.items[3].id).toBe("two");
-      expect((await log.items[3].load()).content[0].text).toBe("don’t push");
-      await expect(session.acceptTurn({ historyEntryId: "three", text: "repeat" })).rejects.toThrow(
-        "already accepted",
-      );
+      expect(log.items[3].id).toBe(two);
+      expect(log.items[3].message.content[0].text).toBe("don’t push");
+      expect((await session.snapshot()).messages).toEqual(before.messages);
+      await expect(
+        session.send({ clientKey: "three", mode: "steer", text: "third request" }),
+      ).resolves.toEqual(sent);
     } finally {
       await host.shutdown();
       rmSync(directory, { recursive: true, force: true });
     }
   });
 
-  it("replaces the active epoch after successful manual compaction", async () => {
+  it("retains the timeline while replacing model context on manual compaction", async () => {
     const host = createHost(new MemorySessionStore());
     const hostedSession = await host.createSession(localCreateInput);
     const responses = [
@@ -2522,8 +2467,8 @@ describe("LocalSessionHost", () => {
       };
     };
 
-    await hostedSession.record({ text: "compact me" });
-    await expect(hostedSession.runTurn()).resolves.toMatchObject({ status: "completed" });
+    await hostedSession.send({ text: "compact me", mode: "steer" });
+    await hostedSession.waitForActiveWork();
     await hostedSession.recordHistoryFailure("old epoch warning");
     const previousSnapshot = await hostedSession.snapshot();
     const deltas = [];
@@ -2531,23 +2476,17 @@ describe("LocalSessionHost", () => {
 
     const result = await hostedSession.compact();
 
-    expect(result.snapshot.timeline).toMatchObject({
-      epoch: previousSnapshot.timeline.epoch + 1,
-      sequence: 1,
-      items: [expect.objectContaining({ type: "message", sequence: 1 })],
-    });
-    expect(result.snapshot.operations).toEqual({});
-    expect(result.snapshot.tools).toEqual({});
-    expect(result.snapshot.timeline.items.some((item) => item.type === "notice")).toBe(false);
-    expect(result.snapshot.messages).toHaveLength(2);
+    expect(result.snapshot.timeline.items.slice(0, previousSnapshot.timeline.items.length)).toEqual(
+      previousSnapshot.timeline.items,
+    );
+    expect(result.snapshot.messages.filter((m) => m.modelVisible)).toHaveLength(2);
+    expect(Object.values(result.snapshot.operations).at(-1).status).toBe("succeeded");
     expect(deltas.at(-1)).toMatchObject({
       cause: {
         type: "compaction",
-        previousEpoch: previousSnapshot.timeline.epoch,
-        epoch: previousSnapshot.timeline.epoch + 1,
         kind: "manual",
       },
-      delta: { type: "snapshot.reset" },
+      delta: { type: "snapshot.patch" },
     });
 
     await host.shutdown();
@@ -2573,15 +2512,14 @@ describe("LocalSessionHost", () => {
       };
     };
 
-    await hostedSession.record({ text: "compact me" });
-    await expect(hostedSession.runTurn()).resolves.toMatchObject({ status: "completed" });
+    await expect(run(hostedSession, "compact me")).resolves.toMatchObject({ status: "completed" });
     const previousSnapshot = await hostedSession.snapshot();
     const persistenceReached = deferred();
     const releasePersistence = deferred();
     const commitSessionSnapshot = store.commitSessionSnapshot.bind(store);
     let paused = false;
     store.commitSessionSnapshot = vi.fn(async (snapshot, options) => {
-      if (!paused && snapshot.timeline.epoch === previousSnapshot.timeline.epoch + 1) {
+      if (!paused && options.event?.cause.type === "compaction") {
         paused = true;
         persistenceReached.resolve();
         await releasePersistence.promise;
@@ -2597,13 +2535,13 @@ describe("LocalSessionHost", () => {
     releasePersistence.resolve();
 
     const result = await compaction;
-    expect(result.snapshot.timeline.epoch).toBe(previousSnapshot.timeline.epoch + 1);
-    expect(result.snapshot.messages).toHaveLength(2);
+    expect(result.snapshot.messages.filter((entry) => entry.modelVisible)).toHaveLength(2);
     expect(deltas.reduce(applySessionProtocolDelta, previousSnapshot)).toEqual(result.snapshot);
     await expect(hostedSession.snapshot()).resolves.toEqual(result.snapshot);
     await expect(store.loadSession(hostedSession.sessionId)).resolves.toEqual(result.snapshot);
-    await hostedSession.record({ text: "continue after compaction" });
-    await expect(hostedSession.runTurn()).resolves.toMatchObject({ status: "completed" });
+    await expect(run(hostedSession, "continue after compaction")).resolves.toMatchObject({
+      status: "completed",
+    });
     await host.shutdown();
   });
 
@@ -2631,106 +2569,6 @@ describe("LocalSessionHost", () => {
     expect((await hostedSession.snapshot()).timeline.items).not.toContainEqual(
       expect.objectContaining({ type: "notice" }),
     );
-  });
-
-  it.each([
-    {
-      outcome: "failed",
-      failure: {
-        reason: "model-subturn-limit",
-        message: "stopped before producing a final response",
-      },
-      kind: "tau.turn.failed",
-    },
-    {
-      outcome: "blocked",
-      failure: {
-        reason: "auto-compaction-failed",
-        message: "summary unavailable",
-      },
-      kind: "tau.turn.blocked",
-    },
-  ])("persists $kind at turn settlement", async ({ outcome, failure, kind }) => {
-    const host = createHost(new MemorySessionStore());
-    const hostedSession = await host.createSession(localCreateInput);
-    const historyEntryId = await hostedSession.session.commitUserText("run the turn");
-
-    await hostedSession.enqueueRuntimeEvent({
-      type: "turn_finished",
-      turnId: "turn-1",
-      historyEntryId,
-      outcome,
-      failure,
-    });
-
-    const snapshot = await hostedSession.snapshot();
-    expect(snapshot.timeline.items.at(-1)).toMatchObject({
-      type: "notice",
-      notice: {
-        kind,
-        version: 1,
-        severity: "error",
-        subject: { type: "message", id: historyEntryId },
-        presentation: { content: [failure.message] },
-        data: { reason: failure.reason },
-      },
-    });
-    await host.shutdown();
-  });
-
-  it("keeps a retained message and all of its notices after compaction", async () => {
-    const host = createHost(new MemorySessionStore());
-    const hostedSession = await host.createSession(localCreateInput);
-    const earlier = await hostedSession.session.commitUserText("earlier request");
-    const request = await hostedSession.session.commitUserText("blocked request");
-    for (const message of ["first failure", "second failure"]) {
-      await hostedSession.enqueueRuntimeEvent({
-        type: "turn_finished",
-        turnId: message,
-        historyEntryId: request,
-        outcome: "blocked",
-        failure: { reason: "auto-compaction-failed", message },
-      });
-    }
-    const state = hostedSession.runtime.agent.snapshot();
-    const revision = state.revision + 1;
-    hostedSession.runtime.agent.restoreState({
-      ...state,
-      revision,
-      historyEntries: [
-        {
-          id: "summary",
-          message: {
-            role: "user",
-            content: [
-              {
-                type: "text",
-                text: prependTauUserMetadata("summary", [
-                  { type: "compaction", version: 1, summary: "summary" },
-                ]),
-              },
-            ],
-            timestamp: 1,
-          },
-        },
-        state.historyEntries.find((entry) => entry.id === request),
-      ],
-    });
-    await hostedSession.enqueueRuntimeEvent({
-      type: "compaction_end",
-      reason: "manual",
-      outcome: "compacted",
-      result: { summaryHistoryEntryId: "summary", through: earlier },
-      revision,
-    });
-
-    const { timeline } = await hostedSession.snapshot();
-    expect(
-      timeline.items.map((item) =>
-        item.type === "message" ? item.messageId : item.notice.presentation.content[0],
-      ),
-    ).toEqual(["summary", request, "first failure", "second failure"]);
-    await host.shutdown();
   });
 
   it("streams assistant partials as content appends without persisting every frame", async () => {
@@ -2768,12 +2606,9 @@ describe("LocalSessionHost", () => {
       snapshot: assistantPartial("hello world"),
     });
 
-    expect(store.commitSessionSnapshot).toHaveBeenCalledTimes(1);
+    expect(store.commitSessionSnapshot).toHaveBeenCalledTimes(2);
     expect(deltas.map((delta) => delta.delta.changes)).toEqual([
-      expect.arrayContaining([
-        expect.objectContaining({ type: "message.append" }),
-        { type: "lifecycle.set", lifecycle: "running" },
-      ]),
+      expect.arrayContaining([expect.objectContaining({ type: "message.append" })]),
       [
         expect.objectContaining({
           type: "message.content.append",
@@ -2825,7 +2660,7 @@ describe("LocalSessionHost", () => {
 
     const deltas = [];
     hostedSession.onDelta((delta) => deltas.push(delta));
-    const record = hostedSession.record({ text: "Persist in order" });
+    const record = hostedSession.send({ mode: "record", text: "Persist in order" });
     await persistenceReached.promise;
 
     const toolCall = fauxToolCall("bash", { command: "pwd" }, { id: "ordered-tool" });
@@ -2912,43 +2747,22 @@ describe("LocalSessionHost", () => {
       await commitSessionSnapshot(snapshot, options);
     });
 
-    const { userHistoryEntryId } = await hostedSession.record({
-      text: "run both",
-    });
-    await expect(hostedSession.runTurn()).resolves.toEqual({
+    await expect(run(hostedSession, "run both")).resolves.toEqual({
       status: "failed",
-      stopReason: "error",
-      errorMessage: "injected lifecycle failure: store unavailable",
+      message: "injected lifecycle failure: store unavailable",
     });
-
     const snapshot = await hostedSession.snapshot();
-    expect(snapshot.timeline.items.at(-1)).toMatchObject({
-      type: "notice",
-      notice: {
-        kind: "tau.turn.failed",
-        subject: { type: "message", id: userHistoryEntryId },
-        presentation: {
-          title: "turn failed",
-          content: ["injected lifecycle failure: store unavailable"],
-        },
-        data: { reason: "runtime-error" },
-      },
-    });
     expect(
-      [bashCall.id].every(
-        (id) => snapshot.tools[id].status !== "queued" && snapshot.tools[id].status !== "running",
-      ),
-    ).toBe(true);
-    expect(snapshot.tools[bashCall.id]).toMatchObject({
-      status: "cancelled",
-      error: "Turn failed before tool completion: injected lifecycle failure: store unavailable",
-    });
+      Object.values(snapshot.tools).some((tool) => ["running", "queued"].includes(tool.status)),
+    ).toBe(false);
+    expect(snapshot.pendingCalls[hostedSession.sessionId]).toBeUndefined();
     await host.shutdown();
   });
 
   it("publishes later streamed tool calls as queued before they execute", async () => {
     const cwd = "/repo";
     const firstCompleted = deferred();
+    const buffered = deferred();
     const backend = createLocalToolExecutionBackend();
     backend.runBash = vi.fn(async (command) => {
       if (command === "first") await firstCompleted.promise;
@@ -2958,7 +2772,11 @@ describe("LocalSessionHost", () => {
       { kind: "local", cwd, home: cwd },
       backend,
     );
-    const host = createHostForEnvironment(new MemorySessionStore(), executionEnvironment);
+    const directory = mkdtempSync(join(tmpdir(), "tau-tool-log-"));
+    const host = createHostForEnvironment(
+      new FileSessionStore({ directory }),
+      executionEnvironment,
+    );
 
     try {
       const hostedSession = await host.createSession({
@@ -3013,6 +2831,7 @@ describe("LocalSessionHost", () => {
               toolCall: secondCall,
               partial: toolMessage,
             };
+            await buffered.promise;
           },
           async result() {
             return response;
@@ -3020,12 +2839,16 @@ describe("LocalSessionHost", () => {
         };
       };
 
+      const before = await hostedSession.snapshot();
+      const deltas = [];
       const events = [];
       const facetVersions = [];
       const firstStarted = deferred();
       const secondQueued = deferred();
       hostedSession.onDelta((delta) => {
+        deltas.push(delta);
         for (const change of delta.delta.changes ?? []) {
+          if (change.type === "tool.buffered") buffered.resolve();
           if (change.type !== "facet.set" || change.facet.kind !== "tau.tool-ui-events") {
             continue;
           }
@@ -3040,8 +2863,7 @@ describe("LocalSessionHost", () => {
         }
       });
 
-      await hostedSession.record({ text: "run both" });
-      const turn = hostedSession.runTurn();
+      const turn = run(hostedSession, "run both");
       await Promise.all([firstStarted.promise, secondQueued.promise]);
 
       expect(events).toEqual(
@@ -3067,9 +2889,53 @@ describe("LocalSessionHost", () => {
       firstCompleted.resolve();
       await turn;
       expect(backend.runBash).toHaveBeenCalledTimes(2);
+      const after = await hostedSession.snapshot();
+      expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(after);
+      expect(await new FileSessionStore({ directory }).loadSession(after.sessionId)).toEqual(after);
+      // Restart from the prefix written while the provider was still streaming.
+      const name = `${Buffer.from(after.sessionId).toString("base64url")}.jsonl`;
+      const lines = readFileSync(join(directory, name), "utf8").trimEnd().split("\n");
+      for (const boundary of ["tool.started", "tool.buffered"]) {
+        const index = lines.findIndex((line) =>
+          JSON.parse(line).delta?.changes?.some((c) => c.type === boundary),
+        );
+        expect(index).toBeGreaterThan(0);
+        const crashed = join(directory, boundary);
+        mkdirSync(crashed);
+        writeFileSync(join(crashed, name), `${lines.slice(0, index + 1).join("\n")}\n`);
+        const restarted = createHostForEnvironment(
+          new FileSessionStore({ directory: crashed }),
+          executionEnvironment,
+        );
+        try {
+          const recovered = await (await restarted.observeSession(after.sessionId)).snapshot();
+          expect(recovered.idleReason).toEqual({ status: "interrupted" });
+          if (boundary === "tool.started")
+            expect(recovered.tools[firstCall.id].status).toBe("cancelled");
+          else {
+            expect(recovered.tools[firstCall.id].status).toBe("succeeded");
+            expect(recovered.tools[secondCall.id]).toMatchObject({
+              status: "cancelled",
+              error: expect.stringContaining("before it started"),
+            });
+            expect(recovered.messages.at(-1).message.content[0].text).toContain(
+              "<result-text>first",
+            );
+          }
+          expect(recovered.pendingCalls[after.sessionId]).toBeUndefined();
+          expect(backend.runBash).toHaveBeenCalledTimes(2);
+          expect(
+            await new FileSessionStore({ directory: crashed }).loadSession(after.sessionId),
+          ).toEqual(recovered);
+        } finally {
+          await restarted.shutdown();
+        }
+      }
     } finally {
+      buffered.resolve();
       firstCompleted.resolve();
       await host.shutdown();
+      rmSync(directory, { recursive: true, force: true });
     }
   });
 
@@ -3141,8 +3007,7 @@ describe("LocalSessionHost", () => {
 
       const deltas = [];
       hostedSession.onDelta((delta) => deltas.push(delta));
-      await hostedSession.record({ text: "write the file" });
-      const turn = hostedSession.runTurn();
+      const turn = run(hostedSession, "write the file");
       await argumentsStreaming.promise;
 
       const streamingSnapshot = await hostedSession.snapshot();
@@ -3202,7 +3067,7 @@ describe("LocalSessionHost", () => {
     expect(deltas).toHaveLength(1);
   });
 
-  it("preserves steering receipts submitted during earlier steering persistence", async () => {
+  it("keeps steering sent while the previous input is being moved into history", async () => {
     const store = new MemorySessionStore();
     const host = createHost(store);
 
@@ -3239,120 +3104,30 @@ describe("LocalSessionHost", () => {
         };
       };
 
-      await hostedSession.record({ text: "original" });
-      const turn = hostedSession.runTurn();
+      const turn = run(hostedSession, "original");
       await modelStarts[0].promise;
-      const firstSteering = hostedSession.steer("first steer");
+      const first = await hostedSession.send({ mode: "steer", text: "first steer" });
       modelGates[0].resolve();
       await persistenceReached.promise;
-
-      const secondSteering = hostedSession.steer("second steer");
+      const second = hostedSession.send({ mode: "steer", text: "second steer" });
       releasePersistence.resolve();
-      const firstApplied = await firstSteering.applied;
+      const { messageId } = await second;
       await modelStarts[1].promise;
       modelGates[1].resolve();
-      const secondApplied = await secondSteering.applied;
       await modelStarts[2].promise;
       modelGates[2].resolve();
-
-      const [firstResult, secondResult] = await Promise.all([
-        firstSteering.result,
-        secondSteering.result,
-        turn,
-      ]);
+      await turn;
       const snapshot = await hostedSession.snapshot();
-      expect(snapshot.turns[firstApplied.userHistoryEntryId]).toEqual({
-        userHistoryEntryId: firstApplied.userHistoryEntryId,
-        state: "settled",
-        outcome: firstResult.turn,
-      });
-      expect(snapshot.turns[secondApplied.userHistoryEntryId]).toEqual({
-        userHistoryEntryId: secondApplied.userHistoryEntryId,
-        state: "settled",
-        outcome: secondResult.turn,
-      });
+      expect(snapshot.pendingUserMessages.messages).toEqual([]);
+      expect(
+        snapshot.messages
+          .filter(({ message }) => message.role === "user")
+          .slice(1)
+          .map(({ id }) => id),
+      ).toEqual([first.messageId, messageId]);
     } finally {
       await host.shutdown();
     }
-  });
-
-  it("orders newer streamed state after an in-flight live snapshot write", async () => {
-    const store = new BlockingCommitStore();
-    const host = createHost(store);
-    const hostedSession = await host.createSession(localCreateInput);
-    await hostedSession.snapshot();
-    Object.defineProperty(hostedSession.runtime, "isTurnRunning", {
-      configurable: true,
-      get: () => true,
-    });
-
-    const deltas = [];
-    hostedSession.onDelta((delta) => deltas.push(delta));
-
-    await hostedSession.enqueueRuntimeEvent({
-      type: "assistant_start",
-      historyEntryId: "assistant-live-race",
-    });
-    await hostedSession.enqueueRuntimeEvent({
-      type: "assistant_partial",
-      historyEntryId: "assistant-live-race",
-      snapshot: assistantPartial("hello"),
-    });
-
-    const gate = store.blockNextCommit();
-    const liveSnapshotPromise = hostedSession.snapshot();
-    await gate.started;
-
-    const laterPartial = hostedSession.enqueueRuntimeEvent({
-      type: "assistant_partial",
-      historyEntryId: "assistant-live-race",
-      snapshot: assistantPartial("hello world"),
-    });
-
-    await Promise.resolve();
-    expect(deltas).toHaveLength(2);
-    gate.release();
-
-    await expect(liveSnapshotPromise).resolves.toEqual(
-      expect.objectContaining({
-        revision: 3,
-        messages: expect.arrayContaining([
-          expect.objectContaining({
-            id: "assistant-live-race",
-            message: expect.objectContaining({
-              content: [{ type: "text", text: "hello" }],
-            }),
-          }),
-        ]),
-      }),
-    );
-    await laterPartial;
-
-    await hostedSession.enqueueRuntimeEvent({
-      type: "assistant_partial",
-      historyEntryId: "assistant-live-race",
-      snapshot: assistantPartial("hello world!"),
-    });
-
-    expect(deltas.map((delta) => [delta.fromRevision, delta.toRevision])).toEqual([
-      [1, 2],
-      [2, 3],
-      [3, 4],
-      [4, 5],
-    ]);
-    await expect(hostedSession.snapshot()).resolves.toEqual(
-      expect.objectContaining({
-        revision: 5,
-        messages: expect.arrayContaining([
-          expect.objectContaining({
-            id: "assistant-live-race",
-            message: expect.objectContaining({
-              content: [{ type: "text", text: "hello world!" }],
-            }),
-          }),
-        ]),
-      }),
-    );
   });
 
   it("runs two delegation levels through agent tools and preserves ancestry in observers and history", async () => {
@@ -3412,8 +3187,7 @@ describe("LocalSessionHost", () => {
       });
       const supervisor = session.runtime.supervisor;
       expect(supervisor.records.get(session.sessionId).runtime).toBe(session.runtime.agent);
-      await session.record({ text: "start delegation" });
-      expect(await session.runTurn()).toMatchObject({ status: "completed" });
+      expect(await run(session, "start delegation")).toMatchObject({ status: "completed" });
       const [parent, leaf] = supervisor.list();
       expect(parent).toMatchObject({
         parentId: session.sessionId,
@@ -3504,7 +3278,7 @@ describe("LocalSessionHost", () => {
     });
     running = false;
 
-    vi.spyOn(hostedSession.session, "hasSubagent").mockReturnValue(true);
+    vi.spyOn(hostedSession.runtime, "hasSubagent").mockReturnValue(true);
 
     await expect(
       hostedSession.recordSubagentEvent({
@@ -3569,7 +3343,7 @@ describe("LocalSessionHost", () => {
   it("bounds every subagent activity field by UTF-8 content size", async () => {
     const host = createHost(new MemorySessionStore());
     const hostedSession = await host.createSession(localCreateInput);
-    vi.spyOn(hostedSession.session, "hasSubagent").mockReturnValue(true);
+    vi.spyOn(hostedSession.runtime, "hasSubagent").mockReturnValue(true);
     const state = createRunningSubagentState();
     await hostedSession.recordSubagentEvent({ type: "subagent_spawned", state });
 
@@ -3703,7 +3477,7 @@ describe("LocalSessionHost", () => {
     );
   });
 
-  it("invalidates the session when configuration persistence fails after runtime mutation", async () => {
+  it("restores the previous settings if a configuration write fails", async () => {
     const store = new MemorySessionStore();
     const host = createHost(store);
     const hostedSession = await host.createSession(localCreateInput);
@@ -3715,10 +3489,8 @@ describe("LocalSessionHost", () => {
       "configuration persistence failed",
     );
 
-    expect(hostedSession.runtime.persona.settings.reasoning).toBe("high");
-    await expect(hostedSession.snapshot()).rejects.toThrow(
-      "session state is inconsistent after a failed mutation",
-    );
+    expect(hostedSession.runtime.persona.settings.reasoning).toBe(persisted.settings.reasoning);
+    expect(await hostedSession.snapshot()).toEqual(persisted);
     await expect(store.loadSession(hostedSession.sessionId)).resolves.toEqual(persisted);
     await hostedSession.dispose();
     await host.shutdown();
@@ -3778,20 +3550,7 @@ describe("LocalSessionHost", () => {
         ]),
       }),
     );
-    await expect(store.loadSession(hostedSession.session.sessionId)).resolves.toEqual(
-      expect.objectContaining({
-        revision: 5,
-        settings: expect.objectContaining({ reasoning: "high" }),
-        messages: expect.arrayContaining([
-          expect.objectContaining({
-            id: "assistant-reasoning-race",
-            message: expect.objectContaining({
-              content: [{ type: "text", text: "hello world" }],
-            }),
-          }),
-        ]),
-      }),
-    );
+    expect((await store.loadSession(hostedSession.sessionId)).settings.reasoning).toBe("high");
     expect(revisions).toEqual([
       [1, 2],
       [2, 3],
@@ -3840,12 +3599,12 @@ describe("LocalSessionHost", () => {
 
   it("recovers a version 8 default-worker session and accepts nameless launches", async () => {
     const directory = mkdtempSync(join(tmpdir(), "tau-subagent-recovery-"));
-    const originalHost = createHost(new FileSessionStore({ directory }));
+    const originalHost = createHost(new MemorySessionStore());
     let recoveredHost;
 
     try {
       const originalSession = await originalHost.createSession(localCreateInput);
-      await originalSession.record({ text: "persisted request" });
+      await originalSession.send({ mode: "record", text: "persisted request" });
       const snapshot = await originalSession.snapshot();
       await originalHost.shutdown();
       const legacy = structuredClone(snapshot);
@@ -3873,10 +3632,7 @@ describe("LocalSessionHost", () => {
         expect(prompt.label.length).toBeGreaterThan(0);
         expect(prompt).not.toHaveProperty("description");
       }
-      const spawn = vi.spyOn(recovered.runtime.supervisor, "spawn").mockReturnValue({
-        id: "worker",
-        status: "working",
-      });
+      const spawn = mockSpawn(recovered.runtime.supervisor);
       const tool = recovered.runtime.agent.spec.tools.get("code");
       const result = await tool.execute(
         {
@@ -3913,11 +3669,11 @@ describe("LocalSessionHost", () => {
 
   it("loads version 14 prompt context without recovering live-only workers", async () => {
     const directory = mkdtempSync(join(tmpdir(), "tau-nested-recovery-"));
-    const host = createHost(new FileSessionStore({ directory }));
+    const host = createHost(new MemorySessionStore());
     let recoveredHost;
     try {
       const session = await host.createSession(localCreateInput);
-      await session.record({ text: "saved conversation" });
+      await session.send({ mode: "record", text: "saved conversation" });
       const snapshot = await session.snapshot();
       await host.shutdown();
       const legacy = structuredClone(snapshot);
@@ -4039,7 +3795,6 @@ describe("LocalSessionHost", () => {
       agents: {},
       facets: { "session-facet": storedSnapshot.facets["session-facet"] },
       timeline: {
-        epoch: 1,
         sequence: 1,
         items: [
           expect.objectContaining({
@@ -4052,7 +3807,7 @@ describe("LocalSessionHost", () => {
       },
     });
     await expect(recoveredSession.snapshot()).resolves.toEqual(persisted);
-    expect(recoveredSession.session.hasSubagent("agent-1")).toBe(false);
+    expect(recoveredSession.runtime.hasSubagent("agent-1")).toBe(false);
     await host.shutdown();
     const reopenedHost = createHost(store);
     try {
@@ -4272,8 +4027,7 @@ describe("LocalSessionHost", () => {
         },
       };
     };
-    await recoveredSession.record({ text: "continue" });
-    await expect(recoveredSession.runTurn()).resolves.toMatchObject({ status: "completed" });
+    await expect(run(recoveredSession, "continue")).resolves.toMatchObject({ status: "completed" });
     expect(contexts[0].messages.map((message) => message.role)).toEqual([
       "user",
       "assistant",
@@ -4290,7 +4044,7 @@ describe("LocalSessionHost", () => {
     const store = new MemorySessionStore();
     const originalHost = createHost(store);
     const originalSession = await originalHost.createSession(localCreateInput);
-    await originalSession.session.commitUserText("persisted prompt");
+    await originalSession.runtime.commitUserText("persisted prompt");
     const storedSnapshot = await originalSession.snapshot();
 
     await originalHost.shutdown();
@@ -4345,8 +4099,9 @@ describe("LocalSessionHost", () => {
       },
     });
 
-    await originalSession.record({ text: "first request" });
-    await expect(originalSession.runTurn()).resolves.toMatchObject({ status: "completed" });
+    await expect(run(originalSession, "first request")).resolves.toMatchObject({
+      status: "completed",
+    });
     const storedSnapshot = await originalSession.snapshot();
     expect(storedSnapshot.agentState.revision).not.toBe(storedSnapshot.revision);
     expect(storedSnapshot.agentState.usageCheckpoint).toMatchObject({ tokens: 91 });
@@ -4391,8 +4146,9 @@ describe("LocalSessionHost", () => {
     });
     recoveredSession.runtime.agent.spec.model.stream = stream;
 
-    await recoveredSession.record({ text: "second request" });
-    await expect(recoveredSession.runTurn()).resolves.toMatchObject({ status: "completed" });
+    await expect(run(recoveredSession, "second request")).resolves.toMatchObject({
+      status: "completed",
+    });
     expect(stream).toHaveBeenCalledTimes(2);
     expect(
       recoveredSession.runtime.rawHistory.some((message) =>
@@ -4408,13 +4164,13 @@ describe("LocalSessionHost", () => {
     const secondHost = createHost(store);
     try {
       const first = await firstHost.createSession(localCreateInput);
-      await first.record({ text: "base" });
+      await first.send({ mode: "record", text: "base" });
       const snapshot = await first.snapshot();
       await expect(secondHost.observeSession(first.sessionId)).rejects.toThrow();
       expect(await store.loadSession(first.sessionId)).toEqual(snapshot);
       await firstHost.shutdown();
       const recovered = await secondHost.observeSession(first.sessionId);
-      await recovered.record({ text: "continued" });
+      await recovered.send({ mode: "record", text: "continued" });
       expect((await recovered.snapshot()).messages.at(-1).message.content).toEqual([
         { type: "text", text: "continued" },
       ]);
@@ -4658,11 +4414,11 @@ describe("LocalSessionHost", () => {
     const executionEnvironment = createTestExecutionEnvironment();
     let hostedSession;
     executionEnvironment.dispose = vi.fn(async () => {
-      expect(hostedSession.isTurnRunning).toBe(false);
+      expect(hostedSession.runtime.isTurnRunning).toBe(false);
     });
     const host = createHostForEnvironment(store, executionEnvironment);
     hostedSession = await host.createSession(localCreateInput);
-    await hostedSession.record({ text: "keep running until disposal" });
+    await hostedSession.send({ mode: "record", text: "keep running until disposal" });
 
     const streamStarted = deferred();
     hostedSession.runtime.agent.spec.model.stream = (_context, options) => ({
@@ -4677,15 +4433,17 @@ describe("LocalSessionHost", () => {
       },
     });
 
-    const turn = hostedSession.runTurn();
+    await hostedSession.retry();
     await streamStarted.promise;
     const dispose = hostedSession.dispose();
-    const lateRecord = hostedSession.record({ text: "do not admit during disposal" });
+    const lateRecord = hostedSession.send({ mode: "record", text: "do not admit during disposal" });
     await dispose;
     await expect(lateRecord).rejects.toThrow("session is shut down");
-    await expect(turn).resolves.toMatchObject({ status: "aborted", stopReason: "aborted" });
+    expect((await store.loadSession(hostedSession.sessionId)).idleReason).toEqual({
+      status: "interrupted",
+    });
     expect(
-      hostedSession.session.rawHistoryEntries.some(
+      hostedSession.runtime.rawHistoryEntries.some(
         (entry) =>
           entry.message.role === "user" &&
           entry.message.content.some(
@@ -4846,6 +4604,10 @@ describe("LocalSessionHost", () => {
     const gate = deferred();
     try {
       const session = await host.createSession(localCreateInput);
+      let observed = await session.snapshot();
+      session.onDelta((delta) => {
+        observed = applySessionProtocolDelta(observed, delta);
+      });
       const supervisor = session.runtime.supervisor;
       function launch(name) {
         const child = supervisor.spawn({
@@ -4881,7 +4643,7 @@ describe("LocalSessionHost", () => {
         });
         return child.id;
       }
-      await session.record({ text: "first task" });
+      await session.send({ mode: "record", text: "first task" });
       const a = launch("A");
       const answers = ["launched", "handoff"];
       session.runtime.agent.spec.model.stream = () => ({
@@ -4890,21 +4652,28 @@ describe("LocalSessionHost", () => {
           return fauxAssistantMessage(answers.shift());
         },
       });
-      await session.runTurn();
+      await run(session);
       await session.compact();
-      await session.record({ text: "second task" });
+      await session.send({ mode: "record", text: "second task" });
       const b = launch("B");
       await supervisor.waitForAgents([b]);
       gate.resolve();
       await supervisor.waitForIdle();
+      expect(observed).toEqual(await session.snapshot());
+      expect(await new FileSessionStore({ directory }).loadSession(session.sessionId)).toEqual(
+        observed,
+      );
       await host.shutdown();
       const reopenedStore = new FileSessionStore({ directory });
       host = createHost(reopenedStore);
       const reopened = await host.observeSession(session.sessionId);
       await expect(reopened.runtime.supervisor.getLastResponse(a)).resolves.toBe("reply A");
       await expect(reopened.runtime.supervisor.getLastResponse(b)).resolves.toBe("reply B");
-      const states = reopenedStore.subagentStates(session.sessionId);
-      expect(states.transcript(a).items.map((item) => item.role)).toEqual(["user", "assistant"]);
+      const states = reopened.runtime.supervisor;
+      expect(states.transcript(a).items.map((item) => item.message.role)).toEqual([
+        "user",
+        "assistant",
+      ]);
       expect(
         states.transcript(session.sessionId).positions.has(states.transcript(a).items[0].id),
       ).toBe(false);
@@ -4923,7 +4692,7 @@ describe("LocalSessionHost", () => {
     const gate = deferred();
     try {
       const session = await host.createSession(localCreateInput);
-      await session.record({ text: "delegate" });
+      await session.send({ mode: "record", text: "delegate" });
       const supervisor = session.runtime.supervisor;
       const child = supervisor.spawn({
         parentId: supervisor.mainAgentId,
@@ -4995,7 +4764,7 @@ describe("LocalSessionHost", () => {
     const gate = deferred();
     try {
       const parent = await host.createSession(localCreateInput);
-      await parent.record({ text: "delegate work" });
+      await parent.send({ mode: "record", text: "delegate work" });
       const supervisor = parent.runtime.supervisor;
       const child = supervisor.spawn({
         parentId: supervisor.mainAgentId,
@@ -5083,7 +4852,7 @@ describe("LocalSessionHost", () => {
         await gate.promise;
         return append(...args);
       });
-      await session.record({ text: "before continuation" });
+      await session.send({ mode: "record", text: "before continuation" });
       const settle = vi.spyOn(history, "settleSession");
       if (mode === "eviction") host.releaseSession(session);
       const closing =
@@ -5109,7 +4878,7 @@ describe("LocalSessionHost", () => {
     vi.spyOn(local, "append").mockImplementation(() => {
       throw new Error("disk failure");
     });
-    await session.record({ text: "unrecorded" });
+    await session.send({ mode: "record", text: "unrecorded" });
     await expect(session.dispose()).rejects.toThrow();
     expect(releaseLease).not.toHaveBeenCalled();
     await expect(host.observeSession(session.sessionId)).rejects.toThrow();
@@ -5136,7 +4905,7 @@ describe("LocalSessionHost", () => {
     });
     try {
       const session = await host.createSession(localCreateInput);
-      const first = await session.record({ text: "before eviction" });
+      const first = await session.send({ mode: "record", text: "before eviction" });
       host.releaseSession(session);
       await disposalStarted.promise;
 
@@ -5147,15 +4916,15 @@ describe("LocalSessionHost", () => {
       expect(reopened).not.toBe(session);
       await session.dispose();
 
-      const last = await reopened.record({ text: "after disposal" });
+      const last = await reopened.send({ mode: "record", text: "after disposal" });
       const readIds = async () =>
         (await history.query().read({ sessionId: session.sessionId, limit: 10 })).entries.map(
           (entry) => entry.id,
         );
-      expect(await readIds()).toEqual([first.userHistoryEntryId, last.userHistoryEntryId]);
+      expect(await readIds()).toEqual([first.messageId, last.messageId]);
 
       await reopened.dispose();
-      expect(await readIds()).toEqual([first.userHistoryEntryId, last.userHistoryEntryId]);
+      expect(await readIds()).toEqual([first.messageId, last.messageId]);
     } finally {
       finishDisposal.resolve();
       await host.shutdown();
@@ -5180,16 +4949,14 @@ describe("LocalSessionHost", () => {
           return fauxAssistantMessage("done");
         },
       });
-      await session.record({ text: "first turn" });
-      await session.runTurn();
+      await run(session, "first turn");
       session.interruptActiveWork();
       host.releaseSession(session);
       expect(await host.collectSession(session.sessionId)).toEqual({ disposed: false });
       expect(session.isDisposed).toBe(false);
       const reattached = await host.observeSession(session.sessionId);
       expect(reattached).toBe(session);
-      await session.record({ text: "second turn" });
-      await session.runTurn();
+      await run(session, "second turn");
       expect(session.runtime.backgroundJobs.bashJobs.format([id]).text).toContain("running");
       host.releaseSession(reattached);
       await host.shutdown();
@@ -5321,14 +5088,14 @@ describe("LocalSessionHost", () => {
     const store = new MemorySessionStore();
     const host = createHost(store);
     const session = await host.createSession(localCreateInput);
-    await session.session.commitUserText("delete me");
+    await session.runtime.commitUserText("delete me");
     const sessionId = session.sessionId;
     await session.snapshot();
 
     await host.shutdown();
 
     await expect(session.snapshot()).rejects.toThrow(`session is shut down: ${sessionId}`);
-    await expect(session.record({ text: "resurrect" })).rejects.toThrow(
+    await expect(session.send({ mode: "record", text: "resurrect" })).rejects.toThrow(
       `session is shut down: ${sessionId}`,
     );
     await expect(store.loadSession(sessionId)).resolves.toEqual(
@@ -5365,71 +5132,37 @@ describe("LocalSessionHost", () => {
     expect(secondEnvironment.dispose).toHaveBeenCalledTimes(1);
   });
 
-  it("aborts a recovered running receipt after its initiating message was removed", async () => {
+  it("moves pending messages into history on recovery without an automatic wake", async () => {
     const store = new MemorySessionStore();
     const host = createHost(store);
-    const continuationText = "continue after compaction";
-    await store.commitSessionSnapshot(
-      createStoredSnapshot({
-        sessionId: "stored-running",
-        revision: 4,
-        lifecycle: "running",
-        historyEntries: [
-          {
-            id: "continuation",
-            message: {
-              role: "user",
-              content: [{ type: "text", text: continuationText }],
-            },
-          },
-        ],
-        turns: {
-          "compacted-root": { userHistoryEntryId: "compacted-root", state: "running" },
-        },
-      }),
-    );
-
-    const recoveredSession = await host.observeSession("stored-running");
-
-    expect(recoveredSession).toBeDefined();
-    if (!recoveredSession) {
-      throw new Error("expected stored session to recover");
-    }
-    await expect(recoveredSession.snapshot()).resolves.toEqual(
-      createStoredSnapshot({
-        sessionId: "stored-running",
-        revision: 5,
-        agentState: {
-          revision: 1,
-          modelContextKey: recoveredSession.runtime.snapshot().modelContextKey,
-        },
-        lifecycle: "idle",
-        historyEntries: [
-          {
-            id: "continuation",
-            message: {
-              role: "user",
-              content: [{ type: "text", text: continuationText }],
-            },
-          },
-        ],
-        turns: {
-          "compacted-root": {
-            userHistoryEntryId: "compacted-root",
-            state: "settled",
-            outcome: { status: "aborted", stopReason: "aborted" },
-          },
-        },
-        systemPrompt: recoveredSession.runtime.promptComposition.baseSystemPrompt,
-        bootstrap: {
-          model: expectedModel(),
-          prompt: {
-            environmentTag: recoveredSession.runtime.promptComposition.environmentTag,
-            subagentSystemPrompt: recoveredSession.runtime.promptComposition.subagentSystemPrompt,
-          },
-        },
-      }),
-    );
+    const pending = [
+      { id: "steer", mode: "steer", text: "first" },
+      { id: "queue", mode: "queue", text: "later" },
+    ];
+    const initial = createStoredSnapshot({
+      sessionId: "stored-running",
+      revision: 4,
+      lifecycle: "running",
+      pendingUserMessages: { revision: 1, messages: pending },
+      clientKeys: { job: "queue" },
+    });
+    await store.commitSessionSnapshot(initial);
+    const recovered = await host.observeSession(initial.sessionId);
+    const snapshot = await recovered.snapshot();
+    expect(snapshot).toMatchObject({
+      lifecycle: "idle",
+      idleReason: { status: "interrupted" },
+      pendingUserMessages: { messages: [] },
+    });
+    expect(snapshot.messages.slice(1).map(({ id }) => id)).toEqual(["steer", "queue"]);
+    expect(await recovered.send({ mode: "queue", text: "again", clientKey: "job" })).toEqual({
+      messageId: "queue",
+    });
+    recovered.runtime.notifications.add("late notification");
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(await recovered.snapshot()).toEqual(snapshot);
+    expect(await store.loadSession(initial.sessionId)).toEqual(snapshot);
+    await host.shutdown();
   });
 
   it("recovers stale draft assistants and streaming tool placement when history is unavailable", async () => {
@@ -5511,7 +5244,7 @@ describe("LocalSessionHost", () => {
       sequence: 2,
       items: [expect.objectContaining({ type: "message", sequence: 1 })],
     });
-    await recoveredSession.record({ text: "continue after recovery" });
+    await recoveredSession.send({ mode: "record", text: "continue after recovery" });
     expect((await recoveredSession.snapshot()).timeline.items).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ type: "notice", id: "notice-history-unavailable" }),
@@ -5532,7 +5265,7 @@ describe("LocalSessionHost", () => {
         }),
       ]),
     );
-    expect(recoveredSession.session.historyEntries).toEqual(
+    expect(recoveredSession.runtime.historyEntries).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           id: "assistant-draft",
@@ -5578,7 +5311,7 @@ describe("LocalSessionHost", () => {
         }),
       ]),
     );
-    expect(snapshot.timeline).toEqual({ epoch: 1, sequence: 0, items: [] });
+    expect(snapshot.timeline).toEqual({ sequence: 0, items: [] });
   });
 
   it("recovers local sessions with their persisted execution home", async () => {
@@ -5655,9 +5388,7 @@ describe("session-owned MCP tools", () => {
         ...localCreateInput,
         executionEnvironment: { kind: "fly-sprite", spriteName: "test", cwd: "/remote" },
       });
-      const spawn = vi
-        .spyOn(session.runtime.supervisor, "spawn")
-        .mockReturnValue({ id: "worker", status: "working" });
+      const spawn = mockSpawn(session.runtime.supervisor);
       const result = await session.runtime.agent.spec.tools.get("code").execute(
         fauxToolCall("code", {
           timeout: 10_000,
@@ -5722,10 +5453,7 @@ describe("session-owned MCP tools", () => {
     let pid;
     try {
       const session = await host.createSession(localCreateInput);
-      const spawn = vi.spyOn(session.runtime.supervisor, "spawn").mockReturnValue({
-        id: "worker",
-        status: "working",
-      });
+      const spawn = mockSpawn(session.runtime.supervisor);
       const spawned = await session.runtime.agent.spec.tools.get("code").execute(
         fauxToolCall("code", {
           timeout: 10_000,
@@ -5785,9 +5513,7 @@ describe("session-owned MCP tools", () => {
           },
         };
       };
-      const accepted = await session.acceptTurn({ text: "use the host service" });
-      const result = await session.runAcceptedTurn(accepted.userHistoryEntryId);
-      expect(result.turn.status).toBe("completed");
+      expect(await run(session, "use the host service")).toMatchObject({ status: "completed" });
       const snapshot = await session.snapshot();
       expect(projected).toEqual(snapshot);
       expect(snapshot.tools[call.id]).toMatchObject({ toolName: "code", status: "succeeded" });

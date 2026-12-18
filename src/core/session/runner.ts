@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type {
   Api,
   AssistantMessage,
@@ -6,9 +7,8 @@ import type {
   Context,
   Model,
   ToolCall,
-  ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import type { AgentEvent, AgentFeedback } from "../agent/events.js";
+import type { AgentEvent, AgentFeedback, CompletedToolRun } from "../agent/events.js";
 import type { ToolActivity } from "../tools/activity.js";
 import { buildToolRunPresentation } from "../tools/presentation.js";
 import type {
@@ -55,15 +55,13 @@ type RunnerToolCallDiscardedEvent = {
   toolCallId: string;
   contentIndex: number;
 };
-type RunnerToolResultEvent = {
-  type: "tool_result";
-  message: ToolResultMessage;
-};
+type RunnerToolResultEvent = { type: "tool_result" } & CompletedToolRun;
 
 type ModelRunnerEvent =
   | FeedbackEvent
   | ModelRetryEvent
   | RunnerAssistantPartialEvent
+  | Omit<Extract<AgentEvent, { type: "assistant_text_completed" }>, "historyEntryId">
   | RunnerToolCallStreamingEvent
   | RunnerToolCallDiscardedEvent;
 type ToolRunnerEvent =
@@ -75,7 +73,6 @@ type ToolRunnerEvent =
 type RetryOptions = {
   feedback?: AgentFeedback;
   shouldRetryAfterError?: (args: { error: unknown; model: Model<Api> }) => boolean;
-  onRetry?: () => void;
   maxRetries?: number;
   delayMs?: number;
 };
@@ -272,6 +269,11 @@ export async function* runModelSubturn(
           if (accumulator) {
             hasPendingPartial = true;
             yield* emitPartialIfPending();
+            yield {
+              type: "assistant_text_completed",
+              contentIndex: event.contentIndex,
+              text: event.content,
+            };
           }
           continue;
         }
@@ -300,7 +302,9 @@ export async function* runModelSubturn(
             yield streamingEvent;
           }
           if (toolCallOrder.includes(event.contentIndex)) {
-            throw new Error(`model stream started tool call index ${event.contentIndex} twice`);
+            throw new ProviderStreamError(
+              `model stream started tool call index ${event.contentIndex} twice`,
+            );
           }
           toolCallOrder.push(event.contentIndex);
           toolCallOrder.sort((left, right) => left - right);
@@ -327,7 +331,7 @@ export async function* runModelSubturn(
             yield streamingEvent;
           }
           if (!toolCallOrder.includes(event.contentIndex)) {
-            throw new Error(
+            throw new ProviderStreamError(
               `model stream completed tool call at index ${event.contentIndex} without starting it`,
             );
           }
@@ -378,73 +382,37 @@ export async function* runModelSubturn(
   const maxRetries = retry?.maxRetries ?? 1;
   const delayMs = retry?.delayMs ?? 0;
 
-  const waitForRetry = async () => {
-    if (delayMs <= 0 || signal.aborted) {
-      return;
-    }
-    await new Promise<void>((resolve) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const onAbort = () => {
-        if (timer) {
-          clearTimeout(timer);
-        }
-        signal.removeEventListener("abort", onAbort);
-        resolve();
-      };
-      timer = setTimeout(() => {
-        signal.removeEventListener("abort", onAbort);
-        resolve();
-      }, delayMs);
-      signal.addEventListener("abort", onAbort);
-    });
-  };
-
-  let attempt = 0;
-
-  while (true) {
+  for (let attempt = 0; ; attempt++) {
+    let result: AssistantMessage | ProviderStreamError;
     try {
-      const result = yield* runAttempt(streamOptions);
-      if (
-        !hasEmittedCompletedToolCall &&
-        attempt < maxRetries &&
-        retry?.shouldRetryAfterError?.({ error: result, model })
-      ) {
-        attempt += 1;
-        retry?.onRetry?.();
-        yield { type: "model_retry_scheduled", attempt, delayMs };
-        if (retryFeedback) {
-          yield retryFeedback;
-        }
-        await waitForRetry();
-        if (signal.aborted) {
-          throw new Error("Request was aborted");
-        }
-        yield { type: "model_retry_started", attempt };
-        continue;
-      }
-      return result;
+      result = yield* runAttempt(streamOptions);
     } catch (error) {
-      if (
-        error instanceof ProviderStreamError &&
-        !hasEmittedCompletedToolCall &&
-        attempt < maxRetries &&
-        retry?.shouldRetryAfterError?.({ error: error.providerError, model })
-      ) {
-        attempt += 1;
-        retry?.onRetry?.();
-        yield { type: "model_retry_scheduled", attempt, delayMs };
-        if (retryFeedback) {
-          yield retryFeedback;
-        }
-        await waitForRetry();
-        if (signal.aborted) {
-          throw new Error("Request was aborted");
-        }
-        yield { type: "model_retry_started", attempt };
-        continue;
-      }
-      throw error;
+      if (!(error instanceof ProviderStreamError)) throw error;
+      result = error;
     }
+    if (
+      signal.aborted ||
+      hasEmittedCompletedToolCall ||
+      attempt >= maxRetries ||
+      !retry?.shouldRetryAfterError?.({
+        error: result instanceof ProviderStreamError ? result.providerError : result,
+        model,
+      })
+    ) {
+      if (result instanceof ProviderStreamError) throw result;
+      return result;
+    }
+    yield { type: "model_retry_scheduled", attempt: attempt + 1, delayMs };
+    if (retryFeedback) yield retryFeedback;
+    if (delayMs > 0) {
+      try {
+        await delay(delayMs, undefined, { signal });
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      }
+    }
+    if (signal.aborted) throw new ProviderStreamError("Request was aborted");
+    yield { type: "model_retry_started", attempt: attempt + 1 };
   }
 }
 
@@ -593,26 +561,7 @@ export class SequentialToolCallRunner implements AsyncIterable<ToolRunnerEvent> 
     }
 
     this.execution = this.execution.then(async () => {
-      if (prepared.type === "ready" && this.signal.aborted) {
-        const completed = completeToolRun(
-          prepared.toolCall,
-          {
-            content: [{ type: "text", text: "Tool execution was cancelled before it started." }],
-            outcome: "cancelled",
-          },
-          this.options.now?.() ?? Date.now(),
-        );
-        await this.publishAwaited({
-          type: "tool_run_finished",
-          toolCallId: prepared.toolCall.id,
-          toolName: prepared.toolCall.name,
-          outcome: completed.outcome,
-          timestamp: completed.message.timestamp,
-        });
-        this.publish({ type: "tool_result", message: completed.message });
-        return;
-      }
-      if (prepared.type === "ready") {
+      if (prepared.type === "ready" && !this.signal.aborted) {
         await this.publishAwaited({
           type: "tool_run_started",
           toolCallId: prepared.toolCall.id,
@@ -638,7 +587,7 @@ export class SequentialToolCallRunner implements AsyncIterable<ToolRunnerEvent> 
               timestamp: next.value.message.timestamp,
             });
           }
-          this.publish({ type: "tool_result", message: next.value.message });
+          this.publish({ type: "tool_result", ...next.value });
           return;
         }
         this.publish(next.value);
@@ -727,11 +676,6 @@ export class SequentialToolCallRunner implements AsyncIterable<ToolRunnerEvent> 
   }
 }
 
-type CompletedToolRun = {
-  message: ToolResultMessage;
-  outcome: ToolExecutionOutcome["outcome"];
-};
-
 function completeToolRun(
   toolCall: ToolCall,
   outcome: ToolExecutionOutcome,
@@ -748,6 +692,22 @@ function completeToolRun(
     },
     outcome: outcome.outcome,
   };
+}
+
+function interruptedToolRun(toolCall: ToolCall, timestamp: number): CompletedToolRun {
+  return completeToolRun(
+    toolCall,
+    {
+      content: [
+        {
+          type: "text",
+          text: "Tool execution was interrupted after it started. It may have had effects. Check the current state before repeating it.",
+        },
+      ],
+      outcome: "cancelled",
+    },
+    timestamp,
+  );
 }
 
 /** A tool that reports no activity of its own gets a card previewing the text sent to the model. */
@@ -797,6 +757,16 @@ async function* runPreparedToolCall(
   }
 
   const { toolCall, definition } = prepared;
+  if (signal.aborted) {
+    return completeToolRun(
+      toolCall,
+      {
+        content: [{ type: "text", text: "Tool execution was cancelled before it started." }],
+        outcome: "cancelled",
+      },
+      now(),
+    );
+  }
   try {
     const activities: Array<{
       activity: ToolActivity;
@@ -864,6 +834,7 @@ async function* runPreparedToolCall(
 
     if (executionError) throw executionError;
     if (!outcome) throw new Error(`tool '${toolCall.name}' returned no outcome`);
+    if (signal.aborted) return interruptedToolRun(toolCall, now());
     if (!reportedActivity) {
       let acknowledge: (error?: Error) => void = () => {};
       const acknowledged = new Promise<void>((resolve, reject) => {
@@ -878,6 +849,7 @@ async function* runPreparedToolCall(
     }
     return completeToolRun(toolCall, outcome, now());
   } catch (error) {
+    if (signal.aborted) return interruptedToolRun(toolCall, now());
     const errorMessage = error instanceof Error ? error.message : String(error);
     yield {
       type: "feedback",
@@ -892,7 +864,7 @@ async function* runPreparedToolCall(
         content: [
           { type: "text", text: `tool '${toolCall.name}' execution failed: ${errorMessage}` },
         ],
-        outcome: signal.aborted ? "cancelled" : "failed",
+        outcome: "failed",
       },
       now(),
     );

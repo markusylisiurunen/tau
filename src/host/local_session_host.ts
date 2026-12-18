@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { Api, AssistantMessage, Message, Model, ToolCall } from "@earendil-works/pi-ai";
-import type { AgentStateRecovery, AgentSubturnResult } from "../core/agent/agent_runtime.js";
-import type { AgentEvent, AgentTurnFailure } from "../core/agent/events.js";
+import type { Api, AssistantMessage, Model, ToolCall } from "@earendil-works/pi-ai";
+import type { AgentStateRecovery, AgentTurnResult } from "../core/agent/agent_runtime.js";
+import type { AgentEvent } from "../core/agent/events.js";
 import { parsePrompt } from "../core/config/content_loader.js";
 import type { SessionConfig } from "../core/config/index.js";
 import type { SessionRuntimeConfigResult } from "../core/config/runtime.js";
@@ -13,7 +13,7 @@ import { HistoryRecorder } from "../core/history/recorder.js";
 import type { HistoryRemoteTarget } from "../core/history/types.js";
 import { McpManager } from "../core/mcp/manager.js";
 import type { LoadedModelResolver } from "../core/models/catalog.js";
-import { resolvePersonaSelection } from "../core/persona_selection.js";
+import { PersonaSelectionError, resolvePersonaSelection } from "../core/persona_selection.js";
 import { ChatRuntime, type ChatRuntimeEnvironment } from "../core/runtime/chat_runtime.js";
 import type { CoreDeps } from "../core/runtime/deps.js";
 import { createRuntimePromptContext } from "../core/runtime/runtime_bootstrap.js";
@@ -21,6 +21,7 @@ import {
   type AutoCompactDefaults,
   getEffectiveAutoCompactThresholdTokens,
 } from "../core/session/auto_compaction_threshold.js";
+import type { SubagentStateStore } from "../core/subagents/state_store.js";
 import type { SubagentEvent } from "../core/subagents/types.js";
 import type { ToolActivity } from "../core/tools/activity.js";
 import { MAX_COMMAND_CAPTURE_BYTES } from "../core/tools/execution_backend.js";
@@ -36,7 +37,6 @@ import {
   filterProjectPathAutocompleteEntries,
   loadProjectPathAutocompleteEntriesWithBackend,
 } from "../core/utils/project_files.js";
-import { hasToolRecoveryMetadata } from "../core/utils/user_metadata.js";
 import type {
   ExecutionEnvironment,
   ExecutionEnvironmentResolver,
@@ -46,6 +46,7 @@ import type {
   SessionProtocolAgentRun,
   SessionProtocolAutocompletePathsParams,
   SessionProtocolAutocompletePathsResult,
+  SessionProtocolCancelPendingMessagesResult,
   SessionProtocolChange,
   SessionProtocolClientToolPresentation,
   SessionProtocolClientToolResult,
@@ -64,19 +65,22 @@ import type {
   SessionProtocolExecParams,
   SessionProtocolExecResult,
   SessionProtocolFacet,
+  SessionProtocolIdleReason,
+  SessionProtocolInterruptResult,
   SessionProtocolInterruptSubagentResult,
   SessionProtocolMessage,
   SessionProtocolModelSnapshot,
   SessionProtocolOperation,
+  SessionProtocolPendingUserMessage,
   SessionProtocolPersonaOverrides,
   SessionProtocolPersonaSnapshot,
-  SessionProtocolRecordParams,
-  SessionProtocolRecordResult,
   SessionProtocolReloadResult,
   SessionProtocolResolvePromptParams,
   SessionProtocolResolvePromptResult,
   SessionProtocolSampleParams,
   SessionProtocolSampleResult,
+  SessionProtocolSendParams,
+  SessionProtocolSendResult,
   SessionProtocolSessionSummary,
   SessionProtocolSettingsUpdateResult,
   SessionProtocolSnapshot,
@@ -86,9 +90,6 @@ import type {
   SessionProtocolTimelineItem,
   SessionProtocolTimelineNotice,
   SessionProtocolToolRun,
-  SessionProtocolTurnOutcome,
-  SessionProtocolTurnRecord,
-  SessionProtocolUserMessageTurnResult,
 } from "../protocol/session_protocol.js";
 import {
   applySessionProtocolDelta,
@@ -102,12 +103,8 @@ import {
   SESSION_PROTOCOL_MAX_RETENTION_MS,
   SESSION_PROTOCOL_MAX_SUBAGENT_ACTIVITIES,
 } from "../protocol/session_protocol.js";
-import {
-  type IntermediateSystemMessage,
-  isIntermediateSystemMessage,
-} from "../protocol/system_message.js";
-import { LEGACY_SESSION_MODEL_CONTEXT_KEY } from "../store/session_snapshot_migrations.js";
 import type { SessionStore } from "../store/session_store.js";
+import { storedMessage } from "../store/session_store.js";
 import { ClientToolBroker } from "./client_tool_broker.js";
 import {
   createExecutionEnvironmentSubagentPromptResolver,
@@ -116,6 +113,13 @@ import {
 import { HostedEphemeralAgentSession } from "./hosted_ephemeral_agent_session.js";
 import { promptReferences, type SessionBootstrap } from "./session_bootstrap.js";
 import {
+  readAgent,
+  recoverToolCalls,
+  sessionTranscript,
+  workerChanges,
+} from "./session_conversation.js";
+import {
+  SessionBusyError,
   SessionExecBusyError,
   SessionRetryUnavailableError,
   SessionRuntimeNotLoadedError,
@@ -126,12 +130,13 @@ import {
 const PATH_AUTOCOMPLETE_CACHE_TTL_MS = 5_000;
 const HISTORY_UNAVAILABLE_NOTICE_ID = "notice-history-unavailable";
 
-export type LocalSessionResolvedBootstrap = SessionBootstrap;
+export type LocalSessionResolvedBootstrap = SessionBootstrap & { selectionError?: string };
 
 export type LocalSessionBootstrapResolver = (args: {
   cwd: string;
   runtime: SessionRuntimeConfigResult;
   recovering: boolean;
+  recoveredPersona?: Persona;
 }) => LocalSessionResolvedBootstrap;
 
 export type LocalSessionHostSessionOptions = {
@@ -162,7 +167,6 @@ export type LocalSessionHostOptions = LocalSessionHostSessionOptions & {
 
 export type LocalHostedSession = TauHostedSession & {
   runtime: ChatRuntime;
-  session: ChatRuntime;
 };
 
 export class LocalSessionHost implements TauSessionHost {
@@ -268,29 +272,13 @@ export class LocalSessionHost implements TauSessionHost {
   ): Promise<LocalHostedSessionHandle> {
     let hostedSession: LocalHostedSessionHandle | undefined;
     try {
-      const recovered = normalizeRecoveredSnapshot(snapshot);
       hostedSession = await this.createLocalSessionHandle(
         snapshot.sessionId,
         lease,
         executionEnvironment,
-        recovered.snapshot,
-        undefined,
-        recovered.changed,
+        snapshot,
       );
-      const agentRecovery = hostedSession.runtime.restoreState({
-        agentId: recovered.snapshot.sessionId,
-        revision: recovered.snapshot.agentState.revision,
-        modelContextKey: recovered.snapshot.agentState.modelContextKey,
-        historyEntries: recovered.snapshot.messages.flatMap((entry) =>
-          entry.modelVisible && isCoreMessage(entry.message)
-            ? [{ id: entry.id, message: entry.message }]
-            : [],
-        ),
-        ...(recovered.snapshot.agentState.usageCheckpoint
-          ? { usageCheckpoint: { ...recovered.snapshot.agentState.usageCheckpoint } }
-          : {}),
-      });
-      await hostedSession.reconcileRecoveredState(agentRecovery);
+      await hostedSession.reconcileRecoveredState();
       return hostedSession;
     } catch (error) {
       if (hostedSession) {
@@ -320,7 +308,6 @@ export class LocalSessionHost implements TauSessionHost {
     executionEnvironment: ExecutionEnvironment,
     committedSnapshot?: SessionProtocolSnapshot,
     createParams?: SessionProtocolCreateParams,
-    forceNextSnapshotRevision = false,
   ): Promise<LocalHostedSessionHandle> {
     const runtimeContext = await executionEnvironment.inspectSession({
       includeAgentContext: this.sessionOptions.includeAgentContext,
@@ -344,11 +331,21 @@ export class LocalSessionHost implements TauSessionHost {
             cwd,
             runtime: runtimeContext.runtime,
             recovering: committedSnapshot !== undefined,
+            ...(committedSnapshot && !runtimeContext.runtime.personas.length
+              ? { recoveredPersona: unavailablePersona(committedSnapshot) }
+              : {}),
           }),
         )
       : this.defaultSessionBootstrap();
     if (committedSnapshot) {
-      this.applySnapshotSettingsToBootstrap(bootstrap, committedSnapshot);
+      Object.assign(
+        bootstrap,
+        restoreSelection(
+          committedSnapshot,
+          bootstrap.personas,
+          runtimeContext.runtime.bootstrap.modelResolver,
+        ),
+      );
     } else if (createParams) {
       this.applyCreateParamsToBootstrap(bootstrap, createParams);
     }
@@ -376,7 +373,6 @@ export class LocalSessionHost implements TauSessionHost {
       mcp,
       committedSnapshot,
       createParams,
-      forceNextSnapshotRevision,
     );
   }
 
@@ -390,7 +386,6 @@ export class LocalSessionHost implements TauSessionHost {
     mcp: McpManager,
     committedSnapshot?: SessionProtocolSnapshot,
     createParams?: SessionProtocolCreateParams,
-    forceNextSnapshotRevision = false,
   ): Promise<LocalHostedSessionHandle> {
     let hostedSession: LocalHostedSessionHandle;
     const createdAt = committedSnapshot?.createdAt ?? this.sessionOptions.environment.now();
@@ -423,7 +418,11 @@ export class LocalSessionHost implements TauSessionHost {
       eventSink: async (event) => await hostedSession.enqueueRuntimeEvent(event),
       subagentEventSink: async (event) => await hostedSession.recordSubagentEvent(event),
       history: this.history.query(this.historyRemote),
-      subagentStates: this.store.subagentStates(sessionId),
+      subagentStates: {
+        transcript: (id) => hostedSession.transcript(id),
+        read: async (id) => hostedSession.readAgent(id),
+        save: (id, state, through) => hostedSession.saveWorker(id, state, through),
+      },
       openSubagentHistory: (child) => {
         const recorder = new HistoryRecorder(
           this.history.openSession(
@@ -472,7 +471,6 @@ export class LocalSessionHost implements TauSessionHost {
       attributes,
       createdAt,
       committedSnapshot,
-      forceNextSnapshotRevision,
       this.sessionOptions.recordUsage ?? appendUsageLogEntry,
       lease,
       (session, error) => {
@@ -512,24 +510,6 @@ export class LocalSessionHost implements TauSessionHost {
         await owned.settlement;
       },
     };
-  }
-
-  private applySnapshotSettingsToBootstrap(
-    bootstrap: LocalSessionResolvedBootstrap,
-    snapshot: SessionProtocolSnapshot,
-  ): LocalSessionResolvedBootstrap {
-    const requested = snapshot.settings.personaId.toLowerCase();
-    const persona =
-      bootstrap.personas.find((candidate) => candidate.id.toLowerCase() === requested) ??
-      bootstrap.persona;
-    bootstrap.persona = clonePersona(persona);
-    if (snapshot.settings.reasoning !== undefined) {
-      bootstrap.persona.settings.reasoning = snapshot.settings.reasoning;
-    }
-    if (snapshot.settings.serviceTier !== undefined) {
-      bootstrap.persona.settings.serviceTier = snapshot.settings.serviceTier;
-    }
-    return bootstrap;
   }
 
   private applyCreateParamsToBootstrap(
@@ -882,18 +862,7 @@ export class LocalSessionHost implements TauSessionHost {
   }
 }
 
-type HostedSteeringAssociation = { userHistoryEntryId: string };
-type HostedSteeringResult = HostedSteeringAssociation & {
-  turn: SessionProtocolTurnOutcome;
-  response: string;
-};
-
 type SessionLease = { release(): Promise<void> };
-
-type ActiveLogicalTurn = {
-  response: string;
-  cancellationRequested: boolean;
-};
 
 type SessionProtocolSimpleDeltaCause = Exclude<
   SessionProtocolDeltaCause,
@@ -901,26 +870,14 @@ type SessionProtocolSimpleDeltaCause = Exclude<
 >["type"];
 
 type LocalDeltaCause = SessionProtocolSimpleDeltaCause | SessionProtocolDeltaCause;
-type TurnFailureNotice = AgentTurnFailure | { reason: "runtime-error"; message: string };
 
 function normalizeDeltaCause(cause: LocalDeltaCause): SessionProtocolDeltaCause {
   return typeof cause === "string" ? { type: cause } : cause;
 }
 
 class LocalHostedSessionHandle implements LocalHostedSession {
-  readonly session: ChatRuntime;
   private committedSnapshot: SessionProtocolSnapshot;
-  private persistedSnapshot?: SessionProtocolSnapshot;
-  private draftAssistantMessage?: SessionProtocolMessage;
-  private readonly messageStates = new Map<string, SessionProtocolMessage["state"]>();
-  private timeline: SessionProtocolSnapshot["timeline"] = { epoch: 1, sequence: 0, items: [] };
-  private readonly turns = new Map<string, SessionProtocolTurnRecord>();
-  private readonly pendingAcceptedTurnHistoryEntryIds = new Set<string>();
-  private readonly tools = new Map<string, SessionProtocolToolRun>();
-  private readonly operations = new Map<string, SessionProtocolOperation>();
-  private readonly agents = new Map<string, SessionProtocolAgentRun>();
-  private readonly agentCostTotals = new Map<string, number>();
-  private readonly facets = new Map<string, SessionProtocolFacet>();
+  private persistedRevision: number;
   private readonly deltaListeners = new Set<(delta: SessionProtocolDeltaMessage) => void>();
   private readonly ephemeralListeners = new Set<
     (message: SessionProtocolEphemeralMessage) => void
@@ -943,21 +900,17 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   private readonly activeWorkAbortControllers = new Set<AbortController>();
   private readonly activeWorkPromises = new Set<Promise<unknown>>();
   private readonly activeExecAbortControllers = new Map<string, AbortController>();
-  private readonly turnIdleListeners = new Set<() => void>();
   private readonly unsubscribeNotifications: () => void;
-  /** Work that must finish before the agent starts a turn on its own. */
-  private turnAdmissionHolds = 0;
-  /** Set after an interruption or a failed turn, and cleared by the next client turn. */
   private notificationWakePaused = false;
   private notificationWakeScheduled = false;
-  private activeTurnPromise?: Promise<unknown>;
-  private activeLogicalTurn?: ActiveLogicalTurn;
-  private readonly cancelledAcceptedTurns = new Set<string>();
+  private admissionQueue: Promise<void> = Promise.resolve();
+  private recording?: { messageId: string; clientKey: string };
+  private readonly applyingInput = new Set<string>();
+  private interrupted = false;
+  private maintenance?: AbortController;
   private disposePromise?: Promise<void>;
   private disposing = false;
-  private costTotal = 0;
   private readonly boundMcpServers: SessionConfig["mcpServers"];
-  private forceNextSnapshotRevision: boolean;
   private projectionFailure?: Error;
   private disposed = false;
 
@@ -971,10 +924,9 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     private readonly executionEnvironment: ExecutionEnvironment,
     private readonly store: SessionStore,
     private readonly historyRecorder: AgentHistoryRecorder,
-    private readonly attributes: Record<string, string>,
+    attributes: Record<string, string>,
     private readonly createdAt: number,
     committedSnapshot: SessionProtocolSnapshot | undefined,
-    forceNextSnapshotRevision: boolean,
     private readonly recordUsage: UsageRecorder,
     private readonly lease: SessionLease,
     private readonly removeFromHost: (
@@ -982,7 +934,9 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       error?: AggregateError,
     ) => void,
   ) {
-    this.session = runtime;
+    this.notificationWakePaused = Boolean(
+      committedSnapshot?.idleReason && committedSnapshot.idleReason.status !== "completed",
+    );
     this.unsubscribeNotifications =
       runtime.notifications?.subscribe(() => {
         this.scheduleNotificationWake();
@@ -990,19 +944,38 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     this.boundMcpServers = structuredClone(
       catalog.mcp.status === "available" ? bootstrap.config.mcpServers : {},
     );
-    this.persistedSnapshot = committedSnapshot
-      ? cloneSessionProtocolSnapshot(committedSnapshot)
-      : undefined;
-    this.forceNextSnapshotRevision = forceNextSnapshotRevision;
-    this.restoreProtocolState(committedSnapshot);
-    this.committedSnapshot = committedSnapshot
-      ? cloneSessionProtocolSnapshot(committedSnapshot)
-      : { ...this.buildSnapshotDraft(), revision: 1 };
+    this.persistedRevision = committedSnapshot?.revision ?? 0;
+    this.committedSnapshot = committedSnapshot ?? {
+      revision: 1,
+      sessionId: runtime.sessionId,
+      attributes: structuredClone(attributes),
+      createdAt,
+      ...this.configuration(),
+      executionEnvironment: executionEnvironment.snapshot(),
+      agentState: this.agentStateChange().agentState,
+      lifecycle: "idle",
+      idleReason: null,
+      costTotal: 0,
+      messages: [this.systemMessage()],
+      pendingUserMessages: { revision: 0, messages: [] },
+      clientKeys: {},
+      conversations: {},
+      pendingCalls: {},
+      timeline: { sequence: 0, items: [] },
+      tools: {},
+      operations: {},
+      agents: {},
+      facets: {},
+    };
+  }
+
+  private get draftAssistantMessage() {
+    return this.committedSnapshot.messages.findLast((entry) => entry.state === "draft");
   }
 
   get hasActiveWork(): boolean {
     return (
-      Boolean(this.activeTurnPromise) ||
+      this.isRunning ||
       this.activeWorkPromises.size > 0 ||
       this.runtime.isTurnRunning ||
       this.runtime.jobs.hasRunning ||
@@ -1010,43 +983,18 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     );
   }
 
-  get isTurnRunning(): boolean {
-    return Boolean(this.activeLogicalTurn) || this.runtime.isTurnRunning;
+  private get isRunning(): boolean {
+    return this.committedSnapshot.lifecycle === "running";
   }
 
-  onTurnIdle(handler: () => void): () => void {
-    this.turnIdleListeners.add(handler);
-    return () => {
-      this.turnIdleListeners.delete(handler);
-    };
+  private assertIdle(): void {
+    this.assertActive();
+    if (this.isRunning || this.maintenance) throw new SessionBusyError("session is busy");
   }
 
-  private turnBecameIdle(): void {
-    if (this.isTurnRunning) return;
-    for (const listener of this.turnIdleListeners) {
-      try {
-        listener();
-      } catch {
-        /* Observers cannot fail session work. */
-      }
-    }
-    this.scheduleNotificationWake();
-  }
-
-  holdTurnAdmission(): () => void {
-    this.turnAdmissionHolds += 1;
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      this.turnAdmissionHolds -= 1;
-      this.scheduleNotificationWake();
-    };
-  }
-
-  async waitForActiveTurn(): Promise<void> {
-    await this.activeTurnPromise?.catch(() => undefined);
-    await this.mutationQueue;
+  private assertSelectionAvailable(): void {
+    if (this.bootstrap.selectionError)
+      throw new PersonaSelectionError(this.bootstrap.selectionError);
   }
 
   private canWakeForNotifications(): boolean {
@@ -1054,87 +1002,34 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       !this.disposing &&
       !this.disposed &&
       !this.notificationWakePaused &&
-      this.turnAdmissionHolds === 0 &&
-      !this.isTurnRunning &&
-      !this.hasUnsettledTurn &&
+      !this.maintenance &&
+      !this.isRunning &&
+      !this.bootstrap.selectionError &&
       this.runtime.notifications?.hasUndelivered() === true
     );
   }
 
-  private get hasUnsettledTurn(): boolean {
-    return (
-      this.pendingAcceptedTurnHistoryEntryIds.size > 0 ||
-      [...this.turns.values()].some((turn) => turn.state === "running")
-    );
-  }
-
-  /** Deferred by one macrotask so that client work released at the same time is admitted first. */
+  // Give client input released at the same time priority over an automatic wake.
   private scheduleNotificationWake(): void {
     if (this.notificationWakeScheduled || !this.canWakeForNotifications()) return;
     this.notificationWakeScheduled = true;
     void this.trackActiveWork(async () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
-      this.notificationWakeScheduled = false;
-      if (this.canWakeForNotifications()) await this.runNotificationTurn();
-    });
-  }
-
-  private async runNotificationTurn(): Promise<void> {
-    const id = this.createTurnHistoryEntryId();
-    this.pendingAcceptedTurnHistoryEntryIds.add(id);
-    try {
-      await this.runLogicalTurn((logicalTurn) =>
-        this.runAndSettleTurn(logicalTurn, id, { notificationTurn: true }),
-      );
-    } catch (error) {
-      this.notificationWakePaused = true;
-      await this.recoverFailedNotificationTurn(id, error);
-    } finally {
-      this.pendingAcceptedTurnHistoryEntryIds.delete(id);
-      // A notification that arrived while this turn was being admitted could not wake it.
-      this.scheduleNotificationWake();
-    }
-  }
-
-  /** No client waits for an automatic turn, so its failure must end up in the snapshot. */
-  private async recoverFailedNotificationTurn(id: string, error: unknown): Promise<void> {
-    if (this.turns.has(id)) {
-      // Its receipt could not be settled even as failed.
-      this.invalidateProjection(error);
-      return;
-    }
-    try {
-      await this.enqueueMutation(async () => {
-        const item = this.appendNoticeTimelineItem(
-          `automatic-turn-failed-${randomUUID()}`,
-          Date.now(),
-          {
-            kind: "tau.turn.failed",
-            version: 1,
-            severity: "error",
-            subject: { type: "session" },
-            presentation: projectSessionProtocolNoticePresentation(
-              "failed to start automatic turn",
-              [formatErrorDiagnostic(error)],
-            ),
-            data: { reason: "runtime-error" },
-          },
-        );
-        await this.emitPatch("notice", [{ type: "timeline.append", item: structuredClone(item) }]);
+      await this.admit(async () => {
+        this.notificationWakeScheduled = false;
+        if (!this.canWakeForNotifications()) return;
+        try {
+          await this.start([], "notification");
+        } catch (error) {
+          this.notificationWakePaused = true;
+          await this.setIdle({ status: "failed", message: formatErrorDiagnostic(error) });
+        }
       });
-    } catch (recoveryError) {
-      this.invalidateProjection(
-        new AggregateError([error, recoveryError], "automatic turn failed"),
-      );
-    }
-  }
-
-  get canAcceptSteering(): boolean {
-    return this.runtime.isTurnRunning;
+    }).catch((error) => this.invalidateProjection(error));
   }
 
   get sessionId(): string {
-    return this.session.sessionId;
+    return this.runtime.sessionId;
   }
 
   get isDisposed(): boolean {
@@ -1175,252 +1070,231 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     };
   }
 
-  async record(
-    options: Omit<SessionProtocolRecordParams, "sessionId">,
-  ): Promise<SessionProtocolRecordResult> {
-    this.assertActive();
-    const historyEntryId =
-      options.historyEntryId === undefined
-        ? undefined
-        : normalizeExplicitHistoryEntryId(options.historyEntryId);
-    if (
-      historyEntryId !== undefined &&
-      (this.turns.has(historyEntryId) ||
-        this.pendingAcceptedTurnHistoryEntryIds.has(historyEntryId) ||
-        (this.persistedSnapshot &&
-          this.runtime.supervisor.transcript(this.sessionId).positions.has(historyEntryId)))
-    ) {
-      throw new Error(`history entry id '${historyEntryId}' belongs to an accepted turn`);
-    }
-    const recordOptions = historyEntryId === undefined ? undefined : { historyEntryId };
-    // During a turn, the text joins it and the turn owns any failure.
-    const userHistoryEntryId = this.runtime.isTurnRunning
-      ? await this.session.record(options.text, recordOptions)
-      : await this.runAgentStateMutation(() => this.session.record(options.text, recordOptions));
-    return {
-      snapshot: await this.snapshot(),
-      userHistoryEntryId,
-    };
-  }
-
-  async acceptTurn(
-    options: Omit<SessionProtocolRecordParams, "sessionId">,
-  ): Promise<SessionProtocolRecordResult> {
-    this.assertActive();
-    const userHistoryEntryId = this.createTurnHistoryEntryId(options.historyEntryId);
-    this.notificationWakePaused = false;
-    this.pendingAcceptedTurnHistoryEntryIds.add(userHistoryEntryId);
-    try {
-      await this.session.commitUserText(options.text, { historyEntryId: userHistoryEntryId });
-      return { snapshot: await this.snapshot(), userHistoryEntryId };
-    } catch (error) {
-      this.pendingAcceptedTurnHistoryEntryIds.delete(userHistoryEntryId);
-      this.cancelledAcceptedTurns.delete(userHistoryEntryId);
-      throw error;
-    }
-  }
-
-  private createTurnHistoryEntryId(preferredId?: string): string {
-    if (preferredId !== undefined) {
-      const normalizedId = normalizeExplicitHistoryEntryId(preferredId);
-      if (
-        this.turns.has(normalizedId) ||
-        this.pendingAcceptedTurnHistoryEntryIds.has(normalizedId) ||
-        (this.persistedSnapshot &&
-          this.runtime.supervisor.transcript(this.sessionId).positions.has(normalizedId)) ||
-        this.session.rawHistoryEntries.some((entry) => entry.id === normalizedId)
-      ) {
-        throw new Error(`turn '${normalizedId}' was already accepted`);
-      }
-      return normalizedId;
-    }
-
-    let id = `history-${randomUUID()}`;
-    const historyEntryIds = new Set(this.session.rawHistoryEntries.map((entry) => entry.id));
-    while (
-      this.turns.has(id) ||
-      this.pendingAcceptedTurnHistoryEntryIds.has(id) ||
-      historyEntryIds.has(id)
-    ) {
-      id = `history-${randomUUID()}`;
-    }
-    return id;
-  }
-
-  async runAcceptedTurn(userHistoryEntryId: string): Promise<SessionProtocolUserMessageTurnResult> {
-    const acceptedTurn = this.turns.get(userHistoryEntryId);
-    if (!acceptedTurn) throw new Error(`turn '${userHistoryEntryId}' was not accepted`);
-    if (acceptedTurn.state === "settled") {
-      throw new Error(`turn '${userHistoryEntryId}' was already settled`);
-    }
-    this.pendingAcceptedTurnHistoryEntryIds.delete(userHistoryEntryId);
-    const cancelled = this.cancelledAcceptedTurns.delete(userHistoryEntryId);
-    return await this.runLogicalTurn(async (logicalTurn) => {
-      logicalTurn.cancellationRequested = cancelled;
-      const turn = await this.runAndSettleTurn(logicalTurn, userHistoryEntryId, {
-        notificationTurn: false,
-      });
-      return { userHistoryEntryId, turn, response: logicalTurn.response };
-    });
-  }
-
-  private async runAndSettleTurn(
-    logicalTurn: ActiveLogicalTurn,
-    userHistoryEntryId: string,
-    { notificationTurn }: { notificationTurn: boolean },
-  ): Promise<SessionProtocolTurnOutcome> {
-    const outcome = notificationTurn
-      ? await this.runTurnNow(logicalTurn, { notificationHistoryEntryId: userHistoryEntryId })
-      : await this.runTurnNow(logicalTurn, { rootHistoryEntryId: userHistoryEntryId });
-    try {
-      await this.settleTurn(userHistoryEntryId, outcome);
-      return outcome;
-    } catch (error) {
-      // A receipt left running would block every later automatic turn.
-      this.notificationWakePaused = true;
-      const failed = await this.cleanupFailedTurn(userHistoryEntryId, error);
-      await this.settleTurn(userHistoryEntryId, failed);
-      return failed;
-    }
-  }
-
-  async runTurn(): Promise<SessionProtocolTurnOutcome> {
-    this.notificationWakePaused = false;
-    return await this.runLogicalTurn((logicalTurn) => this.runTurnNow(logicalTurn));
-  }
-
-  private async settleTurn(
-    userHistoryEntryId: string,
-    outcome: SessionProtocolTurnOutcome,
-  ): Promise<void> {
-    await this.enqueueMutation(async () => {
-      const existing = this.turns.get(userHistoryEntryId);
-      if (!existing) {
-        throw new Error(`turn '${userHistoryEntryId}' was not accepted`);
-      }
-      if (existing.state === "settled") {
-        if (isDeepStrictEqual(existing.outcome, outcome)) return;
-        throw new Error(`turn '${userHistoryEntryId}' was already settled`);
-      }
-      const turn: SessionProtocolTurnRecord = { userHistoryEntryId, state: "settled", outcome };
-      this.turns.set(userHistoryEntryId, turn);
-      const delta = await this.commitSnapshotPatch("assistant-message", [
-        { type: "turn.set", turn },
-      ]);
-      this.emitDelta(delta);
-    });
-  }
-
-  async retryTurn(): Promise<SessionProtocolTurnOutcome> {
-    const userMessage = this.session.rawHistoryEntries.findLast(
-      (entry) => entry.message.role === "user",
+  // Input decisions serialize across clients and automatic wakes. Runtime callbacks use the
+  // mutation queue independently, so an admission can wait for a user_message to be durable.
+  private admit<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.admissionQueue.then(operation);
+    this.admissionQueue = result.then(
+      () => undefined,
+      () => undefined,
     );
-    if (!userMessage) {
-      throw new SessionRetryUnavailableError("no user turn is available to retry");
-    }
-    return await this.runTurn();
+    return result;
   }
 
-  private async runLogicalTurn<T>(
-    execute: (logicalTurn: ActiveLogicalTurn) => Promise<T>,
-  ): Promise<T> {
+  async send({
+    text,
+    mode,
+    clientKey,
+  }: Omit<SessionProtocolSendParams, "sessionId">): Promise<SessionProtocolSendResult> {
     this.assertActive();
-    if (this.activeLogicalTurn) {
-      throw new Error("session turn is already active");
-    }
-    const logicalTurn: ActiveLogicalTurn = {
-      cancellationRequested: false,
-      response: "",
+    return await this.trackActiveWork(() =>
+      this.admit(async () => {
+        this.assertActive();
+        const { clientKeys } = this.committedSnapshot;
+        if (clientKey !== undefined && Object.hasOwn(clientKeys, clientKey)) {
+          return { messageId: clientKeys[clientKey]! };
+        }
+        if (this.maintenance) throw new SessionBusyError("session is compacting");
+        if (this.interrupted && this.isRunning) throw new SessionBusyError("session is stopping");
+        const messageId = `history-${randomUUID()}`;
+        if (mode === "record" && !this.isRunning) {
+          if (clientKey !== undefined) this.recording = { messageId, clientKey };
+          try {
+            await this.runtime.commitUserText(text, { historyEntryId: messageId });
+          } finally {
+            this.recording = undefined;
+          }
+        } else {
+          if (mode !== "record") this.assertSelectionAvailable();
+          const changes = (): SessionProtocolChange[] => {
+            const pending = this.committedSnapshot.pendingUserMessages.messages;
+            const input: SessionProtocolPendingUserMessage = { id: messageId, mode, text };
+            const messages =
+              mode === "queue"
+                ? [...pending, input]
+                : [
+                    ...pending.filter((item) => item.mode !== "queue"),
+                    input,
+                    ...pending.filter((item) => item.mode === "queue"),
+                  ];
+            const changes: SessionProtocolChange[] = [this.pendingChange(messages)];
+            if (clientKey !== undefined)
+              changes.push({ type: "client-key.set", clientKey, messageId });
+            return changes;
+          };
+          if (this.isRunning) {
+            await this.enqueueMutation(() => this.emitPatch("user-message", changes()));
+          } else {
+            await this.start(changes(), "input");
+          }
+        }
+        return { messageId };
+      }),
+    );
+  }
+
+  private pendingChange(messages: SessionProtocolPendingUserMessage[]): SessionProtocolChange {
+    return {
+      type: "pending.set",
+      pendingUserMessages: {
+        revision: this.committedSnapshot.pendingUserMessages.revision + 1,
+        messages,
+      },
     };
-    this.activeLogicalTurn = logicalTurn;
-    const run = execute(logicalTurn);
-    this.activeTurnPromise = run;
-    try {
-      return await run;
-    } finally {
-      if (this.activeTurnPromise === run) {
-        this.activeTurnPromise = undefined;
-        this.activeLogicalTurn = undefined;
-        await this.enqueueSnapshotResetIfChanged("assistant-message");
-        this.turnBecameIdle();
-      }
-    }
   }
 
-  /**
-   * Runs a turn rooted at an existing user message, or at the notification message the runtime
-   * commits under `notificationHistoryEntryId` once the turn has started.
-   */
-  private async runTurnNow(
-    logicalTurn: ActiveLogicalTurn,
-    root: { rootHistoryEntryId?: string; notificationHistoryEntryId?: string } = {},
-  ): Promise<SessionProtocolTurnOutcome> {
-    const { notificationHistoryEntryId } = root;
-    const rootHistoryEntryId =
-      notificationHistoryEntryId ?? this.findTurnRootUserMessage(root.rootHistoryEntryId).id;
-    if (logicalTurn.cancellationRequested) return abortedTurnOutcome();
-    try {
-      const result = await this.runtime.runTurn({ notificationHistoryEntryId });
-      if (result.terminalResult.aborted && this.draftAssistantMessage) {
-        await this.interruptDraftAssistantMessage();
-      }
-      await this.enqueueSnapshotResetIfChanged("assistant-message");
-      if (logicalTurn.cancellationRequested) return abortedTurnOutcome();
-      const { terminalResult } = result;
-      if (
-        turnOutcomeFromResult(terminalResult, terminalResult.finalMessage).status !== "completed"
-      ) {
-        this.notificationWakePaused = true;
-      }
-      return turnOutcomeFromResult(result, result.finalMessage);
-    } catch (error) {
-      this.notificationWakePaused = true;
-      // An automatic turn that failed before its message was saved has no turn to fail.
-      if (notificationHistoryEntryId && !this.turns.has(notificationHistoryEntryId)) throw error;
-      return await this.cleanupFailedTurn(rootHistoryEntryId, error);
-    }
-  }
-
-  private findTurnRootUserMessage(historyEntryId: string | undefined) {
-    const rootUserMessage = historyEntryId
-      ? this.session.rawHistoryEntries.find(
-          (entry) => entry.id === historyEntryId && entry.message.role === "user",
-        )
-      : this.session.rawHistoryEntries.findLast((entry) => entry.message.role === "user");
-    if (!rootUserMessage) {
-      throw new Error("cannot run a turn without a user message");
-    }
-    return rootUserMessage;
-  }
-
-  interruptTurn(): boolean {
+  async retry(): Promise<void> {
     this.assertActive();
-    for (const id of this.pendingAcceptedTurnHistoryEntryIds) this.cancelledAcceptedTurns.add(id);
-    const logicalTurn = this.activeLogicalTurn;
-    if (logicalTurn) {
-      logicalTurn.cancellationRequested = true;
+    await this.trackActiveWork(() =>
+      this.admit(async () => {
+        this.assertIdle();
+        this.assertSelectionAvailable();
+        if (!this.runtime.rawHistoryEntries.some((entry) => entry.message.role === "user")) {
+          throw new SessionRetryUnavailableError("no user message is available to retry");
+        }
+        await this.start([], "retry");
+      }),
+    );
+  }
+
+  private async start(
+    changes: SessionProtocolChange[],
+    source: "input" | "notification" | "retry",
+  ): Promise<void> {
+    await this.enqueueMutation(() =>
+      this.emitPatch("user-message", [
+        { type: "lifecycle.set", lifecycle: "running" },
+        { type: "idle-reason.set", idleReason: null },
+        ...changes,
+      ]),
+    );
+    this.notificationWakePaused = false;
+    this.interrupted = false;
+    void this.trackActiveWork(() => this.runLoop(source)).catch((error) =>
+      this.invalidateProjection(error),
+    );
+  }
+
+  private async runLoop(source: "input" | "notification" | "retry"): Promise<void> {
+    while (true) {
+      let reason: SessionProtocolIdleReason;
+      try {
+        const result = await this.runtime.runTurn({
+          ...(source === "notification"
+            ? { notificationHistoryEntryId: `history-${randomUUID()}` }
+            : {}),
+          retry: source === "retry",
+          pendingInput: this.pendingInput(source === "input"),
+        });
+        if (result.aborted && this.draftAssistantMessage)
+          await this.interruptDraftAssistantMessage();
+        reason = idleReasonFromResult(result);
+      } catch (error) {
+        reason = await this.cleanupFailure(error);
+      }
+      const done = await this.admit(async () => {
+        this.applyingInput.clear();
+        if (this.interrupted) reason = { status: "interrupted" };
+        const { messages } = this.committedSnapshot.pendingUserMessages;
+        if (reason.status === "completed" && messages.some((m) => m.mode !== "record"))
+          return false;
+        try {
+          await this.setIdle(reason);
+        } catch (error) {
+          await this.setIdle({ status: "failed", message: formatErrorDiagnostic(error) });
+        }
+        return true;
+      });
+      if (done) return;
+      source = "input";
     }
-    const interrupted =
-      this.runtime.interruptTurn() ||
-      Boolean(logicalTurn) ||
-      this.pendingAcceptedTurnHistoryEntryIds.size > 0;
-    if (interrupted) this.notificationWakePaused = true;
-    return interrupted;
+  }
+
+  private pendingInput(allowQueue: boolean) {
+    const peek = () => {
+      if (this.interrupted) return [];
+      const { messages } = this.committedSnapshot.pendingUserMessages;
+      const selected = messages.filter((m) => m.mode !== "queue");
+      if (allowQueue && !selected.some((m) => m.mode === "steer")) {
+        const queued = messages.find((m) => m.mode === "queue");
+        if (queued) selected.push(queued);
+      }
+      return selected.map(({ id, text, mode }) => ({
+        historyEntryId: id,
+        text,
+        record: mode === "record",
+      }));
+    };
+    return {
+      peek,
+      take: () =>
+        this.admit(async () => {
+          const selected = peek();
+          allowQueue = false;
+          for (const { historyEntryId } of selected) this.applyingInput.add(historyEntryId);
+          return selected;
+        }),
+    };
+  }
+
+  private async setIdle(idleReason: SessionProtocolIdleReason): Promise<void> {
+    this.notificationWakePaused = idleReason.status !== "completed";
+    for (const { id, text } of this.committedSnapshot.pendingUserMessages.messages) {
+      await this.runtime.commitUserText(text, { historyEntryId: id });
+    }
+    await this.enqueueMutation(() =>
+      this.emitPatch("assistant-message", [
+        { type: "idle-reason.set", idleReason },
+        { type: "lifecycle.set", lifecycle: "idle" },
+      ]),
+    );
+    this.scheduleNotificationWake();
+  }
+
+  async cancelPendingMessages(): Promise<SessionProtocolCancelPendingMessagesResult> {
+    this.assertActive();
+    return await this.admit(() => this.cancelPending());
+  }
+
+  private async cancelPending(): Promise<SessionProtocolCancelPendingMessagesResult> {
+    return await this.enqueueMutation(async () => {
+      const { messages } = this.committedSnapshot.pendingUserMessages;
+      const keep = ({ id, mode }: SessionProtocolPendingUserMessage) =>
+        mode === "record" || this.applyingInput.has(id);
+      const cancelled = messages.filter((message) => !keep(message));
+      if (cancelled.length > 0) {
+        const remaining = messages.filter(keep);
+        await this.emitPatch("user-message", [this.pendingChange(remaining)]);
+      }
+      return { cancelled: structuredClone(cancelled) };
+    });
+  }
+
+  async interrupt(): Promise<SessionProtocolInterruptResult> {
+    this.assertActive();
+    return await this.admit(async () => {
+      const { cancelled } = await this.cancelPending();
+      const interrupted = this.stopMain();
+      return { interrupted, cancelled };
+    });
+  }
+
+  private stopMain(): boolean {
+    if (this.maintenance) {
+      this.maintenance.abort();
+      return true;
+    }
+    if (!this.isRunning) return false;
+    this.interrupted = true;
+    this.notificationWakePaused = true;
+    this.runtime.interruptTurn();
+    return true;
   }
 
   interruptActiveWork(): boolean {
-    for (const id of this.pendingAcceptedTurnHistoryEntryIds) this.cancelledAcceptedTurns.add(id);
-    const logicalTurn = this.activeLogicalTurn;
-    if (logicalTurn) {
-      logicalTurn.cancellationRequested = true;
-    }
-    const interruptedTurn =
-      this.runtime.interruptTurn() ||
-      Boolean(logicalTurn) ||
-      this.pendingAcceptedTurnHistoryEntryIds.size > 0;
-    // Only stopping the main agent pauses automatic turns, not cancelling side work.
-    if (interruptedTurn) this.notificationWakePaused = true;
-    let interrupted = interruptedTurn;
+    let interrupted = this.stopMain();
+    // A shutdown can race with the write that admits the first input.
+    if (!interrupted) void this.admit(async () => this.stopMain());
     for (const abortController of this.activeWorkAbortControllers) {
       if (!abortController.signal.aborted) {
         abortController.abort();
@@ -1431,69 +1305,10 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   }
 
   async waitForActiveWork(): Promise<void> {
-    await Promise.allSettled([
-      ...(this.activeTurnPromise ? [this.activeTurnPromise] : []),
-      ...this.activeWorkPromises,
-    ]);
+    await this.admissionQueue;
+    while (this.activeWorkPromises.size) await Promise.allSettled([...this.activeWorkPromises]);
     await this.mutationQueue;
-  }
-
-  requestTurnBoundaryStop(): boolean {
-    this.assertActive();
-    return this.runtime.requestTurnBoundaryStop();
-  }
-
-  cancelTurnBoundaryStop(): boolean {
-    this.assertActive();
-    return this.runtime.cancelTurnBoundaryStop();
-  }
-
-  steer(text: string): {
-    id: string;
-    applied: Promise<HostedSteeringAssociation>;
-    result: Promise<HostedSteeringResult>;
-  } {
-    this.assertActive();
-    if (this.runtime.isTurnRunning) {
-      const submission = this.runtime.steer(text);
-      return {
-        id: submission.id,
-        applied: submission.applied.then((association) => ({
-          userHistoryEntryId: association.historyEntryId,
-        })),
-        result: submission.result.then(
-          async (association) => {
-            const turn = turnOutcomeFromResult(association.result, association.result.finalMessage);
-            await this.settleTurn(association.historyEntryId, turn);
-            return {
-              userHistoryEntryId: association.historyEntryId,
-              turn,
-              response:
-                association.result.finalMessage?.content
-                  .filter((block) => block.type === "text")
-                  .map((block) => block.text)
-                  .join("") ?? "",
-            };
-          },
-          async (error) => {
-            const association = await submission.applied;
-            await this.settleTurn(association.historyEntryId, {
-              status: "failed",
-              stopReason: "error",
-              errorMessage: formatErrorDiagnostic(error),
-            });
-            throw error;
-          },
-        ),
-      };
-    }
-
-    throw new Error("cannot steer without an active turn");
-  }
-
-  cancelSteering(): ReturnType<ChatRuntime["cancelSteering"]> {
-    this.assertActive();
-    return this.runtime.cancelSteering();
+    this.assertProjectionValid();
   }
 
   async exec(
@@ -1536,63 +1351,56 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     },
   ): Promise<SessionProtocolSampleResult> {
     this.assertActive();
+    this.assertSelectionAvailable();
     return await this.runActiveWork(
       async (signal) => ({
-        message: await this.session.sample({ ...options, signal }),
+        message: await this.runtime.sample({ ...options, signal }),
       }),
       options.signal,
     );
+  }
+
+  private settingsSnapshot(): SessionProtocolSnapshot["settings"] {
+    return {
+      autoCompactThresholdTokens: this.runtime.autoCompactOverrideTokens,
+      effectiveAutoCompactThresholdTokens: getEffectiveAutoCompactThresholdTokens(
+        this.runtime.agent.spec.model.model.contextWindow,
+        this.runtime.agent.spec.autoCompactThresholdTokens,
+      ),
+      personaId: this.runtime.persona.id,
+      ...(this.runtime.persona.settings.reasoning !== undefined
+        ? { reasoning: this.runtime.persona.settings.reasoning }
+        : {}),
+      ...(this.runtime.persona.settings.serviceTier !== undefined
+        ? { serviceTier: this.runtime.persona.settings.serviceTier }
+        : {}),
+      notifications: this.runtime.notifications !== undefined,
+    };
   }
 
   async setAutoCompactThreshold(
     thresholdTokens: number | null,
   ): Promise<SessionProtocolSettingsUpdateResult> {
     parseAutoCompactThresholdTokens(thresholdTokens);
-    this.assertActive();
-    return await this.enqueueConfigurationMutation(async () => {
-      const fromRevision = this.committedSnapshot.revision;
-      this.runtime.setAutoCompactThreshold(thresholdTokens);
-      const snapshot = await this.commitSnapshot();
-      if (snapshot.revision !== fromRevision) {
-        this.emitDelta(
-          createSessionProtocolDeltaMessage({
-            sessionId: snapshot.sessionId,
-            fromRevision,
-            toRevision: snapshot.revision,
-            cause: { type: "configuration" },
-            delta: {
-              type: "snapshot.patch",
-              changes: [{ type: "settings.set", settings: snapshot.settings }],
-            },
-          }),
-        );
-      }
-      return { revision: snapshot.revision, settings: snapshot.settings };
-    });
+    return await this.updateSettings(() => this.runtime.setAutoCompactThreshold(thresholdTokens));
   }
 
   async setReasoning(reasoning: ReasoningEffort): Promise<SessionProtocolSettingsUpdateResult> {
+    return await this.updateSettings(() => {
+      this.runtime.setReasoning(reasoning);
+      this.bootstrap = { ...this.bootstrap, persona: clonePersona(this.runtime.persona) };
+    });
+  }
+
+  private async updateSettings(update: () => void): Promise<SessionProtocolSettingsUpdateResult> {
     this.assertActive();
     return await this.enqueueConfigurationMutation(async () => {
-      const fromRevision = this.committedSnapshot.revision;
-      this.runtime.setReasoning(reasoning);
-      this.bootstrap.persona.settings.reasoning = reasoning;
-      const snapshot = await this.commitSnapshot();
-      if (snapshot.revision !== fromRevision) {
-        this.emitDelta(
-          createSessionProtocolDeltaMessage({
-            sessionId: snapshot.sessionId,
-            fromRevision,
-            toRevision: snapshot.revision,
-            cause: { type: "configuration" },
-            delta: {
-              type: "snapshot.patch",
-              changes: [{ type: "settings.set", settings: snapshot.settings }],
-            },
-          }),
-        );
+      update();
+      const settings = this.settingsSnapshot();
+      if (!isDeepStrictEqual(settings, this.committedSnapshot.settings)) {
+        await this.emitPatch("configuration", [{ type: "settings.set", settings }]);
       }
-      return { revision: snapshot.revision, settings: snapshot.settings };
+      return { revision: this.committedSnapshot.revision, settings };
     });
   }
 
@@ -1601,29 +1409,29 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     overrides?: SessionProtocolPersonaOverrides,
   ): Promise<SessionProtocolSnapshot> {
     this.assertActive();
-    return await this.enqueueMutation(async () => {
-      const selectedPersona = resolvePersonaSelection(
-        this.bootstrap.personas,
-        this.bootstrap.config.defaultPersona,
-        personaId,
-        overrides,
-      );
-      try {
+    return await this.admit(() =>
+      this.enqueueConfigurationMutation(async () => {
+        this.assertIdle();
+        const selectedPersona = resolvePersonaSelection(
+          this.bootstrap.personas,
+          this.bootstrap.config.defaultPersona,
+          personaId,
+          overrides,
+        );
         this.runtime.setPersona(selectedPersona);
         this.runtime.setAutoCompactThreshold(overrides?.autoCompactThresholdTokens ?? null);
-        this.bootstrap = { ...this.bootstrap, persona: clonePersona(selectedPersona) };
-        const snapshot = await this.commitSnapshot();
-        this.emitSnapshotReset("configuration", snapshot);
-        return snapshot;
-      } catch (error) {
-        this.invalidateProjection(error);
-        throw error;
-      }
-    });
+        this.bootstrap = {
+          ...this.bootstrap,
+          persona: clonePersona(selectedPersona),
+          selectionError: undefined,
+        };
+        return await this.commitConfiguration();
+      }),
+    );
   }
 
   async reload(): Promise<SessionProtocolReloadResult> {
-    this.assertActive();
+    this.assertIdle();
     return await this.trackActiveWork(async () => {
       const runtimeContext = await this.executionEnvironment.inspectSession({
         includeAgentContext: this.includeAgentContext,
@@ -1635,53 +1443,54 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       }
 
       const personas = runtimeConfig.personas.map(clonePersona);
-      return await this.enqueueConfigurationMutation(async () => {
-        const currentPersonaId = this.runtime.persona.id.toLowerCase();
-        const nextPersona = clonePersona(
-          personas.find((persona) => persona.id.toLowerCase() === currentPersonaId) ?? personas[0]!,
-        );
-        if (nextPersona.id.toLowerCase() === currentPersonaId) {
-          nextPersona.settings = structuredClone(this.runtime.persona.settings);
-        }
-        this.runtime.setRuntimeConfig(
-          runtimeConfig.config,
-          runtimeConfig.bootstrap.modelResolver.resolveModel,
-        );
-        this.runtime.updatePromptContext(
-          createRuntimePromptContext(runtimeContext.promptBootstrap, runtimeConfig.skills),
-        );
-        this.runtime.setPersona(nextPersona);
-        this.bootstrap = {
-          persona: clonePersona(nextPersona),
-          discoveredSkills: structuredClone(runtimeConfig.skills),
-          personas: personas.map(clonePersona),
-          prompts: promptReferences(runtimeConfig.prompts),
-          modelResolver: runtimeConfig.bootstrap.modelResolver.resolveModel,
-          config: runtimeConfig.config,
-        };
+      return await this.admit(() =>
+        this.enqueueConfigurationMutation(async () => {
+          this.assertIdle();
+          const selection = restoreSelection(
+            this.committedSnapshot,
+            personas,
+            runtimeConfig.bootstrap.modelResolver,
+          );
+          this.runtime.setRuntimeConfig(
+            runtimeConfig.config,
+            runtimeConfig.bootstrap.modelResolver.resolveModel,
+          );
+          this.runtime.updatePromptContext(
+            createRuntimePromptContext(runtimeContext.promptBootstrap, runtimeConfig.skills),
+          );
+          this.runtime.setPersona(selection.persona);
+          this.bootstrap = {
+            ...selection,
+            discoveredSkills: structuredClone(runtimeConfig.skills),
+            personas: personas.map(clonePersona),
+            prompts: promptReferences(runtimeConfig.prompts),
+            modelResolver: runtimeConfig.bootstrap.modelResolver.resolveModel,
+            config: runtimeConfig.config,
+          };
 
-        this.catalog = createContentCatalogSnapshot(this.bootstrap, this.catalog.mcp);
+          this.catalog = createContentCatalogSnapshot(this.bootstrap, this.catalog.mcp);
 
-        const snapshot = await this.commitSnapshot();
-        this.emitSnapshotReset("configuration", snapshot);
-        return {
-          snapshot,
-          warnings: [
-            ...runtimeConfig.warnings,
-            ...(this.catalog.mcp.status === "available" &&
-            !isDeepStrictEqual(this.boundMcpServers, runtimeConfig.config.mcpServers)
-              ? [
-                  "MCP configuration changed; new definitions take effect after this session unloads and is opened again.",
-                ]
-              : []),
-          ],
-          counts: {
-            personas: runtimeConfig.personas.length,
-            prompts: runtimeConfig.prompts.length,
-            skills: runtimeConfig.skills.length,
-          },
-        };
-      });
+          const snapshot = await this.commitConfiguration();
+          return {
+            snapshot,
+            warnings: [
+              ...runtimeConfig.warnings,
+              ...(selection.selectionError ? [selection.selectionError] : []),
+              ...(this.catalog.mcp.status === "available" &&
+              !isDeepStrictEqual(this.boundMcpServers, runtimeConfig.config.mcpServers)
+                ? [
+                    "MCP configuration changed; new definitions take effect after this session unloads and is opened again.",
+                  ]
+                : []),
+            ],
+            counts: {
+              personas: runtimeConfig.personas.length,
+              prompts: runtimeConfig.prompts.length,
+              skills: runtimeConfig.skills.length,
+            },
+          };
+        }),
+      );
     });
   }
 
@@ -1743,18 +1552,21 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
   async compact(): Promise<SessionProtocolCompactResult> {
     this.assertActive();
-    if (this.isTurnRunning) throw new Error("cannot compact while a turn is running");
-    return await this.runAgentStateMutation(() =>
-      this.runMaintenance(async (signal) => {
-        await this.session.compact({ signal });
+    return await this.trackActiveWork(async () => {
+      const controller = await this.admit(async () => {
+        this.assertIdle();
+        this.assertSelectionAvailable();
+        this.maintenance = new AbortController();
+        return this.maintenance;
+      });
+      try {
+        await this.runAgentStateMutation(() => this.runtime.compact({ signal: controller.signal }));
         return { snapshot: await this.snapshot() };
-      }),
-    );
-  }
-
-  private async runMaintenance<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    this.assertActive();
-    return await this.runActiveWork(operation);
+      } finally {
+        this.maintenance = undefined;
+        this.scheduleNotificationWake();
+      }
+    });
   }
 
   private async runExec<T>(
@@ -1809,13 +1621,14 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
   async interruptSubagent(subagentId: string): Promise<SessionProtocolInterruptSubagentResult> {
     this.assertActive();
-    return { found: await this.session.interruptSubagent(subagentId) };
+    return { found: await this.runtime.interruptSubagent(subagentId) };
   }
 
   async createEphemeralContext(
     options: Omit<SessionProtocolEphemeralCreateParams, "sessionId">,
   ): Promise<SessionProtocolEphemeralCreateResult> {
     this.assertActive();
+    this.assertSelectionAvailable();
     return await this.runActiveWork(async (signal) => {
       const contextId = `ephemeral-${randomUUID()}`;
       const cwd = resolve(this.runtime.promptContext.cwd, options.workingDirectory ?? ".");
@@ -1843,7 +1656,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         emitUpdate: (threadId, update) => {
           this.emitEphemeral(
             createSessionProtocolEphemeralMessage({
-              sessionId: this.session.sessionId,
+              sessionId: this.runtime.sessionId,
               event: {
                 type: "ephemeral-agent.thread-update",
                 contextId,
@@ -1889,56 +1702,88 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     return await this.enqueueMutation(() => this.commitProjectedSnapshot());
   }
 
-  async reconcileRecoveredState(recovery: AgentStateRecovery): Promise<void> {
-    this.assertActive();
-    const restored = await this.runtime.restoreSubagents([...this.agents.values()]);
+  transcript(id: string) {
+    return sessionTranscript(this.committedSnapshot, id);
+  }
+  readAgent(id: string) {
+    return readAgent(this.committedSnapshot, id);
+  }
+
+  async reconcileRecoveredState(): Promise<void> {
+    await this.emitPatch({ type: "resync" }, recoveryChanges(this.committedSnapshot));
+    const recovery = this.runtime.restoreState(this.readAgent(this.sessionId)!);
+    const { idleReason } = this.committedSnapshot;
+    this.notificationWakePaused = idleReason !== null && idleReason.status !== "completed";
+    const restored = await this.runtime.restoreSubagents(
+      Object.values(this.committedSnapshot.agents),
+    );
     await this.enqueueMutation(async () => {
-      for (const agent of restored) this.agents.set(agent.id, agent);
-      // A subagent whose conversation cannot be found or rebuilt cannot continue, so the
-      // snapshot commit below removes it.
-      for (const id of this.agents.keys()) {
-        if (this.session.hasSubagent(id)) continue;
-        this.appendNoticeTimelineItem(`subagent-unavailable-${id}`, Date.now(), {
-          kind: "tau.subagent.unavailable",
-          version: 1,
-          severity: "warn",
-          subject: { type: "session" },
-          presentation: projectSessionProtocolNoticePresentation("subagent could not be reopened", [
-            id,
-          ]),
-          data: { id },
+      const snapshot = this.committedSnapshot;
+      const changes = this.configurationChanges();
+      if (recovery.recoveredToolResults.length) {
+        // Legacy sessions can be missing results in the middle of the conversation.
+        const saved = new Set(snapshot.messages.map((m) => m.id));
+        let after = "system";
+        for (const entry of recovery.state.historyEntries) {
+          if (!saved.has(entry.id))
+            changes.push({ type: "message.insert", after, message: storedMessage(entry) });
+          after = entry.id;
+        }
+      }
+      for (const agent of restored) {
+        if (!isDeepStrictEqual(snapshot.agents[agent.id], agent))
+          changes.push({ type: "agent.set", agent });
+      }
+      let sequence = snapshot.timeline.sequence;
+      for (const id of Object.keys(snapshot.agents)) {
+        if (this.runtime.hasSubagent(id)) continue;
+        changes.push({ type: "agent.remove", id });
+        for (const facet of Object.values(snapshot.facets)) {
+          if (facet.subject.type === "agent" && facet.subject.id === id)
+            changes.push({ type: "facet.remove", id: facet.id });
+        }
+        for (const item of snapshot.timeline.items) {
+          if (
+            item.type === "notice" &&
+            item.notice.subject.type === "agent" &&
+            item.notice.subject.id === id
+          )
+            changes.push({ type: "timeline.remove", id: item.id });
+        }
+        changes.push({
+          type: "timeline.append",
+          item: {
+            id: `subagent-unavailable-${id}`,
+            type: "notice",
+            createdAt: Date.now(),
+            sequence: ++sequence,
+            notice: {
+              kind: "tau.subagent.unavailable",
+              version: 1,
+              severity: "warn",
+              subject: { type: "session" },
+              presentation: projectSessionProtocolNoticePresentation(
+                "subagent could not be reopened",
+                [id],
+              ),
+              data: { id },
+            },
+          },
         });
       }
       const recoveredTools: Array<{
         tool: Exclude<SessionProtocolToolRun, { status: "streaming" }>;
         result: AgentStateRecovery["recoveredToolResults"][number];
       }> = [];
-      for (const recovered of recovery.recoveredToolResults) {
-        const tool = this.tools.get(recovered.message.toolCallId);
-        if (!tool || tool.status === "streaming") {
-          continue;
-        }
-        const nextTool: Exclude<SessionProtocolToolRun, { status: "streaming" }> =
-          tool.status === "queued" || tool.status === "running"
-            ? {
-                ...tool,
-                status: "cancelled",
-                finishedAt: recovered.message.timestamp,
-                resultMessageId: recovered.historyEntryId,
-                error: "Tool completion status is unknown after session recovery.",
-              }
-            : { ...tool, resultMessageId: recovered.historyEntryId };
-        this.tools.set(tool.id, nextTool);
-        recoveredTools.push({ tool: nextTool, result: recovered });
-      }
+      const unknown = new Set(recovery.recoveredToolResults.map((r) => r.historyEntryId));
       // A result saved after its assistant message but before the card was linked is already in
       // the conversation, so only the card and searchable history still need it.
       const unlinkedResults = new Map(
-        this.session.rawHistoryEntries.flatMap(({ id, message }) =>
+        this.runtime.rawHistoryEntries.flatMap(({ id, message }) =>
           message.role === "toolResult" ? [[message.toolCallId, { id, message }] as const] : [],
         ),
       );
-      for (const tool of this.tools.values()) {
+      for (const tool of Object.values(snapshot.tools)) {
         if (tool.status === "streaming" || tool.resultMessageId !== undefined) continue;
         const result = unlinkedResults.get(tool.toolCallId);
         if (!result) continue;
@@ -1946,18 +1791,26 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           tool.status === "queued" || tool.status === "running"
             ? {
                 ...tool,
-                status: result.message.isError ? "failed" : "succeeded",
+                status: unknown.has(result.id)
+                  ? "cancelled"
+                  : result.message.isError
+                    ? "failed"
+                    : "succeeded",
+                ...(unknown.has(result.id)
+                  ? { error: "Tool completion status is unknown after session recovery." }
+                  : {}),
                 finishedAt: result.message.timestamp,
                 resultMessageId: result.id,
               }
             : { ...tool, resultMessageId: result.id };
-        this.tools.set(tool.id, nextTool);
+        changes.push({ type: "tool.set", tool: nextTool });
         recoveredTools.push({
           tool: nextTool,
           result: { historyEntryId: result.id, message: result.message },
         });
       }
-      await this.commitSnapshot({ removeMissingAgents: true });
+      await this.emitPatch({ type: "resync" }, changes);
+      this.removeMissingSubagentActivities();
       for (const { tool, result } of recoveredTools) {
         await this.appendToolHistory(tool, result.historyEntryId, result.message);
       }
@@ -2001,7 +1854,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     }
     this.ephemeralAgentSessions.clear();
     try {
-      this.session.dispose();
+      this.runtime.dispose();
     } catch (error) {
       errors.push(error);
     }
@@ -2030,173 +1883,25 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     if (error) throw error;
   }
 
-  private async commitSnapshot(
-    options: { removeMissingAgents?: boolean; through?: string } = {},
-  ): Promise<SessionProtocolSnapshot> {
-    this.assertNotDisposed();
-    this.reconcileProjections(options);
-    const draft = this.buildSnapshotDraft();
-
-    const snapshot: SessionProtocolSnapshot = {
-      ...draft,
-      revision: this.nextSnapshotRevision(draft),
-    };
-    if (this.persistedSnapshot && isDeepStrictEqual(this.persistedSnapshot, snapshot)) {
-      if (options.removeMissingAgents) {
-        this.removeMissingSubagentActivities();
-      }
-      return cloneSessionProtocolSnapshot(this.committedSnapshot);
-    }
-
-    await this.store.commitSessionSnapshot(snapshot, {
-      expectedRevision: this.persistedSnapshot?.revision ?? 0,
-      through: options.through,
-    });
-    this.persistedSnapshot = cloneSessionProtocolSnapshot(snapshot);
-    this.committedSnapshot = cloneSessionProtocolSnapshot(snapshot);
-    if (options.removeMissingAgents) {
-      this.removeMissingSubagentActivities();
-    }
-    return cloneSessionProtocolSnapshot(snapshot);
-  }
-
   private async commitProjectedSnapshot(): Promise<SessionProtocolSnapshot> {
     this.assertNotDisposed();
-    const snapshot = cloneSessionProtocolSnapshot(this.committedSnapshot);
-    if (this.persistedSnapshot && isDeepStrictEqual(this.persistedSnapshot, snapshot)) {
-      return snapshot;
+    if (!this.persistedRevision) {
+      await this.store.commitSessionSnapshot(this.committedSnapshot, { expectedRevision: 0 });
+      this.persistedRevision = this.committedSnapshot.revision;
     }
-
-    await this.store.commitSessionSnapshot(snapshot, {
-      expectedRevision: this.persistedSnapshot?.revision ?? 0,
-    });
-    this.persistedSnapshot = cloneSessionProtocolSnapshot(snapshot);
-    return snapshot;
+    return cloneSessionProtocolSnapshot(this.committedSnapshot);
   }
 
-  private async commitSnapshotPatch(
-    cause: LocalDeltaCause,
-    changes: SessionProtocolChange[],
-  ): Promise<SessionProtocolDeltaMessage> {
-    this.assertNotDisposed();
-    const current = this.committedSnapshot;
-    const delta = createSessionProtocolDeltaMessage({
-      sessionId: current.sessionId,
-      fromRevision: current.revision,
-      toRevision: current.revision + 1,
-      cause: normalizeDeltaCause(cause),
-      delta: { type: "snapshot.patch", changes },
-    });
-    const snapshot = applySessionProtocolDelta(current, delta);
-    await this.store.commitSessionSnapshot(snapshot, {
-      expectedRevision: this.persistedSnapshot?.revision ?? 0,
-    });
-    this.persistedSnapshot = cloneSessionProtocolSnapshot(snapshot);
-    this.committedSnapshot = cloneSessionProtocolSnapshot(snapshot);
-    return delta;
+  async saveWorker(id: string, state: Parameters<SubagentStateStore["save"]>[1], through?: string) {
+    if (id !== state.agentId) throw new Error("mismatched worker id");
+    await this.enqueueMutation(() =>
+      this.emitPatch("agent-run", workerChanges(this.committedSnapshot, state, through)),
+    );
   }
 
-  private reconcileProjections(options: { removeMissingAgents?: boolean } = {}): void {
-    const messageIds = new Set(this.session.rawHistoryEntries.map((entry) => entry.id));
-    messageIds.add("system");
-    if (this.draftAssistantMessage) {
-      messageIds.add(this.draftAssistantMessage.id);
-    }
-
-    for (const [id, tool] of this.tools) {
-      const messageId = tool.status === "streaming" ? tool.origin.messageId : tool.call.messageId;
-      if (
-        !messageIds.has(messageId) ||
-        (tool.status !== "streaming" &&
-          tool.resultMessageId !== undefined &&
-          !messageIds.has(tool.resultMessageId))
-      ) {
-        this.tools.delete(id);
-      }
-    }
-    if (options.removeMissingAgents) {
-      for (const id of this.agents.keys()) {
-        if (!this.session.hasSubagent(id)) {
-          this.agents.delete(id);
-          this.agentCostTotals.delete(id);
-        }
-      }
-    }
-
-    for (const id of this.operations.keys()) {
-      const hasTimelineItem = this.timeline.items.some(
-        (item) => item.type === "operation" && item.operationId === id,
-      );
-      if (!hasTimelineItem) {
-        this.operations.delete(id);
-      }
-    }
-
-    this.timeline.items = this.timeline.items.filter((item) => {
-      switch (item.type) {
-        case "message":
-          return messageIds.has(item.messageId);
-        case "tool":
-          return this.tools.has(item.toolId);
-        case "notice":
-          return (
-            item.notice.subject.type === "session" ||
-            (item.notice.subject.type === "message" && messageIds.has(item.notice.subject.id)) ||
-            (item.notice.subject.type === "tool" && this.tools.has(item.notice.subject.id)) ||
-            (item.notice.subject.type === "agent" && this.agents.has(item.notice.subject.id)) ||
-            (item.notice.subject.type === "operation" &&
-              this.operations.has(item.notice.subject.id))
-          );
-        case "operation":
-          return this.operations.has(item.operationId);
-      }
-      return false;
-    });
-
-    for (const [id, facet] of this.facets) {
-      const subjectExists =
-        facet.subject.type === "session" ||
-        (facet.subject.type === "message" && messageIds.has(facet.subject.id)) ||
-        (facet.subject.type === "tool" && this.tools.has(facet.subject.id)) ||
-        (facet.subject.type === "agent" && this.agents.has(facet.subject.id)) ||
-        (facet.subject.type === "operation" && this.operations.has(facet.subject.id));
-      if (!subjectExists) {
-        this.facets.delete(id);
-      }
-    }
-  }
-
-  private buildSnapshotDraft(): Omit<SessionProtocolSnapshot, "revision"> {
-    const messages = this.buildProtocolMessages();
-    const agentState = this.session.snapshot();
+  private configuration() {
     return {
-      sessionId: this.session.sessionId,
-      attributes: structuredClone(this.attributes),
-      createdAt: this.createdAt,
-      agentState: {
-        revision: agentState.revision,
-        modelContextKey: agentState.modelContextKey,
-        ...(agentState.usageCheckpoint
-          ? { usageCheckpoint: { ...agentState.usageCheckpoint } }
-          : {}),
-      },
-      lifecycle: this.activeLogicalTurn || this.runtime.isTurnRunning ? "running" : "idle",
-      costTotal: this.costTotal,
-      settings: {
-        autoCompactThresholdTokens: this.runtime.autoCompactOverrideTokens,
-        effectiveAutoCompactThresholdTokens: getEffectiveAutoCompactThresholdTokens(
-          this.runtime.agent.spec.model.model.contextWindow,
-          this.runtime.agent.spec.autoCompactThresholdTokens,
-        ),
-        personaId: this.runtime.persona.id,
-        ...(this.runtime.persona.settings.reasoning !== undefined
-          ? { reasoning: this.runtime.persona.settings.reasoning }
-          : {}),
-        ...(this.runtime.persona.settings.serviceTier !== undefined
-          ? { serviceTier: this.runtime.persona.settings.serviceTier }
-          : {}),
-        notifications: this.runtime.notifications !== undefined,
-      },
+      settings: this.settingsSnapshot(),
       bootstrap: {
         model: modelSnapshotFromModel(this.runtime.persona.model),
         prompt: {
@@ -2207,19 +1912,35 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         },
       },
       catalog: structuredClone(this.catalog),
-      executionEnvironment: this.executionEnvironment.snapshot(),
-      messages,
-      turns: Object.fromEntries(this.turns),
-      timeline: structuredClone(this.timeline),
-      tools: Object.fromEntries(this.tools),
-      operations: Object.fromEntries(this.operations),
-      agents: Object.fromEntries(this.agents),
-      facets: Object.fromEntries(this.facets),
     };
   }
 
-  private buildProtocolMessages(): SessionProtocolMessage[] {
-    const systemMessage: SessionProtocolMessage = {
+  private configurationChanges(): SessionProtocolChange[] {
+    const { settings, bootstrap, catalog } = this.configuration();
+    const previous = this.committedSnapshot;
+    const changes: SessionProtocolChange[] = [];
+    if (
+      !isDeepStrictEqual(previous.bootstrap, bootstrap) ||
+      !isDeepStrictEqual(previous.catalog, catalog)
+    )
+      changes.push({ type: "configuration.set", bootstrap, catalog });
+    if (!isDeepStrictEqual(previous.settings, settings))
+      changes.push({ type: "settings.set", settings });
+    const state = this.agentStateChange();
+    if (!isDeepStrictEqual(previous.agentState, state.agentState)) changes.push(state);
+    const message = this.systemMessage();
+    if (!isDeepStrictEqual(previous.messages[0], message))
+      changes.push({ type: "message.replace", message });
+    return changes;
+  }
+
+  private async commitConfiguration() {
+    await this.emitPatch("configuration", this.configurationChanges());
+    return cloneSessionProtocolSnapshot(this.committedSnapshot);
+  }
+
+  private systemMessage(): SessionProtocolMessage {
+    return {
       id: "system",
       state: "committed",
       modelVisible: true,
@@ -2229,22 +1950,6 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         timestamp: 0,
       },
     };
-    const historyMessages = this.session.rawHistoryEntries.map((entry): SessionProtocolMessage => {
-      if (!isCoreMessage(entry.message)) {
-        throw new Error("agent history contains an invalid message");
-      }
-      return {
-        id: entry.id,
-        state: this.messageStates.get(entry.id) ?? "committed",
-        modelVisible: true,
-        message: entry.message,
-      };
-    });
-    return [
-      systemMessage,
-      ...historyMessages,
-      ...(this.draftAssistantMessage ? [structuredClone(this.draftAssistantMessage)] : []),
-    ];
   }
 
   private nextTimelineItemBase(
@@ -2255,34 +1960,28 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     sequence: number;
     createdAt: number;
   } {
-    this.timeline.sequence += 1;
-    return { id, sequence: this.timeline.sequence, createdAt };
+    return { id, createdAt, sequence: this.committedSnapshot.timeline.sequence + 1 };
   }
 
-  private appendMessageTimelineItem(
-    messageId: string,
-    createdAt: number,
-  ): SessionProtocolTimelineItem {
+  private messageTimelineItem(messageId: string, createdAt: number): SessionProtocolTimelineItem {
     const item: SessionProtocolTimelineItem = {
       ...this.nextTimelineItemBase(`timeline-message-${messageId}`, createdAt),
       type: "message",
       messageId,
     };
-    this.timeline.items.push(item);
     return item;
   }
 
-  private appendToolTimelineItem(toolId: string, createdAt: number): SessionProtocolTimelineItem {
+  private toolTimelineItem(toolId: string, createdAt: number): SessionProtocolTimelineItem {
     const item: SessionProtocolTimelineItem = {
       ...this.nextTimelineItemBase(`timeline-tool-${toolId}`, createdAt),
       type: "tool",
       toolId,
     };
-    this.timeline.items.push(item);
     return item;
   }
 
-  private appendNoticeTimelineItem(
+  private noticeTimelineItem(
     id: string,
     createdAt: number,
     notice: SessionProtocolTimelineNotice,
@@ -2292,100 +1991,39 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       type: "notice",
       notice,
     };
-    this.timeline.items.push(item);
     return item;
   }
 
-  private appendTurnFailureTimelineItem(
-    historyEntryId: string,
-    failure: TurnFailureNotice,
-  ): SessionProtocolTimelineItem {
-    const blocked = failure.reason === "auto-compaction-failed";
-    return this.appendNoticeTimelineItem(
-      `turn-${blocked ? "blocked" : "failed"}-${randomUUID()}`,
-      Date.now(),
-      {
-        kind: blocked ? "tau.turn.blocked" : "tau.turn.failed",
-        version: 1,
-        severity: "error",
-        subject: { type: "message", id: historyEntryId },
-        presentation: projectSessionProtocolNoticePresentation(
-          blocked ? "turn blocked" : "turn failed",
-          [failure.message],
-        ),
-        data: { reason: failure.reason },
-      },
-    );
-  }
-
-  private appendOperationTimelineItem(
-    operation: SessionProtocolOperation,
-  ): SessionProtocolTimelineItem {
+  private operationTimelineItem(operation: SessionProtocolOperation): SessionProtocolTimelineItem {
     const item: SessionProtocolTimelineItem = {
       ...this.nextTimelineItemBase(`timeline-operation-${operation.id}`, operation.startedAt),
       type: "operation",
       operationId: operation.id,
     };
-    this.operations.set(operation.id, operation);
-    this.timeline.items.push(item);
     return item;
   }
 
-  private removeTimelineItem(id: string): void {
-    this.timeline.items = this.timeline.items.filter((item) => item.id !== id);
-  }
-
-  private restoreProtocolState(snapshot: SessionProtocolSnapshot | undefined): void {
-    if (!snapshot) {
-      return;
-    }
-    this.timeline = structuredClone(snapshot.timeline);
-    this.turns.clear();
-    for (const [id, turn] of Object.entries(snapshot.turns)) {
-      this.turns.set(id, structuredClone(turn));
-    }
-    this.tools.clear();
-    for (const [id, tool] of Object.entries(snapshot.tools)) {
-      this.tools.set(id, structuredClone(tool));
-    }
-    this.operations.clear();
-    for (const [id, operation] of Object.entries(snapshot.operations)) {
-      this.operations.set(id, structuredClone(operation));
-    }
-    this.agents.clear();
-    this.agentCostTotals.clear();
-    for (const [id, agent] of Object.entries(snapshot.agents)) {
-      this.agents.set(id, structuredClone(agent));
-      this.agentCostTotals.set(id, agent.costTotal);
-    }
-    this.costTotal = snapshot.costTotal;
-    this.facets.clear();
-    for (const [id, facet] of Object.entries(snapshot.facets)) {
-      this.facets.set(id, structuredClone(facet));
-    }
-    const historyEntryIds = new Set(this.session.rawHistoryEntries.map((entry) => entry.id));
-    this.draftAssistantMessage = snapshot.messages.find(
-      (message) => message.state === "draft" && !historyEntryIds.has(message.id),
-    );
-    this.messageStates.clear();
-    for (const message of snapshot.messages) {
-      if (message.state !== "committed" && message.state !== "draft") {
-        this.messageStates.set(message.id, message.state);
-      }
-    }
-  }
-
   private async enqueueConfigurationMutation<T>(mutation: () => Promise<T>): Promise<T> {
-    try {
-      return await this.enqueueMutation(mutation);
-    } catch (error) {
-      this.invalidateProjection(error);
-      throw error;
-    }
+    return await this.enqueueMutation(async () => {
+      const { bootstrap, catalog } = this;
+      const { promptContext, autoCompactOverrideTokens } = this.runtime;
+      try {
+        return await mutation();
+      } catch (error) {
+        if (error instanceof SessionBusyError || error instanceof PersonaSelectionError)
+          throw error;
+        this.bootstrap = bootstrap;
+        this.catalog = catalog;
+        this.runtime.setRuntimeConfig(bootstrap.config, bootstrap.modelResolver);
+        this.runtime.updatePromptContext(promptContext);
+        this.runtime.setPersona(bootstrap.persona);
+        this.runtime.setAutoCompactThreshold(autoCompactOverrideTokens);
+        throw error;
+      }
+    });
   }
 
   private async runAgentStateMutation<T>(mutation: () => Promise<T>): Promise<T> {
-    const release = this.holdTurnAdmission();
     const runtimeState = this.runtime.snapshot();
     try {
       return await mutation();
@@ -2394,23 +2032,14 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         this.invalidateProjection(error);
       }
       throw error;
-    } finally {
-      release();
     }
   }
 
   private enqueueMutation<T>(mutation: () => Promise<T> | T): Promise<T> {
-    const result = this.mutationQueue
-      .catch(() => undefined)
-      .then(async () => {
-        this.assertProjectionValid();
-        try {
-          return await mutation();
-        } catch (error) {
-          this.restoreProtocolState(this.committedSnapshot);
-          throw error;
-        }
-      });
+    const result = this.mutationQueue.then(() => {
+      this.assertProjectionValid();
+      return mutation();
+    });
     this.mutationQueue = result.then(
       () => undefined,
       () => undefined,
@@ -2444,18 +2073,6 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     this.assertProjectionValid();
   }
 
-  private nextSnapshotRevision(
-    next: Omit<SessionProtocolSnapshot, "revision">,
-  ): SessionProtocolSnapshot["revision"] {
-    if (this.forceNextSnapshotRevision) {
-      this.forceNextSnapshotRevision = false;
-      return this.committedSnapshot.revision + 1;
-    }
-
-    const { revision, ...current } = this.committedSnapshot;
-    return JSON.stringify(current) === JSON.stringify(next) ? revision : revision + 1;
-  }
-
   async recordSubagentEvent(event: SubagentEvent): Promise<void> {
     await this.enqueueMutation(() => this.applySubagentEvent(event));
   }
@@ -2468,11 +2085,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   }
 
   private removeToolRun(tool: SessionProtocolToolRun, changes: SessionProtocolChange[]): void {
-    this.tools.delete(tool.id);
     const timelineItemId = `timeline-tool-${tool.id}`;
-    this.removeTimelineItem(timelineItemId);
     for (const facetId of tool.facetIds) {
-      this.facets.delete(facetId);
       changes.push({ type: "facet.remove", id: facetId });
     }
     changes.push(
@@ -2491,10 +2105,15 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   }
 
   async recordHistoryFailure(reason: string | undefined): Promise<void> {
-    if (!reason || this.timeline.items.some((item) => item.id === HISTORY_UNAVAILABLE_NOTICE_ID)) {
+    if (
+      !reason ||
+      this.committedSnapshot.timeline.items.some(
+        (item) => item.id === HISTORY_UNAVAILABLE_NOTICE_ID,
+      )
+    ) {
       return;
     }
-    const item = this.appendNoticeTimelineItem(HISTORY_UNAVAILABLE_NOTICE_ID, Date.now(), {
+    const item = this.noticeTimelineItem(HISTORY_UNAVAILABLE_NOTICE_ID, Date.now(), {
       kind: "tau.history.unavailable",
       version: 1,
       severity: "warn",
@@ -2539,8 +2158,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     );
   }
 
-  private agentStateChange(): SessionProtocolChange {
-    const state = this.session.snapshot();
+  private agentStateChange(): Extract<SessionProtocolChange, { type: "agent-state.set" }> {
+    const state = this.runtime.snapshot();
     return {
       type: "agent-state.set",
       agentState: {
@@ -2554,34 +2173,26 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   private async recordRuntimeEvent(event: AgentEvent): Promise<void> {
     switch (event.type) {
       case "assistant_start": {
-        this.draftAssistantMessage = {
+        const draft: SessionProtocolMessage = {
           id: event.historyEntryId,
           state: "draft",
           modelVisible: false,
           message: { role: "assistant", content: [], timestamp: Date.now() },
         };
-        const timelineItem = this.appendMessageTimelineItem(
-          this.draftAssistantMessage.id,
-          this.draftAssistantMessage.message.timestamp,
-        );
-        await this.emitPatch(
-          "assistant-stream",
-          [
-            {
-              type: "message.append",
-              message: structuredClone(this.draftAssistantMessage),
-            },
-            { type: "timeline.append", item: structuredClone(timelineItem) },
-            { type: "lifecycle.set", lifecycle: "running" },
-          ],
-          { persist: false },
-        );
+        const timelineItem = this.messageTimelineItem(draft.id, draft.message.timestamp);
+        await this.emitPatch("assistant-stream", [
+          {
+            type: "message.append",
+            message: structuredClone(draft),
+          },
+          { type: "timeline.append", item: structuredClone(timelineItem) },
+        ]);
         return;
       }
       case "tool_call_streaming": {
         const changes: SessionProtocolChange[] = [];
         if (event.replacesToolCallId) {
-          const replaced = this.tools.get(event.replacesToolCallId);
+          const replaced = this.committedSnapshot.tools[event.replacesToolCallId];
           if (
             replaced?.status === "streaming" &&
             replaced.origin.messageId === event.historyEntryId &&
@@ -2591,7 +2202,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           }
         }
 
-        if (this.tools.has(event.toolCallId)) {
+        if (Object.hasOwn(this.committedSnapshot.tools, event.toolCallId)) {
           throw new Error(`duplicate protocol tool run '${event.toolCallId}'`);
         }
         const facetId = `tool-ui-${event.toolCallId}`;
@@ -2622,19 +2233,17 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           },
           facetIds: [facetId],
         };
-        this.tools.set(tool.id, tool);
-        this.facets.set(facet.id, facet);
-        const timelineItem = this.appendToolTimelineItem(tool.id, Date.now());
+        const timelineItem = this.toolTimelineItem(tool.id, Date.now());
         changes.push(
           { type: "tool.set", tool: structuredClone(tool) },
           { type: "facet.set", facet: structuredClone(facet) },
           { type: "timeline.append", item: structuredClone(timelineItem) },
         );
-        await this.emitPatch("tool-run", changes, { persist: false });
+        await this.emitPatch("tool-run", changes);
         return;
       }
       case "tool_call_discarded": {
-        const tool = this.tools.get(event.toolCallId);
+        const tool = this.committedSnapshot.tools[event.toolCallId];
         if (
           tool?.status !== "streaming" ||
           tool.origin.messageId !== event.historyEntryId ||
@@ -2644,7 +2253,14 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         }
         const changes: SessionProtocolChange[] = [];
         this.removeToolRun(tool, changes);
-        await this.emitPatch("tool-run", changes, { persist: false });
+        await this.emitPatch("tool-run", changes);
+        return;
+      }
+      case "assistant_text_completed": {
+        const draft = this.draftAssistantMessage;
+        if (!draft || draft.id !== event.historyEntryId || draft.message.role !== "assistant")
+          throw new Error("text without assistant draft");
+        await this.emitPatch("assistant-stream", [{ type: "message.replace", message: draft }]);
         return;
       }
       case "assistant_partial": {
@@ -2678,47 +2294,43 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         if (changes.length === 0 && toolChanges.length === 0) {
           return;
         }
-        this.draftAssistantMessage = nextDraft;
-        await this.emitPatch("assistant-stream", [...changes, ...toolChanges], {
-          persist: false,
-        });
+        // The call's content index must be replayable without any live text deltas.
+        if (toolChanges.length)
+          await this.emitPatch("assistant-stream", [
+            { type: "message.replace", message: nextDraft },
+            ...toolChanges,
+          ]);
+        else await this.emitPatch("assistant-stream", changes, { persist: false });
         return;
       }
       case "system_message": {
-        await this.emitPatch(
-          "system-message",
-          [
-            this.agentStateChange(),
-            {
-              type: "message.append",
-              message: {
-                id: event.historyEntryId,
-                state: "committed",
-                modelVisible: true,
-                message: event.message,
-              },
+        await this.emitPatch("system-message", [
+          this.agentStateChange(),
+          {
+            type: "message.append",
+            message: {
+              id: event.historyEntryId,
+              state: "committed",
+              modelVisible: true,
+              message: event.message,
             },
-          ],
-          { persist: true },
-        );
+          },
+        ]);
         return;
       }
       case "user_message": {
-        const acceptsTurn =
-          this.pendingAcceptedTurnHistoryEntryIds.has(event.historyEntryId) ||
-          event.origin === "steering";
-        const turn: SessionProtocolTurnRecord | undefined = acceptsTurn
-          ? { userHistoryEntryId: event.historyEntryId, state: "running" }
-          : undefined;
-        if (turn) {
-          if (this.turns.has(event.historyEntryId)) {
-            throw new Error(`turn '${event.historyEntryId}' was already accepted`);
-          }
-          this.turns.set(event.historyEntryId, turn);
+        const changes: SessionProtocolChange[] = [];
+        const { messages } = this.committedSnapshot.pendingUserMessages;
+        if (messages.some(({ id }) => id === event.historyEntryId)) {
+          changes.push(
+            this.pendingChange(messages.filter(({ id }) => id !== event.historyEntryId)),
+          );
         }
+        if (this.recording?.messageId === event.historyEntryId)
+          changes.push({ type: "client-key.set", ...this.recording });
         const timelineItem =
           event.origin === "notification"
-            ? this.appendNoticeTimelineItem(
+            ? this.noticeTimelineItem(
                 `notification-${event.historyEntryId}`,
                 event.message.timestamp,
                 {
@@ -2740,51 +2352,31 @@ class LocalHostedSessionHandle implements LocalHostedSession {
                   data: {},
                 },
               )
-            : this.appendMessageTimelineItem(event.historyEntryId, event.message.timestamp);
-        await this.emitPatch(
-          "user-message",
-          [
-            this.agentStateChange(),
-            ...(turn ? [{ type: "turn.set" as const, turn }] : []),
-            {
-              type: "message.append",
-              message: {
-                id: event.historyEntryId,
-                state: "committed",
-                modelVisible: true,
-                message: event.message,
-              },
+            : this.messageTimelineItem(event.historyEntryId, event.message.timestamp);
+        await this.emitPatch("user-message", [
+          this.agentStateChange(),
+          ...changes,
+          {
+            type: "message.append",
+            message: {
+              id: event.historyEntryId,
+              state: "committed",
+              modelVisible: true,
+              message: event.message,
             },
-            { type: "timeline.append", item: structuredClone(timelineItem) },
-          ],
-          { persist: true },
-        );
+          },
+          { type: "timeline.append", item: structuredClone(timelineItem) },
+        ]);
         return;
       }
       case "assistant_final": {
-        if (this.activeLogicalTurn) {
-          this.activeLogicalTurn.response = event.message.content
-            .filter((block) => block.type === "text")
-            .map((block) => block.text)
-            .join("");
-        }
-        this.draftAssistantMessage = undefined;
         const messageState = event.message.stopReason === "aborted" ? "interrupted" : "committed";
-        if (messageState === "committed") {
-          this.messageStates.delete(event.historyEntryId);
-        } else {
-          this.messageStates.set(event.historyEntryId, messageState);
-        }
-        const lifecycle: SessionProtocolSnapshot["lifecycle"] = this.runtime.isTurnRunning
-          ? "running"
-          : "idle";
         const toolChanges = this.syncToolRunsFromAssistantMessage(
           event.historyEntryId,
           event.message,
         );
         const usage = getUsageTotals(event.message.usage);
         const cost = getUsageCostTotal(event.message.usage);
-        this.costTotal += cost;
         this.recordUsage({
           timestamp: event.message.timestamp,
           sessionId: this.sessionId,
@@ -2799,7 +2391,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         });
         await this.emitPatch("assistant-message", [
           this.agentStateChange(),
-          { type: "cost.set", costTotal: this.costTotal },
+          { type: "cost.set", costTotal: this.committedSnapshot.costTotal + cost },
           {
             type: "message.replace",
             message: {
@@ -2809,18 +2401,14 @@ class LocalHostedSessionHandle implements LocalHostedSession {
               message: event.message,
             },
           },
-          ...(this.committedSnapshot.lifecycle !== lifecycle
-            ? [{ type: "lifecycle.set" as const, lifecycle }]
-            : []),
           ...toolChanges,
         ]);
         return;
       }
       case "tool_run_queued":
       case "tool_run_blocked":
-      case "tool_run_started":
-      case "tool_run_finished": {
-        const existing = this.tools.get(event.toolCallId);
+      case "tool_run_started": {
+        const existing = this.committedSnapshot.tools[event.toolCallId];
         if (!existing || existing.status === "streaming") {
           throw new Error(`missing completed protocol tool run for '${event.toolCallId}'`);
         }
@@ -2831,91 +2419,38 @@ class LocalHostedSessionHandle implements LocalHostedSession {
               ? "queued"
               : event.type === "tool_run_blocked"
                 ? "blocked"
-                : event.type === "tool_run_started"
-                  ? "running"
-                  : event.outcome,
-          ...(event.type === "tool_run_started" || event.type === "tool_run_finished"
+                : "running",
+          ...(event.type === "tool_run_started"
             ? { startedAt: existing.startedAt ?? event.timestamp }
             : {}),
-          ...(event.type === "tool_run_blocked" || event.type === "tool_run_finished"
-            ? { finishedAt: event.timestamp }
-            : {}),
+          ...(event.type === "tool_run_blocked" ? { finishedAt: event.timestamp } : {}),
         };
-        this.tools.set(nextTool.id, nextTool);
-        await this.emitPatch("tool-run", [{ type: "tool.set", tool: structuredClone(nextTool) }]);
+        const changes: SessionProtocolChange[] = [{ type: "tool.set", tool: nextTool }];
+        if (event.type === "tool_run_started")
+          changes.push({
+            type: "tool.started",
+            agentId: this.sessionId,
+            toolCallId: event.toolCallId,
+          });
+        await this.emitPatch("tool-run", changes);
         return;
       }
-      case "tool_result": {
-        const existing = this.tools.get(event.message.toolCallId);
-        if (existing?.status === "streaming") {
-          throw new Error(`tool result arrived before '${event.message.toolCallId}' completed`);
-        }
-        if (existing) {
-          if (existing.status === "queued" || existing.status === "running") {
-            throw new Error(`tool result arrived before '${event.message.toolCallId}' finished`);
-          }
-          const nextTool: SessionProtocolToolRun = {
-            ...existing,
-            resultMessageId: event.historyEntryId,
-          };
-          this.tools.set(nextTool.id, nextTool);
-          await this.emitPatch("tool-result", [
-            this.agentStateChange(),
-            {
-              type: "message.append",
-              message: {
-                id: event.historyEntryId,
-                state: "committed",
-                modelVisible: true,
-                message: event.message,
-              },
-            },
-            { type: "tool.set", tool: structuredClone(nextTool) },
-          ]);
-          return;
-        }
-        await this.emitPatch("tool-result", [
-          this.agentStateChange(),
-          {
-            type: "message.append",
-            message: {
-              id: event.historyEntryId,
-              state: "committed",
-              modelVisible: true,
-              message: event.message,
-            },
-          },
-        ]);
-        return;
-      }
+      case "tool_result":
       case "tool_recovery": {
+        const ids =
+          event.type === "tool_result"
+            ? [event.message.toolCallId]
+            : event.toolResults.map((result) => result.toolCallId);
         const changes: SessionProtocolChange[] = [
+          { type: "tool.settled", agentId: this.sessionId, ids },
           this.agentStateChange(),
           {
             type: "message.append",
-            message: {
-              id: event.historyEntryId,
-              state: "committed",
-              modelVisible: true,
-              message: event.message,
-            },
+            message: storedMessage({ id: event.historyEntryId, message: event.message }),
           },
         ];
-        for (const toolResult of event.toolResults) {
-          const existing = this.tools.get(toolResult.toolCallId);
-          if (!existing || existing.status === "streaming") {
-            throw new Error(`missing completed protocol tool run for '${toolResult.toolCallId}'`);
-          }
-          if (existing.status === "queued" || existing.status === "running") {
-            throw new Error(`tool recovery arrived before '${toolResult.toolCallId}' finished`);
-          }
-          const nextTool: SessionProtocolToolRun = {
-            ...existing,
-          };
-          this.tools.set(nextTool.id, nextTool);
-          changes.push({ type: "tool.set", tool: structuredClone(nextTool) });
-        }
-        await this.emitPatch({ type: "resync" }, changes);
+        if (event.type === "tool_result") changes.push(...this.finishedToolChanges(event));
+        await this.emitPatch("tool-result", changes);
         return;
       }
       case "feedback": {
@@ -2951,14 +2486,13 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         await this.emitPatch("notice", [
           {
             type: "timeline.advance",
-            epoch: this.timeline.epoch,
             sequence: item.sequence,
           },
         ]);
         this.emitEphemeral(
           createSessionProtocolEphemeralMessage({
             sessionId: this.sessionId,
-            event: { type: "timeline.item", epoch: this.timeline.epoch, item },
+            event: { type: "timeline.item", item },
           }),
         );
         return;
@@ -2971,7 +2505,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           status: "running",
           startedAt: Date.now(),
         };
-        const item = this.appendOperationTimelineItem(operation);
+        const item = this.operationTimelineItem(operation);
         await this.emitPatch("maintenance", [
           { type: "operation.set", operation: structuredClone(operation) },
           { type: "timeline.append", item: structuredClone(item) },
@@ -2979,7 +2513,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         return;
       }
       case "compaction_end": {
-        const operation = [...this.operations.values()].findLast(
+        const operation = Object.values(this.committedSnapshot.operations).findLast(
           (candidate) =>
             (candidate.kind === "auto-compaction" || candidate.kind === "manual-compaction") &&
             candidate.status === "running",
@@ -3000,7 +2534,6 @@ class LocalHostedSessionHandle implements LocalHostedSession {
                   finishedAt,
                   reason: "interrupted",
                 };
-          this.operations.set(operation.id, finishedOperation);
           await this.emitPatch("maintenance", [
             { type: "operation.set", operation: structuredClone(finishedOperation) },
           ]);
@@ -3010,62 +2543,45 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           return;
         }
 
-        const previousEpoch = this.timeline.epoch;
-        // Retained messages keep how they appeared before: the message, its notices, or both.
-        const messageItems = new Map<string, SessionProtocolTimelineItem[]>();
-        for (const item of this.timeline.items) {
-          const messageId =
-            item.type === "message"
-              ? item.messageId
-              : item.type === "notice" && item.notice.subject.type === "message"
-                ? item.notice.subject.id
-                : undefined;
-          if (messageId !== undefined)
-            messageItems.set(messageId, [...(messageItems.get(messageId) ?? []), item]);
+        const summary = this.runtime.rawHistoryEntries[0];
+        if (!summary || summary.id !== event.result.summaryHistoryEntryId)
+          throw new Error("missing handoff entry");
+        const changes: SessionProtocolChange[] = [
+          this.agentStateChange(),
+          {
+            type: "context.compacted",
+            through: event.result.through,
+            summary: storedMessage(summary),
+          },
+        ];
+        if (operation) {
+          const finished: SessionProtocolOperation = {
+            ...operation,
+            status: "succeeded",
+            finishedAt: Date.now(),
+          };
+          changes.push({ type: "operation.set", operation: finished });
         }
-        this.timeline = { epoch: previousEpoch + 1, sequence: 0, items: [] };
-        this.tools.clear();
-        this.operations.clear();
-        this.facets.clear();
-        this.draftAssistantMessage = undefined;
-        for (const entry of this.session.rawHistoryEntries) {
-          const items = messageItems.get(entry.id);
-          if (items)
-            for (const item of items)
-              this.timeline.items.push({
-                ...item,
-                ...this.nextTimelineItemBase(item.id, item.createdAt),
-              });
-          else if (!hasToolRecoveryMetadata(entry.message))
-            this.appendMessageTimelineItem(entry.id, entry.message.timestamp);
-        }
-        const snapshot = await this.commitSnapshot({
-          through: event.result.through,
-        });
-        this.emitSnapshotReset(
+        const item = this.messageTimelineItem(summary.id, summary.message.timestamp);
+        changes.push({ type: "timeline.append", item });
+        await this.emitPatch(
           {
             type: "compaction",
-            previousEpoch,
-            epoch: this.timeline.epoch,
             kind: event.reason === "manual" ? "manual" : "auto",
           },
-          snapshot,
+          changes,
         );
         return;
       }
       case "tool_activity":
         await this.recordToolUiEvent(event.activity);
         return;
-      case "turn_finished": {
-        if (!event.failure) {
-          return;
-        }
-        const item = this.appendTurnFailureTimelineItem(event.historyEntryId, event.failure);
-        await this.emitPatch("notice", [{ type: "timeline.append", item: structuredClone(item) }]);
-        return;
-      }
-      case "turn_started":
       case "tool_call_admitted":
+      case "tool_result_buffered":
+        await this.recordToolExecution(this.sessionId, event);
+        return;
+      case "tool_run_finished":
+      case "run_finished":
       case "model_retry_scheduled":
       case "model_retry_started":
       case "usage_checkpoint":
@@ -3073,15 +2589,63 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     }
   }
 
+  // Save the final card with the result, even if the provider is still streaming.
+  private finishedToolChanges(
+    event: Extract<AgentEvent, { type: "tool_result" | "tool_result_buffered" }>,
+  ): SessionProtocolChange[] {
+    const tool = this.committedSnapshot.tools[event.message.toolCallId];
+    if (!tool || tool.status === "streaming")
+      throw new Error(`missing tool run for '${event.message.toolCallId}'`);
+    const changes: SessionProtocolChange[] = [
+      {
+        type: "tool.set",
+        tool: {
+          ...tool,
+          status: event.outcome,
+          finishedAt: event.message.timestamp,
+          ...(event.type === "tool_result" ? { resultMessageId: event.historyEntryId } : {}),
+        },
+      },
+    ];
+    for (const id of tool.facetIds) {
+      const facet = this.committedSnapshot.facets[id];
+      if (
+        facet?.kind === "tau.tool-ui-events" &&
+        Array.isArray(facet.data.events) &&
+        facet.data.events.length > 1
+      )
+        changes.push({
+          type: "facet.set",
+          facet: { ...facet, data: { events: facet.data.events.slice(-1) } },
+        });
+    }
+    return changes;
+  }
+
+  private async recordToolExecution(
+    agentId: string,
+    event: Extract<AgentEvent, { type: "tool_call_admitted" | "tool_result_buffered" }>,
+  ) {
+    const messageId = event.historyEntryId;
+    await this.emitPatch("tool-run", [
+      event.type === "tool_call_admitted"
+        ? { type: "tool.admitted", agentId, messageId, call: event.toolCall }
+        : { type: "tool.buffered", agentId, messageId, result: event.message },
+      ...(agentId === this.sessionId && event.type === "tool_result_buffered"
+        ? this.finishedToolChanges(event)
+        : []),
+    ]);
+  }
+
   private async recordToolUiEvent(event: ToolActivity): Promise<void> {
     const toolCallId = event.toolCallId;
-    const existingTool = this.tools.get(toolCallId);
+    const existingTool = this.committedSnapshot.tools[toolCallId];
     if (!existingTool) {
       return;
     }
 
     const facetId = `tool-ui-${toolCallId}`;
-    const existing = this.facets.get(facetId);
+    const existing = this.committedSnapshot.facets[facetId];
     const events =
       existing?.version === TOOL_UI_FACET_VERSION && Array.isArray(existing.data.events)
         ? existing.data.events
@@ -3091,9 +2655,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       subject: { type: "tool", id: toolCallId },
       kind: "tau.tool-ui-events",
       version: TOOL_UI_FACET_VERSION,
-      data: { events: [...events, structuredClone(event)] },
+      data: { events: existingTool.status === "blocked" ? [event] : [...events, event] },
     };
-    this.facets.set(facet.id, facet);
 
     const tool: SessionProtocolToolRun = {
       ...existingTool,
@@ -3101,7 +2664,6 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         ? existingTool.facetIds
         : [...existingTool.facetIds, facetId],
     };
-    this.tools.set(tool.id, tool);
 
     await this.emitPatch(
       "tool-run",
@@ -3109,16 +2671,58 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         { type: "tool.set", tool },
         { type: "facet.set", facet: structuredClone(facet) },
       ],
-      { persist: false },
+      { persist: existingTool.status === "blocked" || !existingTool.facetIds.includes(facetId) },
     );
   }
 
   private async applySubagentEvent(event: SubagentEvent): Promise<void> {
     const agent = agentRunFromSubagentEvent(event);
-    if (!this.session.hasSubagent(agent.id)) {
+    if (!this.runtime.hasSubagent(agent.id)) {
       return;
     }
 
+    if (event.type === "subagent_event") {
+      const stream = event.event;
+      if (stream.type === "tool_call_admitted" || stream.type === "tool_result_buffered")
+        return this.recordToolExecution(agent.id, stream);
+      if (stream.type === "tool_run_started") {
+        await this.emitPatch("agent-run", [
+          { type: "tool.started", agentId: agent.id, toolCallId: stream.toolCallId },
+        ]);
+        return;
+      }
+      const prior = this.committedSnapshot.conversations[agent.id];
+      const last = prior?.messages.at(-1);
+      if (!prior || (last?.id === stream.historyEntryId && last.state !== "draft")) return;
+      const content: AssistantMessage["content"] = [];
+      if (stream.type === "assistant_partial") {
+        if (stream.snapshot.hasAnyThinking)
+          content.push({ type: "thinking", thinking: stream.snapshot.thinking });
+        if (stream.snapshot.hasTextStarted)
+          content.push({ type: "text", text: stream.snapshot.text });
+        content.push(...stream.snapshot.toolCalls);
+      } else if (stream.type === "assistant_text_completed" && last?.message.role === "assistant")
+        content.push(...last.message.content);
+      const message: SessionProtocolMessage = {
+        id: stream.historyEntryId,
+        state: "draft",
+        modelVisible: false,
+        message: { role: "assistant", content, timestamp: Date.now() },
+      };
+      await this.emitPatch(
+        "agent-run",
+        [
+          {
+            type: "agent.messages",
+            agentId: agent.id,
+            agentState: prior.agentState,
+            messages: [message],
+          },
+        ],
+        { persist: stream.type !== "assistant_partial" },
+      );
+      return;
+    }
     if (event.type === "subagent_activity") {
       const current = this.subagentActivitiesByAgent.get(agent.id);
       if (!current || current.runRevision !== agent.run.revision) {
@@ -3137,12 +2741,11 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       return;
     }
 
-    const previousCost = this.agentCostTotals.get(agent.id) ?? 0;
-    this.costTotal += Math.max(0, agent.costTotal - previousCost);
-    this.agentCostTotals.set(agent.id, agent.costTotal);
-    this.agents.set(agent.id, agent);
+    const previousCost = this.committedSnapshot.agents[agent.id]?.costTotal ?? 0;
+    const costTotal =
+      this.committedSnapshot.costTotal + Math.max(0, agent.costTotal - previousCost);
     await this.emitPatch("agent-run", [
-      { type: "cost.set", costTotal: this.costTotal },
+      { type: "cost.set", costTotal },
       { type: "agent.set", agent: structuredClone(agent) },
     ]);
 
@@ -3161,7 +2764,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   private removeMissingSubagentActivities(): void {
     const changes: SessionProtocolSubagentActivitiesChange[] = [];
     for (const id of this.subagentActivitiesByAgent.keys()) {
-      if (!this.session.hasSubagent(id)) {
+      if (!this.runtime.hasSubagent(id)) {
         this.subagentActivitiesByAgent.delete(id);
         changes.push({ type: "agent.remove", agentId: id });
       }
@@ -3192,10 +2795,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     nextDraft: SessionProtocolMessage,
   ): SessionProtocolChange[] {
     if (!previousDraft) {
-      const timelineItem = this.appendMessageTimelineItem(
-        nextDraft.id,
-        nextDraft.message.timestamp,
-      );
+      const timelineItem = this.messageTimelineItem(nextDraft.id, nextDraft.message.timestamp);
       return [
         {
           type: "message.append",
@@ -3225,11 +2825,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     if (changes.length === 0) {
       return;
     }
-    if (options.persist !== false) {
-      this.emitDelta(await this.commitSnapshotPatch(cause, changes));
-      return;
-    }
-
+    this.assertNotDisposed();
     const delta = createSessionProtocolDeltaMessage({
       sessionId: this.committedSnapshot.sessionId,
       fromRevision: this.committedSnapshot.revision,
@@ -3237,32 +2833,16 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       cause: normalizeDeltaCause(cause),
       delta: { type: "snapshot.patch", changes },
     });
-    this.committedSnapshot = applySessionProtocolDelta(this.committedSnapshot, delta);
-    this.emitDelta(delta);
-  }
-
-  private emitSnapshotReset(cause: LocalDeltaCause, snapshot: SessionProtocolSnapshot): void {
-    this.emitDelta(
-      createSessionProtocolDeltaMessage({
-        sessionId: snapshot.sessionId,
-        fromRevision: null,
-        toRevision: snapshot.revision,
-        cause: normalizeDeltaCause(cause),
-        delta: { type: "snapshot.reset", snapshot },
-      }),
-    );
-  }
-
-  private async enqueueSnapshotResetIfChanged(cause: LocalDeltaCause): Promise<void> {
-    await this.enqueueMutation(() => this.emitSnapshotResetIfChanged(cause));
-  }
-
-  private async emitSnapshotResetIfChanged(cause: LocalDeltaCause): Promise<void> {
-    const previousRevision = this.committedSnapshot.revision;
-    const snapshot = await this.commitSnapshot();
-    if (snapshot.revision !== previousRevision) {
-      this.emitSnapshotReset(cause, snapshot);
+    const next = applySessionProtocolDelta(this.committedSnapshot, delta);
+    if (options.persist !== false) {
+      await this.store.commitSessionSnapshot(next, {
+        expectedRevision: this.persistedRevision,
+        event: delta,
+      });
+      this.persistedRevision = next.revision;
     }
+    this.committedSnapshot = next;
+    this.emitDelta(delta);
   }
 
   private emitDelta(delta: SessionProtocolDeltaMessage): void {
@@ -3270,7 +2850,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       try {
         listener(delta);
       } catch {
-        // Delta observers must not be able to fail the hosted session turn.
+        // Observers cannot fail hosted work.
       }
     }
   }
@@ -3290,13 +2870,14 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     message: Pick<AssistantMessage, "content">,
   ): SessionProtocolChange[] {
     const changes: SessionProtocolChange[] = [];
+    let sequence = this.committedSnapshot.timeline.sequence;
     const toolCalls = message.content
       .map((content, index) => ({ content, index }))
       .filter(
         (item): item is { content: ToolCall; index: number } => item.content.type === "toolCall",
       );
     for (const { content, index } of toolCalls) {
-      const existing = this.tools.get(content.id);
+      const existing = this.committedSnapshot.tools[content.id];
       const call = { messageId, contentIndex: index };
       if (
         existing &&
@@ -3319,10 +2900,10 @@ class LocalHostedSessionHandle implements LocalHostedSession {
               call,
               facetIds: existing?.facetIds ?? [],
             };
-      this.tools.set(content.id, nextTool);
       changes.push({ type: "tool.set", tool: structuredClone(nextTool) });
       if (!existing) {
-        const timelineItem = this.appendToolTimelineItem(content.id, Date.now());
+        const timelineItem = this.toolTimelineItem(content.id, Date.now());
+        timelineItem.sequence = ++sequence;
         changes.push({ type: "timeline.append", item: structuredClone(timelineItem) });
       }
     }
@@ -3338,48 +2919,19 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
     const interruptedMessage = createInterruptedAssistantMessage(draft, this.runtime.persona.model);
     await this.runAgentStateMutation(() =>
-      this.session.commitInterruptedAssistant(interruptedMessage, draft.id),
+      this.runtime.commitInterruptedAssistant(interruptedMessage, draft.id),
     );
   }
 
-  private async cleanupFailedTurn(
-    rootHistoryEntryId: string,
-    error: unknown,
-  ): Promise<SessionProtocolTurnOutcome> {
-    if (this.draftAssistantMessage) {
-      await this.interruptDraftAssistantMessage().catch(() => undefined);
-    }
-
+  private async cleanupFailure(error: unknown): Promise<SessionProtocolIdleReason> {
     const diagnostic = formatErrorDiagnostic(error);
     await this.enqueueMutation(async () => {
-      this.appendTurnFailureTimelineItem(rootHistoryEntryId, {
-        reason: "runtime-error",
-        message: diagnostic,
-      });
-      const timestamp = Date.now();
-      for (const [id, tool] of this.tools) {
-        if (tool.status !== "queued" && tool.status !== "running") {
-          continue;
-        }
-        this.tools.set(id, {
-          ...tool,
-          status: "cancelled",
-          finishedAt: timestamp,
-          error: `Turn failed before tool completion: ${diagnostic}`,
-        });
-      }
-      await this.emitSnapshotResetIfChanged("assistant-message");
+      await this.emitPatch("tool-run", recoveryChanges(this.committedSnapshot, true));
+      // A sink failure can leave the runtime ahead of its last committed message.
+      this.runtime.restoreState(this.readAgent(this.sessionId)!);
     });
-    return { status: "failed", stopReason: "error", errorMessage: diagnostic };
+    return { status: "failed", message: diagnostic };
   }
-}
-
-function normalizeExplicitHistoryEntryId(historyEntryId: string): string {
-  const normalizedId = historyEntryId.trim();
-  if (!normalizedId) {
-    throw new Error("history entry id must not be empty");
-  }
-  return normalizedId;
 }
 
 function formatErrorDiagnostic(error: unknown): string {
@@ -3394,42 +2946,19 @@ function formatErrorDiagnostic(error: unknown): string {
   return messages.filter((message, index) => message && message !== messages[index - 1]).join(": ");
 }
 
-function abortedTurnOutcome(): SessionProtocolTurnOutcome {
-  return { status: "aborted", stopReason: "aborted" };
-}
-
-function turnOutcomeFromResult(
-  result: AgentSubturnResult,
-  assistantMessage: AssistantMessage | undefined,
-): SessionProtocolTurnOutcome {
-  if (result.blocked) {
-    return { status: "blocked", ...result.blocked };
+function idleReasonFromResult(result: AgentTurnResult): SessionProtocolIdleReason {
+  if (result.blocked) return { status: "blocked", message: result.blocked.message };
+  if (result.limitReached) return { status: "failed", message: result.limitReached.message };
+  const message = result.finalMessage;
+  if (result.aborted || message?.stopReason === "aborted") return { status: "interrupted" };
+  if (result.skipped) return { status: "completed" };
+  if (!message || message.stopReason === "pending" || message.stopReason === "deferred") {
+    throw new Error("agent stopped without a final assistant message");
   }
-  if (result.limitReached) {
-    return { status: "failed", stopReason: "error", errorMessage: result.limitReached.message };
+  if (message.stopReason === "error") {
+    return { status: "failed", message: message.errorMessage ?? "model request failed" };
   }
-  if (result.aborted || assistantMessage?.stopReason === "aborted") {
-    return { status: "aborted", stopReason: "aborted" };
-  }
-  if (!assistantMessage) {
-    throw new Error("session turn completed without an assistant message");
-  }
-  if (assistantMessage.stopReason === "error") {
-    return {
-      status: "failed",
-      stopReason: "error",
-      ...(assistantMessage.errorMessage !== undefined
-        ? { errorMessage: assistantMessage.errorMessage }
-        : {}),
-    };
-  }
-  if (assistantMessage.stopReason === "pending") {
-    throw new Error("session turn completed with a pending assistant message");
-  }
-  if (assistantMessage.stopReason === "deferred") {
-    throw new Error("session turn completed with a deferred assistant message");
-  }
-  return { status: "completed", stopReason: assistantMessage.stopReason };
+  return { status: "completed" };
 }
 
 function cloneSessionProtocolSnapshot(snapshot: SessionProtocolSnapshot): SessionProtocolSnapshot {
@@ -3456,7 +2985,7 @@ function buildAssistantContentAppendChange(
   const nextStaticContent = nextContent.filter(
     (content) => content.type !== "text" && content.type !== "thinking",
   );
-  if (JSON.stringify(previousStaticContent) !== JSON.stringify(nextStaticContent)) {
+  if (!isDeepStrictEqual(previousStaticContent, nextStaticContent)) {
     return undefined;
   }
   if (
@@ -3498,7 +3027,7 @@ function assistantDraftContentEquals(
     previousDraft.id === nextDraft.id &&
     previousDraft.message.role === "assistant" &&
     nextDraft.message.role === "assistant" &&
-    JSON.stringify(previousDraft.message.content) === JSON.stringify(nextDraft.message.content)
+    isDeepStrictEqual(previousDraft.message.content, nextDraft.message.content)
   );
 }
 
@@ -3515,152 +3044,124 @@ function getAssistantDraftBlockText(
   return message.message.content.find((item) => item.type === "thinking")?.thinking ?? "";
 }
 
-function normalizeRecoveredSnapshot(snapshot: SessionProtocolSnapshot): {
-  snapshot: SessionProtocolSnapshot;
-  changed: boolean;
-  legacyAgentState: boolean;
-} {
-  const recovered = cloneSessionProtocolSnapshot(snapshot);
-  const legacyAgentState =
-    recovered.agentState.modelContextKey === LEGACY_SESSION_MODEL_CONTEXT_KEY;
-  let changed = recovered.lifecycle !== "idle" || legacyAgentState;
-  recovered.lifecycle = "idle";
-  for (const [id, turn] of Object.entries(recovered.turns)) {
-    if (turn.state === "running") {
-      changed = true;
-      recovered.turns[id] = {
-        userHistoryEntryId: id,
-        state: "settled",
-        outcome: abortedTurnOutcome(),
-      };
-    }
+function recoveryChanges(
+  snapshot: SessionProtocolSnapshot,
+  mainOnly = false,
+): SessionProtocolChange[] {
+  const changes = recoverToolCalls(snapshot, snapshot.sessionId);
+  const timestamp = Date.now();
+  let revision =
+    changes.find((c) => c.type === "agent-state.set")?.agentState.revision ??
+    snapshot.agentState.revision;
+  for (const entry of snapshot.messages) {
+    if (entry.state !== "draft") continue;
+    revision++;
+    changes.push({
+      type: "message.replace",
+      message: interruptedDraft(entry, snapshot.bootstrap.model),
+    });
   }
-  const recoveredAt = Date.now();
-  for (const [id, operation] of Object.entries(recovered.operations)) {
-    if (operation.status !== "running") {
-      continue;
-    }
-    changed = true;
-    recovered.operations[id] = {
-      ...operation,
-      status: "cancelled",
-      finishedAt: recoveredAt,
-      reason: "session-recovered",
-    };
-  }
-  const streamingToolIds = new Set(
-    Object.values(recovered.tools)
-      .filter((tool) => tool.status === "streaming")
-      .map((tool) => tool.id),
-  );
-  if (streamingToolIds.size > 0) {
-    changed = true;
-    recovered.tools = Object.fromEntries(
-      Object.entries(recovered.tools).filter(([id]) => !streamingToolIds.has(id)),
-    );
-    recovered.facets = Object.fromEntries(
-      Object.entries(recovered.facets).filter(
-        ([, facet]) => facet.subject.type !== "tool" || !streamingToolIds.has(facet.subject.id),
-      ),
-    );
-    recovered.timeline.items = recovered.timeline.items.filter(
-      (item) =>
-        !(item.type === "tool" && streamingToolIds.has(item.toolId)) &&
-        !(
-          item.type === "notice" &&
+  for (const tool of Object.values(snapshot.tools)) {
+    if (tool.status !== "streaming") continue;
+    for (const id of tool.facetIds) changes.push({ type: "facet.remove", id });
+    for (const item of snapshot.timeline.items) {
+      if (
+        (item.type === "tool" && item.toolId === tool.id) ||
+        (item.type === "notice" &&
           item.notice.subject.type === "tool" &&
-          streamingToolIds.has(item.notice.subject.id)
-        ),
-    );
-  }
-  let recoveredAgentHistory = false;
-  recovered.messages = recovered.messages.map((message) => {
-    if (message.state !== "draft" || message.message.role !== "assistant") {
-      return message;
+          item.notice.subject.id === tool.id)
+      )
+        changes.push({ type: "timeline.remove", id: item.id });
     }
-    changed = true;
-    recoveredAgentHistory = true;
-    return {
-      id: message.id,
-      state: "interrupted",
-      modelVisible: true,
-      message: createInterruptedAssistantMessageFromModelSnapshot(
-        message,
-        recovered.bootstrap.model,
-      ),
-    };
-  });
-  if (recoveredAgentHistory) {
-    recovered.agentState = {
-      revision: recovered.agentState.revision + 1,
-      modelContextKey: recovered.agentState.modelContextKey,
-      ...(recovered.agentState.usageCheckpoint
-        ? { usageCheckpoint: { ...recovered.agentState.usageCheckpoint } }
-        : {}),
-    };
+    changes.push({ type: "tool.remove", id: tool.id });
   }
-  return { snapshot: recovered, changed, legacyAgentState };
+  for (const operation of Object.values(snapshot.operations)) {
+    if (operation.status === "running")
+      changes.push({
+        type: "operation.set",
+        operation: {
+          ...operation,
+          status: "cancelled",
+          finishedAt: timestamp,
+          reason: "session-recovered",
+        },
+      });
+  }
+  if (!mainOnly) {
+    if (snapshot.lifecycle === "running")
+      changes.push(
+        { type: "lifecycle.set", lifecycle: "idle" },
+        { type: "idle-reason.set", idleReason: { status: "interrupted" } },
+      );
+    for (const [id, conversation] of Object.entries(snapshot.conversations)) {
+      const worker = snapshot.agents[id];
+      const model = worker
+        ? { ...snapshot.bootstrap.model, provider: worker.model.provider, id: worker.model.id }
+        : snapshot.bootstrap.model;
+      const recovered = recoverToolCalls(snapshot, id);
+      changes.push(...recovered);
+      const drafts = conversation.messages
+        .filter((entry) => entry.state === "draft")
+        .map((entry) => interruptedDraft(entry, model));
+      const state =
+        recovered.find((c) => c.type === "agent.messages")?.agentState ?? conversation.agentState;
+      if (drafts.length)
+        changes.push({
+          type: "agent.messages",
+          agentId: id,
+          agentState: { ...state, revision: state.revision + drafts.length },
+          messages: drafts,
+        });
+    }
+    let sequence = snapshot.timeline.sequence;
+    for (const { id, text } of snapshot.pendingUserMessages.messages) {
+      revision++;
+      changes.push(
+        {
+          type: "message.append",
+          message: storedMessage({
+            id,
+            message: { role: "user", content: [{ type: "text", text }], timestamp },
+          }),
+        },
+        {
+          type: "timeline.append",
+          item: {
+            id: `timeline-message-${id}`,
+            type: "message",
+            messageId: id,
+            createdAt: timestamp,
+            sequence: ++sequence,
+          },
+        },
+      );
+    }
+    if (snapshot.pendingUserMessages.messages.length)
+      changes.push({
+        type: "pending.set",
+        pendingUserMessages: { revision: snapshot.pendingUserMessages.revision + 1, messages: [] },
+      });
+  }
+  if (revision !== snapshot.agentState.revision)
+    changes.push({ type: "agent-state.set", agentState: { ...snapshot.agentState, revision } });
+  return changes;
 }
 
-function isCoreMessage(
-  message: SessionProtocolMessage["message"] | Message,
-): message is Exclude<Message, { role: "system" }> | IntermediateSystemMessage {
-  switch (message.role) {
-    case "system":
-      return isIntermediateSystemMessage(message);
-    case "user":
-      return typeof message.content === "string" || Array.isArray(message.content);
-    case "assistant":
-      return (
-        Array.isArray(message.content) &&
-        "api" in message &&
-        typeof message.provider === "string" &&
-        typeof message.model === "string" &&
-        "usage" in message &&
-        typeof message.stopReason === "string"
-      );
-    case "toolResult":
-      return (
-        typeof message.toolCallId === "string" &&
-        typeof message.toolName === "string" &&
-        typeof message.isError === "boolean" &&
-        Array.isArray(message.content)
-      );
-    default:
-      return false;
-  }
+function interruptedDraft(
+  entry: SessionProtocolMessage,
+  model: SessionProtocolModelSnapshot,
+): SessionProtocolMessage {
+  return {
+    id: entry.id,
+    state: "interrupted",
+    modelVisible: true,
+    message: createInterruptedAssistantMessage(entry, model),
+  };
 }
 
 function createInterruptedAssistantMessage(
   draft: SessionProtocolMessage,
-  model: Model<Api>,
-): AssistantMessage {
-  if (draft.message.role !== "assistant") {
-    throw new Error(`cannot interrupt non-assistant message '${draft.id}'`);
-  }
-  const timestamp = draft.message.timestamp;
-  return {
-    role: "assistant",
-    content: structuredClone(draft.message.content),
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    usage: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 0,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-    stopReason: "aborted",
-    timestamp,
-  };
-}
-
-function createInterruptedAssistantMessageFromModelSnapshot(
-  draft: SessionProtocolMessage,
-  model: SessionProtocolModelSnapshot,
+  model: Pick<SessionProtocolModelSnapshot, "api" | "provider" | "id">,
 ): AssistantMessage {
   if (draft.message.role !== "assistant") {
     throw new Error(`cannot interrupt non-assistant message '${draft.id}'`);
@@ -3720,6 +3221,43 @@ function createContentCatalogSnapshot(
     mcp: structuredClone(mcp),
     speechVocabulary: [...bootstrap.config.speechVocabulary],
   };
+}
+
+function unavailablePersona(snapshot: SessionProtocolSnapshot): Persona {
+  const id = snapshot.settings.personaId;
+  return {
+    id,
+    label: id,
+    source: "user",
+    systemPrompt: "",
+    settings: {},
+    subagentLaunchModels: [],
+    model: snapshot.bootstrap.model as Model<Api>,
+  };
+}
+
+function restoreSelection(
+  snapshot: SessionProtocolSnapshot,
+  personas: Persona[],
+  resolver: LoadedModelResolver,
+): Pick<LocalSessionResolvedBootstrap, "persona" | "selectionError"> {
+  const { personaId, reasoning, serviceTier } = snapshot.settings;
+  const selected = personas.find((persona) => persona.id.toLowerCase() === personaId.toLowerCase());
+  const model = snapshot.bootstrap.model;
+  const persona = selected ? clonePersona(selected) : unavailablePersona(snapshot);
+  let selectionError: string | undefined;
+  if (!selected) {
+    selectionError = `persona '${personaId}' is unavailable. select a persona to continue`;
+  } else if (persona.model.provider !== model.provider || persona.model.id !== model.id) {
+    // resolveModel can synthesize unknown model IDs. Only a catalog entry can restore a pin.
+    const pinned = resolver.resolveConfiguredModel(model.provider, model.id);
+    if (!pinned)
+      selectionError = `model '${model.provider}/${model.id}' is unavailable. select a persona to continue`;
+    persona.model = pinned ?? (model as Model<Api>);
+  }
+  if (reasoning !== undefined) persona.settings.reasoning = reasoning;
+  if (serviceTier !== undefined) persona.settings.serviceTier = serviceTier;
+  return { persona, selectionError };
 }
 
 function clonePersona(persona: Persona): Persona {

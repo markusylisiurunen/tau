@@ -88,7 +88,6 @@ export interface ChatView {
   resetToolUiSession(): void;
   reconcileToolUiSession(models: readonly ToolUiModel[]): void;
   reconcileSubagentUiSession(snapshots: readonly SubagentPanelSnapshot[]): void;
-  resetToolUiSessionPreservingSubagents(): void;
   cycleSubagentSelection(direction: 1 | -1): string | undefined;
   getSelectedSubagentId(): string | undefined;
   setProgramStatus(state: ProgramStatus["state"]): void;
@@ -271,10 +270,6 @@ export class TuiChatView implements ChatView {
   reconcileSubagentUiSession(snapshots: readonly SubagentPanelSnapshot[]): void {
     this.subagentPanel.reconcile(snapshots);
     this.ui.requestRender();
-  }
-
-  resetToolUiSessionPreservingSubagents(): void {
-    this.toolUiRouter.resetSession();
   }
 
   cycleSubagentSelection(direction: 1 | -1): string | undefined {

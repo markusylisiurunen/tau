@@ -57,13 +57,13 @@ const { id } = await spawn("Review the session expiry checks in src/auth.", {
 
 `wait_for_agents` returns as soon as one requested subagent is idle, with its last response. A `completed` status means the turn ended normally, so the parent still has to read the answer to know whether the task succeeded.
 
-When a subagent that the main agent started becomes idle, Tau notifies the main agent, unless the main agent turned this off because it waits for that result itself or the session was created with `notifications: false`. If the main agent is idle, it then starts a turn on its own, even with no client attached. A subagent you interrupt notifies the main agent the same way. After you interrupt the main agent, or after a main-agent turn fails, it does not start turns on its own until your next message.
+Only the main agent can wake automatically. A worker that delegates must wait for results it needs. When a direct child becomes idle, Tau notifies the main agent, unless the main agent turned this off because it waits for that result itself or the session was created with `notifications: false`. If the main agent is idle, it then starts a turn on its own, even with no client attached. A subagent you interrupt notifies the main agent the same way. After you interrupt the main agent, or after a main-agent turn fails, it does not start turns on its own until your next message.
 
 In the TUI, Alt+Down selects a running subagent and Ctrl+G interrupts it. Interrupting the main session does not interrupt subagents.
 
 ## Lifetime
 
-Subagents are saved with their session. They keep running when clients detach, and after the host unloads the session or restarts they come back idle with their conversation, so the main agent can send a follow-up to the same ID. A restart interrupts a running subagent turn and drops its pending messages. If a subagent's model or project instructions cannot be loaded, the session does not open until that is fixed.
+Subagents are saved with their session. They keep running when clients detach, and after the host unloads the session or restarts they come back idle with their conversation, so the main agent can send a follow-up to the same ID. After a restart, native workers keep pending messages in their conversation without acting on them. If a subagent's model or project instructions cannot be loaded, the session does not open until that is fixed.
 
 Running subagents keep their setup after `/reload`. Subagents are recorded in [history](history.md) as child sessions.
 

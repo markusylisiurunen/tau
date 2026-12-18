@@ -63,7 +63,7 @@ tau --persona release-coder:xhigh
 { "defaultPersona": "release-coder:high" }
 ```
 
-Inside the TUI, use `/persona:release-coder` or Ctrl+P while idle. A switch applies to later turns and keeps the conversation. Shift+Tab changes reasoning, which applies from the next turn.
+Inside the TUI, use `/persona:release-coder` or Ctrl+P while idle. A switch applies to later turns and keeps the conversation. Shift+Tab changes reasoning, which applies to the next model call.
 
 ## Changing a persona file
 

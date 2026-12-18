@@ -19,15 +19,17 @@ try {
     executionEnvironment: { kind: "local", cwd: process.cwd() },
     attributes: { source: "my-app" },
   });
-  const result = await session.submit("Summarize the current changes.");
-  const snapshot = await session.snapshot();
-  console.log(result.turn.status, snapshot.revision);
+  const { messageId } = await session.send("Summarize the current changes.");
+  const reason = await session.waitForIdle();
+  console.log(messageId, reason?.status);
 } finally {
   await client.close();
 }
 ```
 
-`cwd` must be an absolute path in the execution environment, which can also be `{ kind: "fly-sprite", spriteName, cwd }`. A successful call does not mean the turn succeeded, so check `result.turn.status`, which is `completed`, `failed`, `aborted`, or `blocked`.
+`cwd` must be an absolute path in the execution environment, which can also be `{ kind: "fly-sprite", spriteName, cwd }`.
+
+`send` returns when Tau has saved the input. `waitForIdle()` waits for the main agent to stop, even if subagents keep working. It returns `{ status: "completed" | "interrupted" }`, `{ status: "failed" | "blocked", message: string }`, or `null` before any work has run. The reason applies to the agent, not to an individual message.
 
 ## Choose a client
 
@@ -45,9 +47,9 @@ The in-process client accepts `persona`, `reasoning`, `noAgentContextFiles`, `re
 
 | Purpose | Methods |
 | --- | --- |
-| Send input | `submit`, `queue`, `steer`, `record`, `retry`, `cancelPendingMessages` |
+| Send input | `send`, `retry`, `cancelPendingMessages` |
 | Stop work | `interrupt`, `interruptSubagent` |
-| Read state | `snapshot`, `pendingUserMessages`, `subagentActivities` |
+| Read state | `snapshot`, `waitForIdle`, `subagentActivities` |
 | Change settings | `setPersona`, `setReasoning`, `setAutoCompactThreshold`, `reload` |
 | Manage context | `compact` |
 | Use the environment | `exec`, `autocompletePaths`, `resolvePrompt` |
@@ -62,7 +64,9 @@ const result = await session.exec("git status --short", { timeoutMs: 10_000 });
 
 `sample` runs a standalone model call with the session's model and only the context you pass, and it never changes the session. Ephemeral contexts run separate agent threads that are not saved, for side tasks such as answering a question about a diff.
 
-`submit`, `queue`, and `record` accept a `historyEntryId`. `getTauSdkSessionTurnRecord(snapshot, id)` tells you whether an accepted turn is unknown, running, or finished, which helps after a reconnect.
+`session.send(text)` steers the agent before its next model call. Use `{ mode: "queue" }` to wait until the agent would otherwise stop. Both start work when idle. `{ mode: "record" }` adds text without starting work.
+
+To retry after a disconnect, pass the same `clientKey` in the same session, for example `session.send(text, { clientKey: "workflow-123" })`. Tau returns the original `messageId` without repeating the work, even after a restart.
 
 ## Follow live state
 
@@ -70,7 +74,7 @@ const result = await session.exec("git status --short", { timeoutMs: 10_000 });
 const stop = session.onDelta((delta) => render(delta));
 ```
 
-Apply deltas to your snapshot with `applySessionProtocolDelta`, and fetch `session.snapshot()` if a revision is missing. `onPendingUserMessages` and `onSubagentActivities` send their current state right away and then each change. `onEphemeral` carries live notices that are not guaranteed to arrive. The [session protocol](session-protocol.md) explains these channels.
+Apply deltas to your snapshot with `applySessionProtocolDelta`, and fetch `session.snapshot()` if a revision is missing. Read waiting input from `snapshot.pendingUserMessages.messages`. `onSubagentActivities` sends the current state right away and then each change. `onEphemeral` carries live notices that are not guaranteed to arrive. The [session protocol](session-protocol.md) explains these channels.
 
 Before showing user text from a snapshot, use `getTauUserDisplayText`, which removes Tau metadata and hidden `<system>` blocks.
 

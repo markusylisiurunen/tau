@@ -235,18 +235,31 @@ class FakeSession {
   id = "session-1";
   listeners = new Set();
   ephemeralListeners = new Set();
-  pendingUserMessagesListeners = new Set();
-  pendingUserMessagesValue = { revision: 1, messages: [] };
   subagentActivitiesListeners = new Set();
   subagentActivitiesValue = { revision: 1, agents: {} };
   operationLog = [];
   emitSubmitEvents = true;
   rejectSubmit = false;
-  submit = vi.fn(async (text, options = {}) => {
+  send = vi.fn(async (text, options = {}) => {
+    if (options.mode === "record") {
+      const messageId = "recorded-user";
+      const delta = createMessageAppendDelta(this.id, this.snapshotValue.revision, {
+        id: messageId,
+        state: "committed",
+        modelVisible: true,
+        message: { role: "user", content: [{ type: "text", text }], timestamp: 1 },
+      });
+      delta.delta.changes.push({ type: "client-key.set", clientKey: options.clientKey, messageId });
+      this.snapshotValue = applySessionProtocolDelta(this.snapshotValue, delta);
+      for (const listener of this.listeners) listener(delta);
+      return { messageId };
+    }
+    if (options.mode === "queue") return { messageId: "queue-1" };
+
     if (this.rejectSubmit) {
       throw new Error("submit rejected");
     }
-    const historyEntryId = options.historyEntryId ?? "generated-user";
+    const historyEntryId = "generated-user";
     if (this.emitSubmitEvents) {
       this.emit({
         type: "user_message",
@@ -275,10 +288,7 @@ class FakeSession {
         message: createAssistantMessage(`session reply to ${text}`),
       },
     ]);
-    return {
-      userHistoryEntryId: historyEntryId,
-      turn: { status: "completed", stopReason: "stop" },
-    };
+    return { messageId: historyEntryId };
   });
   retry = vi.fn(async () => {
     const historyEntryId = "assistant-retry";
@@ -303,7 +313,7 @@ class FakeSession {
         { id: historyEntryId, message },
       ],
     });
-    return { turn: { status: "completed", stopReason: "stop" } };
+    return {};
   });
   exec = vi.fn(async (command, options = {}) => {
     const invocation = [command, ...(options.args ?? [])].join(" ");
@@ -317,31 +327,8 @@ class FakeSession {
     }
     return createProtocolExecResult({ output });
   });
-  record = vi.fn(async (text, options = {}) => {
-    this.operationLog.push("record");
-    const historyEntryId = options.historyEntryId ?? "added-user";
-    this.snapshotValue = updateSnapshot(this.snapshotValue, {
-      revision: this.snapshotValue.revision + 1,
-      historyEntries: [
-        ...historyEntriesFromSnapshot(this.snapshotValue),
-        {
-          id: historyEntryId,
-          message: { role: "user", content: [{ type: "text", text }] },
-        },
-      ],
-    });
-    return { snapshot: this.snapshotValue, userHistoryEntryId: historyEntryId };
-  });
-  queue = vi.fn(async () => ({
-    userHistoryEntryId: "queue-1",
-    turn: { status: "completed", stopReason: "stop" },
-  }));
-  steer = vi.fn(async () => ({
-    userHistoryEntryId: "steer-1",
-    turn: { status: "completed", stopReason: "stop" },
-  }));
   cancelPendingMessages = vi.fn(async () => ({ cancelled: [] }));
-  interrupt = vi.fn(async () => ({ interrupted: true, isTurnRunning: false }));
+  interrupt = vi.fn(async () => ({ interrupted: true, cancelled: [] }));
   setReasoning = vi.fn(async (reasoning) => {
     this.snapshotValue = updateSnapshot(this.snapshotValue, {
       revision: this.snapshotValue.revision + 1,
@@ -390,7 +377,6 @@ class FakeSession {
   }));
   compact = vi.fn(async () => {
     const compactionMessage = "compacted summary";
-    const previousEpoch = this.snapshotValue.timeline.epoch;
     this.snapshotValue = updateSnapshot(this.snapshotValue, {
       revision: this.snapshotValue.revision + 1,
       historyEntries: [
@@ -403,7 +389,6 @@ class FakeSession {
         },
       ],
     });
-    this.snapshotValue.timeline.epoch = previousEpoch + 1;
     return {
       snapshot: this.snapshotValue,
     };
@@ -458,21 +443,6 @@ class FakeSession {
   onEphemeral(listener) {
     this.ephemeralListeners.add(listener);
     return () => this.ephemeralListeners.delete(listener);
-  }
-
-  pendingUserMessages() {
-    return structuredClone(this.pendingUserMessagesValue);
-  }
-
-  onPendingUserMessages(listener) {
-    this.pendingUserMessagesListeners.add(listener);
-    listener({
-      version: SESSION_PROTOCOL_VERSION,
-      type: "session.pendingUserMessages",
-      sessionId: this.id,
-      state: structuredClone(this.pendingUserMessagesValue),
-    });
-    return () => this.pendingUserMessagesListeners.delete(listener);
   }
 
   subagentActivities() {
@@ -678,7 +648,6 @@ class FakeView {
   reconcileSubagentUiSession(snapshots) {
     this.subagentSnapshots = structuredClone(snapshots);
   }
-  resetToolUiSessionPreservingSubagents() {}
   cycleSubagentSelection(direction) {
     this.subagentSelectionCycles.push(direction);
     return undefined;
@@ -950,7 +919,7 @@ describe("SessionChatController", () => {
     await controller.dispose();
   });
 
-  it("waits for a failed receipt after idle and never auto-speaks its partial answer", async () => {
+  it("reports a failed idle reason without speaking the partial answer", async () => {
     const { session, view, controller } = await createControllerHarness({ deps: createMockDeps() });
     const speak = vi.spyOn(controller, "speakLastAssistantMessage").mockResolvedValue();
     controller.start();
@@ -968,30 +937,22 @@ describe("SessionChatController", () => {
       session.snapshotValue = applySessionProtocolDelta(session.snapshotValue, delta);
       for (const listener of session.listeners) listener(delta);
     };
-    publish([
-      { type: "lifecycle.set", lifecycle: "running" },
-      { type: "turn.set", turn: { userHistoryEntryId: "turn", state: "running" } },
-    ]);
-    session.emit({ type: "assistant_start", historyEntryId: "answer" });
-    session.emit({
-      type: "assistant_final",
-      historyEntryId: "answer",
-      message: createAssistantMessage("partial answer"),
-    });
-    expect(view.programStatuses.at(-1)).toBe("working");
-    const runningReports = view.programStatuses.length;
-    publish([{ type: "lifecycle.set", lifecycle: "idle" }]);
-    expect(view.programStatuses).toHaveLength(runningReports);
-    expect(speak).not.toHaveBeenCalled();
+    publish([{ type: "lifecycle.set", lifecycle: "running" }]);
     publish([
       {
-        type: "turn.set",
-        turn: {
-          userHistoryEntryId: "turn",
-          state: "settled",
-          outcome: { status: "failed", stopReason: "error", errorMessage: "provider failed" },
+        type: "message.append",
+        message: {
+          id: "answer",
+          state: "committed",
+          modelVisible: true,
+          message: createAssistantMessage("partial answer"),
         },
       },
+    ]);
+    expect(view.programStatuses.at(-1)).toBe("working");
+    publish([
+      { type: "lifecycle.set", lifecycle: "idle" },
+      { type: "idle-reason.set", idleReason: { status: "failed", message: "provider failed" } },
     ]);
     expect(view.programStatuses.at(-1)).toBe("error");
     expect(speak).not.toHaveBeenCalled();
@@ -1006,9 +967,6 @@ describe("SessionChatController", () => {
     const { session, controller, view } = await createControllerHarness();
     controller.start();
     session.snapshotValue = updateSnapshot(session.snapshotValue, { lifecycle: "running" });
-    session.snapshotValue.turns = {
-      turn: { userHistoryEntryId: "turn", state: "running" },
-    };
     await controller.syncFromSessionSnapshot();
     const running = structuredClone(session.snapshotValue);
     let resolveSnapshot;
@@ -1028,14 +986,7 @@ describe("SessionChatController", () => {
         type: "snapshot.patch",
         changes: [
           { type: "lifecycle.set", lifecycle: "idle" },
-          {
-            type: "turn.set",
-            turn: {
-              userHistoryEntryId: "turn",
-              state: "settled",
-              outcome: { status: "completed", stopReason: "stop" },
-            },
-          },
+          { type: "idle-reason.set", idleReason: { status: "completed" } },
         ],
       },
     };
@@ -1104,7 +1055,7 @@ describe("SessionChatController", () => {
         cause: { type: "notice" },
         delta: {
           type: "snapshot.patch",
-          changes: [{ type: "timeline.advance", epoch: 1, sequence: 2 }],
+          changes: [{ type: "timeline.advance", sequence: 2 }],
         },
       });
     }
@@ -1127,7 +1078,7 @@ describe("SessionChatController", () => {
         version: SESSION_PROTOCOL_VERSION,
         type: "session.ephemeral",
         sessionId: session.id,
-        event: { type: "timeline.item", epoch: 1, item: ephemeralItem },
+        event: { type: "timeline.item", item: ephemeralItem },
       });
     }
     const durableItem = {
@@ -1167,287 +1118,62 @@ describe("SessionChatController", () => {
     ]);
   });
 
-  it("freezes the old transcript from auto-compaction metadata when the start delta was missed", async () => {
-    const retainedEntry = {
-      id: "retained-entry",
-      message: {
-        role: "user",
-        content: [{ type: "text", text: "retained before compaction" }],
-      },
-    };
-    const runningSnapshot = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 1,
-      historyEntries: [retainedEntry],
-      timeline: [
-        {
-          type: "message",
-          id: `timeline-${retainedEntry.id}`,
-          messageId: retainedEntry.id,
-        },
-      ],
-    });
-    const compactedText = prependTauUserMetadata("compacted summary", [
-      {
-        type: "auto-compaction",
-        version: 1,
-        summary: "compacted summary",
-
-        cutType: "turn-boundary",
-        retainedMessageCount: 1,
-      },
-    ]);
-    const compactedSnapshot = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 2,
-      historyEntries: [
-        {
-          id: "summary-entry",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: compactedText }],
-          },
-        },
-        retainedEntry,
-      ],
-      timeline: [{ type: "message", id: "timeline-summary-entry", messageId: "summary-entry" }],
-    });
-    compactedSnapshot.timeline.epoch = 2;
-    const session = new FakeSession(runningSnapshot);
-    const view = new FakeView();
-    const { controller } = await createControllerHarness({
-      view,
-      session,
-      targetLabel: "in-process",
-    });
+  it("keeps compacted messages in the live transcript and on attach, including for copy", async () => {
+    const session = new FakeSession(
+      createSnapshot([{ id: "original", message: createAssistantMessage("original answer") }]),
+    );
+    const { controller, view } = await createControllerHarness({ session });
     controller.start();
-
-    const compactionDelta = createResetDelta(session.id, 1, compactedSnapshot, {
-      type: "compaction",
-      previousEpoch: 1,
-      epoch: 2,
-      kind: "auto",
-      cutType: "turn-boundary",
-      retainedMessageCount: 1,
-    });
-    for (const listener of session.listeners) {
-      listener(compactionDelta);
-      listener(compactionDelta);
-    }
-
-    expect(
-      view.messages.filter((message) => message.model.type === "session_divider"),
-    ).toHaveLength(1);
-    expect(view.messages.filter((message) => message.id === "summary-entry")).toHaveLength(1);
-    expect(view.messages).toContainEqual(
-      expect.objectContaining({
-        model: { type: "session_divider", label: "compacted context" },
-      }),
-    );
-    expect(view.messages).toContainEqual({
-      id: "summary-entry",
-      model: { type: "user", text: "compacted summary" },
-    });
-    expect(view.messages.filter((message) => message.id === retainedEntry.id)).toEqual([
-      {
-        id: retainedEntry.id,
-        model: { type: "user", text: "retained before compaction" },
-      },
-    ]);
-    expect(view.transcriptNotices).toEqual([]);
-
-    const attachedSession = new FakeSession(compactedSnapshot);
-    const attachedView = new FakeView();
-    const attachedController = new SessionChatController({
-      config: EMPTY_CLIENT_CONFIG,
-      view: attachedView,
-      session: attachedSession,
-      snapshot: await attachedSession.snapshot(),
-      targetLabel: "in-process",
-    });
-    attachedController.start();
-    expect(attachedView.messages.some((message) => message.id === retainedEntry.id)).toBe(false);
-    expect(attachedView.messages).toContainEqual({
-      id: "summary-entry",
-      model: { type: "user", text: "compacted summary" },
-    });
-    expect(attachedView.messages.some((message) => message.model.type === "session_divider")).toBe(
-      false,
-    );
-
-    const replacedRetainedEntry = {
-      id: retainedEntry.id,
+    const summary = {
+      id: "summary",
       state: "committed",
       modelVisible: true,
       message: {
         role: "user",
-        content: [{ type: "text", text: "updated retained message" }],
+        content: [{ type: "text", text: "compacted summary" }],
         timestamp: 2,
       },
     };
-    for (const listener of session.listeners) {
-      listener(createMessageReplaceDelta(session.id, 2, replacedRetainedEntry));
-    }
-    expect(view.messages.find((message) => message.id === retainedEntry.id)?.model).toEqual({
-      type: "user",
-      text: "retained before compaction",
-    });
-
-    const nextEntry = {
-      id: "post-compaction-entry",
-      state: "committed",
-      modelVisible: true,
-      message: {
-        role: "user",
-        content: [{ type: "text", text: "after compaction" }],
-        timestamp: 3,
-      },
-    };
-    for (const listener of session.listeners) {
-      listener(createMessageAppendDelta(session.id, 3, nextEntry));
-    }
-    expect(view.messages).toContainEqual({
-      id: nextEntry.id,
-      model: { type: "user", text: "after compaction" },
-    });
-
-    const secondCompactedText = prependTauUserMetadata("second compacted summary", [
-      {
-        type: "auto-compaction",
-        version: 1,
-        summary: "second compacted summary",
-
-        cutType: "turn-boundary",
-        retainedMessageCount: 1,
-      },
-    ]);
-    const secondCompactedSnapshot = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 5,
-      agentState: { revision: 4, modelContextKey: "fixture-context" },
-      historyEntries: [
-        {
-          id: "second-summary-entry",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: secondCompactedText }],
+    const delta = {
+      version: SESSION_PROTOCOL_VERSION,
+      type: "session.delta",
+      sessionId: session.id,
+      fromRevision: 1,
+      toRevision: 2,
+      cause: { type: "compaction", kind: "auto" },
+      delta: {
+        type: "snapshot.patch",
+        changes: [
+          { type: "context.compacted", through: "original", summary },
+          {
+            type: "timeline.append",
+            item: {
+              type: "message",
+              id: "timeline-summary",
+              sequence: 2,
+              createdAt: 2,
+              messageId: "summary",
+            },
           },
-        },
-        nextEntry,
-      ],
-      timeline: [
-        {
-          type: "message",
-          id: "timeline-second-summary-entry",
-          messageId: "second-summary-entry",
-        },
-      ],
-    });
-    secondCompactedSnapshot.timeline.epoch = 3;
-    for (const listener of session.listeners) {
-      listener(
-        createResetDelta(session.id, 4, secondCompactedSnapshot, {
-          type: "compaction",
-          previousEpoch: 2,
-          epoch: 3,
-          kind: "auto",
-          cutType: "turn-boundary",
-          retainedMessageCount: 1,
-        }),
-      );
-    }
-
-    expect(
-      view.messages.filter((message) => message.model.type === "session_divider"),
-    ).toHaveLength(2);
-    expect(view.messages.filter((message) => message.id === nextEntry.id)).toEqual([
-      {
-        id: nextEntry.id,
-        model: { type: "user", text: "after compaction" },
+        ],
       },
-    ]);
-    expect(view.messages).toContainEqual({
-      id: "second-summary-entry",
-      model: { type: "user", text: "second compacted summary" },
-    });
-    await attachedController.dispose();
-  });
-
-  it("targets assistant commands from the compacted snapshot instead of frozen UI history", async () => {
-    const frozenAssistant = {
-      id: "frozen-assistant",
-      message: createAssistantMessage("frozen response"),
     };
-    const retainedAssistant = {
-      id: "retained-assistant",
-      message: createAssistantMessage("retained snapshot response"),
-    };
-    const runningSnapshot = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 1,
-      agentState: { revision: 1, modelContextKey: "fixture-context" },
-      historyEntries: [frozenAssistant],
-      timeline: [
-        {
-          type: "message",
-          id: `timeline-${frozenAssistant.id}`,
-          messageId: frozenAssistant.id,
-        },
-      ],
-    });
-    const compactedText = prependTauUserMetadata("compacted summary", [
-      {
-        type: "auto-compaction",
-        version: 1,
-        summary: "compacted summary",
-
-        cutType: "turn-boundary",
-        retainedMessageCount: 1,
-      },
-    ]);
-    const compactedSnapshot = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 2,
-      agentState: { revision: 2, modelContextKey: "fixture-context" },
-      historyEntries: [
-        {
-          id: "summary-entry",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: compactedText }],
-          },
-        },
-        retainedAssistant,
-      ],
-      timeline: [{ type: "message", id: "timeline-summary-entry", messageId: "summary-entry" }],
-    });
-    compactedSnapshot.timeline.epoch = 2;
-    const session = new FakeSession(runningSnapshot);
-    const view = new FakeView();
-    const { controller } = await createControllerHarness({
-      view,
-      session,
-      targetLabel: "in-process",
-    });
-    controller.start();
-
+    session.snapshotValue = applySessionProtocolDelta(session.snapshotValue, delta);
     for (const listener of session.listeners) {
-      listener(
-        createResetDelta(session.id, 1, compactedSnapshot, {
-          type: "compaction",
-          previousEpoch: 1,
-          epoch: 2,
-          kind: "auto",
-          cutType: "turn-boundary",
-          retainedMessageCount: 1,
-        }),
-      );
+      listener(delta);
+      listener(delta);
     }
-    expect(view.messages).toContainEqual({
-      id: frozenAssistant.id,
-      model: expect.objectContaining({ type: "assistant" }),
+    const attached = await createControllerHarness({
+      session: new FakeSession(session.snapshotValue),
     });
-    expect(view.messages.some((message) => message.id === retainedAssistant.id)).toBe(false);
+    attached.controller.start();
+    for (const current of [view, attached.view]) {
+      expect(current.messages.slice(1).map((message) => message.id)).toEqual([
+        "original",
+        "summary",
+      ]);
+    }
+    await attached.controller.dispose();
 
     const bin = await mkdtemp(join(tmpdir(), "tau-clipboard-bin-"));
     const clipboard = join(bin, "clipboard.txt");
@@ -1460,7 +1186,7 @@ describe("SessionChatController", () => {
       process.env.PATH = bin;
       controller.getInputHandlers().onSubmit("/copy-text");
       await vi.waitFor(async () =>
-        expect(await readFile(clipboard, "utf8")).toBe("retained snapshot response"),
+        expect(await readFile(clipboard, "utf8")).toBe("original answer"),
       );
     } finally {
       process.env.PATH = originalPath;
@@ -1486,7 +1212,7 @@ describe("SessionChatController", () => {
     expect(view.feedback).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          text: "failed to run assistant turn",
+          text: "failed to start assistant",
           tone: "error",
           content: ["submit rejected"],
         }),
@@ -1587,68 +1313,25 @@ describe("SessionChatController", () => {
     );
   });
 
-  it("stops visible running state on idle delta before a submitted turn response resolves", async () => {
-    const { session, view, controller } = await createControllerHarness({
-      targetLabel: "in-process",
-    });
+  it("keeps the working indicator until the main agent stops, even after input is accepted", async () => {
+    const { session, view, controller } = await createControllerHarness();
     controller.start();
-
-    const submitted = deferred();
-    const delayedSubmit = vi.fn(async (text, options = {}) => {
-      session.emit({
-        type: "assistant_start",
-        historyEntryId: "assistant-delayed-response",
-      });
-      session.emit({
-        type: "assistant_final",
-        historyEntryId: "assistant-delayed-response",
-        message: createAssistantMessage(`session reply to ${text}`),
-      });
-      const result = await submitted.promise;
-      const historyEntryId = options.historyEntryId ?? "generated-user";
-      session.snapshotValue = createSnapshot([
-        {
-          id: historyEntryId,
-          message: { role: "user", content: [{ type: "text", text }] },
-        },
-        {
-          id: "assistant-delayed-response",
-          message: createAssistantMessage(`session reply to ${text}`),
-        },
-      ]);
-      return result;
+    session.send.mockImplementationOnce(async () => {
+      session.emit({ type: "assistant_start", historyEntryId: "assistant" });
+      return { messageId: "user" };
     });
-    session.submit = delayedSubmit;
-
-    controller.getInputHandlers().onSubmit("hello session");
+    await controller.onUserInput("hello");
+    expect(view.workingIconStops).toBe(0);
+    controller.getInputHandlers().onQueueSubmit("later");
     await flush();
-
-    expect(view.workingIconStarts).toBe(1);
-    expect(view.workingIconStops).toBe(1);
-    expect(controller.isStreaming).toBe(false);
-    expect(controller.submittedTurnInProgress).toBe(true);
-    expect(view.status.footer.type).toBe("regular");
-
-    controller.getInputHandlers().onQueueSubmit("queued while response pending");
-    await flush();
-
-    expect(delayedSubmit).toHaveBeenCalledTimes(1);
-    expect(session.queue).toHaveBeenCalledWith("queued while response pending");
-    expect(view.feedback).toEqual([]);
-
-    session.submit = vi.fn(async (_text, options = {}) => ({
-      userHistoryEntryId: options.historyEntryId ?? "queued-user",
-      turn: { status: "completed", stopReason: "stop" },
-    }));
-    submitted.resolve({
-      userHistoryEntryId: "user-delayed-response",
-      turn: { status: "completed", stopReason: "stop" },
+    expect(session.send).toHaveBeenLastCalledWith("later", { mode: "queue" });
+    session.emit({
+      type: "assistant_final",
+      historyEntryId: "assistant",
+      message: createAssistantMessage("reply"),
     });
-    await flush();
-
     expect(view.workingIconStops).toBe(1);
-    expect(controller.submittedTurnInProgress).toBe(false);
-    expect(session.submit).not.toHaveBeenCalled();
+    await controller.dispose();
   });
 
   it("retains editor submissions while manual compaction is active", async () => {
@@ -1659,8 +1342,7 @@ describe("SessionChatController", () => {
     controller.manualCompactionInProgress = true;
 
     expect(controller.getInputHandlers().beforeSubmit?.("keep this text")).toBe(false);
-    expect(session.queue).not.toHaveBeenCalled();
-    expect(session.submit).not.toHaveBeenCalled();
+    expect(session.send).not.toHaveBeenCalled();
   });
 
   it("preserves hidden instructions through editor restoration and queued resubmission", async () => {
@@ -1692,18 +1374,18 @@ describe("SessionChatController", () => {
       });
       await controller.cancelPendingMessagesIntoEditor();
       const visible =
-        "existing draft edited\n\n---\n\nchange direction\n\n---\n\nkeep literal <system>C</system> text";
+        "change direction\n\nkeep literal <system>C</system> text\n\nexisting draft edited";
       expect(editor.getText()).toBe(visible);
       controller.isStreaming = true;
       const submit = async (count) => {
         editor.handleInput("\x1b[13;5u");
-        await waitUntil(() => session.queue.mock.calls.length === count);
-        return session.queue.mock.calls[count - 1][0];
+        await waitUntil(() => session.send.mock.calls.length === count);
+        return session.send.mock.calls[count - 1][0];
       };
       const first = await submit(1);
       expect(splitTauUserText(first)).toMatchObject({
         displayText: visible,
-        hiddenSystemBlocks: ["draft guidance", "A", "B", "A"].map((text) => ({ text })),
+        hiddenSystemBlocks: ["A", "B", "A", "draft guidance"].map((text) => ({ text })),
       });
       session.cancelPendingMessages.mockResolvedValueOnce({
         cancelled: [{ id: "restored", mode: "queue", text: first }],
@@ -1725,77 +1407,62 @@ describe("SessionChatController", () => {
     }
   });
 
-  it("routes steering through the session protocol while a submitted turn is active", async () => {
+  it("routes steering through the session protocol while work is active", async () => {
     const { session, view, controller } = await createControllerHarness({
       targetLabel: "in-process",
     });
     controller.start();
     controller.isStreaming = true;
-    controller.submittedTurnInProgress = true;
 
     controller.getInputHandlers().onSubmit("change direction");
     await flush();
 
-    expect(session.steer).toHaveBeenCalledWith("change direction");
+    expect(session.send).toHaveBeenCalledWith("change direction", { mode: "steer" });
     expect(view.feedback).toEqual([]);
   });
 
-  it("does not dispatch or queue commands while a submitted turn response is pending", async () => {
-    const { session, view, controller } = await createControllerHarness({
-      targetLabel: "in-process",
-    });
-    controller.start();
-
-    const submitted = deferred();
-    session.submit = vi.fn(async (text, options = {}) => {
-      session.emit({
-        type: "assistant_start",
-        historyEntryId: "assistant-pending-command",
-      });
-      session.emit({
-        type: "assistant_final",
-        historyEntryId: "assistant-pending-command",
-        message: createAssistantMessage(`session reply to ${text}`),
-      });
-      const result = await submitted.promise;
-      const historyEntryId = options.historyEntryId ?? "generated-user";
-      session.snapshotValue = createSnapshot([
-        {
-          id: historyEntryId,
-          message: { role: "user", content: [{ type: "text", text }] },
-        },
-        {
-          id: "assistant-pending-command",
-          message: createAssistantMessage(`session reply to ${text}`),
-        },
-      ]);
-      return result;
-    });
-
-    controller.getInputHandlers().onSubmit("hello session");
-    await flush();
-
-    expect(controller.isStreaming).toBe(false);
-    expect(controller.submittedTurnInProgress).toBe(true);
-    expect(session.submit).toHaveBeenCalledTimes(1);
-
-    controller.getInputHandlers().onSubmit("/help");
-    await flush();
-
-    expect(view.feedback).toContainEqual(
-      expect.objectContaining({
-        tone: "default",
-        text: "wait for tau to become idle before running commands",
+  it("restores cancelled input on Escape only in the requesting editor", async () => {
+    const messages = [
+      { id: "q", mode: "queue", text: "queued" },
+      { id: "s", mode: "steer", text: "steering" },
+    ];
+    const session = new FakeSession(
+      createProtocolSnapshot({
+        lifecycle: "running",
+        pendingUserMessages: { revision: 1, messages },
       }),
     );
-
-    submitted.resolve({
-      userHistoryEntryId: "user-pending-command",
-      turn: { status: "completed", stopReason: "stop" },
+    const requester = await createControllerHarness({ session });
+    const observer = await createControllerHarness({ session });
+    requester.controller.start();
+    observer.controller.start();
+    requester.view.editorText = "draft";
+    observer.view.editorText = "observer draft";
+    session.interrupt.mockImplementationOnce(async () => {
+      const delta = {
+        version: SESSION_PROTOCOL_VERSION,
+        type: "session.delta",
+        sessionId: session.id,
+        fromRevision: 1,
+        toRevision: 2,
+        cause: { type: "user-message" },
+        delta: {
+          type: "snapshot.patch",
+          changes: [{ type: "pending.set", pendingUserMessages: { revision: 2, messages: [] } }],
+        },
+      };
+      for (const listener of session.listeners) listener(delta);
+      return { interrupted: true, cancelled: messages };
     });
+    expect(observer.view.pendingUserMessages).toEqual(messages);
+    requester.controller.getInputHandlers().onEscape();
     await flush();
-
-    expect(session.submit).toHaveBeenCalledTimes(1);
+    expect(observer.view.pendingUserMessages).toEqual([]);
+    expect(observer.view.editorText).toBe("observer draft");
+    expect(requester.view.editorText).toBe("steering\n\nqueued\n\ndraft");
+    expect(session.cancelPendingMessages).not.toHaveBeenCalled();
+    await requester.controller.dispose();
+    await observer.controller.dispose();
   });
 
   it("retries the previous session turn on double empty submit without adding continue", async () => {
@@ -1826,7 +1493,7 @@ describe("SessionChatController", () => {
     await flush();
 
     expect(session.retry).toHaveBeenCalledTimes(1);
-    expect(session.submit).not.toHaveBeenCalled();
+    expect(session.send).not.toHaveBeenCalled();
     expect(view.messages).not.toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -2392,13 +2059,14 @@ describe("SessionChatController", () => {
       cwd: "/session/repo",
       timeoutMs: 60000,
     });
-    expect(session.record).toHaveBeenCalledWith(
+    expect(session.send).toHaveBeenCalledWith(
       expect.stringContaining("Bash command output:"),
       expect.objectContaining({
-        historyEntryId: expect.stringMatching(/^bash-user-/),
+        mode: "record",
+        clientKey: expect.stringMatching(/^bash-user-/),
       }),
     );
-    expect(session.submit).not.toHaveBeenCalled();
+    expect(session.send).toHaveBeenCalledTimes(1);
     expect(view.localToolModels).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -2422,7 +2090,7 @@ describe("SessionChatController", () => {
     expect(view.messages).not.toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          id: "bash-history-1",
+          id: "recorded-user",
           model: expect.objectContaining({ type: "user" }),
         }),
       ]),
@@ -2431,8 +2099,8 @@ describe("SessionChatController", () => {
 
   it("runs a direct shell command during a turn without waiting for its output to join", async () => {
     const session = new FakeSession();
-    session.submit.mockImplementationOnce(() => new Promise(() => {}));
-    session.record.mockImplementationOnce(() => new Promise(() => {}));
+    session.send.mockImplementationOnce(() => new Promise(() => {}));
+    session.send.mockImplementationOnce(() => new Promise(() => {}));
     const view = new FakeView();
     const { controller } = await createControllerHarness({ view, session });
     controller.start();
@@ -2443,7 +2111,7 @@ describe("SessionChatController", () => {
     await flush();
 
     expect(session.exec).toHaveBeenCalledWith("pwd", expect.anything());
-    expect(session.record).toHaveBeenCalledTimes(1);
+    expect(session.send).toHaveBeenCalledTimes(2);
     expect(view.localToolModels.at(-1)).toMatchObject({ status: "succeeded" });
   });
 
@@ -2488,7 +2156,7 @@ describe("SessionChatController", () => {
       cwd: "/session/repo",
       timeoutMs: 60000,
     });
-    expect(session.record).not.toHaveBeenCalled();
+    expect(session.send).not.toHaveBeenCalled();
     expect(view.localToolModels).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -2516,7 +2184,7 @@ describe("SessionChatController", () => {
     });
     session.interrupt = vi.fn(async () => {
       pendingCompact.reject(new Error("compaction aborted"));
-      return { interrupted: true, isTurnRunning: false };
+      return { interrupted: true, cancelled: [] };
     });
     const view = new FakeView();
     const { controller } = await createControllerHarness({
@@ -2543,7 +2211,7 @@ describe("SessionChatController", () => {
 
   it("keeps a returned diff review uncommitted when session recording fails", async () => {
     const session = new FakeSession();
-    session.record = vi.fn(async () => {
+    session.send = vi.fn(async () => {
       throw new Error("record failed");
     });
     const view = new FakeView();
@@ -2582,8 +2250,8 @@ describe("SessionChatController", () => {
 
   it("keeps a returned diff review committed when its delta arrives before record rejects", async () => {
     const session = new FakeSession();
-    session.record = vi.fn(async (text, options = {}) => {
-      const historyEntryId = options.historyEntryId;
+    session.send = vi.fn(async (text, options = {}) => {
+      const historyEntryId = "host-generated-review-id";
       const message = {
         id: historyEntryId,
         state: "committed",
@@ -2595,6 +2263,11 @@ describe("SessionChatController", () => {
         },
       };
       const delta = createMessageAppendDelta(session.id, session.snapshotValue.revision, message);
+      delta.delta.changes.push({
+        type: "client-key.set",
+        clientKey: options.clientKey,
+        messageId: historyEntryId,
+      });
       session.snapshotValue = applySessionProtocolDelta(session.snapshotValue, delta);
       for (const listener of session.listeners) {
         listener(delta);
@@ -2643,8 +2316,8 @@ describe("SessionChatController", () => {
     const createSession = vi.fn(async () => nextSession);
     const recordStarted = deferred();
     const releaseRecord = deferred();
-    const record = session.record;
-    session.record = vi.fn(async (...args) => {
+    const record = session.send;
+    session.send = vi.fn(async (...args) => {
       recordStarted.resolve();
       await releaseRecord.promise;
       return await record(...args);
@@ -2667,8 +2340,7 @@ describe("SessionChatController", () => {
     await controller.onUserInput("start another turn");
     await controller.onUserInput("/new");
 
-    expect(session.submit).not.toHaveBeenCalled();
-    expect(session.queue).not.toHaveBeenCalled();
+    expect(session.send).toHaveBeenCalledTimes(1);
     expect(createSession).not.toHaveBeenCalled();
     expect(view.feedback).toContainEqual({
       text: "wait for tau to become idle before submitting input",
@@ -2678,7 +2350,7 @@ describe("SessionChatController", () => {
     releaseRecord.resolve();
     await review;
 
-    expect(session.record).toHaveBeenCalledTimes(1);
+    expect(session.send).toHaveBeenCalledTimes(1);
     expect(session.closeEphemeralContext).toHaveBeenCalledWith("ephemeral-1");
   });
 
@@ -2855,7 +2527,7 @@ describe("SessionChatController", () => {
           stdio: ["ignore", "pipe", "pipe"],
         }),
       );
-      expect(session.submit).not.toHaveBeenCalled();
+      expect(session.send).not.toHaveBeenCalled();
       expect(fetchImpl).not.toHaveBeenCalled();
     },
   );
@@ -3015,12 +2687,12 @@ describe("SessionChatController", () => {
         expect(cleanupRequests[0].body.previous_response_id).toBe("warmup");
         expect(cleanupRequests[0].body.model).toBe("gpt-6.1-terra");
         expect(JSON.parse(cleanupRequests[0].body.input).transcript).toBe("um so fix the bug");
-        expect(session.submit).not.toHaveBeenCalled();
+        expect(session.send).not.toHaveBeenCalled();
 
         cleanup.resolve(cleanedResponse("So, fix the bug."));
         await controller.listenTransition;
-        await waitUntil(() => session.submit.mock.calls.length === 1);
-        expect(stripTauUserDisplayText(session.submit.mock.calls[0][0])).toBe(
+        await waitUntil(() => session.send.mock.calls.length === 1);
+        expect(stripTauUserDisplayText(session.send.mock.calls[0][0])).toBe(
           "draft So, fix the bug.",
         );
         expect(view.status.footer.type).toBe("regular");
@@ -3051,7 +2723,7 @@ describe("SessionChatController", () => {
         ]);
         expect(controller.retainedListenAudio).toBeUndefined();
         expect(view.submitEditor).not.toHaveBeenCalled();
-        expect(session.submit).not.toHaveBeenCalled();
+        expect(session.send).not.toHaveBeenCalled();
         expect(controller.editorHiddenSystemMessages).toHaveLength(1);
       } finally {
         await controller.dispose();
@@ -3079,7 +2751,7 @@ describe("SessionChatController", () => {
         expect(view.editorEnabledUpdates.at(-1)).toBe(true);
         expect(view.transcriptNotices).toEqual([]);
         expect(controller.editorHiddenSystemMessages).toEqual([]);
-        expect(session.submit).not.toHaveBeenCalled();
+        expect(session.send).not.toHaveBeenCalled();
         await expect(readFile(audioPath)).rejects.toMatchObject({ code: "ENOENT" });
       } finally {
         await controller.dispose();
@@ -3119,7 +2791,7 @@ describe("SessionChatController", () => {
       await controller.onUserInput("/listen retry");
       expect(view.editorText).toBe("draft final");
       expect(controller.retainedListenAudio).toBeUndefined();
-      expect(session.submit).not.toHaveBeenCalled();
+      expect(session.send).not.toHaveBeenCalled();
     } finally {
       await controller.dispose();
       await rm(audioPath, { force: true });
@@ -3268,7 +2940,7 @@ describe("SessionChatController", () => {
       expect(view.transcriptNotices).toEqual([]);
       expect(view.editorText).toBe("draft ");
       expect(view.editorEnabledUpdates.at(-1)).toBe(true);
-      expect(session.submit).not.toHaveBeenCalled();
+      expect(session.send).not.toHaveBeenCalled();
     } finally {
       capture.resolve();
       read.resolve(audio);
@@ -3363,14 +3035,15 @@ describe("SessionChatController", () => {
           },
         };
       };
-      const accepted = await hosted.acceptTurn({ text: "question" });
-      await hosted.runAcceptedTurn(accepted.userHistoryEntryId);
+      await hosted.send({ text: "question", mode: "steer" });
+      await hosted.waitForActiveWork();
       expect(speak).toHaveBeenCalledTimes(1);
       expect(view.programStatuses.at(-1)).toBe("done");
       await controller.syncFromSessionSnapshot();
       expect(view.programStatuses.at(-1)).toBe("done");
       const reports = view.programStatuses.length;
-      await hosted.retryTurn();
+      await hosted.retry();
+      await hosted.waitForActiveWork();
       expect(speak).toHaveBeenCalledTimes(2);
       expect(view.programStatuses.slice(reports)).toEqual(["working", "done"]);
     } finally {
@@ -3641,7 +3314,6 @@ describe("SessionChatController", () => {
     expect(session.unobserve).toHaveBeenCalledTimes(1);
     expect(nextSession.listeners.size).toBe(1);
     expect(nextSession.ephemeralListeners.size).toBe(1);
-    expect(nextSession.pendingUserMessagesListeners.size).toBe(1);
   });
 
   it("unobserves a newly created session when its initial snapshot fails", async () => {

@@ -1,5 +1,9 @@
-import type { SubagentStateStore } from "../core/subagents/state_store.js";
-import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
+import type { HistoryEntry } from "../core/agent/agent_runtime.js";
+import type {
+  SessionProtocolDeltaMessage,
+  SessionProtocolMessage,
+  SessionProtocolSnapshot,
+} from "../protocol/session_protocol.js";
 import { validateSessionProtocolResult } from "../protocol/session_protocol.js";
 
 export type SessionHeader = Pick<
@@ -8,12 +12,11 @@ export type SessionHeader = Pick<
 >;
 
 export type SessionStoreCommitOptions = {
-  through?: string;
+  event?: SessionProtocolDeltaMessage;
   expectedRevision?: number;
 };
 
 export interface SessionStore {
-  subagentStates(sessionId: string): SubagentStateStore;
   acquireSession(sessionId: string): Promise<() => Promise<void>>;
   commitSessionSnapshot(
     snapshot: SessionProtocolSnapshot,
@@ -23,10 +26,13 @@ export interface SessionStore {
   listSessionHeaders(): Promise<SessionHeader[]>;
 }
 
-export function conversationEntries(snapshot: SessionProtocolSnapshot) {
+export function conversationEntries(
+  snapshot: Pick<SessionProtocolSnapshot, "messages">,
+  all = false,
+) {
   return snapshot.messages.flatMap(({ id, message, modelVisible, state }) => {
     if (
-      !modelVisible ||
+      (!all && !modelVisible) ||
       state === "draft" ||
       (message.role === "system" && !("metadata" in message)) ||
       (message.role === "assistant" && !("stopReason" in message))
@@ -75,4 +81,13 @@ export function assertExpectedSessionRevision(
   if (actualRevision !== expectedRevision) {
     throw new SessionStoreConflictError(sessionId, expectedRevision, actualRevision);
   }
+}
+
+export function storedMessage(entry: HistoryEntry): SessionProtocolMessage {
+  return {
+    id: entry.id,
+    message: entry.message as SessionProtocolMessage["message"],
+    state: "committed",
+    modelVisible: true,
+  };
 }

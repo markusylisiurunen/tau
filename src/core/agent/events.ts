@@ -7,11 +7,12 @@ import type {
 import type { IntermediateSystemMessage } from "../../protocol/system_message.js";
 import type { AssistantPartialSnapshot } from "../session/message_accumulator.js";
 import type { ToolActivity } from "../tools/activity.js";
+import type { ToolExecutionOutcome } from "../tools/registry.js";
 import type { ReasoningEffort } from "../types.js";
 
-export type AgentTurnOutcome = "completed" | "stopped" | "interrupted" | "blocked" | "failed";
+export type AgentRunOutcome = "completed" | "interrupted" | "blocked" | "failed";
 
-export type AgentTurnFailure =
+export type AgentRunFailure =
   | { reason: "model-subturn-limit"; message: string }
   | { reason: "auto-compaction-failed"; message: string };
 
@@ -34,15 +35,13 @@ export type AgentFeedback =
       presentation: "transcript";
     };
 
+export type CompletedToolRun = {
+  message: ToolResultMessage;
+  outcome: ToolExecutionOutcome["outcome"];
+};
+
 export type AgentEvent =
-  | { type: "turn_started"; turnId: string; historyEntryId: string }
-  | {
-      type: "turn_finished";
-      turnId: string;
-      historyEntryId: string;
-      outcome: AgentTurnOutcome;
-      failure?: AgentTurnFailure;
-    }
+  | { type: "run_finished"; outcome: AgentRunOutcome; failure?: AgentRunFailure }
   | ({
       type: "user_message";
       historyEntryId: string;
@@ -59,6 +58,7 @@ export type AgentEvent =
       revision: number;
     }
   | { type: "assistant_start"; historyEntryId: string }
+  | { type: "assistant_text_completed"; historyEntryId: string; contentIndex: number; text: string }
   | {
       type: "assistant_partial";
       historyEntryId: string;
@@ -83,7 +83,7 @@ export type AgentEvent =
       historyEntryId: string;
       toolCall: ToolCall;
     }
-  | { type: "tool_result_buffered"; historyEntryId: string; message: ToolResultMessage }
+  | ({ type: "tool_result_buffered"; historyEntryId: string } & CompletedToolRun)
   | { type: "tool_activity"; activity: ToolActivity }
   | {
       type: "tool_run_queued";
@@ -119,12 +119,7 @@ export type AgentEvent =
       reasoningEffort: ReasoningEffort | "none";
       revision: number;
     }
-  | {
-      type: "tool_result";
-      historyEntryId: string;
-      message: ToolResultMessage;
-      revision: number;
-    }
+  | ({ type: "tool_result"; historyEntryId: string; revision: number } & CompletedToolRun)
   | {
       type: "tool_recovery";
       historyEntryId: string;

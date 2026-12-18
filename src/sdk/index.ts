@@ -22,8 +22,8 @@ export type {
   SessionProtocolDelta,
   SessionProtocolFeedbackEvent,
   SessionProtocolFeedbackTone,
+  SessionProtocolIdleReason,
   SessionProtocolPendingUserMessage,
-  SessionProtocolPendingUserMessagesMessage,
   SessionProtocolPendingUserMessagesState,
   SessionProtocolSnapshot,
   SessionProtocolSubagentActivitiesAgentState,
@@ -31,7 +31,6 @@ export type {
   SessionProtocolSubagentActivitiesMessage,
   SessionProtocolSubagentActivitiesState,
   SessionProtocolSubagentActivity,
-  SessionProtocolTurnRecord,
 } from "../protocol/index.js";
 export {
   applySessionProtocolDelta,
@@ -41,7 +40,6 @@ export type {
   SessionProtocolDeltaListener,
   SessionProtocolEphemeralListener,
   SessionProtocolFailureListener,
-  SessionProtocolPendingUserMessagesListener,
   SessionProtocolSubagentActivitiesListener,
   SessionProtocolTransport,
   TauSessionProtocolError,
@@ -100,8 +98,6 @@ export type {
   TauSdkEphemeralSubmitResult,
   TauSdkHostDiagnostic,
   TauSdkInitializeParams,
-  TauSdkPendingUserMessagesListener,
-  TauSdkPendingUserMessagesMessage,
   TauSdkPendingUserMessagesState,
   TauSdkReadyMessage,
   TauSdkReasoningEffort,
@@ -113,26 +109,22 @@ export type {
   TauSdkSessionCompactResult,
   TauSdkSessionExecOptions,
   TauSdkSessionExecResult,
+  TauSdkSessionIdleReason,
   TauSdkSessionInterruptResult,
   TauSdkSessionInterruptSubagentResult,
   TauSdkSessionProtocolMethod,
-  TauSdkSessionQueueResult,
-  TauSdkSessionRecordResult,
   TauSdkSessionReloadResult,
   TauSdkSessionRetryResult,
   TauSdkSessionSampleInput,
   TauSdkSessionSampleResult,
+  TauSdkSessionSendOptions,
+  TauSdkSessionSendResult,
   TauSdkSessionSetAutoCompactThresholdResult,
   TauSdkSessionSetPersonaResult,
   TauSdkSessionSetReasoningResult,
   TauSdkSessionSnapshotResult,
-  TauSdkSessionSteerResult,
-  TauSdkSessionSubmitResult,
   TauSdkSessionSummary,
-  TauSdkSessionTurnOutcome,
-  TauSdkSessionTurnRecord,
   TauSdkSessionUnobserveResult,
-  TauSdkSessionUserMessageOptions,
   TauSdkSubagentActivitiesListener,
   TauSdkSubagentActivitiesMessage,
   TauSdkSubagentActivitiesState,
@@ -141,20 +133,3 @@ export type {
 } from "./types.js";
 export type { TauSdkUserTextProjection } from "./user_text.js";
 export { getTauUserDisplayText, getTauUserModelText, projectTauUserText } from "./user_text.js";
-
-export function getTauSdkSessionTurnRecord(
-  snapshot: import("../protocol/index.js").SessionProtocolSnapshot,
-  userHistoryEntryId: string,
-): import("./types.js").TauSdkSessionTurnRecord | undefined {
-  return Object.hasOwn(snapshot.turns, userHistoryEntryId)
-    ? snapshot.turns[userHistoryEntryId]
-    : undefined;
-}
-
-export function getTauSdkSessionTurnOutcome(
-  snapshot: import("../protocol/index.js").SessionProtocolSnapshot,
-  userHistoryEntryId: string,
-): import("./types.js").TauSdkSessionTurnOutcome | undefined {
-  const record = getTauSdkSessionTurnRecord(snapshot, userHistoryEntryId);
-  return record?.state === "settled" ? record.outcome : undefined;
-}

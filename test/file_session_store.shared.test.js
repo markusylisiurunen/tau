@@ -59,94 +59,19 @@ async function withTempStore(test) {
 }
 
 describe("FileSessionStore", () => {
-  it("stores a native worker in the parent session log", async () => {
-    await withTempStore(async (store) => {
-      await store.commitSessionSnapshot(createSnapshot("session-1", "parent"));
-      const states = store.subagentStates("session-1");
-      const state = {
-        agentId: "child",
-        revision: 3,
-        modelContextKey: "openai/gpt:medium",
-        historyEntries: [
-          { id: "u", message: { role: "user", content: "task", timestamp: 1 } },
-          {
-            id: "a",
-            message: {
-              role: "assistant",
-              content: [
-                { type: "text", text: "running" },
-                { type: "toolCall", id: "call", name: "bash", arguments: { command: "pwd" } },
-              ],
-              api: "openai-responses",
-              provider: "openai",
-              model: "gpt",
-              usage: {
-                input: 1,
-                output: 1,
-                cacheRead: 0,
-                cacheWrite: 0,
-                totalTokens: 2,
-                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-              },
-              stopReason: "toolUse",
-              timestamp: 2,
-            },
-          },
-          {
-            id: "r",
-            message: {
-              role: "toolResult",
-              toolCallId: "call",
-              toolName: "bash",
-              content: [{ type: "text", text: "/repo" }],
-              isError: false,
-              timestamp: 3,
-            },
-          },
-        ],
-      };
-      await states.save("child", state);
-      await expect(store.subagentStates("session-1").read("child")).resolves.toEqual(state);
-    });
-  });
-
-  it("discards only an unterminated tail, recovering an admitted call once without replaying it", async () => {
+  it("discards an unterminated tail on exclusive open but rejects corrupt complete records", async () => {
     await withTempStore(async (store, directory) => {
       const path = join(directory, "c2Vzc2lvbi0x.jsonl");
       const id = "session-1";
-      await store.commitSessionSnapshot(createSnapshot(id, "parent"));
-      await store.subagentStates(id).admit(id, "uncommitted", {
-        type: "toolCall",
-        id: "call",
-        name: "test",
-        arguments: { key: "specific value" },
-      });
-      await store
-        .subagentStates(id)
-        .admit(id, "uncommitted", { type: "toolCall", id: "call2", name: "test", arguments: {} });
-      await store.subagentStates(id).bufferResult(id, "uncommitted", {
-        role: "toolResult",
-        toolCallId: "call2",
-        toolName: "test",
-        isError: false,
-        timestamp: 2,
-        content: [{ type: "text", text: "already finished" }],
-      });
+      const snapshot = createSnapshot(id, "parent");
+      await store.commitSessionSnapshot(snapshot);
       await appendFile(path, '{"type":"session",');
-      for (let i = 0; i < 2; i++) {
-        const release = await store.acquireSession(id);
-        try {
-          const recovered = await store.loadSession(id);
-          expect(recovered.messages).toHaveLength(3);
-          expect(recovered.messages.at(-1).message.content[0].text).toContain("specific value");
-          expect(recovered.messages.at(-1).message.content[0].text).toContain("already finished");
-          expect(recovered.messages.at(-1).message.content[0].text).toContain(
-            "completion status is unknown",
-          );
-          expect((await readFile(path, "utf8")).endsWith("\n")).toBe(true);
-        } finally {
-          await release();
-        }
+      const release = await store.acquireSession(id);
+      try {
+        expect(await store.loadSession(id)).toEqual(snapshot);
+        expect((await readFile(path, "utf8")).endsWith("\n")).toBe(true);
+      } finally {
+        await release();
       }
       await appendFile(path, '{"type":"broken"}\n');
       await expect(store.loadSession(id)).rejects.toThrow();
@@ -410,7 +335,6 @@ describe("FileSessionStore", () => {
           modelContextKey: LEGACY_SESSION_MODEL_CONTEXT_KEY,
         },
         timeline: {
-          epoch: 1,
           sequence: 2,
           items: current.timeline.items.filter((item) => item.type !== "operation"),
         },
@@ -432,7 +356,6 @@ describe("FileSessionStore", () => {
       const expected = {
         ...snapshot,
         timeline: {
-          epoch: 1,
           sequence: 2,
           items: [
             ...snapshot.timeline.items,
@@ -499,15 +422,8 @@ describe("FileSessionStore", () => {
 
       await expect(store.loadSession("session-1")).resolves.toEqual({
         ...snapshot,
-        turns: {
-          "entry-1": {
-            userHistoryEntryId: "entry-1",
-            state: "settled",
-            outcome: legacy.messages.find((message) => message.id === "entry-1").turn,
-          },
-        },
+        idleReason: { status: "blocked", message: "summary unavailable" },
         timeline: {
-          epoch: 1,
           sequence: 2,
           items: [
             ...snapshot.timeline.items,
@@ -573,11 +489,7 @@ describe("FileSessionStore", () => {
         "utf8",
       );
 
-      snapshot.turns["entry-1"] = {
-        userHistoryEntryId: "entry-1",
-        state: "settled",
-        outcome: legacy.messages.find((message) => message.id === "entry-1").turn,
-      };
+      snapshot.idleReason = { status: "failed", message: "provider unavailable" };
       await expect(store.loadSession("session-1")).resolves.toEqual(snapshot);
     });
   });
@@ -670,13 +582,13 @@ describe("FileSessionStore", () => {
       );
       await writeFile(join(subagents, "YnJva2Vu.json"), "{");
 
+      expected.conversations = {
+        child: {
+          agentState: { revision: 2, modelContextKey: child.modelContextKey },
+          messages: [{ ...child.historyEntries[0], state: "committed", modelVisible: true }],
+        },
+      };
       await expect(store.loadSession("session-1")).resolves.toEqual(expected);
-      const states = store.subagentStates("session-1");
-      await expect(states.read("child")).resolves.toEqual({
-        ...child,
-        historyEntries: child.historyEntries.slice(0, 1),
-      });
-      await expect(states.read("broken")).resolves.toBeUndefined();
       await expect(readFile(join(subagents, "YnJva2Vu.json"), "utf8")).resolves.toBe("{");
       await expect(access(join(subagents, "Y2hpbGQ.json"))).rejects.toThrow();
     });

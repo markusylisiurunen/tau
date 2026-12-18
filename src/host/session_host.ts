@@ -1,7 +1,7 @@
-import type { CancelledSteeringSubmission } from "../core/agent/agent_runtime.js";
 import type {
   SessionProtocolAutocompletePathsParams,
   SessionProtocolAutocompletePathsResult,
+  SessionProtocolCancelPendingMessagesResult,
   SessionProtocolClientToolCallMessage,
   SessionProtocolClientToolCancelMessage,
   SessionProtocolClientToolDefinition,
@@ -19,15 +19,16 @@ import type {
   SessionProtocolEphemeralSubmitResult,
   SessionProtocolExecParams,
   SessionProtocolExecResult,
+  SessionProtocolInterruptResult,
   SessionProtocolInterruptSubagentResult,
   SessionProtocolPersonaOverrides,
-  SessionProtocolRecordParams,
-  SessionProtocolRecordResult,
   SessionProtocolReloadResult,
   SessionProtocolResolvePromptParams,
   SessionProtocolResolvePromptResult,
   SessionProtocolSampleParams,
   SessionProtocolSampleResult,
+  SessionProtocolSendParams,
+  SessionProtocolSendResult,
   SessionProtocolSessionSummary,
   SessionProtocolSetPersonaParams,
   SessionProtocolSetReasoningParams,
@@ -35,8 +36,6 @@ import type {
   SessionProtocolSnapshot,
   SessionProtocolSubagentActivitiesMessage,
   SessionProtocolSubagentActivitiesState,
-  SessionProtocolTurnOutcome,
-  SessionProtocolUserMessageTurnResult,
 } from "../protocol/session_protocol.js";
 
 export class EphemeralThreadBusyError extends Error {}
@@ -47,6 +46,8 @@ export class SessionExecBusyError extends Error {
   }
 }
 
+export class SessionBusyError extends Error {}
+
 export class SessionRetryUnavailableError extends Error {}
 
 export class SessionRuntimeNotLoadedError extends Error {}
@@ -54,41 +55,18 @@ export class SessionRuntimeNotLoadedError extends Error {}
 export type TauHostedSession = {
   readonly sessionId: string;
   readonly isDisposed?: boolean;
-  readonly isTurnRunning: boolean;
-  readonly canAcceptSteering: boolean;
-  onTurnIdle(handler: () => void): () => void;
   onDelta(handler: (delta: SessionProtocolDeltaMessage) => void): () => void;
   onEphemeral(handler: (message: SessionProtocolEphemeralMessage) => void): () => void;
   subagentActivities(): SessionProtocolSubagentActivitiesState;
   onSubagentActivities(
     handler: (message: SessionProtocolSubagentActivitiesMessage) => void,
   ): () => void;
-  record(
-    options: Omit<SessionProtocolRecordParams, "sessionId">,
-  ): Promise<SessionProtocolRecordResult>;
-  acceptTurn(
-    options: Omit<SessionProtocolRecordParams, "sessionId">,
-  ): Promise<SessionProtocolRecordResult>;
-  runAcceptedTurn(userHistoryEntryId: string): Promise<SessionProtocolUserMessageTurnResult>;
-  runTurn(): Promise<SessionProtocolTurnOutcome>;
-  retryTurn(): Promise<SessionProtocolTurnOutcome>;
-  holdTurnAdmission(): () => void;
-  waitForActiveTurn(): Promise<void>;
-  interruptTurn(): boolean;
+  send(options: Omit<SessionProtocolSendParams, "sessionId">): Promise<SessionProtocolSendResult>;
+  retry(): Promise<void>;
+  cancelPendingMessages(): Promise<SessionProtocolCancelPendingMessagesResult>;
+  interrupt(): Promise<SessionProtocolInterruptResult>;
   interruptActiveWork(): boolean;
   waitForActiveWork(): Promise<void>;
-  requestTurnBoundaryStop(): boolean;
-  cancelTurnBoundaryStop(): boolean;
-  steer(text: string): {
-    id: string;
-    applied: Promise<{ userHistoryEntryId: string }>;
-    result: Promise<{
-      response: string;
-      userHistoryEntryId: string;
-      turn: SessionProtocolTurnOutcome;
-    }>;
-  };
-  cancelSteering(): CancelledSteeringSubmission[];
   exec(
     options: Omit<SessionProtocolExecParams, "sessionId"> & {
       signal?: AbortSignal;

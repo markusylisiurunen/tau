@@ -62,43 +62,23 @@ describe("sdk npm pack types", () => {
         "dir",
       );
 
-      const piAiDir = join(consumerDir, "node_modules", "@earendil-works", "pi-ai");
-      mkdirSync(piAiDir, { recursive: true });
-      writeFileSync(
-        join(piAiDir, "package.json"),
-        `${JSON.stringify(
-          {
-            name: "@earendil-works/pi-ai",
-            version: "0.0.0",
-            types: "index.d.ts",
-          },
-          null,
-          2,
-        )}\n`,
-      );
-      writeFileSync(
-        join(piAiDir, "index.d.ts"),
-        [
-          "export type ImageContent = { type: 'image'; data: string; mimeType: string };",
-          "export type TextContent = { type: 'text'; text: string };",
-          "export type ThinkingContent = { type: 'thinking'; thinking: string };",
-          "export type ToolCall = { type: 'tool-call'; id: string; name: string; input: unknown };",
-          "export type Message = { role: string; content: unknown; api?: string; provider?: string; model?: string; stopReason?: string; usage?: unknown; timestamp?: number };",
-          "export type AssistantMessage = Message & { role: 'assistant'; content: unknown[]; api: string; provider: string; model: string; stopReason: string; usage: unknown; timestamp: number };",
-          "export type Tool = { name: string; description: string; parameters: Record<string, unknown> };",
-          "",
-        ].join("\n"),
+      const piScope = join(consumerDir, "node_modules", "@earendil-works");
+      mkdirSync(piScope, { recursive: true });
+      symlinkSync(
+        join(repoRoot, "node_modules", "@earendil-works", "pi-ai"),
+        join(piScope, "pi-ai"),
+        "dir",
       );
 
       const validFixturePath = join(consumerDir, "valid.ts");
       writeFileSync(
         validFixturePath,
         [
-          'import type { SessionProtocolFeedbackEvent, SessionProtocolFeedbackTone, SessionProtocolSnapshot, SessionProtocolTransport, TauSdkClient, TauSdkClientToolContext, TauSdkClientToolDescribeContext, TauSdkCreateSessionInput, TauSdkDelta, TauSdkInitializeParams, TauSdkReasoningEffort, TauSdkRequestId, TauSdkSessionExecResult, TauSdkSessionSampleInput, TauSdkSessionSampleResult, TauSdkSessionSetReasoningResult, TauSdkSessionSetAutoCompactThresholdResult, TauSdkSessionTurnOutcome, TauSdkSessionTurnRecord, TauSdkReadyMessage, TauSdkTransportClientOptions, TauSdkUserTextProjection } from "@markusylisiurunen/tau/sdk";',
-          'import { applySessionProtocolDelta, createTauSdkClient, createTauSdkClientFromTransport, createTauSdkWebSocketClient, getTauSdkSessionTurnOutcome, getTauSdkSessionTurnRecord, getTauUserDisplayText, getTauUserModelText, projectTauUserText, runTauClientToolCommand, truncateTauClientToolText } from "@markusylisiurunen/tau/sdk";',
+          'import type { SessionProtocolFeedbackEvent, SessionProtocolFeedbackTone, SessionProtocolSnapshot, SessionProtocolTransport, TauSdkClient, TauSdkClientToolContext, TauSdkClientToolDescribeContext, TauSdkCreateSessionInput, TauSdkDelta, TauSdkInitializeParams, TauSdkReasoningEffort, TauSdkRequestId, TauSdkSessionExecResult, TauSdkSessionSampleInput, TauSdkSessionSampleResult, TauSdkSessionSetReasoningResult, TauSdkSessionSetAutoCompactThresholdResult, TauSdkSessionIdleReason, TauSdkSessionSendResult, TauSdkReadyMessage, TauSdkTransportClientOptions, TauSdkUserTextProjection } from "@markusylisiurunen/tau/sdk";',
+          'import { applySessionProtocolDelta, createTauSdkClient, createTauSdkClientFromTransport, createTauSdkWebSocketClient, getTauUserDisplayText, getTauUserModelText, projectTauUserText, runTauClientToolCommand, truncateTauClientToolText } from "@markusylisiurunen/tau/sdk";',
           "",
           "const sdkDelta: TauSdkDelta = {",
-          "  version: 22,",
+          "  version: 23,",
           '  type: "session.delta",',
           '  sessionId: "session-1",',
           "  fromRevision: 1,",
@@ -108,9 +88,9 @@ describe("sdk npm pack types", () => {
           "};",
           "",
           "const sdkReady: TauSdkReadyMessage = {",
-          "  version: 22,",
+          "  version: 23,",
           '  type: "ready",',
-          '  methods: ["initialize", "session.submit"],',
+          '  methods: ["initialize", "session.send"],',
           "};",
           "",
           "const transportOptions: TauSdkTransportClientOptions = {",
@@ -142,8 +122,7 @@ describe("sdk npm pack types", () => {
           "declare const sampleResult: TauSdkSessionSampleResult;",
           "declare const setReasoningResult: TauSdkSessionSetReasoningResult;",
           "declare const snapshot: SessionProtocolSnapshot;",
-          "const turnRecord: TauSdkSessionTurnRecord | undefined = getTauSdkSessionTurnRecord(snapshot, 'turn-1');",
-          "const turnOutcome: TauSdkSessionTurnOutcome | undefined = getTauSdkSessionTurnOutcome(snapshot, 'turn-1');",
+          "void client.sessions.observe('session-1').then(async (session) => { const result: TauSdkSessionSendResult = await session.send('task', { clientKey: 'key' }); const reason: TauSdkSessionIdleReason | null = await session.waitForIdle(); return [result.messageId, reason?.status]; });",
           "const patchedSnapshot = applySessionProtocolDelta(snapshot, sdkDelta);",
           "const projectedUserText: TauSdkUserTextProjection = projectTauUserText('<system>hidden</system>\\nvisible');",
           "const displayText: string = getTauUserDisplayText('<system>hidden</system>\\nvisible');",
@@ -168,8 +147,6 @@ describe("sdk npm pack types", () => {
           "void sampleInput;",
           "void sampleResult;",
           "void setReasoningResult;",
-          "void turnRecord;",
-          "void turnOutcome;",
           "void patchedSnapshot;",
           "void projectedUserText;",
           "void displayText;",

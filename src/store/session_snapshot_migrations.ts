@@ -15,7 +15,7 @@ import {
 } from "../protocol/session_protocol.js";
 
 export const STORED_SESSION_DOCUMENT_FORMAT = "tau-session" as const;
-export const STORED_SESSION_DOCUMENT_VERSION = 19 as const;
+export const STORED_SESSION_DOCUMENT_VERSION = 20 as const;
 export const LEGACY_SESSION_MODEL_CONTEXT_KEY = "legacy-v3";
 
 export type StoredSessionDocument = {
@@ -46,7 +46,36 @@ const storedSessionMigrations = new Map<number, StoredSessionMigration>([
   [16, migrateStoredSessionV16ToV17],
   [17, migrateStoredSessionV17ToV18],
   [18, migrateStoredSessionV18ToV19],
+  [19, migrateStoredSessionV19ToV20],
 ]);
+
+function migrateStoredSessionV19ToV20(value: unknown) {
+  if (!isRecord(value)) return value;
+  const { turns, ...snapshot } = value;
+  const last = isRecord(turns) ? Object.values(turns).at(-1) : undefined;
+  const outcome = isRecord(last) && isRecord(last.outcome) ? last.outcome : undefined;
+  let idleReason: SessionProtocolSnapshot["idleReason"] = null;
+  if (outcome?.status === "completed") idleReason = { status: "completed" };
+  if (outcome?.status === "aborted") idleReason = { status: "interrupted" };
+  if (outcome?.status === "failed" || outcome?.status === "blocked")
+    idleReason = {
+      status: outcome.status,
+      message: String(outcome.message ?? outcome.errorMessage ?? "session failed"),
+    };
+  return {
+    ...snapshot,
+    idleReason,
+    pendingUserMessages: { revision: 0, messages: [] },
+    clientKeys: {},
+    conversations: {},
+    pendingCalls: {},
+    ...(isRecord(snapshot.timeline) &&
+    typeof snapshot.timeline.epoch === "number" &&
+    snapshot.timeline.epoch > 1
+      ? { incompleteTranscripts: [snapshot.sessionId] }
+      : {}),
+  };
+}
 
 export class UnsupportedStoredSessionVersionError extends Error {
   constructor(readonly version: number) {
@@ -959,13 +988,18 @@ export function createSubagentStateDocument(state: AgentState) {
 export function parseSubagentStateDocument(value: unknown): AgentState {
   const version = z.object({ version: z.number().int() }).parse(value).version;
   if (version !== 1) throw new UnsupportedStoredSessionVersionError(version);
-  const { state } = subagentStateDocumentSchema.parse(value);
-  return {
-    ...state,
-    historyEntries: state.historyEntries.filter(
-      (entry) => !isLegacyCompactionContinuation(entry.message),
-    ),
-  } as AgentState;
+  if (isRecord(value) && isRecord(value.state) && Array.isArray(value.state.historyEntries)) {
+    value = {
+      ...value,
+      state: {
+        ...value.state,
+        historyEntries: value.state.historyEntries.filter(
+          (entry) => !isRecord(entry) || !isLegacyCompactionContinuation(entry.message),
+        ),
+      },
+    };
+  }
+  return subagentStateDocumentSchema.parse(value).state as AgentState;
 }
 
 /**

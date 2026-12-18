@@ -19,7 +19,7 @@ import type { BusyTask, InterruptLifecycle } from "./interrupt_lifecycle.js";
 type DiffReviewReturnedReviewScope = {
   diffCommand: string;
   reviewedFiles: string[];
-  historyEntryId: string;
+  viewMessageId: string;
 };
 
 export type DiffReviewReturnedReview = DiffReviewReturnedReviewScope &
@@ -330,7 +330,7 @@ export class DiffReviewService {
         await onReviewReturned({
           diffCommand: state.diffCommand,
           reviewedFiles: state.reviewedFiles,
-          historyEntryId: state.messageId,
+          viewMessageId: state.messageId,
           ...(result.outcome === "approved"
             ? { outcome: "approved" }
             : { outcome: "commented", review: result.review }),

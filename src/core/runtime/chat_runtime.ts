@@ -1,14 +1,13 @@
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import type { SystemMessageMetadata } from "../../protocol/system_message.js";
 import {
+  type AgentRunOptions,
   type AgentRuntime,
   type AgentState,
   type AgentStateRecovery,
   type AgentTurnResult,
-  type CancelledSteeringSubmission,
   createAgentSpec,
   type HistoryEntry,
-  type SteeringSubmission,
 } from "../agent/agent_runtime.js";
 import { type AgentCapabilities, mainAgentCapabilities } from "../agent/capabilities.js";
 import type { AgentEventSink } from "../agent/events.js";
@@ -165,21 +164,7 @@ export class ChatRuntime {
         systemPrompt: composition.baseSystemPrompt,
         tools,
       }),
-      eventSink: async (event) => {
-        if (event.type === "tool_result_buffered")
-          await options.subagentStates.bufferResult(
-            options.sessionId,
-            event.historyEntryId,
-            event.message,
-          );
-        if (event.type === "tool_call_admitted")
-          await options.subagentStates.admit(
-            options.sessionId,
-            event.historyEntryId,
-            event.toolCall,
-          );
-        await options.eventSink(event);
-      },
+      eventSink: options.eventSink,
       clock: this.deps.clock,
     });
   }
@@ -228,10 +213,6 @@ export class ChatRuntime {
     return await this.agent.commitSystemMessage(content, metadata);
   }
 
-  record(text: string, options?: { historyEntryId?: string }): Promise<string> {
-    return this.agent.record(text, options);
-  }
-
   async commitUserText(text: string, options?: { historyEntryId?: string }): Promise<string> {
     return await this.agent.commitUserText(text, options);
   }
@@ -243,25 +224,9 @@ export class ChatRuntime {
     await this.agent.commitInterruptedAssistant(message, historyEntryId);
   }
 
-  runTurn(options: { notificationHistoryEntryId?: string } = {}): Promise<AgentTurnResult> {
+  runTurn(options: AgentRunOptions = {}): Promise<AgentTurnResult> {
     this.refreshSpec();
     return this.agent.runTurn(options);
-  }
-
-  steer(text: string): SteeringSubmission {
-    return this.agent.steer(text);
-  }
-
-  cancelSteering(): CancelledSteeringSubmission[] {
-    return this.agent.cancelSteering();
-  }
-
-  requestTurnBoundaryStop(): boolean {
-    return this.agent.requestStopAtBoundary();
-  }
-
-  cancelTurnBoundaryStop(): boolean {
-    return this.agent.cancelStopAtBoundary();
   }
 
   interruptTurn(): boolean {

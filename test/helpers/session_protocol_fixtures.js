@@ -145,7 +145,11 @@ export function createProtocolSnapshot(overrides = {}) {
       home: "/home/user",
     },
     messages,
-    turns: overrides.turns ?? {},
+    pendingUserMessages: overrides.pendingUserMessages ?? { revision: 0, messages: [] },
+    idleReason: overrides.idleReason ?? null,
+    clientKeys: overrides.clientKeys ?? {},
+    conversations: overrides.conversations ?? {},
+    pendingCalls: overrides.pendingCalls ?? {},
     timeline,
     tools,
     operations,
@@ -250,7 +254,7 @@ function normalizeFixtureTimeline(input, messages, tools, operationOverrides) {
       messagesById.get(position.messageId)?.message.timestamp,
     );
   }
-  return { timeline: { epoch: 1, sequence, items }, operations };
+  return { timeline: { sequence, items }, operations };
 }
 
 export function createProtocolExecResult(overrides = {}) {

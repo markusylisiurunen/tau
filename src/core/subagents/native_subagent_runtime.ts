@@ -1,8 +1,9 @@
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import {
+  type AgentRunOptions,
   AgentRuntime,
   type AgentState,
-  type AgentSubturnResult,
+  type AgentTurnResult,
   createAgentSpec,
 } from "../agent/agent_runtime.js";
 import {
@@ -22,16 +23,12 @@ import type { ToolRunPresentation } from "../tools/presentation.js";
 import type { Persona } from "../types.js";
 import { getUsageCostTotal, getUsageTotals } from "../usage/logs.js";
 import { extractAssistantText } from "../utils/messages.js";
+import { isTauUserMessageHidden, stripTauUserMetadataFromMessage } from "../utils/user_metadata.js";
 import { runtimeFailure } from "./errors.js";
 import type { ContentBlock, TraceItem } from "./events.js";
 import { buildSubagentSystemPrompt } from "./prompt.js";
 import { formatSubagentsForPrompt } from "./registry.js";
-import type {
-  SubagentRuntime,
-  SubagentRuntimeOptions,
-  SubagentRuntimeOutcome,
-  SubagentRuntimeSettlement,
-} from "./runtime.js";
+import type { SubagentRuntime, SubagentRuntimeOptions, SubagentRuntimeOutcome } from "./runtime.js";
 import { answerTraceRequest, type TraceAnswers, type TraceRequest } from "./trace.js";
 import type { NativeSubagentConfig } from "./types.js";
 
@@ -50,9 +47,6 @@ export class NativeSubagentRuntime implements SubagentRuntime {
   private readonly historyAdapter = new NativeHistoryAdapter();
   private readonly toolPresentations = new Map<string, ToolRunPresentation>();
   private readonly blockedToolCalls = new Map<string, string>();
-  private steering: { prompt: string; submitted: boolean }[] = [];
-  private readonly deliveries = new Set<Promise<void>>();
-  private interrupted = false;
   private savedRevision?: number;
 
   constructor(
@@ -116,10 +110,6 @@ export class NativeSubagentRuntime implements SubagentRuntime {
         }),
       }),
       eventSink: async (event) => {
-        if (event.type === "tool_result_buffered")
-          await options.store.bufferResult(options.id, event.historyEntryId, event.message);
-        if (event.type === "tool_call_admitted")
-          await options.store.admit(options.id, event.historyEntryId, event.toolCall);
         if ("revision" in event && event.revision !== this.savedRevision) {
           const state = this.agent.snapshot();
           await options.onEvent({
@@ -130,6 +120,15 @@ export class NativeSubagentRuntime implements SubagentRuntime {
               : {}),
           });
           this.savedRevision = state.revision;
+        }
+        switch (event.type) {
+          case "assistant_start":
+          case "assistant_partial":
+          case "assistant_text_completed":
+          case "tool_call_admitted":
+          case "tool_result_buffered":
+          case "tool_run_started":
+            await options.onEvent({ type: "native_event", event });
         }
         await this.recordEvent(event);
         if (this.historySink) {
@@ -147,54 +146,58 @@ export class NativeSubagentRuntime implements SubagentRuntime {
   }
 
   private traceItems(): TraceItem[] {
-    return this.agent.historyEntriesSnapshot.flatMap(({ id, message }): TraceItem[] => {
-      if (message.role === "user")
-        return [
-          {
-            key: id,
-            kind: "input",
-            content:
-              typeof message.content === "string"
-                ? [{ type: "text", text: message.content }]
-                : nativeContent(message.content),
-          },
-        ];
-      if (message.role === "toolResult")
-        return [
-          {
-            key: `${id}/${message.toolCallId}`,
-            kind: "tool_result",
-            callId: message.toolCallId,
-            toolName: message.toolName,
-            outcome: message.isError ? "failed" : "succeeded",
-            content: nativeContent(message.content),
-          },
-        ];
-      if (message.role !== "assistant") return [];
-      // Adjacent text blocks form one entry, and calls keep their place between them.
-      const items: TraceItem[] = [];
-      for (const [index, block] of message.content.entries()) {
-        const last = items.at(-1);
-        if (block.type === "text") {
-          if (last?.kind === "assistant") last.content.push({ type: "text", text: block.text });
-          else
+    return this.options.store
+      .transcript(this.options.id)
+      .items.flatMap(({ id, message: raw }): TraceItem[] => {
+        if (isTauUserMessageHidden(raw)) return [];
+        const message = stripTauUserMetadataFromMessage(raw);
+        if (message.role === "user")
+          return [
+            {
+              key: id,
+              kind: "input",
+              content:
+                typeof message.content === "string"
+                  ? [{ type: "text", text: message.content }]
+                  : nativeContent(message.content),
+            },
+          ];
+        if (message.role === "toolResult")
+          return [
+            {
+              key: `${id}/${message.toolCallId}`,
+              kind: "tool_result",
+              callId: message.toolCallId,
+              toolName: message.toolName,
+              outcome: message.isError ? "failed" : "succeeded",
+              content: nativeContent(message.content),
+            },
+          ];
+        if (message.role !== "assistant") return [];
+        // Adjacent text blocks form one entry, and calls keep their place between them.
+        const items: TraceItem[] = [];
+        for (const [index, block] of message.content.entries()) {
+          const last = items.at(-1);
+          if (block.type === "text") {
+            if (last?.kind === "assistant") last.content.push({ type: "text", text: block.text });
+            else
+              items.push({
+                key: `${id}#${index}`,
+                kind: "assistant",
+                content: [{ type: "text", text: block.text }],
+              });
+          } else if (block.type === "toolCall") {
             items.push({
-              key: `${id}#${index}`,
-              kind: "assistant",
-              content: [{ type: "text", text: block.text }],
+              key: `${id}/${block.id}`,
+              kind: "tool_call",
+              callId: block.id,
+              toolName: block.name,
+              arguments: [{ type: "json", value: JSON.parse(JSON.stringify(block.arguments)) }],
             });
-        } else if (block.type === "toolCall") {
-          items.push({
-            key: `${id}/${block.id}`,
-            kind: "tool_call",
-            callId: block.id,
-            toolName: block.name,
-            arguments: [{ type: "json", value: JSON.parse(JSON.stringify(block.arguments)) }],
-          });
+          }
         }
-      }
-      return items;
-    });
+        return items;
+      });
   }
 
   get model() {
@@ -209,56 +212,23 @@ export class NativeSubagentRuntime implements SubagentRuntime {
   get contextWindow(): number {
     return this.config.model.contextWindow;
   }
-  get pendingSteering(): number {
-    return this.steering.length;
+  async record(id: string, text: string): Promise<void> {
+    await this.agent.commitUserText(text, { historyEntryId: id });
   }
 
-  steer(prompt: string): void {
-    this.steering.push({ prompt, submitted: false });
-    this.deliverSteering();
-  }
-
-  private deliverSteering(): void {
-    if (this.interrupted || this.agent.status !== "running") return;
-    for (const input of this.steering) {
-      if (input.submitted) continue;
-      const submission = this.agent.steer(input.prompt);
-      input.submitted = true;
-      const delivery = submission.applied
-        .then(
-          () => {
-            const index = this.steering.indexOf(input);
-            if (index >= 0) this.steering.splice(index, 1);
-          },
-          () => {}, // Unapplied input is returned with settlement.
-        )
-        .finally(() => this.deliveries.delete(delivery));
-      this.deliveries.add(delivery);
-      void submission.result.catch(() => {});
-    }
-  }
-
-  async submit(prompt: string): Promise<SubagentRuntimeSettlement> {
-    this.interrupted = false;
+  async submit(
+    pendingInput: NonNullable<AgentRunOptions["pendingInput"]>,
+  ): Promise<SubagentRuntimeOutcome> {
     this.toolPresentations.clear();
     this.blockedToolCalls.clear();
-    let outcome: SubagentRuntimeOutcome;
     try {
-      const result = await this.agent.submit(prompt);
-      outcome = this.turnOutcome(result.terminalResult);
+      return this.turnOutcome(await this.agent.runTurn({ pendingInput }));
     } catch (error) {
-      outcome = runtimeFailure(error);
-    } finally {
-      await Promise.all(this.deliveries);
+      return runtimeFailure(error);
     }
-    const unconsumed = this.interrupted ? [] : this.steering.map((input) => input.prompt);
-    this.steering = [];
-    return { outcome: this.interrupted ? { status: "interrupted" } : outcome, unconsumed };
   }
 
   interrupt(): void {
-    this.interrupted = true;
-    this.steering = [];
     this.agent.interrupt();
   }
 
@@ -268,7 +238,7 @@ export class NativeSubagentRuntime implements SubagentRuntime {
     this.jobs.release();
   }
 
-  private turnOutcome(result: AgentSubturnResult): SubagentRuntimeOutcome {
+  private turnOutcome(result: AgentTurnResult): SubagentRuntimeOutcome {
     if (result.aborted || result.finalMessage?.stopReason === "aborted")
       return { status: "interrupted" };
     if (result.blocked)
@@ -296,7 +266,6 @@ export class NativeSubagentRuntime implements SubagentRuntime {
   }
 
   private async recordEvent(event: AgentEvent): Promise<void> {
-    this.deliverSteering();
     if (event.type === "assistant_final") {
       const usage = getUsageTotals(event.message.usage);
       const cost = getUsageCostTotal(event.message.usage);

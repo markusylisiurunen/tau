@@ -1,6 +1,5 @@
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
-import { formatSteeringUserMessage } from "../dist/core/runtime/steering.js";
 import { SessionExecBusyError } from "../dist/host/session_host.js";
 import { SessionProtocolHandler } from "../dist/host/session_protocol_handler.js";
 import {
@@ -126,23 +125,16 @@ function createHarness(options = {}) {
   const sessions = new Map();
   let nextSessionId = 1;
 
-  const createHostedSession = (recoveredSessionId) => {
+  const createHostedSession = () => {
     const deltaHandlers = new Set();
-    const turnIdleHandlers = new Set();
     const subagentActivitiesHandlers = new Set();
     const subagentActivitiesByAgent = {};
     let subagentActivitiesRevision = 1;
     const historyEntries = [];
     const snapshotDelays = [...(options.snapshotDelays ?? [])];
-    let sessionId = recoveredSessionId ?? `session-${nextSessionId++}`;
+    const sessionId = `session-${nextSessionId++}`;
     let running = false;
     let nextHistoryId = 1;
-    let nextSteeringId = 1;
-    let releaseTurn;
-    let pendingTurnResult = { status: "completed", stopReason: "stop" };
-    let pendingTurn = null;
-    let activeTurnSettlement = Promise.resolve();
-    const pendingSteering = [];
     let reasoning = bootstrap.persona.settings.reasoning;
     const ephemeralContexts = new Set();
     const activeWorkAbortControllers = new Set();
@@ -171,30 +163,8 @@ function createHarness(options = {}) {
       }
     };
 
-    const record = async (recordOptions) => {
-      const userHistoryEntryId = hostedSession.session.addUserText(
-        recordOptions.text,
-        recordOptions.historyEntryId ? { historyEntryId: recordOptions.historyEntryId } : undefined,
-      );
-      return {
-        snapshot: await hostedSession.snapshot(),
-        userHistoryEntryId,
-      };
-    };
-
     const hostedSession = {
-      get isTurnRunning() {
-        return running;
-      },
-      holdTurnAdmission: vi.fn(() => vi.fn()),
-      waitForActiveTurn: async () => {
-        await activeTurnSettlement;
-      },
-      onTurnIdle(handler) {
-        turnIdleHandlers.add(handler);
-        return () => turnIdleHandlers.delete(handler);
-      },
-      get canAcceptSteering() {
+      get isRunning() {
         return running;
       },
       get sessionId() {
@@ -242,143 +212,24 @@ function createHarness(options = {}) {
             message: entry.message,
           })),
         });
-        options.onSnapshot?.(snapshot);
         return snapshot;
       },
-      session: {
-        addUserText(text, addOptions) {
-          const id = addOptions?.historyEntryId ?? `history-${nextHistoryId++}`;
-          historyEntries.push({
-            id,
-            message: {
-              role: "user",
-              content: [{ type: "text", text }],
-              timestamp: Date.now(),
-            },
-          });
-          return id;
-        },
-        reset() {
-          const previousSessionId = sessionId;
-          historyEntries.length = 0;
-          sessionId = `session-${nextSessionId++}`;
-          sessions.delete(previousSessionId);
-          sessions.set(sessionId, hostedSession);
-        },
-        dispose() {},
-        get historyEntries() {
-          return historyEntries;
-        },
-        get sessionId() {
-          return sessionId;
-        },
-      },
-      async record(recordOptions) {
-        if (options.record) {
-          return await options.record(recordOptions, record);
-        }
-        return await record(recordOptions);
-      },
-      async acceptTurn(recordOptions) {
-        if (options.record) {
-          return await options.record(recordOptions, record);
-        }
-        return await record(recordOptions);
-      },
-      async runAcceptedTurn(userHistoryEntryId) {
-        const turn = await hostedSession.runTurn();
-        await hostedSession.snapshot();
-        return { userHistoryEntryId, turn, response: "" };
-      },
-      async runTurn() {
-        running = true;
-        let settleTurn;
-        activeTurnSettlement = new Promise((resolve) => {
-          settleTurn = resolve;
+      send: vi.fn(async ({ text, mode }) => {
+        const messageId = `history-${nextHistoryId++}`;
+        historyEntries.push({
+          id: messageId,
+          message: { role: "user", content: [{ type: "text", text }], timestamp: Date.now() },
         });
-        try {
-          if (options.runTurn) {
-            return await options.runTurn();
-          }
-
-          emitDelta(createNoticeDelta(sessionId, historyEntries.length + 1, "streaming"));
-          pendingTurn = new Promise((resolve) => {
-            releaseTurn = resolve;
-          });
-          await pendingTurn;
-          if (options.afterTurnRelease) {
-            await options.afterTurnRelease();
-          }
-          if (pendingTurnResult.status !== "aborted" && pendingSteering.length > 0) {
-            const steering = pendingSteering.splice(0);
-            const historyEntryId = hostedSession.session.addUserText(
-              formatSteeringUserMessage(steering.map((item) => item.text)),
-            );
-            for (const item of steering) {
-              item.resolveApplied({ userHistoryEntryId: historyEntryId });
-            }
-            pendingTurn = new Promise((resolve) => {
-              releaseTurn = resolve;
-            });
-            await pendingTurn;
-            const result = {
-              userHistoryEntryId: historyEntryId,
-              response: "",
-              turn: { status: "completed", stopReason: "stop" },
-            };
-            for (const item of steering) item.resolveResult(result);
-          }
-          emitDelta(createNoticeDelta(sessionId, historyEntries.length + 2, "finished"));
-          return pendingTurnResult;
-        } finally {
-          running = false;
-          pendingTurn = null;
-          pendingTurnResult = { status: "completed", stopReason: "stop" };
-          settleTurn();
-          for (const handler of turnIdleHandlers) handler();
-        }
-      },
-      async retryTurn() {
-        if (options.retryTurn) {
-          return await options.retryTurn();
-        }
-        return await hostedSession.runTurn();
-      },
-      requestTurnBoundaryStop: vi.fn(() => running),
-      cancelTurnBoundaryStop: vi.fn(() => running),
-      steer(text) {
-        const id = `steering-${nextSteeringId++}`;
-        let resolveApplied;
-        let rejectApplied;
-        const applied = new Promise((resolve, reject) => {
-          resolveApplied = resolve;
-          rejectApplied = reject;
-        });
-        let resolveResult;
-        let rejectResult;
-        const result = new Promise((resolve, reject) => {
-          resolveResult = resolve;
-          rejectResult = reject;
-        });
-        pendingSteering.push({
-          id,
-          text,
-          resolveApplied,
-          rejectApplied,
-          resolveResult,
-          rejectResult,
-        });
-        return { id, applied, result };
-      },
-      cancelSteering: vi.fn(() => {
-        const cancelled = pendingSteering.splice(0);
-        for (const item of cancelled) {
-          const error = new Error("steering submission was cancelled");
-          item.rejectApplied(error);
-          item.rejectResult(error);
-        }
-        return cancelled.map(({ id, text }) => ({ id, text }));
+        if (mode !== "record") running = true;
+        return { messageId };
       }),
+      retry: vi.fn(async () => {
+        running = true;
+      }),
+      async interrupt() {
+        const interrupted = hostedSession.interruptActiveWork();
+        return { interrupted, cancelled: [] };
+      },
       async exec(runOptions) {
         const abortController = new AbortController();
         activeExecAbortControllers.set(runOptions.execId, abortController);
@@ -447,16 +298,9 @@ function createHarness(options = {}) {
           snapshot: await hostedSession.snapshot(),
         };
       },
-      interruptTurn() {
-        if (!running || !releaseTurn) {
-          return false;
-        }
-        pendingTurnResult = { status: "aborted", stopReason: "aborted" };
-        releaseTurn();
-        return true;
-      },
       interruptActiveWork: vi.fn(() => {
-        let interrupted = hostedSession.interruptTurn();
+        let interrupted = running;
+        running = false;
         for (const abortController of activeWorkAbortControllers) {
           if (!abortController.signal.aborted) {
             abortController.abort();
@@ -466,7 +310,7 @@ function createHarness(options = {}) {
         return interrupted;
       }),
       waitForActiveWork: vi.fn(async () => {
-        await Promise.allSettled([activeTurnSettlement, ...activeWorkPromises]);
+        await Promise.allSettled([...activeWorkPromises]);
       }),
       interruptSubagent: vi.fn(async () => ({ found: true })),
       createEphemeralContext: vi.fn(async () => {
@@ -483,8 +327,6 @@ function createHarness(options = {}) {
       closeEphemeralContext: vi.fn(async (contextId) => ({
         closed: ephemeralContexts.delete(contextId),
       })),
-      releaseTurn: () => releaseTurn?.(),
-      canReleaseTurn: () => Boolean(releaseTurn),
       emitNotice: (text, revision = historyEntries.length + 1) => {
         emitDelta(createNoticeDelta(sessionId, revision, text));
       },
@@ -538,7 +380,7 @@ function createHarness(options = {}) {
     async listSessions() {
       return [...sessions.values()].map((session) => ({
         sessionId: session.sessionId,
-        lifecycle: session.isTurnRunning ? "running" : "idle",
+        lifecycle: session.isRunning ? "running" : "idle",
       }));
     },
     async shutdown() {
@@ -558,16 +400,8 @@ function createHarness(options = {}) {
     hostShutdown,
     releaseSession,
     seededSession,
-    releaseTurn: () => seededSession?.releaseTurn(),
     emitNotice: (text, revision) => seededSession?.emitNotice(text, revision),
     emitSubagent: (event) => seededSession?.emitSubagent(event),
-    recoverSession: () => {
-      if (!seededSession) {
-        throw new Error("no seeded session to recover");
-      }
-      sessions.delete(seededSession.sessionId);
-      return createHostedSession(seededSession.sessionId);
-    },
   };
 }
 
@@ -597,14 +431,6 @@ function deltaHasAgent(line, id) {
     line.type === "session.delta" &&
     line.delta?.type === "snapshot.patch" &&
     line.delta.changes.some((change) => change.type === "agent.set" && change.agent.id === id)
-  );
-}
-
-function snapshotHasUserText(snapshot, text) {
-  return snapshot.messages.some(
-    (entry) =>
-      entry.message.role === "user" &&
-      entry.message.content.some((content) => content.type === "text" && content.text === text),
   );
 }
 
@@ -698,13 +524,13 @@ describe("SessionProtocolHandler", () => {
         return { threadId: options.threadId, response: "done" };
       },
     });
-    const submit = harness.connection.handleRequest(
-      request("submit", "session.submit", {
+    await harness.connection.handleRequest(
+      request("submit", "session.send", {
+        mode: "steer",
         sessionId: "session-1",
         text: "keep the main turn active",
       }),
     );
-    await waitFor(() => harness.lines.some((line) => deltaHasNotice(line, "streaming")));
 
     await harness.connection.handleRequest(
       request("ephemeral-create", "session.ephemeral.create", {
@@ -730,7 +556,7 @@ describe("SessionProtocolHandler", () => {
       }),
     );
 
-    expect(harness.seededSession.isTurnRunning).toBe(true);
+    expect(harness.seededSession.isRunning).toBe(true);
     expect(harness.seededSession.createEphemeralContext).toHaveBeenCalledWith({
       workingDirectory: "../review",
       instructions: "review this",
@@ -756,215 +582,25 @@ describe("SessionProtocolHandler", () => {
     expect(harness.lines.find((line) => line.id === "ephemeral-close")).toEqual(
       expect.objectContaining({ ok: true, result: { closed: true } }),
     );
-
-    harness.releaseTurn();
-    await submit;
   });
 
-  it("serializes idle steering startup through user-message recording", async () => {
-    let markRecordStarted;
-    const recordStarted = new Promise((resolve) => {
-      markRecordStarted = resolve;
-    });
-    let releaseRecord;
-    const recordGate = new Promise((resolve) => {
-      releaseRecord = resolve;
-    });
-    const harness = createHarness({
-      record: async (options, record) => {
-        markRecordStarted();
-        await recordGate;
-        return await record(options);
-      },
-    });
-
-    const steering = harness.connection.handleRequest(
-      request("steer-1", "session.steer", {
-        sessionId: "session-1",
-        text: "start from steering",
-      }),
-    );
-    await recordStarted;
-    const overlapping = harness.connection.handleRequest(
-      request("submit-1", "session.submit", {
-        sessionId: "session-1",
-        text: "must remain uncommitted",
-      }),
-    );
-
-    expect(harness.seededSession.session.historyEntries).toEqual([]);
-    releaseRecord();
-    await overlapping;
-    expect(harness.lines.find((line) => line.id === "submit-1")).toMatchObject({
-      ok: false,
-      error: { code: SESSION_PROTOCOL_ERROR_CODES.busy },
-    });
-    expect(harness.seededSession.session.historyEntries).toEqual([
-      expect.objectContaining({
-        message: expect.objectContaining({
-          content: [{ type: "text", text: "start from steering" }],
-        }),
-      }),
-    ]);
-
-    await waitFor(() => harness.seededSession.canReleaseTurn());
-    harness.releaseTurn();
-    await steering;
-  });
-
-  it("preserves steering mode while handing a request to the post-turn queue", async () => {
-    let markFinalSnapshot;
-    const finalSnapshotStarted = new Promise((resolve) => {
-      markFinalSnapshot = resolve;
-    });
-    let releaseFinalSnapshot;
-    const finalSnapshotGate = new Promise((resolve) => {
-      releaseFinalSnapshot = resolve;
-    });
-    const harness = createHarness({
-      snapshotDelays: [
-        0,
-        async () => {
-          markFinalSnapshot();
-          await finalSnapshotGate;
-        },
-      ],
-    });
-
-    const firstSubmit = harness.connection.handleRequest(
-      request("submit-1", "session.submit", {
-        sessionId: "session-1",
-        text: "first turn",
-      }),
-    );
-    await waitFor(() => harness.seededSession.canReleaseTurn());
-    harness.releaseTurn();
-    await finalSnapshotStarted;
-
-    const steering = harness.connection.handleRequest(
-      request("steer-1", "session.steer", {
-        sessionId: "session-1",
-        text: "preserve steer mode",
-      }),
-    );
-    await waitFor(() =>
-      harness.lines.some(
-        (line) => line.type === "session.pendingUserMessages" && line.state.messages.length === 1,
-      ),
-    );
-    expect(
-      harness.lines.findLast((line) => line.type === "session.pendingUserMessages").state.messages,
-    ).toEqual([expect.objectContaining({ mode: "steer", text: "preserve steer mode" })]);
-
-    await harness.connection.handleRequest(
-      request("cancel-1", "session.cancelPendingMessages", { sessionId: "session-1" }),
-    );
-    await steering;
-    expect(harness.lines.find((line) => line.id === "cancel-1")).toMatchObject({
-      ok: true,
-      result: {
-        cancelled: [expect.objectContaining({ mode: "steer", text: "preserve steer mode" })],
-      },
-    });
-
-    releaseFinalSnapshot();
-    await firstSubmit;
-  });
-
-  it("streams submit events, forwards subagent events, and rejects overlapping submit with busy", async () => {
+  it("acknowledges sends while the agent runs and forwards subsequent worker events", async () => {
     const harness = createHarness();
-
-    const firstSubmit = harness.connection.handleRequest(
-      request("submit-1", "session.submit", {
-        sessionId: "session-1",
-        text: "first turn",
-      }),
-    );
-
-    await waitFor(() =>
-      harness.lines.some(
-        (line) =>
-          line.type === "session.delta" &&
-          line.delta?.changes?.some(
-            (change) =>
-              change.type === "timeline.append" &&
-              change.item.notice?.presentation.title === "streaming",
-          ),
-      ),
-    );
-    harness.emitSubagent({ type: "spawned", id: "agent-1", title: "research" });
-
-    await harness.connection.handleRequest(
-      request("submit-2", "session.submit", {
-        sessionId: "session-1",
-        text: "second turn",
-      }),
-    );
-
-    harness.releaseTurn();
-    await firstSubmit;
-
-    const ready = harness.lines[0];
-    expect(ready).toEqual(
-      expect.objectContaining({
-        type: "ready",
-      }),
-    );
-    expect(ready).not.toHaveProperty("sessionId");
-
-    const submitEvent = harness.lines.find(
-      (line) =>
-        line.type === "session.delta" &&
-        line.delta?.changes?.some(
-          (change) =>
-            change.type === "timeline.append" &&
-            change.item.notice?.presentation.title === "streaming",
-        ),
-    );
-    expect(submitEvent).toEqual(
-      expect.objectContaining({
-        type: "session.delta",
-        cause: { type: "notice" },
-      }),
-    );
-
-    const subagentEvent = harness.lines.find(
-      (line) => line.type === "session.delta" && line.cause?.type === "agent-run",
-    );
-    expect(subagentEvent).toEqual(
-      expect.objectContaining({
-        type: "session.delta",
-        cause: { type: "agent-run" },
-      }),
-    );
-
-    const busy = harness.lines.find((line) => line.type === "response" && line.id === "submit-2");
-    expect(busy).toEqual({
-      version: SESSION_PROTOCOL_VERSION,
-      type: "response",
-      id: "submit-2",
-      ok: false,
-      error: {
-        code: SESSION_PROTOCOL_ERROR_CODES.busy,
-        message: "a session turn is already running",
-      },
-    });
-
-    const submitOk = harness.lines.find(
-      (line) => line.type === "response" && line.id === "submit-1" && line.result,
-    );
-    expect(submitOk).toEqual(
-      expect.objectContaining({
-        type: "response",
-        id: "submit-1",
+    for (const mode of ["steer", "queue", "record"]) {
+      const input = { mode, text: "review", clientKey: mode };
+      await harness.connection.handleRequest(
+        request(mode, "session.send", { sessionId: "session-1", ...input }),
+      );
+      expect(harness.seededSession.send).toHaveBeenCalledWith(input);
+      expect(harness.lines.find((line) => line.id === mode)).toMatchObject({
         ok: true,
-        result: {
-          userHistoryEntryId: "history-1",
-          response: "",
-          turn: { status: "completed", stopReason: "stop" },
-        },
-      }),
-    );
+        result: { messageId: expect.any(String) },
+      });
+    }
+    expect(harness.seededSession.isRunning).toBe(true);
+    harness.emitSubagent({ type: "spawned", id: "agent-1", title: "research" });
+    expect(harness.lines.some((line) => deltaHasAgent(line, "agent-1"))).toBe(true);
+    expect(harness.lines.some((line) => line.type === "session.subagentActivities")).toBe(true);
   });
 
   it("broadcasts session updates across handlers and stops after detach", async () => {
@@ -1060,7 +696,6 @@ describe("SessionProtocolHandler", () => {
           sessionId: "session-1",
           revision: 1,
         }),
-        pendingUserMessages: { revision: 1, messages: [] },
       }),
     );
     expect(observerLines[deltaIndex]).toEqual(
@@ -1233,111 +868,32 @@ describe("SessionProtocolHandler", () => {
     await observer.close();
   });
 
-  it("commits accepted submit input before running the turn and snapshots after turn failure", async () => {
-    const snapshots = [];
-    let committedBeforeRun = false;
-    const harness = createHarness({
-      onSnapshot: (snapshot) => snapshots.push(snapshot),
-      runTurn: async () => {
-        committedBeforeRun = snapshots.some((snapshot) =>
-          snapshotHasUserText(snapshot, "durable before model"),
-        );
-        throw new Error("model failed before streaming");
-      },
-    });
-
+  it("waits for interrupted work before shutting down the host", async () => {
+    const harness = createHarness();
     await harness.connection.handleRequest(
-      request("submit", "session.submit", {
-        sessionId: "session-1",
-        text: "durable before model",
-      }),
+      request("send", "session.send", { sessionId: "session-1", mode: "steer", text: "task" }),
     );
-
-    expect(committedBeforeRun).toBe(true);
-    expect(
-      snapshots.filter((snapshot) => snapshotHasUserText(snapshot, "durable before model")),
-    ).toHaveLength(2);
-    expect(harness.lines.find((line) => line.type === "response" && line.id === "submit")).toEqual(
-      expect.objectContaining({
-        ok: false,
-        error: expect.objectContaining({
-          code: SESSION_PROTOCOL_ERROR_CODES.internalError,
-          message: "failed to run session turn",
-        }),
-      }),
-    );
-  });
-
-  it("cancels a submission interrupted before queued admission without running it", async () => {
-    const runTurn = vi.fn();
-    const harness = createHarness({ runTurn });
-    await harness.connection.handleRequest(
-      request("observe", "session.observe", { sessionId: "session-1" }),
-    );
-    const accept = vi.spyOn(harness.seededSession, "acceptTurn");
-    const submit = harness.connection.handleRequest(
-      request("submit", "session.submit", { sessionId: "session-1", text: "do not run" }),
-    );
-    const interrupt = harness.connection.handleRequest(
-      request("interrupt", "session.interrupt", { sessionId: "session-1" }),
-    );
-    await Promise.all([submit, interrupt]);
-    expect(accept).not.toHaveBeenCalled();
-    expect(runTurn).not.toHaveBeenCalled();
-    expect(harness.lines.find((line) => line.id === "submit")).toMatchObject({
-      ok: false,
-      error: { code: SESSION_PROTOCOL_ERROR_CODES.cancelled },
-    });
-    expect(harness.lines.find((line) => line.id === "interrupt")).toMatchObject({
-      ok: true,
-      result: { interrupted: true },
-    });
-    await harness.connection.handleRequest(
-      request("later", "session.submit", { sessionId: "session-1", text: "run later" }),
-    );
-    expect(accept).toHaveBeenCalledTimes(1);
-    expect(runTurn).toHaveBeenCalledTimes(1);
-  });
-
-  it("waits for interrupted active submits before host shutdown on close", async () => {
-    let releaseSubmit;
-    const submitBlocker = () =>
-      new Promise((resolve) => {
-        releaseSubmit = resolve;
-      });
-    const harness = createHarness({ afterTurnRelease: submitBlocker });
-
-    const submitPromise = harness.connection.handleRequest(
-      request("submit", "session.submit", {
-        sessionId: "session-1",
-        text: "close while submit is still settling",
-      }),
-    );
-    await waitFor(() => harness.seededSession.canReleaseTurn());
-
-    const closePromise = harness.connection.close();
+    const gate = Promise.withResolvers();
+    harness.seededSession.waitForActiveWork.mockImplementation(() => gate.promise);
+    const closing = harness.connection.close();
     await Promise.resolve();
-
+    expect(harness.seededSession.interruptActiveWork).toHaveBeenCalled();
     expect(harness.hostShutdown).not.toHaveBeenCalled();
-    await waitFor(() => releaseSubmit);
-    expect(harness.seededSession.isTurnRunning).toBe(true);
-    releaseSubmit();
-    await closePromise;
-    await submitPromise;
-
+    gate.resolve();
+    await closing;
     expect(harness.hostShutdown).toHaveBeenCalledTimes(1);
   });
 
   it("interrupts a subagent run without interrupting an active foreground turn", async () => {
     const harness = createHarness();
 
-    const submit = harness.connection.handleRequest(
-      request("submit-1", "session.submit", {
+    await harness.connection.handleRequest(
+      request("submit-1", "session.send", {
+        mode: "steer",
         sessionId: "session-1",
         text: "keep this turn running",
       }),
     );
-    await waitFor(() => harness.seededSession.canReleaseTurn());
 
     await harness.connection.handleRequest(
       request("interrupt-subagent-1", "session.interruptSubagent", {
@@ -1346,385 +902,11 @@ describe("SessionProtocolHandler", () => {
       }),
     );
 
-    expect(harness.seededSession.isTurnRunning).toBe(true);
+    expect(harness.seededSession.isRunning).toBe(true);
     expect(harness.seededSession.interruptSubagent).toHaveBeenCalledWith("agent-1");
     expect(
       harness.lines.find((line) => line.type === "response" && line.id === "interrupt-subagent-1"),
     ).toMatchObject({ ok: true, result: { found: true } });
-
-    harness.releaseTurn();
-    await submit;
-  });
-
-  it("changes reasoning during an active turn without interrupting or rejecting queued submits", async () => {
-    const harness = createHarness();
-
-    const firstSubmit = harness.connection.handleRequest(
-      request("submit-1", "session.submit", {
-        sessionId: "session-1",
-        text: "first turn",
-      }),
-    );
-    await waitFor(() => harness.seededSession.canReleaseTurn());
-
-    const queuedSubmit = harness.connection.handleRequest(
-      request("queue-1", "session.queue", {
-        sessionId: "session-1",
-        text: "queued turn",
-      }),
-    );
-    await harness.connection.handleRequest(
-      request("reasoning-1", "session.setReasoning", {
-        sessionId: "session-1",
-        reasoning: "high",
-      }),
-    );
-
-    const reasoningChanged = harness.lines.find(
-      (line) => line.type === "response" && line.id === "reasoning-1",
-    );
-    expect(reasoningChanged).toEqual(
-      expect.objectContaining({
-        ok: true,
-        result: expect.objectContaining({
-          settings: expect.objectContaining({ reasoning: "high" }),
-        }),
-      }),
-    );
-    expect(harness.seededSession.isTurnRunning).toBe(true);
-    expect(
-      harness.lines.find((line) => line.type === "response" && line.id === "queue-1"),
-    ).toBeUndefined();
-
-    harness.releaseTurn();
-    await firstSubmit;
-    await waitFor(
-      () => harness.lines.filter((line) => deltaHasNotice(line, "streaming")).length === 2,
-    );
-    harness.releaseTurn();
-    await waitFor(() =>
-      harness.lines.some((line) => line.type === "response" && line.id === "queue-1"),
-    );
-    await queuedSubmit;
-
-    const queuedResult = harness.lines.find(
-      (line) => line.type === "response" && line.id === "queue-1",
-    );
-    expect(queuedResult).toEqual(
-      expect.objectContaining({
-        ok: true,
-        result: expect.objectContaining({
-          userHistoryEntryId: expect.any(String),
-          turn: { status: "completed", stopReason: "stop" },
-        }),
-      }),
-    );
-  });
-
-  it("batches steering submits while a turn is running", async () => {
-    const harness = createHarness();
-
-    const firstSubmit = harness.connection.handleRequest(
-      request("submit-1", "session.submit", {
-        sessionId: "session-1",
-        text: "first turn",
-      }),
-    );
-
-    await waitFor(() => harness.lines.some((line) => deltaHasNotice(line, "streaming")));
-    const steerOne = harness.connection.handleRequest(
-      request("steer-1", "session.steer", {
-        sessionId: "session-1",
-        text: "change direction",
-      }),
-    );
-    const steerTwo = harness.connection.handleRequest(
-      request("steer-2", "session.steer", {
-        sessionId: "session-1",
-        text: "also check docs",
-      }),
-    );
-
-    await waitFor(() =>
-      harness.lines.some(
-        (line) => line.type === "session.pendingUserMessages" && line.state.messages.length === 2,
-      ),
-    );
-    expect(harness.lines.some((line) => line.id === "steer-1" && line.type === "response")).toBe(
-      false,
-    );
-
-    harness.releaseTurn();
-    await waitFor(() =>
-      harness.seededSession.session.historyEntries.some((entry) =>
-        entry.message.content[0].text.includes("change direction"),
-      ),
-    );
-
-    const steeringEntry = harness.seededSession.session.historyEntries.find((entry) =>
-      entry.message.content[0].text.includes("change direction"),
-    );
-    await waitFor(() =>
-      harness.lines.some(
-        (line) => line.type === "session.pendingUserMessages" && line.state.messages.length === 0,
-      ),
-    );
-    expect(harness.lines.some((line) => line.id === "steer-1" && line.type === "response")).toBe(
-      false,
-    );
-    await harness.connection.handleRequest(
-      request("cancel-applied", "session.cancelPendingMessages", { sessionId: "session-1" }),
-    );
-    expect(harness.lines.find((line) => line.id === "cancel-applied")).toEqual(
-      expect.objectContaining({ ok: true, result: { cancelled: [] } }),
-    );
-    harness.emitSubagent({ type: "spawned", id: "agent-2", title: "research" });
-    harness.releaseTurn();
-    await Promise.all([firstSubmit, steerOne, steerTwo]);
-
-    expect(steeringEntry.message.content[0].text).toContain("<system>");
-    expect(steeringEntry.message.content[0].text).toContain("change direction\n\nalso check docs");
-
-    await waitFor(() => harness.lines.some((line) => deltaHasAgent(line, "agent-2")));
-    const steeringSubagentEvent = harness.lines.find((line) => deltaHasAgent(line, "agent-2"));
-    expect(steeringSubagentEvent).toBeDefined();
-
-    for (const id of ["steer-1", "steer-2"]) {
-      expect(harness.lines.find((line) => line.type === "response" && line.id === id)).toEqual(
-        expect.objectContaining({
-          ok: true,
-          result: expect.objectContaining({
-            userHistoryEntryId: steeringEntry.id,
-            turn: { status: "completed", stopReason: "stop" },
-          }),
-        }),
-      );
-    }
-  });
-
-  it("publishes and cancels pending queue and steering state", async () => {
-    const harness = createHarness();
-    const observerLines = [];
-    const observer = new TestSessionProtocolConnection({
-      host: harness.host,
-      send: (message) => observerLines.push(message),
-    });
-    await observer.handleRequest(request("attach", "session.observe", { sessionId: "session-1" }));
-
-    const firstSubmit = harness.connection.handleRequest(
-      request("submit-1", "session.submit", {
-        sessionId: "session-1",
-        text: "first turn",
-      }),
-    );
-    await waitFor(() => harness.lines.some((line) => deltaHasNotice(line, "streaming")));
-
-    const queued = harness.connection.handleRequest(
-      request("queue-1", "session.queue", {
-        sessionId: "session-1",
-        text: "run tests",
-      }),
-    );
-    const steered = harness.connection.handleRequest(
-      request("steer-1", "session.steer", {
-        sessionId: "session-1",
-        text: "change direction",
-      }),
-    );
-
-    await waitFor(() =>
-      harness.lines.some(
-        (line) => line.type === "session.pendingUserMessages" && line.state.messages.length === 2,
-      ),
-    );
-    const pending = harness.lines.findLast(
-      (line) => line.type === "session.pendingUserMessages" && line.state.messages.length === 2,
-    );
-    expect(pending.state.messages).toEqual([
-      expect.objectContaining({ mode: "steer", text: "change direction" }),
-      expect.objectContaining({ mode: "queue", text: "run tests" }),
-    ]);
-    await waitFor(() =>
-      observerLines.some(
-        (line) => line.type === "session.pendingUserMessages" && line.state.messages.length === 2,
-      ),
-    );
-
-    await observer.handleRequest(
-      request("detach", "session.unobserve", { sessionId: "session-1" }),
-    );
-    await observer.handleRequest(
-      request("reattach", "session.observe", { sessionId: "session-1" }),
-    );
-    expect(
-      observerLines.find((line) => line.id === "reattach" && line.type === "response").result
-        .pendingUserMessages.messages,
-    ).toEqual([
-      expect.objectContaining({ mode: "steer", text: "change direction" }),
-      expect.objectContaining({ mode: "queue", text: "run tests" }),
-    ]);
-
-    await observer.handleRequest(
-      request("cancel-1", "session.cancelPendingMessages", { sessionId: "session-1" }),
-    );
-    await Promise.all([queued, steered]);
-
-    expect(
-      observerLines.find((line) => line.id === "cancel-1" && line.type === "response"),
-    ).toEqual(
-      expect.objectContaining({
-        ok: true,
-        result: {
-          cancelled: [
-            expect.objectContaining({ mode: "steer", text: "change direction" }),
-            expect.objectContaining({ mode: "queue", text: "run tests" }),
-          ],
-        },
-      }),
-    );
-    for (const id of ["queue-1", "steer-1"]) {
-      expect(harness.lines.find((line) => line.id === id && line.type === "response")).toEqual(
-        expect.objectContaining({
-          ok: false,
-          error: expect.objectContaining({ code: SESSION_PROTOCOL_ERROR_CODES.cancelled }),
-        }),
-      );
-    }
-    expect(
-      harness.lines.findLast((line) => line.type === "session.pendingUserMessages").state.messages,
-    ).toEqual([]);
-    expect(harness.seededSession.cancelSteering).toHaveBeenCalled();
-
-    harness.releaseTurn();
-    await firstSubmit;
-    await observer.close();
-  });
-
-  it("isolates pending-message observer failures from shared session work", async () => {
-    const harness = createHarness();
-    let rejectPendingMessages = false;
-    const observer = new TestSessionProtocolConnection({
-      host: harness.host,
-      send: (message) => {
-        if (rejectPendingMessages && message.type === "session.pendingUserMessages") {
-          throw new Error("observer unavailable");
-        }
-      },
-    });
-    await observer.handleRequest(request("attach", "session.observe", { sessionId: "session-1" }));
-    rejectPendingMessages = true;
-
-    const firstSubmit = harness.connection.handleRequest(
-      request("submit-1", "session.submit", {
-        sessionId: "session-1",
-        text: "first turn",
-      }),
-    );
-    await waitFor(() => harness.lines.some((line) => deltaHasNotice(line, "streaming")));
-    const queued = harness.connection.handleRequest(
-      request("queue-1", "session.queue", {
-        sessionId: "session-1",
-        text: "queued turn",
-      }),
-    );
-    await waitFor(() =>
-      harness.lines.some(
-        (line) => line.type === "session.pendingUserMessages" && line.state.messages.length === 1,
-      ),
-    );
-
-    await harness.connection.handleRequest(
-      request("cancel", "session.cancelPendingMessages", { sessionId: "session-1" }),
-    );
-    await queued;
-    expect(harness.lines.find((line) => line.id === "queue-1")).toMatchObject({
-      ok: false,
-      error: { code: SESSION_PROTOCOL_ERROR_CODES.cancelled },
-    });
-
-    harness.releaseTurn();
-    await firstSubmit;
-    await observer.close();
-  });
-
-  it("rejects steering while an interrupted turn is still unwinding", async () => {
-    let releaseUnwind;
-    const unwindGate = new Promise((resolve) => {
-      releaseUnwind = resolve;
-    });
-    const harness = createHarness({ afterTurnRelease: async () => await unwindGate });
-    const firstSubmit = harness.connection.handleRequest(
-      request("submit-1", "session.submit", {
-        sessionId: "session-1",
-        text: "first turn",
-      }),
-    );
-    await waitFor(() => harness.lines.some((line) => deltaHasNotice(line, "streaming")));
-
-    await harness.connection.handleRequest(
-      request("interrupt-1", "session.interrupt", { sessionId: "session-1" }),
-    );
-    await harness.connection.handleRequest(
-      request("steer-1", "session.steer", {
-        sessionId: "session-1",
-        text: "too late",
-      }),
-    );
-
-    expect(harness.lines.find((line) => line.id === "steer-1")).toEqual(
-      expect.objectContaining({
-        ok: false,
-        error: expect.objectContaining({ code: SESSION_PROTOCOL_ERROR_CODES.busy }),
-      }),
-    );
-    releaseUnwind();
-    await firstSubmit;
-  });
-
-  it("drops pending steering submits when a turn is interrupted", async () => {
-    const harness = createHarness();
-
-    const firstSubmit = harness.connection.handleRequest(
-      request("submit-1", "session.submit", {
-        sessionId: "session-1",
-        text: "first turn",
-      }),
-    );
-
-    await waitFor(() => harness.lines.some((line) => deltaHasNotice(line, "streaming")));
-    const steer = harness.connection.handleRequest(
-      request("steer-1", "session.steer", {
-        sessionId: "session-1",
-        text: "change direction",
-      }),
-    );
-    await waitFor(() =>
-      harness.lines.some(
-        (line) => line.type === "session.pendingUserMessages" && line.state.messages.length === 1,
-      ),
-    );
-    await harness.connection.handleRequest(
-      request("interrupt", "session.interrupt", { sessionId: "session-1" }),
-    );
-    await Promise.all([firstSubmit, steer]);
-
-    expect(
-      harness.seededSession.session.historyEntries.some((entry) =>
-        entry.message.content[0].text.includes("change direction"),
-      ),
-    ).toBe(false);
-    expect(harness.lines.find((line) => line.type === "response" && line.id === "steer-1")).toEqual(
-      {
-        version: SESSION_PROTOCOL_VERSION,
-        type: "response",
-        id: "steer-1",
-        ok: false,
-        error: {
-          code: SESSION_PROTOCOL_ERROR_CODES.invalidRequest,
-          message: "session was interrupted",
-        },
-      },
-    );
   });
 
   it("reports host-wide exec id collisions as busy", async () => {
@@ -1806,47 +988,6 @@ describe("SessionProtocolHandler", () => {
     );
   });
 
-  it("queues a submit racing with a host-owned turn and drains it when idle", async () => {
-    const harness = createHarness();
-    const automatic = harness.seededSession.runTurn();
-    await harness.connection.handleRequest(
-      request("user-during-automatic", "session.submit", {
-        sessionId: "session-1",
-        text: "follow my instruction",
-      }),
-    );
-    expect(harness.lines.some((line) => line.id === "user-during-automatic")).toBe(false);
-    expect(harness.seededSession.holdTurnAdmission).toHaveBeenCalled();
-    harness.releaseTurn();
-    await automatic;
-    await waitFor(() => harness.seededSession.isTurnRunning);
-    harness.releaseTurn();
-    await waitFor(() => harness.lines.some((line) => line.id === "user-during-automatic"));
-    expect(harness.lines.find((line) => line.id === "user-during-automatic")).toMatchObject({
-      ok: true,
-      result: { turn: { status: "completed" } },
-    });
-  });
-
-  it("cancels queued input when its client detaches, releasing automatic turns", async () => {
-    const harness = createHarness();
-    const automatic = harness.seededSession.runTurn();
-    await harness.connection.handleRequest(
-      request("queued-then-detached", "session.submit", {
-        sessionId: "session-1",
-        text: "follow my instruction",
-      }),
-    );
-    const [release] = harness.seededSession.holdTurnAdmission.mock.results.map(
-      (result) => result.value,
-    );
-    expect(release).not.toHaveBeenCalled();
-    await harness.connection.close("detach");
-    expect(release).toHaveBeenCalledTimes(1);
-    harness.releaseTurn();
-    await automatic;
-  });
-
   it("interrupts manual compaction while it holds the mutation queue", async () => {
     let compactSignal;
     const harness = createHarness({
@@ -1875,7 +1016,7 @@ describe("SessionProtocolHandler", () => {
     expect(harness.lines.find((line) => line.id === "interrupt-compact")).toEqual(
       expect.objectContaining({
         ok: true,
-        result: { interrupted: true, isTurnRunning: true },
+        result: { interrupted: true, cancelled: [] },
       }),
     );
 
@@ -1885,120 +1026,5 @@ describe("SessionProtocolHandler", () => {
     expect(harness.lines.find((line) => line.id === "snapshot-after-compact")).toEqual(
       expect.objectContaining({ ok: true }),
     );
-  });
-
-  it("queues user messages behind an active turn without requesting a turn-boundary stop", async () => {
-    const harness = createHarness();
-
-    const firstSubmit = harness.connection.handleRequest(
-      request("submit-1", "session.submit", {
-        sessionId: "session-1",
-        text: "first turn",
-      }),
-    );
-
-    await waitFor(() => harness.lines.some((line) => deltaHasNotice(line, "streaming")));
-    await harness.connection.handleRequest(
-      request("queue-1", "session.queue", {
-        sessionId: "session-1",
-        text: "second turn",
-      }),
-    );
-
-    expect(harness.seededSession.requestTurnBoundaryStop).not.toHaveBeenCalled();
-    expect(harness.lines.some((line) => line.type === "response" && line.id === "queue-1")).toBe(
-      false,
-    );
-
-    harness.releaseTurn();
-    await firstSubmit;
-    await waitFor(() =>
-      harness.seededSession.session.historyEntries.some((entry) =>
-        entry.message.content[0].text.includes("second turn"),
-      ),
-    );
-
-    const queuedEntry = harness.seededSession.session.historyEntries.find((entry) =>
-      entry.message.content[0].text.includes("second turn"),
-    );
-    harness.releaseTurn();
-    await waitFor(() =>
-      harness.lines.some((line) => line.type === "response" && line.id === "queue-1"),
-    );
-
-    const queueResponse = harness.lines.find(
-      (line) => line.type === "response" && line.id === "queue-1",
-    );
-    expect(queueResponse).toEqual(
-      expect.objectContaining({
-        ok: true,
-        result: {
-          userHistoryEntryId: queuedEntry.id,
-          response: "",
-          turn: { status: "completed", stopReason: "stop" },
-        },
-      }),
-    );
-  });
-
-  it("fails remaining queued messages after one cannot be committed", async () => {
-    let recordCount = 0;
-    const harness = createHarness({
-      record: async (recordOptions, defaultRecord) => {
-        recordCount += 1;
-        if (recordCount === 2) {
-          throw new Error("first queued commit failed");
-        }
-        return await defaultRecord(recordOptions);
-      },
-    });
-
-    const firstSubmit = harness.connection.handleRequest(
-      request("submit-1", "session.submit", {
-        sessionId: "session-1",
-        text: "first turn",
-      }),
-    );
-    await waitFor(() => harness.lines.some((line) => deltaHasNotice(line, "streaming")));
-    await Promise.all([
-      harness.connection.handleRequest(
-        request("queue-1", "session.queue", {
-          sessionId: "session-1",
-          text: "first queued turn",
-        }),
-      ),
-      harness.connection.handleRequest(
-        request("queue-2", "session.queue", {
-          sessionId: "session-1",
-          text: "second queued turn",
-        }),
-      ),
-    ]);
-
-    harness.releaseTurn();
-    await firstSubmit;
-    await waitFor(() =>
-      ["queue-1", "queue-2"].every((id) => harness.lines.some((line) => line.id === id)),
-    );
-
-    for (const id of ["queue-1", "queue-2"]) {
-      expect(harness.lines.find((line) => line.id === id)).toMatchObject({
-        ok: false,
-        error: {
-          code: SESSION_PROTOCOL_ERROR_CODES.internalError,
-          message: "failed to drain pending user message",
-          data: { cause: "first queued commit failed" },
-        },
-      });
-    }
-    expect(recordCount).toBe(2);
-    expect(
-      harness.seededSession.session.historyEntries.some(
-        (entry) => entry.message.content[0].text === "second queued turn",
-      ),
-    ).toBe(false);
-    expect(
-      harness.lines.findLast((line) => line.type === "session.pendingUserMessages").state.messages,
-    ).toEqual([]);
   });
 });

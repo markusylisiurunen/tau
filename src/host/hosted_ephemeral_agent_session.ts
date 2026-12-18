@@ -20,6 +20,7 @@ import { resolveAgentModel } from "../core/runtime/agent_model.js";
 import type { ChatRuntimePromptContext } from "../core/runtime/chat_runtime.js";
 import { createDefaultCoreDeps } from "../core/runtime/deps.js";
 import { composeSessionPrompts } from "../core/runtime/session_prompt_composer.js";
+import { Transcript } from "../core/session/transcript.js";
 import type { AgentJobRegistry, AgentJobs } from "../core/tools/agent_jobs.js";
 import { ToolCatalog } from "../core/tools/catalog.js";
 import { ToolRegistry } from "../core/tools/registry.js";
@@ -53,8 +54,6 @@ export type EphemeralAgentUsageSnapshot = {
   contextWindow: number;
 };
 
-import { Transcript } from "../core/session/transcript.js";
-
 type EphemeralAgentThreadUpdate = {
   costTotal: number;
   usage: EphemeralAgentUsageSnapshot;
@@ -62,6 +61,7 @@ type EphemeralAgentThreadUpdate = {
 };
 
 type EphemeralAgentThreadForkSource = {
+  transcript: Transcript;
   spec: AgentSpec;
   state: AgentState;
   usageBaseline: EphemeralAgentUsageSnapshot;
@@ -195,8 +195,7 @@ export class HostedEphemeralAgentSession {
   ): Promise<EphemeralAgentThread> {
     const jobs = this.options.jobs.create();
     const spec = forkFrom?.spec ?? this.spec;
-    const transcript = new Transcript();
-    if (forkFrom) transcript.update(forkFrom.state.historyEntries);
+    const transcript = forkFrom?.transcript ?? new Transcript();
     return new EphemeralAgentThread({
       threadId,
       transcript,
@@ -242,6 +241,7 @@ type EphemeralAgentThreadOptions = {
 class EphemeralAgentThread {
   private readonly jobs: AgentJobs;
   private readonly runtime: AgentRuntime;
+  private readonly transcript: Transcript;
   private readonly onUpdate?: (update: EphemeralAgentThreadUpdate) => void;
   private readonly recordUsage: UsageRecorder;
   private costTotal = 0;
@@ -251,6 +251,7 @@ class EphemeralAgentThread {
   constructor(options: EphemeralAgentThreadOptions) {
     const spec = options.spec;
     this.jobs = options.jobs;
+    this.transcript = options.transcript;
     this.onUpdate = options.onUpdate;
     this.recordUsage = options.recordUsage ?? appendUsageLogEntry;
     this.usage = options.forkFrom?.usageBaseline ?? {
@@ -271,7 +272,7 @@ class EphemeralAgentThread {
       spec,
       eventSink: async (event) => {
         if ("revision" in event)
-          options.transcript.update(
+          this.transcript.update(
             this.runtime.rawHistoryEntriesSnapshot,
             event.type === "compaction_end" && event.outcome === "compacted"
               ? event.result.through
@@ -324,6 +325,7 @@ class EphemeralAgentThread {
 
   createForkSource(): EphemeralAgentThreadForkSource {
     return {
+      transcript: this.transcript.fork(),
       spec: this.runtime.spec as AgentSpec,
       state: this.runtime.snapshot(),
       usageBaseline: {

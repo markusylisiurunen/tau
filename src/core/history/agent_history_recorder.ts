@@ -63,7 +63,7 @@ export class NativeHistoryAdapter {
             };
           },
         );
-      case "turn_finished":
+      case "run_finished":
         this.outcomes.clear();
         return [{ type: "endTurn" }];
       default:

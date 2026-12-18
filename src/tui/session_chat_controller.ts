@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import {
   formatAutoCompactThreshold,
@@ -58,7 +59,7 @@ import type {
   SessionProtocolDeltaMessage,
   SessionProtocolEphemeralMessage,
   SessionProtocolMessage,
-  SessionProtocolPendingUserMessagesMessage,
+  SessionProtocolPendingUserMessage,
   SessionProtocolSnapshot,
   SessionProtocolSubagentActivitiesMessage,
   SessionProtocolSubagentActivitiesState,
@@ -73,10 +74,7 @@ import type {
   TauSdkClientToolContext,
   TauSdkClientToolExecutionEnvironment,
   TauSdkSession,
-  TauSdkSessionRetryResult,
-  TauSdkSessionSubmitResult,
 } from "../sdk/types.js";
-import { TauSessionProtocolResponseError } from "../transport/errors.js";
 import {
   copyAssistantCodeToClipboard,
   copyAssistantTextToClipboard,
@@ -169,26 +167,22 @@ export class SessionChatController {
   private readonly renderedMessageIds: string[] = [];
   private readonly viewMessageIds = new Map<string, string>();
   private readonly usedViewMessageIds = new Set<string>();
-  private readonly hiddenHistoryEntryIds = new Set<string>();
+  private readonly hiddenCommandKeys = new Set<string>();
   private readonly ephemeralTimelineItems = new Map<string, SessionProtocolTimelineItem>();
   private renderSegment = 0;
-  private observedSessionRevision: number;
   private eventUnsubscribe?: () => void;
   private ephemeralUnsubscribe?: () => void;
-  private pendingUserMessagesUnsubscribe?: () => void;
   private subagentActivitiesUnsubscribe?: () => void;
   private subagentActivities: SessionProtocolSubagentActivitiesState;
   private snapshotRecovery?: Promise<void>;
   private readonly snapshotRecoveryDeltas: SessionProtocolDeltaMessage[] = [];
-  private hasPendingUserMessages = false;
   private pendingIdleNotification = false;
   private programStatus: "idle" | "working" | "done" | "error" | "clear" = "clear";
-  private programStatusTurnStart?: SessionProtocolSnapshot;
   /** A turn is visibly running. Shell commands are counted apart, so neither clears the other. */
   private isStreaming = false;
   private activeShellCommands = 0;
   private assistantInterruptRequested = false;
-  private submittedTurnInProgress = false;
+  private startingWork = false;
   private manualCompactionInProgress = false;
   private localDiffReviewInProgress = false;
   private sessionReplacementInProgress = false;
@@ -234,7 +228,6 @@ export class SessionChatController {
     this.deps = options.deps ?? createDefaultCoreDeps();
     this.speechToTextDeps = options.speechToTextDeps;
     this.themeIds = options.themeIds ?? [];
-    this.observedSessionRevision = options.snapshot.revision;
     this.commandRegistry = createCommandRegistry();
     this.commandHandlers = {
       help: () => this.showHelp(),
@@ -280,9 +273,6 @@ export class SessionChatController {
     this.syncProgramStatus();
     this.eventUnsubscribe = this.session.onDelta((delta) => this.onSdkDelta(delta));
     this.ephemeralUnsubscribe = this.session.onEphemeral((message) => this.onSdkEphemeral(message));
-    this.pendingUserMessagesUnsubscribe = this.session.onPendingUserMessages((message) =>
-      this.onSdkPendingUserMessages(message),
-    );
     this.subagentActivitiesUnsubscribe = this.session.onSubagentActivities((message) =>
       this.onSdkSubagentActivities(message),
     );
@@ -296,7 +286,6 @@ export class SessionChatController {
     this.endListenPreview();
     this.eventUnsubscribe?.();
     this.ephemeralUnsubscribe?.();
-    this.pendingUserMessagesUnsubscribe?.();
     this.subagentActivitiesUnsubscribe?.();
     this.listenStartupAbortController?.abort(LISTEN_CAPTURE_START_CANCELLED);
     this.activeListenTranscription?.abort();
@@ -434,7 +423,7 @@ export class SessionChatController {
   ): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) {
-      if (this.isWorking || this.submittedTurnInProgress) {
+      if (this.isWorking || this.startingWork) {
         return;
       }
 
@@ -481,8 +470,13 @@ export class SessionChatController {
         }
       }
       const submittedText = this.formatSubmittedText(trimmed, hiddenSystemMessages);
-      if (mode === "steer") this.submitSteeringText(submittedText);
-      else this.submitQueuedText(submittedText);
+      try {
+        await this.session.send(submittedText, { mode });
+      } catch (error) {
+        this.view.addTranscriptNotice("failed to send message", "error", [
+          formatSessionError(error),
+        ]);
+      }
       return;
     }
 
@@ -494,8 +488,8 @@ export class SessionChatController {
       }
     }
 
-    await this.runSessionTurn(() =>
-      this.session.submit(this.formatSubmittedText(trimmed, hiddenSystemMessages)),
+    await this.startSessionWork(() =>
+      this.session.send(this.formatSubmittedText(trimmed, hiddenSystemMessages), { mode }),
     );
   }
 
@@ -634,7 +628,7 @@ export class SessionChatController {
   }
 
   private async retryTurn(): Promise<void> {
-    await this.runSessionTurn(() => this.session.retry());
+    await this.startSessionWork(() => this.session.retry());
   }
 
   private async runShellInput(trimmed: string): Promise<void> {
@@ -656,7 +650,7 @@ export class SessionChatController {
     // Alongside other work, the output is recorded in the background so this card can finish.
     // During a turn, it joins the turn at its next step.
     const duringTurn = this.isSessionOperationActive();
-    if (options.addToContext) this.hiddenHistoryEntryIds.add(toolCallId);
+    if (options.addToContext) this.hiddenCommandKeys.add(toolCallId);
 
     if (!this.isWorking) {
       this.startTurnTimer();
@@ -686,8 +680,8 @@ export class SessionChatController {
         actionLabel: options.labelOverride,
         addToContext: options.addToContext,
         addUserText: async (text) => {
-          const recording = this.session.record(text, { historyEntryId: toolCallId });
-          if (!duringTurn) return (await recording).userHistoryEntryId;
+          const recording = this.session.send(text, { mode: "record", clientKey: toolCallId });
+          if (!duringTurn) return (await recording).messageId;
           void recording.catch((error) => {
             this.view.addTranscriptNotice("failed to add command output", "error", [
               formatSessionError(error),
@@ -717,6 +711,7 @@ export class SessionChatController {
       if (!duringTurn) await this.syncFromSessionSnapshot();
     } finally {
       this.activeShellCommands -= 1;
+      this.sendPendingIdleNotification();
       if (!this.isWorking) {
         this.assistantInterruptRequested = false;
         this.view.stopWorkingIcon();
@@ -727,50 +722,18 @@ export class SessionChatController {
     }
   }
 
-  private submitQueuedText(text: string): void {
-    void this.session.queue(text).catch((error) => {
-      if (!this.isPendingMessageCancellation(error)) {
-        this.view.addTranscriptNotice("failed to queue message", "error", [
-          formatSessionError(error),
-        ]);
-      }
-    });
-  }
-
-  private submitSteeringText(text: string): void {
-    void this.session.steer(text).catch((error) => {
-      if (!this.isPendingMessageCancellation(error)) {
-        this.view.addTranscriptNotice("failed to steer assistant", "error", [
-          formatSessionError(error),
-        ]);
-      }
-    });
+  private isLocalCommandOutput(messageId: string): boolean {
+    for (const key of this.hiddenCommandKeys) {
+      if (this.snapshot.clientKeys[key] === messageId) return true;
+    }
+    return false;
   }
 
   private async cancelPendingMessagesIntoEditor(): Promise<void> {
     this.pendingEditorMutations++;
     try {
       const { cancelled } = await this.session.cancelPendingMessages();
-      if (cancelled.length === 0) {
-        return;
-      }
-
-      const editor = splitTauUserText(this.view.getEditorText());
-      const restored = cancelled.map((message) => splitTauUserText(message.text));
-      const hiddenSystemMessages = [
-        ...this.editorHiddenSystemMessages,
-        ...[editor, ...restored].flatMap((message) =>
-          message.hiddenSystemBlocks.map((block) => block.text),
-        ),
-      ];
-      this.view.setEditorText(
-        [
-          ...(editor.displayText ? [editor.displayText] : []),
-          ...restored.map((message) => message.displayText),
-        ].join("\n\n---\n\n"),
-      );
-      this.editorHiddenSystemMessages = hiddenSystemMessages;
-      this.view.requestRender();
+      this.restorePendingMessages(cancelled);
     } catch (error) {
       this.view.addTranscriptNotice("failed to cancel pending messages", "error", [
         (error as Error).message,
@@ -780,8 +743,26 @@ export class SessionChatController {
     }
   }
 
-  private isPendingMessageCancellation(error: unknown): boolean {
-    return error instanceof TauSessionProtocolResponseError && error.code === "cancelled";
+  private restorePendingMessages(cancelled: SessionProtocolPendingUserMessage[]): void {
+    if (cancelled.length === 0) return;
+    const restored = [
+      ...cancelled.filter((message) => message.mode === "steer"),
+      ...cancelled.filter((message) => message.mode === "queue"),
+    ].map((message) => splitTauUserText(message.text));
+    const draft = splitTauUserText(this.view.getEditorText());
+    const hiddenSystemMessages = [
+      ...restored.flatMap((message) => message.hiddenSystemBlocks.map((block) => block.text)),
+      ...this.editorHiddenSystemMessages,
+      ...draft.hiddenSystemBlocks.map((block) => block.text),
+    ];
+    this.view.setEditorText(
+      [...restored, draft]
+        .map((message) => message.displayText)
+        .filter(Boolean)
+        .join("\n\n"),
+    );
+    this.editorHiddenSystemMessages = hiddenSystemMessages;
+    this.view.requestRender();
   }
 
   private cycleSubagentSelection(): void {
@@ -789,33 +770,20 @@ export class SessionChatController {
     this.view.requestRender();
   }
 
-  private async runSessionTurn(
-    task: () => Promise<TauSdkSessionSubmitResult | TauSdkSessionRetryResult>,
-  ): Promise<void> {
-    if (this.isSessionOperationActive()) {
-      return;
-    }
-
-    this.isStreaming = true;
-    this.assistantInterruptRequested = false;
-    this.submittedTurnInProgress = true;
-    this.startTurnTimer();
-    this.view.startWorkingIcon();
-    this.refreshStatus();
-
+  private async startSessionWork(task: () => Promise<unknown>): Promise<void> {
+    if (this.isSessionOperationActive()) return;
+    this.startingWork = true;
+    this.startObservedSessionTurn();
     try {
-      const result = await task();
-      await this.syncFromSessionSnapshot();
-      if (result.turn.status === "completed") this.queueAutoSpeak();
+      await task();
     } catch (error) {
-      this.view.addTranscriptNotice("failed to run assistant turn", "error", [
+      this.view.addTranscriptNotice("failed to start assistant", "error", [
         formatSessionError(error),
       ]);
       this.stopVisibleSessionTurn();
       await this.syncFromSessionSnapshot();
     } finally {
-      this.submittedTurnInProgress = false;
-      this.stopVisibleSessionTurn();
+      this.startingWork = false;
       this.refreshStatus();
     }
   }
@@ -858,8 +826,10 @@ export class SessionChatController {
     }
 
     this.assistantInterruptRequested = true;
+    this.pendingEditorMutations++;
     try {
       const result = await this.session.interrupt();
+      this.restorePendingMessages(result.cancelled);
       if (!result.interrupted) {
         this.assistantInterruptRequested = false;
       }
@@ -868,6 +838,8 @@ export class SessionChatController {
       this.view.addTranscriptNotice("failed to interrupt assistant", "error", [
         (error as Error).message,
       ]);
+    } finally {
+      this.pendingEditorMutations--;
     }
   }
 
@@ -1490,7 +1462,6 @@ export class SessionChatController {
     let nextSession: TauSdkSession | undefined;
     let nextEventUnsubscribe: (() => void) | undefined;
     let nextEphemeralUnsubscribe: (() => void) | undefined;
-    let nextPendingUserMessagesUnsubscribe: (() => void) | undefined;
     let nextSubagentActivitiesUnsubscribe: (() => void) | undefined;
     let installed = false;
     try {
@@ -1498,7 +1469,6 @@ export class SessionChatController {
       const nextSnapshot = await nextSession.snapshot();
       const pendingDeltas: SessionProtocolDeltaMessage[] = [];
       const pendingEphemeralMessages: SessionProtocolEphemeralMessage[] = [];
-      const pendingUserMessages: SessionProtocolPendingUserMessagesMessage[] = [];
       const subagentActivities: SessionProtocolSubagentActivitiesMessage[] = [];
       let forwardEvents = false;
       nextEventUnsubscribe = nextSession.onDelta((delta) => {
@@ -1515,13 +1485,6 @@ export class SessionChatController {
           pendingEphemeralMessages.push(message);
         }
       });
-      nextPendingUserMessagesUnsubscribe = nextSession.onPendingUserMessages((message) => {
-        if (forwardEvents) {
-          this.onSdkPendingUserMessages(message);
-        } else {
-          pendingUserMessages.push(message);
-        }
-      });
       nextSubagentActivitiesUnsubscribe = nextSession.onSubagentActivities((message) => {
         if (forwardEvents) {
           this.onSdkSubagentActivities(message);
@@ -1533,7 +1496,6 @@ export class SessionChatController {
       const previousSession = this.session;
       this.eventUnsubscribe?.();
       this.ephemeralUnsubscribe?.();
-      this.pendingUserMessagesUnsubscribe?.();
       this.subagentActivitiesUnsubscribe?.();
       this.autoSpeak = false;
       this.pendingAutoSpeak = undefined;
@@ -1543,10 +1505,8 @@ export class SessionChatController {
       this.snapshot = nextSnapshot;
       this.syncProgramStatus();
       this.subagentActivities = nextSession.subagentActivities();
-      this.observedSessionRevision = nextSnapshot.revision;
       this.eventUnsubscribe = nextEventUnsubscribe;
       this.ephemeralUnsubscribe = nextEphemeralUnsubscribe;
-      this.pendingUserMessagesUnsubscribe = nextPendingUserMessagesUnsubscribe;
       this.subagentActivitiesUnsubscribe = nextSubagentActivitiesUnsubscribe;
       installed = true;
 
@@ -1554,14 +1514,12 @@ export class SessionChatController {
       this.startLocalUiSession();
       this.addSessionIdentityMessage();
       this.renderSnapshot(this.snapshot);
+      this.hydrateRunningSnapshotState();
       for (const delta of pendingDeltas) {
         this.onSdkDelta(delta);
       }
       for (const message of pendingEphemeralMessages) {
         this.onSdkEphemeral(message);
-      }
-      for (const message of pendingUserMessages) {
-        this.onSdkPendingUserMessages(message);
       }
       for (const message of subagentActivities) {
         this.onSdkSubagentActivities(message);
@@ -1580,7 +1538,6 @@ export class SessionChatController {
       if (!installed && nextSession) {
         nextEventUnsubscribe?.();
         nextEphemeralUnsubscribe?.();
-        nextPendingUserMessagesUnsubscribe?.();
         nextSubagentActivitiesUnsubscribe?.();
         await nextSession.unobserve().catch(() => undefined);
       }
@@ -1607,12 +1564,6 @@ export class SessionChatController {
     }
   }
 
-  private onSdkPendingUserMessages(message: SessionProtocolPendingUserMessagesMessage): void {
-    this.hasPendingUserMessages = message.state.messages.length > 0;
-    this.view.setPendingUserMessages(message.state.messages);
-    this.sendPendingIdleNotification();
-  }
-
   private onSdkSubagentActivities(message: SessionProtocolSubagentActivitiesMessage): void {
     if (message.revision <= this.subagentActivities.revision) {
       return;
@@ -1631,9 +1582,6 @@ export class SessionChatController {
         this.view.showFooterNotice(event.title, event.tone, event.durationMs);
         return;
       case "timeline.item":
-        if (event.epoch !== this.snapshot.timeline.epoch) {
-          return;
-        }
         this.ephemeralTimelineItems.set(event.item.id, event.item);
         this.syncRenderedHistory(this.snapshot);
         return;
@@ -1652,39 +1600,20 @@ export class SessionChatController {
     const invalidatesSpeech = delta.cause.type === "compaction" || delta.cause.type === "resync";
     if (invalidatesSpeech) this.pendingAutoSpeak = undefined;
     const previousSnapshot = this.snapshot;
-    const previousLifecycle = this.snapshot.lifecycle;
-    const previousTurns = this.snapshot.turns;
     if (this.tryApplySdkDelta(delta)) {
       this.syncProgramStatus(previousSnapshot);
       if (this.autoSpeak && !invalidatesSpeech) {
-        if (previousLifecycle !== "running" && this.snapshot.lifecycle === "running") {
+        if (previousSnapshot.lifecycle !== "running" && this.snapshot.lifecycle === "running") {
           this.pendingAutoSpeak = undefined;
           this.speakTask?.abortController.abort();
           this.lastAutoSpeakMessageId = this.snapshot.messages.findLast(
             (entry) => isAssistantMessage(entry.message) && entry.state === "committed",
           )?.id;
         }
-        if (delta.delta.type === "snapshot.patch") {
-          for (const change of delta.delta.changes) {
-            if (change.type !== "turn.set") continue;
-            const turn = change.turn;
-            if (turn.state === "running") {
-              this.pendingAutoSpeak = undefined;
-              this.speakTask?.abortController.abort();
-              continue;
-            }
-            if (
-              previousTurns[turn.userHistoryEntryId]?.state === "running" &&
-              turn.outcome.status === "completed"
-            ) {
-              this.queueAutoSpeak();
-            }
-          }
-        }
         if (
-          previousLifecycle === "running" &&
+          previousSnapshot.lifecycle === "running" &&
           this.snapshot.lifecycle === "idle" &&
-          !Object.values(previousTurns).some((turn) => turn.state === "running")
+          this.snapshot.idleReason?.status === "completed"
         ) {
           this.queueAutoSpeak();
         }
@@ -1708,9 +1637,6 @@ export class SessionChatController {
     }
 
     try {
-      if (this.tryApplyFastSnapshotStateDelta(delta)) {
-        return true;
-      }
       if (this.tryApplyFastContentAppendDelta(delta)) {
         return true;
       }
@@ -1722,14 +1648,7 @@ export class SessionChatController {
       }
 
       const nextSnapshot = applySessionProtocolDelta(this.snapshot, delta);
-      if (delta.cause.type === "compaction" && delta.delta.type === "snapshot.reset") {
-        this.renderCompactedSnapshot(nextSnapshot);
-      } else {
-        if (nextSnapshot.timeline.epoch !== this.snapshot.timeline.epoch) {
-          this.ephemeralTimelineItems.clear();
-        }
-        this.syncRenderedHistory(nextSnapshot);
-      }
+      this.syncRenderedHistory(nextSnapshot);
       this.refreshStatus();
     } catch (error) {
       this.view.addTranscriptNotice("failed to update session", "error", [
@@ -1737,36 +1656,6 @@ export class SessionChatController {
       ]);
       return false;
     }
-    return true;
-  }
-
-  private tryApplyFastSnapshotStateDelta(delta: SessionProtocolDeltaMessage): boolean {
-    if (
-      delta.delta.type !== "snapshot.patch" ||
-      delta.delta.changes.length === 0 ||
-      delta.delta.changes.some((change) => {
-        switch (change.type) {
-          case "agent-state.set":
-          case "lifecycle.set":
-          case "cost.set":
-          case "settings.set":
-          case "turn.set":
-          case "timeline.advance":
-          case "operation.set":
-          case "operation.remove":
-            return false;
-          default:
-            return true;
-        }
-      })
-    ) {
-      return false;
-    }
-
-    this.snapshot = applySessionProtocolDelta(this.snapshot, delta);
-    this.observedSessionRevision = Math.max(this.observedSessionRevision, this.snapshot.revision);
-    this.updateStreamingStateFromSnapshot(this.snapshot);
-    this.refreshStatus();
     return true;
   }
 
@@ -1782,15 +1671,9 @@ export class SessionChatController {
 
     const nextSnapshot = applySessionProtocolDelta(this.snapshot, delta);
     this.snapshot = nextSnapshot;
-    this.observedSessionRevision = Math.max(this.observedSessionRevision, nextSnapshot.revision);
 
     const message = nextSnapshot.messages.find((entry) => entry.id === change.messageId);
-    if (
-      !message ||
-      this.hiddenHistoryEntryIds.has(message.id) ||
-      !this.isMessageProjected(message.id) ||
-      !isMessageInTimeline(nextSnapshot, message.id)
-    ) {
+    if (!message || this.isLocalCommandOutput(message.id) || !this.isMessageProjected(message.id)) {
       return true;
     }
 
@@ -1829,10 +1712,16 @@ export class SessionChatController {
         case "lifecycle.set":
         case "cost.set":
         case "settings.set":
-        case "turn.set":
+        case "idle-reason.set":
+        case "pending.set":
+        case "client-key.set":
+        case "agent.messages":
+        case "tool.started":
+        case "tool.admitted":
+        case "tool.buffered":
+        case "tool.settled":
         case "timeline.advance":
         case "operation.set":
-        case "operation.remove":
           break;
         case "message.append":
         case "message.replace":
@@ -1869,13 +1758,13 @@ export class SessionChatController {
       }
     }
 
-    if (!hasTimelineChange) {
-      return false;
-    }
-
     const nextSnapshot = applySessionProtocolDelta(previousSnapshot, delta);
     this.snapshot = nextSnapshot;
-    this.observedSessionRevision = Math.max(this.observedSessionRevision, nextSnapshot.revision);
+    if (!hasTimelineChange) {
+      this.updateStreamingStateFromSnapshot(nextSnapshot);
+      this.refreshStatus();
+      return true;
+    }
 
     const remainingMessageIds = new Set(affectedMessageIds);
     const affectedMessages = new Map<string, SessionProtocolMessage>();
@@ -1955,7 +1844,6 @@ export class SessionChatController {
     const change = agentChanges[0]!;
     const previousAgent = this.snapshot.agents[change.agent.id];
     this.snapshot = applySessionProtocolDelta(this.snapshot, delta);
-    this.observedSessionRevision = Math.max(this.observedSessionRevision, this.snapshot.revision);
 
     for (const event of subagentUiEventsForAgentDelta(previousAgent, change.agent)) {
       this.view.handleSubagentEvent(event);
@@ -1965,7 +1853,7 @@ export class SessionChatController {
   }
 
   private syncProtocolMessage(message: SessionProtocolMessage): void {
-    if (this.hiddenHistoryEntryIds.has(message.id) || !this.isMessageProjected(message.id)) {
+    if (this.isLocalCommandOutput(message.id) || !this.isMessageProjected(message.id)) {
       this.removeProtocolMessage(message.id);
       return;
     }
@@ -2059,7 +1947,6 @@ export class SessionChatController {
 
   private renderSnapshot(snapshot: SessionProtocolSnapshot): void {
     this.snapshot = snapshot;
-    this.observedSessionRevision = Math.max(this.observedSessionRevision, snapshot.revision);
     for (const item of getRenderableTimelineItems(snapshot, this.ephemeralTimelineItems.values())) {
       const viewMessageId = this.getViewMessageId(item.id);
       if (item.type === "notice") {
@@ -2106,7 +1993,6 @@ export class SessionChatController {
 
   private syncRenderedHistory(snapshot: SessionProtocolSnapshot): void {
     this.snapshot = snapshot;
-    this.observedSessionRevision = Math.max(this.observedSessionRevision, snapshot.revision);
 
     const items = getRenderableTimelineItems(snapshot, this.ephemeralTimelineItems.values());
     const snapshotIds = new Set(items.map((item) => this.getViewMessageId(item.id)));
@@ -2124,7 +2010,7 @@ export class SessionChatController {
 
     for (const item of items) {
       const viewMessageId = this.getViewMessageId(item.id);
-      if (item.type === "message" && this.hiddenHistoryEntryIds.has(item.id)) {
+      if (item.type === "message" && this.isLocalCommandOutput(item.id)) {
         if (!renderedIds.has(viewMessageId)) {
           this.renderedMessageIds.push(viewMessageId);
         }
@@ -2195,56 +2081,36 @@ export class SessionChatController {
   private setProgramStatus(state: typeof this.programStatus): void {
     if (state === this.programStatus) return;
     this.programStatus = state;
-    if (state !== "working") this.programStatusTurnStart = undefined;
     this.view.setProgramStatus(state);
   }
 
   private syncProgramStatus(previous?: SessionProtocolSnapshot): void {
     if (this.disposed) return;
-    const turns = Object.values(this.snapshot.turns);
-    if (this.snapshot.lifecycle === "running" || turns.some((turn) => turn.state === "running")) {
-      if (this.programStatus !== "working") this.programStatusTurnStart = previous ?? this.snapshot;
+    if (previous?.pendingUserMessages.revision !== this.snapshot.pendingUserMessages.revision) {
+      this.view.setPendingUserMessages(
+        this.snapshot.pendingUserMessages.messages.filter((m) => m.mode !== "record"),
+      );
+    }
+    if (this.snapshot.lifecycle === "running") {
       this.setProgramStatus("working");
       return;
     }
-    if (!previous) {
-      this.programStatusTurnStart = undefined;
-      this.setProgramStatus("idle");
-      return;
+    if (previous && this.programStatus !== "working") return;
+    const reason = this.snapshot.idleReason;
+    if (reason?.status === "failed" || reason?.status === "blocked") {
+      const last = this.snapshot.messages.findLast((entry) => entry.message.role === "assistant");
+      if (
+        reason.status === "blocked" ||
+        !last ||
+        !isAssistantMessage(last.message) ||
+        last.message.stopReason !== "error"
+      ) {
+        this.view.addTranscriptNotice("failed to run assistant", "error", [reason.message]);
+      }
+      this.setProgramStatus("error");
+    } else {
+      this.setProgramStatus(previous && reason?.status === "completed" ? "done" : "idle");
     }
-    if (this.programStatus !== "working") return;
-    const start = this.programStatusTurnStart ?? previous;
-    const settled = turns.findLast(
-      (turn) =>
-        turn.state === "settled" && start.turns[turn.userHistoryEntryId]?.state !== "settled",
-    );
-    if (settled?.state === "settled") {
-      this.setProgramStatus(
-        settled.outcome.status === "completed"
-          ? "done"
-          : settled.outcome.status === "aborted"
-            ? "idle"
-            : "error",
-      );
-      return;
-    }
-    const failed = this.snapshot.timeline.items.some(
-      (item) =>
-        item.type === "notice" &&
-        (item.notice.kind === "tau.turn.failed" || item.notice.kind === "tau.turn.blocked") &&
-        !start.timeline.items.some((old) => old.id === item.id),
-    );
-    const assistant = this.snapshot.messages.findLast(
-      (entry) =>
-        isAssistantMessage(entry.message) && !start.messages.some((old) => old.id === entry.id),
-    )?.message;
-    this.setProgramStatus(
-      failed || (assistant && isAssistantMessage(assistant) && assistant.stopReason === "error")
-        ? "error"
-        : assistant && isAssistantMessage(assistant) && assistant.stopReason !== "aborted"
-          ? "done"
-          : "idle",
-    );
   }
 
   private updateStreamingStateFromSnapshot(snapshot: SessionProtocolSnapshot): void {
@@ -2283,11 +2149,8 @@ export class SessionChatController {
       for (const id of ephemeralTimelineItemIdsToDiscard ?? []) {
         this.ephemeralTimelineItems.delete(id);
       }
-      if (snapshot.timeline.epoch > this.snapshot.timeline.epoch) {
-        this.renderCompactedSnapshot(snapshot);
-      } else {
-        this.syncRenderedHistory(snapshot);
-      }
+      if (snapshot.revision < this.snapshot.revision) return true;
+      this.syncRenderedHistory(snapshot);
       this.syncProgramStatus(previousSnapshot);
       this.refreshStatus();
       return true;
@@ -2309,7 +2172,11 @@ export class SessionChatController {
   }
 
   private sendPendingIdleNotification(): void {
-    if (!this.pendingIdleNotification || this.isWorking || this.hasPendingUserMessages) {
+    if (
+      !this.pendingIdleNotification ||
+      this.isWorking ||
+      this.snapshot.pendingUserMessages.messages.length > 0
+    ) {
       return;
     }
 
@@ -2348,9 +2215,7 @@ export class SessionChatController {
   }
 
   private isSessionOperationActive(): boolean {
-    return (
-      this.isWorking || this.submittedTurnInProgress || this.isBlockingSessionOperationActive()
-    );
+    return this.isWorking || this.startingWork || this.isBlockingSessionOperationActive();
   }
 
   private isBlockingSessionOperationActive(): boolean {
@@ -2404,28 +2269,13 @@ export class SessionChatController {
     this.renderSegment += 1;
     this.viewMessageIds.clear();
     this.ephemeralTimelineItems.clear();
-    this.hiddenHistoryEntryIds.clear();
+    this.hiddenCommandKeys.clear();
     this.renderedMessageIds.splice(0);
     this.view.addMessage({ type: "session_divider", label: "new session" });
   }
 
-  private startCompactedUiSession(): void {
-    this.renderSegment += 1;
-    this.viewMessageIds.clear();
-    this.ephemeralTimelineItems.clear();
-    this.hiddenHistoryEntryIds.clear();
-    this.renderedMessageIds.splice(0);
-    this.view.addMessage({ type: "session_divider", label: "compacted context" });
-  }
-
   private addSessionIdentityMessage(): void {
     this.view.addTranscriptNotice("session id", "default", [this.snapshot.sessionId]);
-  }
-
-  private renderCompactedSnapshot(snapshot: SessionProtocolSnapshot): void {
-    this.view.resetToolUiSessionPreservingSubagents();
-    this.startCompactedUiSession();
-    this.renderSnapshot(snapshot);
   }
 
   private toggleThinkingVisibility(): void {
@@ -2456,13 +2306,12 @@ export class SessionChatController {
       const threshold = parseAutoCompactThreshold(input);
       if (threshold !== undefined) {
         const result = await this.session.setAutoCompactThreshold(threshold);
-        this.snapshot = { ...this.snapshot, revision: result.revision, settings: result.settings };
-        this.refreshStatus();
+        if (result.revision > this.snapshot.revision) await this.syncFromSessionSnapshot();
       }
       this.view.addTranscriptNotice("auto-compact", "default", [
         formatAutoCompactThreshold(this.snapshot.settings),
         ...(threshold !== undefined
-          ? ["changes apply from the next turn; this does not start compaction."]
+          ? ["the agent checks this threshold before the next model call."]
           : []),
       ]);
     } catch (error) {
@@ -2480,12 +2329,7 @@ export class SessionChatController {
 
     try {
       const result = await this.session.setReasoning(next);
-      this.snapshot = {
-        ...this.snapshot,
-        revision: result.revision,
-        settings: result.settings,
-      };
-      this.refreshStatus();
+      if (result.revision > this.snapshot.revision) await this.syncFromSessionSnapshot();
     } catch (error) {
       this.view.addTranscriptNotice("failed to change reasoning", "error", [
         (error as Error).message,
@@ -2536,8 +2380,8 @@ export class SessionChatController {
     }
 
     try {
-      this.snapshot = await this.session.setPersona(persona.id);
-      this.syncRenderedHistory(this.snapshot);
+      const snapshot = await this.session.setPersona(persona.id);
+      if (snapshot.revision > this.snapshot.revision) this.syncRenderedHistory(snapshot);
       this.refreshStatus();
       this.view.showFooterNotice(
         `switched to ${persona.label} (${this.snapshot.bootstrap.model.id})`,
@@ -2584,8 +2428,8 @@ export class SessionChatController {
 
     try {
       const result = await this.session.reload();
-      this.snapshot = result.snapshot;
-      this.syncRenderedHistory(this.snapshot);
+      if (result.snapshot.revision > this.snapshot.revision)
+        this.syncRenderedHistory(result.snapshot);
       this.refreshStatus();
 
       for (const warning of result.warnings) {
@@ -2613,7 +2457,7 @@ export class SessionChatController {
     try {
       const result = await this.session.compact();
       if (result.snapshot.revision > this.snapshot.revision) {
-        this.renderCompactedSnapshot(result.snapshot);
+        this.syncRenderedHistory(result.snapshot);
       }
     } catch (error) {
       const message = (error as Error).message || "compaction failed";
@@ -2667,7 +2511,7 @@ export class SessionChatController {
       this.listenTransition ||
       this.listenActivityLabel ||
       this.speakTask ||
-      this.hasPendingUserMessages
+      this.snapshot.pendingUserMessages.messages.length > 0
     )
       return;
     void this.speakLastAssistantMessage(message);
@@ -2822,7 +2666,10 @@ export class SessionChatController {
   }
 
   private getContextUsageString(): string {
-    const last = this.getLastAssistantMessage();
+    const current = this.snapshot.messages.findLast(
+      (entry) => entry.modelVisible && isAssistantMessage(entry.message),
+    );
+    const last = current && isAssistantMessage(current.message) ? current.message : undefined;
     const windowTokens = last
       ? this.getContextWindowForLastTurn(last)
       : this.getBootstrapContextWindow();
@@ -2931,8 +2778,9 @@ export class SessionChatController {
   }
 
   private getContextFilePaths(): string[] {
-    const systemPrompt = this.snapshot.messages.find((entry) => entry.message.role === "system")
-      ?.message.content;
+    const systemPrompt = this.snapshot.messages.find(
+      (entry) => entry.modelVisible && entry.message.role === "system",
+    )?.message.content;
     if (typeof systemPrompt !== "string") {
       return [];
     }
@@ -3152,25 +3000,15 @@ export class SessionChatController {
     review: DiffReviewReturnedReview,
     session: TauSdkSession,
   ): Promise<void> {
+    const clientKey = `diff-review-${randomUUID()}`;
     try {
-      const result = await session.record(formatDiffReviewUserMessage(review), {
-        historyEntryId: review.historyEntryId,
-      });
-      if (this.session === session) {
-        this.syncRenderedHistory(result.snapshot);
-      }
+      await session.send(formatDiffReviewUserMessage(review), { mode: "record", clientKey });
     } catch (error) {
-      const reviewWasCommitted =
-        this.session === session &&
-        this.snapshot.messages.some(
-          (entry) =>
-            entry.id === review.historyEntryId &&
-            entry.state === "committed" &&
-            entry.message.role === "user",
-        );
-      if (!reviewWasCommitted) {
+      if (this.session !== session || !Object.hasOwn(this.snapshot.clientKeys, clientKey))
         throw error;
-      }
+    }
+    if (this.session === session) {
+      this.view.removeMessages([review.viewMessageId]);
     }
   }
 

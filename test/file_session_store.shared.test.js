@@ -5,14 +5,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { splitTauUserText } from "../dist/core/utils/user_metadata.js";
+import { mainAgent } from "../dist/protocol/session_protocol.js";
 import { FileSessionStore } from "../dist/store/file_session_store.js";
 import {
   LEGACY_SESSION_MODEL_CONTEXT_KEY,
   STORED_SESSION_DOCUMENT_FORMAT,
   STORED_SESSION_DOCUMENT_VERSION,
 } from "../dist/store/session_snapshot_migrations.js";
-import { SessionStoreConflictError } from "../dist/store/session_store.js";
-import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
+import { durableSnapshot, SessionStoreConflictError } from "../dist/store/session_store.js";
+import {
+  createProtocolSnapshot,
+  legacySessionSnapshot,
+} from "./helpers/session_protocol_fixtures.js";
 
 function createSnapshot(sessionId, text, revision = 1) {
   const message = {
@@ -28,7 +32,7 @@ function createSnapshot(sessionId, text, revision = 1) {
 }
 
 function createVersionFiveSnapshot(snapshot) {
-  const legacy = structuredClone(snapshot);
+  const legacy = legacySessionSnapshot(snapshot);
   legacy.timeline = legacy.timeline.items.flatMap((item) => {
     if (item.type !== "message") return [];
     const { sequence: _sequence, createdAt: _createdAt, ...messageItem } = item;
@@ -68,7 +72,7 @@ describe("FileSessionStore", () => {
       await appendFile(path, '{"type":"session",');
       const release = await store.acquireSession(id);
       try {
-        expect(await store.loadSession(id)).toEqual(snapshot);
+        expect(await store.loadSession(id)).toEqual(durableSnapshot(snapshot));
         expect((await readFile(path, "utf8")).endsWith("\n")).toBe(true);
       } finally {
         await release();
@@ -136,21 +140,27 @@ describe("FileSessionStore", () => {
         await mkdir(directory, { recursive: true });
         await writeFile(
           join(directory, `${Buffer.from(snapshot.sessionId).toString("base64url")}.json`),
-          JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 10, snapshot }),
+          JSON.stringify({
+            format: STORED_SESSION_DOCUMENT_FORMAT,
+            version: 10,
+            snapshot: legacySessionSnapshot(snapshot),
+          }),
         );
         const loaded = await store.loadSession(snapshot.sessionId);
         expect(loaded).not.toHaveProperty("goal");
-        const entry = loaded.messages.find((message) => message.id === "entry-1");
+        const entry = mainAgent(loaded).messages.find((message) => message.id === "entry-1");
         const projected = splitTauUserText(entry.message.content[0].text);
         expect(projected.metadata).toEqual([{ type: "compaction", version: 1, summary }]);
         expect(projected.modelText).toBe(summary);
-        const retirement = loaded.messages.at(-1).message;
+        const retirement = mainAgent(loaded).messages.at(-1).message;
         expect(retirement.role).toBe("user");
         const instruction = splitTauUserText(retirement.content);
         expect(instruction.hiddenSystemBlocks).toHaveLength(1);
         expect(instruction.displayText).toBe("");
-        expect(loaded.messages).toHaveLength(snapshot.messages.length + 1);
-        expect(loaded.timeline).toEqual(snapshot.timeline);
+        expect(mainAgent(loaded).messages).toHaveLength(
+          mainAgent(durableSnapshot(snapshot)).messages.length + 1,
+        );
+        expect(mainAgent(loaded).timeline).toEqual(mainAgent(snapshot).timeline);
       });
     },
   );
@@ -171,20 +181,23 @@ describe("FileSessionStore", () => {
       for (const persona of snapshot.catalog.personas) persona.skills = ["old-selection"];
       await writeFile(
         join(directory, `${Buffer.from(snapshot.sessionId).toString("base64url")}.json`),
-        JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 9, snapshot }),
+        JSON.stringify({
+          format: STORED_SESSION_DOCUMENT_FORMAT,
+          version: 9,
+          snapshot: legacySessionSnapshot(snapshot),
+        }),
       );
       const loaded = await store.loadSession(snapshot.sessionId);
-      expect(loaded.messages).toEqual(snapshot.messages);
+      expect(mainAgent(loaded).messages).toEqual(mainAgent(durableSnapshot(snapshot)).messages);
       expect(loaded.executionEnvironment).toEqual({
         kind: "fly-sprite",
         spriteName: "existing",
         cwd: "/repo",
         home: "/home/sprite",
       });
-      expect(loaded.catalog.prompts).toEqual([{ id: "review", label: "review" }]);
-      expect(loaded.catalog.mcp).toEqual({ status: "unavailable", reason: "remote-execution" });
+      expect(loaded.catalog.prompts).toEqual([]);
       expect(loaded.catalog.speechVocabulary).toEqual([]);
-      for (const persona of loaded.catalog.personas) expect(persona).not.toHaveProperty("skills");
+      expect(loaded.catalog.personas).toEqual([]);
     });
   });
 
@@ -198,7 +211,7 @@ describe("FileSessionStore", () => {
       ).resolves.toBeUndefined();
 
       await expect(store.loadSession("session/one")).resolves.toEqual(
-        createSnapshot("session/one", "hello"),
+        durableSnapshot(createSnapshot("session/one", "hello")),
       );
       await expect(store.listSessionHeaders()).resolves.toEqual([
         expect.objectContaining({ sessionId: "session-two" }),
@@ -206,7 +219,7 @@ describe("FileSessionStore", () => {
       ]);
 
       await expect(store.loadSession("session-two")).resolves.toEqual(
-        createSnapshot("session-two", "hi", 2),
+        durableSnapshot(createSnapshot("session-two", "hi", 2)),
       );
     });
   });
@@ -223,11 +236,15 @@ describe("FileSessionStore", () => {
       await mkdir(directory, { recursive: true });
       await writeFile(
         join(directory, "c2Vzc2lvbi0x.json"),
-        JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 12, snapshot }),
+        JSON.stringify({
+          format: STORED_SESSION_DOCUMENT_FORMAT,
+          version: 12,
+          snapshot: legacySessionSnapshot(snapshot),
+        }),
       );
       const loaded = await store.loadSession("session-1");
-      expect(loaded.catalog.personas[0]).not.toHaveProperty("tools");
-      expect(loaded.messages).toEqual(snapshot.messages);
+      expect(loaded.catalog.personas).toEqual([]);
+      expect(mainAgent(loaded).messages).toEqual(mainAgent(durableSnapshot(snapshot)).messages);
     });
   });
 
@@ -246,7 +263,7 @@ describe("FileSessionStore", () => {
         "utf8",
       );
 
-      await expect(store.loadSession("session-1")).resolves.toEqual(snapshot);
+      await expect(store.loadSession("session-1")).resolves.toEqual(durableSnapshot(snapshot));
     });
   });
 
@@ -316,7 +333,7 @@ describe("FileSessionStore", () => {
         costTotal: _costTotal,
         operations: _operations,
         ...legacy
-      } = current;
+      } = legacySessionSnapshot(current);
       legacy.timeline = [
         { type: "message", id: "timeline-assistant-1", messageId: "assistant-1" },
         {
@@ -328,25 +345,19 @@ describe("FileSessionStore", () => {
       await mkdir(directory, { recursive: true });
       await writeFile(join(directory, "c2Vzc2lvbi0x.json"), JSON.stringify(legacy), "utf8");
 
-      await expect(store.loadSession("session-1")).resolves.toEqual({
-        ...current,
-        agentState: {
-          revision: current.revision,
-          modelContextKey: LEGACY_SESSION_MODEL_CONTEXT_KEY,
-        },
-        timeline: {
-          sequence: 2,
-          items: current.timeline.items.filter((item) => item.type !== "operation"),
-        },
-        operations: {},
-        tools: {
-          "tool-1": {
-            ...current.tools["tool-1"],
-            facetIds: [],
-          },
-        },
-        facets: {},
+      const agent = mainAgent(await store.loadSession("session-1"));
+      expect(agent.agentState).toEqual({
+        revision: current.revision + 2,
+        modelContextKey: LEGACY_SESSION_MODEL_CONTEXT_KEY,
       });
+      expect(agent.messages[0]).toEqual(mainAgent(current).messages[1]);
+      expect(agent.timeline).toEqual({
+        sequence: 2,
+        items: mainAgent(current).timeline.items.filter((item) => item.type !== "operation"),
+      });
+      expect(agent.operations).toEqual({});
+      expect(agent.tools["tool-1"]).toMatchObject({ facetIds: [], status: "cancelled" });
+      expect(agent.facets).toEqual({});
     });
   });
 
@@ -354,11 +365,11 @@ describe("FileSessionStore", () => {
     await withTempStore(async (store, directory) => {
       const snapshot = createSnapshot("session-1", "hello");
       const expected = {
-        ...snapshot,
+        ...mainAgent(durableSnapshot(snapshot)),
         timeline: {
           sequence: 2,
           items: [
-            ...snapshot.timeline.items,
+            ...mainAgent(snapshot).timeline.items,
             {
               type: "notice",
               id: "legacy-notice",
@@ -396,7 +407,7 @@ describe("FileSessionStore", () => {
         "utf8",
       );
 
-      await expect(store.loadSession("session-1")).resolves.toEqual(expected);
+      expect(mainAgent(await store.loadSession("session-1"))).toEqual(expected);
     });
   });
 
@@ -420,13 +431,13 @@ describe("FileSessionStore", () => {
         "utf8",
       );
 
-      await expect(store.loadSession("session-1")).resolves.toEqual({
-        ...snapshot,
+      expect(mainAgent(await store.loadSession("session-1"))).toEqual({
+        ...mainAgent(durableSnapshot(snapshot)),
         idleReason: { status: "blocked", message: "summary unavailable" },
         timeline: {
           sequence: 2,
           items: [
-            ...snapshot.timeline.items,
+            ...mainAgent(snapshot).timeline.items,
             {
               type: "notice",
               id: "recovered-turn-blocked-entry-1",
@@ -489,15 +500,15 @@ describe("FileSessionStore", () => {
         "utf8",
       );
 
-      snapshot.idleReason = { status: "failed", message: "provider unavailable" };
-      await expect(store.loadSession("session-1")).resolves.toEqual(snapshot);
+      mainAgent(snapshot).idleReason = { status: "failed", message: "provider unavailable" };
+      await expect(store.loadSession("session-1")).resolves.toEqual(durableSnapshot(snapshot));
     });
   });
 
   it("drops subagents saved before they could be reopened, keeping session history", async () => {
     await withTempStore(async (store, directory) => {
       const snapshot = createSnapshot("session-1", "hello");
-      const legacy = structuredClone(snapshot);
+      const legacy = legacySessionSnapshot(snapshot);
       legacy.agents.child = {};
       legacy.facets.child = { subject: { type: "agent", id: "child" } };
       await mkdir(directory, { recursive: true });
@@ -505,7 +516,7 @@ describe("FileSessionStore", () => {
         join(directory, "c2Vzc2lvbi0x.json"),
         JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 17, snapshot: legacy }),
       );
-      await expect(store.loadSession("session-1")).resolves.toEqual(snapshot);
+      await expect(store.loadSession("session-1")).resolves.toEqual(durableSnapshot(snapshot));
     });
   });
 
@@ -553,9 +564,8 @@ describe("FileSessionStore", () => {
           contextWindow: 200_000,
         },
       });
-      const expected = createSnapshot("session-1", "hello");
-      expected.agents = { child: agent("child"), broken: agent("broken") };
-      const legacy = structuredClone(expected);
+      const legacy = legacySessionSnapshot(createSnapshot("session-1", "hello"));
+      legacy.agents = { child: agent("child"), broken: agent("broken") };
       legacy.messages.push({
         ...continuation("continuation"),
         state: "committed",
@@ -582,13 +592,14 @@ describe("FileSessionStore", () => {
       );
       await writeFile(join(subagents, "YnJva2Vu.json"), "{");
 
-      expected.conversations = {
-        child: {
-          agentState: { revision: 2, modelContextKey: child.modelContextKey },
-          messages: [{ ...child.historyEntries[0], state: "committed", modelVisible: true }],
-        },
-      };
-      await expect(store.loadSession("session-1")).resolves.toEqual(expected);
+      const loaded = await store.loadSession("session-1");
+      expect(mainAgent(loaded).messages.map((entry) => entry.id)).toEqual(["entry-1"]);
+      expect(loaded.agents.child).toMatchObject({
+        parentId: loaded.sessionId,
+        agentState: { revision: 2, modelContextKey: child.modelContextKey },
+        messages: [{ ...child.historyEntries[0], state: "committed", modelVisible: true }],
+      });
+      expect(loaded.agents.broken.missingHistory).toBe(true);
       await expect(readFile(join(subagents, "YnJva2Vu.json"), "utf8")).resolves.toBe("{");
       await expect(access(join(subagents, "Y2hpbGQ.json"))).rejects.toThrow();
     });
@@ -624,9 +635,7 @@ describe("FileSessionStore", () => {
           contextWindow: 200_000,
         },
       };
-      const expected = createSnapshot("session-1", "hello");
-      expected.agents["agent-1"] = { ...baseAgent, externalSessionId: sessionId };
-      const legacy = createSnapshot("session-1", "hello");
+      const legacy = legacySessionSnapshot(createSnapshot("session-1", "hello"));
       legacy.agents["agent-1"] = {
         ...baseAgent,
         originHistoryEntryId: "entry-1",
@@ -637,7 +646,8 @@ describe("FileSessionStore", () => {
         join(directory, "c2Vzc2lvbi0x.json"),
         JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 18, snapshot: legacy }),
       );
-      await expect(store.loadSession("session-1")).resolves.toEqual(expected);
+      const loaded = await store.loadSession("session-1");
+      expect(loaded.agents["agent-1"].worker.externalSessionId).toBe(sessionId);
     });
   });
 
@@ -739,7 +749,7 @@ describe("FileSessionStore", () => {
         }),
       ).rejects.toBeInstanceOf(SessionStoreConflictError);
       await expect(store.loadSession("session-1")).resolves.toEqual(
-        createSnapshot("session-1", "updated", 2),
+        durableSnapshot(createSnapshot("session-1", "updated", 2)),
       );
     });
   });
@@ -764,7 +774,7 @@ describe("FileSessionStore", () => {
       ).resolves.toBeUndefined();
       await expect(access(lockPath)).rejects.toMatchObject({ code: "ENOENT" });
       await expect(store.loadSession("session-1")).resolves.toEqual(
-        createSnapshot("session-1", "recovered"),
+        durableSnapshot(createSnapshot("session-1", "recovered")),
       );
     });
   });

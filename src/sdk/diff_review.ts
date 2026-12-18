@@ -76,7 +76,7 @@ export async function startTauSdkDiffReview(
   options: StartTauSdkDiffReviewOptions,
 ): Promise<StartedTauSdkDiffReview> {
   options.signal?.throwIfAborted();
-  const sessionSnapshot = await options.session.snapshot();
+  const sessionSnapshot = options.session.state;
   const cwd = sessionSnapshot.executionEnvironment.cwd;
   const backend = createSdkToolExecutionBackend({
     executionEnvironment: options.session,

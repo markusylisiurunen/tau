@@ -7,33 +7,38 @@ function harness(idleReason = { status: "completed" }, response = "final\nanswer
     id: "saved-session",
     send: vi.fn(async () => ({ messageId: "user" })),
     waitForIdle: vi.fn(async () => idleReason),
-    snapshot: vi.fn(async () => ({
-      messages: [
-        {
-          id: "earlier",
-          state: "committed",
-          message: {
-            role: "assistant",
-            content: [{ type: "text", text: "earlier" }],
-            stopReason: "stop",
-          },
-        },
-        { id: "user", state: "committed", message: { role: "user" } },
-        ...(response
-          ? [
-              {
-                id: "assistant",
-                state: "committed",
-                message: {
-                  role: "assistant",
-                  content: [{ type: "text", text: response }],
-                  stopReason: "stop",
-                },
+    state: {
+      sessionId: "saved-session",
+      agents: {
+        "saved-session": {
+          messages: [
+            {
+              id: "earlier",
+              state: "committed",
+              message: {
+                role: "assistant",
+                content: [{ type: "text", text: "earlier" }],
+                stopReason: "stop",
               },
-            ]
-          : []),
-      ],
-    })),
+            },
+            { id: "user", state: "committed", message: { role: "user" } },
+            ...(response
+              ? [
+                  {
+                    id: "assistant",
+                    state: "committed",
+                    message: {
+                      role: "assistant",
+                      content: [{ type: "text", text: response }],
+                      stopReason: "stop",
+                    },
+                  },
+                ]
+              : []),
+          ],
+        },
+      },
+    },
     interrupt: vi.fn(async () => ({})),
   };
   const client = {

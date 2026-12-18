@@ -1,5 +1,5 @@
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
-import type { SessionProtocolSnapshot } from "../../protocol/session_protocol.js";
+import type { SessionProtocolAgent } from "../../protocol/session_protocol.js";
 import { extractAssistantText, extractUserText } from "./messages.js";
 import { truncateForTokens } from "./truncate.js";
 
@@ -15,15 +15,15 @@ export type SpeechToTextContext = {
   messages: SpeechToTextContextMessage[];
 };
 
-export function collectSpeechToTextContext(snapshot: SessionProtocolSnapshot): SpeechToTextContext {
-  const startIndex = findContextStartIndex(snapshot);
+export function collectSpeechToTextContext(agent: SessionProtocolAgent): SpeechToTextContext {
+  const startIndex = findContextStartIndex(agent);
   if (startIndex === undefined) {
     return { messages: [] };
   }
 
   const messages: SpeechToTextContextMessage[] = [];
-  for (let index = startIndex; index < snapshot.messages.length; index += 1) {
-    const entry = snapshot.messages[index];
+  for (let index = startIndex; index < agent.messages.length; index += 1) {
+    const entry = agent.messages[index];
     if (entry?.state !== "committed") {
       continue;
     }
@@ -69,11 +69,11 @@ function escapeXml(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-function findContextStartIndex(snapshot: SessionProtocolSnapshot): number | undefined {
+function findContextStartIndex(agent: SessionProtocolAgent): number | undefined {
   let turns = 0;
 
-  for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
-    const entry = snapshot.messages[index];
+  for (let index = agent.messages.length - 1; index >= 0; index -= 1) {
+    const entry = agent.messages[index];
     if (entry?.state !== "committed" || entry.message.role !== "user") {
       continue;
     }
@@ -85,7 +85,7 @@ function findContextStartIndex(snapshot: SessionProtocolSnapshot): number | unde
   }
 
   return turns > 0
-    ? snapshot.messages.findIndex(
+    ? agent.messages.findIndex(
         (entry) => entry.state === "committed" && entry.message.role === "user",
       )
     : undefined;

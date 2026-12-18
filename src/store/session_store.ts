@@ -1,15 +1,14 @@
 import type { HistoryEntry } from "../core/agent/agent_runtime.js";
 import type {
+  SessionProtocolAgent,
   SessionProtocolDeltaMessage,
   SessionProtocolMessage,
   SessionProtocolSnapshot,
 } from "../protocol/session_protocol.js";
-import { validateSessionProtocolResult } from "../protocol/session_protocol.js";
+import { mainAgent, validateSessionProtocolResult } from "../protocol/session_protocol.js";
 
-export type SessionHeader = Pick<
-  SessionProtocolSnapshot,
-  "sessionId" | "executionEnvironment" | "lifecycle"
->;
+export type SessionHeader = Pick<SessionProtocolSnapshot, "sessionId" | "executionEnvironment"> &
+  Pick<SessionProtocolAgent, "lifecycle">;
 
 export type SessionStoreCommitOptions = {
   event?: SessionProtocolDeltaMessage;
@@ -26,10 +25,7 @@ export interface SessionStore {
   listSessionHeaders(): Promise<SessionHeader[]>;
 }
 
-export function conversationEntries(
-  snapshot: Pick<SessionProtocolSnapshot, "messages">,
-  all = false,
-) {
+export function conversationEntries(snapshot: Pick<SessionProtocolAgent, "messages">, all = false) {
   return snapshot.messages.flatMap(({ id, message, modelVisible, state }) => {
     if (
       (!all && !modelVisible) ||
@@ -89,5 +85,32 @@ export function storedMessage(entry: HistoryEntry): SessionProtocolMessage {
     message: entry.message as SessionProtocolMessage["message"],
     state: "committed",
     modelVisible: true,
+  };
+}
+
+// A stored session has no bound environment. Opening it supplies these live fields.
+export function unboundEnvironment(model: SessionProtocolSnapshot["bootstrap"]["model"]) {
+  return {
+    unavailable: {},
+    catalog: {
+      personas: [],
+      prompts: [],
+      skills: [],
+      mcp: { status: "available" as const, servers: [] },
+      speechVocabulary: [],
+    },
+    bootstrap: { model, prompt: { environmentTag: "" } },
+  };
+}
+
+export function durableSnapshot(snapshot: SessionProtocolSnapshot): SessionProtocolSnapshot {
+  const main = mainAgent(snapshot);
+  return {
+    ...snapshot,
+    ...unboundEnvironment(snapshot.bootstrap.model),
+    agents: {
+      ...snapshot.agents,
+      [main.id]: { ...main, messages: main.messages.filter((entry) => entry.id !== "system") },
+    },
   };
 }

@@ -4,7 +4,6 @@ import {
   type AgentRunOptions,
   type AgentRuntime,
   type AgentState,
-  type AgentStateRecovery,
   type AgentTurnResult,
   createAgentSpec,
   type HistoryEntry,
@@ -164,7 +163,11 @@ export class ChatRuntime {
         systemPrompt: composition.baseSystemPrompt,
         tools,
       }),
-      eventSink: options.eventSink,
+      readState: () => options.subagentStates.read(options.sessionId),
+      eventSink: async (event) => {
+        await options.eventSink(event);
+        options.subagentStates.observeMain?.(options.sessionId, event);
+      },
       clock: this.deps.clock,
     });
   }
@@ -213,15 +216,11 @@ export class ChatRuntime {
     return await this.agent.commitSystemMessage(content, metadata);
   }
 
-  async commitUserText(text: string, options?: { historyEntryId?: string }): Promise<string> {
+  async commitUserText(
+    text: string,
+    options?: { historyEntryId?: string; clientKey?: string },
+  ): Promise<string> {
     return await this.agent.commitUserText(text, options);
-  }
-
-  async commitInterruptedAssistant(
-    message: AssistantMessage,
-    historyEntryId: string,
-  ): Promise<void> {
-    await this.agent.commitInterruptedAssistant(message, historyEntryId);
   }
 
   runTurn(options: AgentRunOptions = {}): Promise<AgentTurnResult> {
@@ -233,23 +232,15 @@ export class ChatRuntime {
     return this.agent.interrupt();
   }
 
-  restoreState(state: AgentState): AgentStateRecovery {
-    return this.agent.restoreState(state);
-  }
-
   dispose(): void {
     this.supervisor.dispose();
   }
 
-  hasSubagent(id: string): boolean {
-    return this.supervisor.getSnapshot(id) !== undefined;
-  }
-
   /** Interrupts a subagent for the user, so its completion notification can say so. */
   async interruptSubagent(id: string): Promise<boolean> {
-    const state = this.supervisor.getSnapshot(id);
-    if (!state) return false;
-    if (state.availability === "running") this.userInterruptedSubagents.add(id);
+    if (!this.supervisor.hasRuntime(id)) return false;
+    if (this.supervisor.read(id).status === "idle") return true;
+    this.userInterruptedSubagents.add(id);
     await this.supervisor.interrupt(id);
     return true;
   }

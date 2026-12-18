@@ -25,7 +25,6 @@ import type { HistoryDiagnostic } from "../core/history/history_manager.js";
 import { type CoreDeps, createDefaultCoreDeps } from "../core/runtime/deps.js";
 import { getEffectiveAutoCompactThresholdTokens } from "../core/session/auto_compaction_threshold.js";
 import { runDirectBashCommand } from "../core/session/direct_bash.js";
-import type { SubagentEvent } from "../core/subagents/types.js";
 import {
   buildToolRunPresentation,
   parseToolRunPresentation,
@@ -55,25 +54,21 @@ import { formatTauUserText, splitTauUserText } from "../core/utils/user_metadata
 import { APP_VERSION } from "../core/version.js";
 import { launchBuiltInDiffTool } from "../diff_tool/launcher.js";
 import type {
+  SessionProtocolAgent,
   SessionProtocolCreateParams,
-  SessionProtocolDeltaMessage,
   SessionProtocolEphemeralMessage,
   SessionProtocolMessage,
   SessionProtocolPendingUserMessage,
   SessionProtocolSnapshot,
-  SessionProtocolSubagentActivitiesMessage,
-  SessionProtocolSubagentActivitiesState,
   SessionProtocolTimelineItem,
   SessionProtocolToolRun,
 } from "../protocol/session_protocol.js";
-import {
-  applySessionProtocolDelta,
-  applySessionProtocolSubagentActivitiesMessage,
-} from "../protocol/session_protocol.js";
+import { mainAgent, workerRuns } from "../protocol/session_protocol.js";
 import type {
   TauSdkClientToolContext,
   TauSdkClientToolExecutionEnvironment,
   TauSdkSession,
+  TauSdkSessionChange,
 } from "../sdk/types.js";
 import {
   copyAssistantCodeToClipboard,
@@ -122,7 +117,6 @@ import type { ToolUiModel } from "./ui/tool_ui_model.js";
 export type SessionChatControllerOptions = {
   view: ChatView;
   session: TauSdkSession;
-  snapshot: SessionProtocolSnapshot;
   createSession?: (input: SessionProtocolCreateParams) => Promise<TauSdkSession>;
   targetLabel: string;
   configuredClientToolNames?: string[];
@@ -173,9 +167,6 @@ export class SessionChatController {
   private eventUnsubscribe?: () => void;
   private ephemeralUnsubscribe?: () => void;
   private subagentActivitiesUnsubscribe?: () => void;
-  private subagentActivities: SessionProtocolSubagentActivitiesState;
-  private snapshotRecovery?: Promise<void>;
-  private readonly snapshotRecoveryDeltas: SessionProtocolDeltaMessage[] = [];
   private pendingIdleNotification = false;
   private programStatus: "idle" | "working" | "done" | "error" | "clear" = "clear";
   /** A turn is visibly running. Shell commands are counted apart, so neither clears the other. */
@@ -219,8 +210,7 @@ export class SessionChatController {
     this.view = options.view;
     this.session = options.session;
     this.createSession = options.createSession;
-    this.snapshot = options.snapshot;
-    this.subagentActivities = options.session.subagentActivities();
+    this.snapshot = this.session.state;
     this.targetLabel = options.targetLabel;
     this.configuredClientToolNames = options.configuredClientToolNames ?? [];
     this.config = options.config;
@@ -268,15 +258,45 @@ export class SessionChatController {
       title: `tau v${APP_VERSION} · ${this.snapshot.sessionId}`,
       body: this.buildStartupIntroBody(),
     });
-    this.renderSnapshot(this.snapshot);
-    this.hydrateRunningSnapshotState();
-    this.syncProgramStatus();
-    this.eventUnsubscribe = this.session.onDelta((delta) => this.onSdkDelta(delta));
-    this.ephemeralUnsubscribe = this.session.onEphemeral((message) => this.onSdkEphemeral(message));
-    this.subagentActivitiesUnsubscribe = this.session.onSubagentActivities((message) =>
-      this.onSdkSubagentActivities(message),
+    this.followSession();
+  }
+
+  private followSession(): void {
+    this.eventUnsubscribe = this.session.subscribe(
+      (snapshot, change) => {
+        this.snapshot = snapshot;
+        if (change) this.onSessionChange(change);
+        else {
+          this.renderSnapshot(snapshot);
+          this.hydrateRunningSnapshotState();
+          this.syncProgramStatus();
+        }
+        for (const [agentId, reason] of Object.entries(snapshot.unavailable)) {
+          if (change?.previous.unavailable[agentId] === reason) continue;
+          const title =
+            agentId === snapshot.sessionId
+              ? "agent unavailable"
+              : `subagent ${agentId} unavailable`;
+          this.view.addTranscriptNotice(title, "error", [reason]);
+        }
+        this.refreshStatus();
+      },
+      (error) => {
+        this.stopVisibleSessionTurn();
+        this.setProgramStatus("error");
+        this.view.addTranscriptNotice("failed to follow session", "error", [error.message]);
+      },
     );
-    this.refreshStatus();
+    this.ephemeralUnsubscribe = this.session.onEphemeral((message) => this.onSdkEphemeral(message));
+    this.subagentActivitiesUnsubscribe = this.session.onSubagentActivities(() =>
+      this.syncSubagentUi(),
+    );
+  }
+
+  private stopFollowingSession(): void {
+    this.eventUnsubscribe?.();
+    this.ephemeralUnsubscribe?.();
+    this.subagentActivitiesUnsubscribe?.();
   }
 
   async dispose(): Promise<void> {
@@ -284,9 +304,7 @@ export class SessionChatController {
     this.setProgramStatus("clear");
     this.markdownExportAbortController?.abort();
     this.endListenPreview();
-    this.eventUnsubscribe?.();
-    this.ephemeralUnsubscribe?.();
-    this.subagentActivitiesUnsubscribe?.();
+    this.stopFollowingSession();
     this.listenStartupAbortController?.abort(LISTEN_CAPTURE_START_CANCELLED);
     this.activeListenTranscription?.abort();
     this.activeListenCleanup?.abort();
@@ -695,7 +713,6 @@ export class SessionChatController {
         status: result.exitCode === 0 ? "succeeded" : "failed",
         presentation: result.presentation,
       });
-      if (!duringTurn) await this.syncFromSessionSnapshot();
     } catch (error) {
       const reason = (error as Error).message || "bash failed";
       this.view.updateLocalToolUi({
@@ -708,7 +725,6 @@ export class SessionChatController {
           metadata: [formatCwd(workingDirectory)],
         }),
       });
-      if (!duringTurn) await this.syncFromSessionSnapshot();
     } finally {
       this.activeShellCommands -= 1;
       this.sendPendingIdleNotification();
@@ -781,7 +797,7 @@ export class SessionChatController {
         formatSessionError(error),
       ]);
       this.stopVisibleSessionTurn();
-      await this.syncFromSessionSnapshot();
+      this.updateStreamingStateFromSnapshot(this.snapshot);
     } finally {
       this.startingWork = false;
       this.refreshStatus();
@@ -1188,7 +1204,7 @@ export class SessionChatController {
         this.config.speech.personalVocabulary,
       ),
       mode,
-      context: collectSpeechToTextContext(this.snapshot),
+      context: collectSpeechToTextContext(mainAgent(this.snapshot)),
       speechToTextDeps: this.speechToTextDeps,
       onProgress: (text) => {
         if (preview && this.listenPreview === preview) preview.update(text);
@@ -1334,7 +1350,7 @@ export class SessionChatController {
     try {
       const input = {
         transcript,
-        context: collectSpeechToTextContext(this.snapshot),
+        context: collectSpeechToTextContext(mainAgent(this.snapshot)),
         vocabulary: composeSpeechVocabulary(
           this.snapshot.catalog.speechVocabulary,
           this.config.speech.personalVocabulary,
@@ -1459,73 +1475,20 @@ export class SessionChatController {
     this.sessionReplacementInProgress = true;
     this.refreshStatus();
 
-    let nextSession: TauSdkSession | undefined;
-    let nextEventUnsubscribe: (() => void) | undefined;
-    let nextEphemeralUnsubscribe: (() => void) | undefined;
-    let nextSubagentActivitiesUnsubscribe: (() => void) | undefined;
-    let installed = false;
     try {
-      nextSession = await this.createSession(createInput);
-      const nextSnapshot = await nextSession.snapshot();
-      const pendingDeltas: SessionProtocolDeltaMessage[] = [];
-      const pendingEphemeralMessages: SessionProtocolEphemeralMessage[] = [];
-      const subagentActivities: SessionProtocolSubagentActivitiesMessage[] = [];
-      let forwardEvents = false;
-      nextEventUnsubscribe = nextSession.onDelta((delta) => {
-        if (forwardEvents) {
-          this.onSdkDelta(delta);
-        } else {
-          pendingDeltas.push(delta);
-        }
-      });
-      nextEphemeralUnsubscribe = nextSession.onEphemeral((message) => {
-        if (forwardEvents) {
-          this.onSdkEphemeral(message);
-        } else {
-          pendingEphemeralMessages.push(message);
-        }
-      });
-      nextSubagentActivitiesUnsubscribe = nextSession.onSubagentActivities((message) => {
-        if (forwardEvents) {
-          this.onSdkSubagentActivities(message);
-        } else {
-          subagentActivities.push(message);
-        }
-      });
-
+      const nextSession = await this.createSession(createInput);
       const previousSession = this.session;
-      this.eventUnsubscribe?.();
-      this.ephemeralUnsubscribe?.();
-      this.subagentActivitiesUnsubscribe?.();
+      this.stopFollowingSession();
       this.autoSpeak = false;
       this.pendingAutoSpeak = undefined;
       this.lastAutoSpeakMessageId = undefined;
       this.setProgramStatus("clear");
       this.session = nextSession;
-      this.snapshot = nextSnapshot;
-      this.syncProgramStatus();
-      this.subagentActivities = nextSession.subagentActivities();
-      this.eventUnsubscribe = nextEventUnsubscribe;
-      this.ephemeralUnsubscribe = nextEphemeralUnsubscribe;
-      this.subagentActivitiesUnsubscribe = nextSubagentActivitiesUnsubscribe;
-      installed = true;
-
+      this.snapshot = nextSession.state;
       this.view.resetToolUiSession();
       this.startLocalUiSession();
       this.addSessionIdentityMessage();
-      this.renderSnapshot(this.snapshot);
-      this.hydrateRunningSnapshotState();
-      for (const delta of pendingDeltas) {
-        this.onSdkDelta(delta);
-      }
-      for (const message of pendingEphemeralMessages) {
-        this.onSdkEphemeral(message);
-      }
-      for (const message of subagentActivities) {
-        this.onSdkSubagentActivities(message);
-      }
-      this.syncSnapshotToolAndAgentUi(this.snapshot);
-      forwardEvents = true;
+      this.followSession();
 
       try {
         await previousSession.unobserve();
@@ -1535,12 +1498,6 @@ export class SessionChatController {
         ]);
       }
     } catch (error) {
-      if (!installed && nextSession) {
-        nextEventUnsubscribe?.();
-        nextEphemeralUnsubscribe?.();
-        nextSubagentActivitiesUnsubscribe?.();
-        await nextSession.unobserve().catch(() => undefined);
-      }
       this.view.addTranscriptNotice("failed to create session", "error", [
         (error as Error).message,
       ]);
@@ -1564,17 +1521,6 @@ export class SessionChatController {
     }
   }
 
-  private onSdkSubagentActivities(message: SessionProtocolSubagentActivitiesMessage): void {
-    if (message.revision <= this.subagentActivities.revision) {
-      return;
-    }
-    this.subagentActivities = applySessionProtocolSubagentActivitiesMessage(
-      this.subagentActivities,
-      message,
-    );
-    this.syncSnapshotToolAndAgentUi(this.snapshot);
-  }
-
   private onSdkEphemeral(message: SessionProtocolEphemeralMessage): void {
     const event = message.event;
     switch (event.type) {
@@ -1590,266 +1536,109 @@ export class SessionChatController {
     }
   }
 
-  private onSdkDelta(delta: SessionProtocolDeltaMessage): void {
-    if (this.snapshotRecovery) {
-      this.snapshotRecoveryDeltas.push(delta);
-      return;
-    }
-
-    if (delta.toRevision <= this.snapshot.revision) return;
-    const invalidatesSpeech = delta.cause.type === "compaction" || delta.cause.type === "resync";
+  private onSessionChange({ previous, cause }: TauSdkSessionChange): void {
+    const before = mainAgent(previous);
+    const current = mainAgent(this.snapshot);
+    const resync = cause.type === "resync";
+    const invalidatesSpeech = resync || (cause.type === "compaction" && current !== before);
     if (invalidatesSpeech) this.pendingAutoSpeak = undefined;
-    const previousSnapshot = this.snapshot;
-    if (this.tryApplySdkDelta(delta)) {
-      this.syncProgramStatus(previousSnapshot);
-      if (this.autoSpeak && !invalidatesSpeech) {
-        if (previousSnapshot.lifecycle !== "running" && this.snapshot.lifecycle === "running") {
-          this.pendingAutoSpeak = undefined;
-          this.speakTask?.abortController.abort();
-          this.lastAutoSpeakMessageId = this.snapshot.messages.findLast(
-            (entry) => isAssistantMessage(entry.message) && entry.state === "committed",
-          )?.id;
-        }
-        if (
-          previousSnapshot.lifecycle === "running" &&
-          this.snapshot.lifecycle === "idle" &&
-          this.snapshot.idleReason?.status === "completed"
-        ) {
-          this.queueAutoSpeak();
-        }
-        this.drainAutoSpeak();
-      }
-      return;
+    if (resync) {
+      this.ephemeralTimelineItems.clear();
+      this.syncRenderedHistory(this.snapshot);
+    } else if (current !== before) {
+      this.syncChangedItems(before, current);
+      this.updateStreamingStateFromSnapshot(this.snapshot);
     }
-
-    this.pendingAutoSpeak = undefined;
-    this.snapshotRecoveryDeltas.push(delta);
-    void this.recoverFromRevisionGap();
-  }
-
-  private tryApplySdkDelta(delta: SessionProtocolDeltaMessage): boolean {
-    if (delta.toRevision <= this.snapshot.revision) {
-      return true;
-    }
-
-    if (delta.delta.type === "snapshot.patch" && delta.fromRevision !== this.snapshot.revision) {
-      return false;
-    }
-
-    try {
-      if (this.tryApplyFastContentAppendDelta(delta)) {
-        return true;
-      }
-      if (this.tryApplyFastTimelineDelta(delta)) {
-        return true;
-      }
-      if (this.tryApplyFastAgentDelta(delta)) {
-        return true;
-      }
-
-      const nextSnapshot = applySessionProtocolDelta(this.snapshot, delta);
-      this.syncRenderedHistory(nextSnapshot);
-      this.refreshStatus();
-    } catch (error) {
-      this.view.addTranscriptNotice("failed to update session", "error", [
-        (error as Error).message,
-      ]);
-      return false;
-    }
-    return true;
-  }
-
-  private tryApplyFastContentAppendDelta(delta: SessionProtocolDeltaMessage): boolean {
-    if (delta.delta.type !== "snapshot.patch" || delta.delta.changes.length !== 1) {
-      return false;
-    }
-
-    const change = delta.delta.changes[0]!;
-    if (change.type !== "message.content.append") {
-      return false;
-    }
-
-    const nextSnapshot = applySessionProtocolDelta(this.snapshot, delta);
-    this.snapshot = nextSnapshot;
-
-    const message = nextSnapshot.messages.find((entry) => entry.id === change.messageId);
-    if (!message || this.isLocalCommandOutput(message.id) || !this.isMessageProjected(message.id)) {
-      return true;
-    }
-
-    const model = this.buildProtocolMessageModel(message);
-    if (!model) {
-      return true;
-    }
-
-    const viewMessageId = this.getViewMessageId(message.id);
-    if (this.renderedMessageIds.includes(viewMessageId)) {
-      if (model.type === "assistant" || model.type === "assistant_partial") {
-        this.view.updateAssistantMessage(viewMessageId, model);
-      } else {
-        this.view.updateMessage(viewMessageId, model);
-      }
-    } else {
-      this.renderedMessageIds.push(this.view.addMessage(model, viewMessageId));
-    }
-    return true;
-  }
-
-  private tryApplyFastTimelineDelta(delta: SessionProtocolDeltaMessage): boolean {
-    if (delta.delta.type !== "snapshot.patch" || delta.delta.changes.length === 0) {
-      return false;
-    }
-
-    const previousSnapshot = this.snapshot;
-    const affectedMessageIds = new Set<string>();
-    const affectedToolIds = new Set<string>();
-    const appendedNoticeIds = new Set<string>();
-    let hasTimelineChange = false;
-
-    for (const change of delta.delta.changes) {
-      switch (change.type) {
-        case "agent-state.set":
-        case "lifecycle.set":
-        case "cost.set":
-        case "settings.set":
-        case "idle-reason.set":
-        case "pending.set":
-        case "client-key.set":
-        case "agent.messages":
-        case "tool.started":
-        case "tool.admitted":
-        case "tool.buffered":
-        case "tool.settled":
-        case "timeline.advance":
-        case "operation.set":
-          break;
-        case "message.append":
-        case "message.replace":
-          hasTimelineChange = true;
-          affectedMessageIds.add(change.message.id);
-          break;
-        case "message.content.append":
-          hasTimelineChange = true;
-          affectedMessageIds.add(change.messageId);
-          break;
-        case "timeline.append":
-          hasTimelineChange = true;
-          if (change.item.type === "message") {
-            affectedMessageIds.add(change.item.messageId);
-          } else if (change.item.type === "tool") {
-            affectedToolIds.add(change.item.toolId);
-          } else if (change.item.type === "notice") {
-            appendedNoticeIds.add(change.item.id);
-          }
-          break;
-        case "tool.set":
-          hasTimelineChange = true;
-          affectedToolIds.add(change.tool.id);
-          break;
-        case "facet.set":
-          if (change.facet.kind !== "tau.tool-ui-events" || change.facet.subject.type !== "tool") {
-            return false;
-          }
-          hasTimelineChange = true;
-          affectedToolIds.add(change.facet.subject.id);
-          break;
-        default:
-          return false;
-      }
-    }
-
-    const nextSnapshot = applySessionProtocolDelta(previousSnapshot, delta);
-    this.snapshot = nextSnapshot;
-    if (!hasTimelineChange) {
-      this.updateStreamingStateFromSnapshot(nextSnapshot);
-      this.refreshStatus();
-      return true;
-    }
-
-    const remainingMessageIds = new Set(affectedMessageIds);
-    const affectedMessages = new Map<string, SessionProtocolMessage>();
-    for (const messageId of affectedMessageIds) {
-      const message = nextSnapshot.messages.find((entry) => entry.id === messageId);
-      if (message) {
-        affectedMessages.set(messageId, message);
-      }
-    }
-    const timelineItems = [...nextSnapshot.timeline.items, ...this.ephemeralTimelineItems.values()]
-      .filter((item) => {
-        if (item.type === "message") {
-          return affectedMessageIds.has(item.messageId);
-        }
-        if (item.type === "tool") {
-          return affectedToolIds.has(item.toolId);
-        }
-        return item.type === "notice" && appendedNoticeIds.has(item.id);
-      })
-      .sort((left, right) => left.sequence - right.sequence);
-
-    for (const item of timelineItems) {
-      if (item.type === "message" && remainingMessageIds.delete(item.messageId)) {
-        const message = affectedMessages.get(item.messageId);
-        if (message) {
-          this.syncProtocolMessage(message);
-        }
-      } else if (item.type === "tool" && affectedToolIds.has(item.toolId)) {
-        const tool = nextSnapshot.tools[item.toolId];
-        if (tool) {
-          this.upsertRenderedMessage(item.id, {
-            type: "tool",
-            tool: buildToolUiModel(nextSnapshot, tool),
-          });
-        }
-      } else if (item.type === "notice" && appendedNoticeIds.has(item.id)) {
-        this.upsertRenderedMessage(item.id, {
-          type: "transcript_notice",
-          title: item.notice.presentation.title,
-          ...(item.notice.presentation.content
-            ? { content: item.notice.presentation.content }
-            : {}),
-          tone: item.notice.severity === "error" ? "error" : "default",
-        });
-      }
-    }
-
-    for (const messageId of remainingMessageIds) {
-      const message = affectedMessages.get(messageId);
-      if (message) {
-        this.syncProtocolMessage(message);
-      } else {
-        this.removeProtocolMessage(messageId);
-      }
-    }
-
-    this.updateStreamingStateFromSnapshot(nextSnapshot);
-    this.refreshStatus();
-    return true;
-  }
-
-  private tryApplyFastAgentDelta(delta: SessionProtocolDeltaMessage): boolean {
-    if (delta.delta.type !== "snapshot.patch") {
-      return false;
-    }
-
-    const agentChanges = delta.delta.changes.filter((change) => change.type === "agent.set");
     if (
-      agentChanges.length !== 1 ||
-      delta.delta.changes.some(
-        (change) => change.type !== "agent.set" && change.type !== "cost.set",
+      resync ||
+      Object.values(this.snapshot.agents).some(
+        (agent) => agent.parentId !== null && previous.agents[agent.id]?.worker !== agent.worker,
       )
     ) {
-      return false;
+      this.syncSubagentUi();
     }
-
-    const change = agentChanges[0]!;
-    const previousAgent = this.snapshot.agents[change.agent.id];
-    this.snapshot = applySessionProtocolDelta(this.snapshot, delta);
-
-    for (const event of subagentUiEventsForAgentDelta(previousAgent, change.agent)) {
-      this.view.handleSubagentEvent(event);
+    this.syncProgramStatus(previous);
+    if (this.autoSpeak && !invalidatesSpeech) {
+      if (before.lifecycle !== "running" && current.lifecycle === "running") {
+        this.pendingAutoSpeak = undefined;
+        this.speakTask?.abortController.abort();
+        this.lastAutoSpeakMessageId = current.messages.findLast(
+          (entry) => isAssistantMessage(entry.message) && entry.state === "committed",
+        )?.id;
+      }
+      if (
+        before.lifecycle === "running" &&
+        current.lifecycle === "idle" &&
+        current.idleReason?.status === "completed"
+      ) {
+        this.queueAutoSpeak();
+      }
     }
-    this.refreshStatus();
-    return true;
+  }
+
+  private syncChangedItems(before: SessionProtocolAgent, current: SessionProtocolAgent): void {
+    if (
+      before.timeline.items !== current.timeline.items &&
+      before.timeline.items.some((item, index) => item.id !== current.timeline.items[index]?.id)
+    ) {
+      // A discarded streaming tool also removes its timeline items.
+      this.syncRenderedHistory(this.snapshot);
+      return;
+    }
+    const messages = new Map<string, SessionProtocolMessage>();
+    if (current.messages !== before.messages) {
+      for (const [index, message] of current.messages.entries()) {
+        const previous = before.messages[index];
+        if (
+          message.message !== previous?.message ||
+          message.state !== previous.state ||
+          message.id !== previous.id
+        ) {
+          messages.set(message.id, message);
+        }
+      }
+    }
+    const tools = new Set<string>();
+    if (before.tools !== current.tools) {
+      for (const tool of Object.values(current.tools)) {
+        if (tool !== before.tools[tool.id]) tools.add(tool.id);
+      }
+    }
+    if (before.facets !== current.facets) {
+      for (const facet of Object.values(current.facets)) {
+        if (facet !== before.facets[facet.id] && facet.subject.type === "tool")
+          tools.add(facet.subject.id);
+      }
+    }
+    if (before.timeline.items !== current.timeline.items || tools.size) {
+      for (const [index, item] of current.timeline.items.entries()) {
+        const appended = index >= before.timeline.items.length;
+        if (item.type === "message" && appended) {
+          const message =
+            messages.get(item.messageId) ??
+            current.messages.find((entry) => entry.id === item.messageId);
+          if (message) this.syncProtocolMessage(message);
+          messages.delete(item.messageId);
+        } else if (item.type === "tool" && (appended || tools.has(item.toolId))) {
+          const tool = current.tools[item.toolId];
+          if (tool)
+            this.upsertRenderedMessage(item.id, {
+              type: "tool",
+              tool: buildToolUiModel(this.snapshot, tool),
+            });
+        } else if (item.type === "notice" && appended) {
+          this.upsertRenderedMessage(item.id, {
+            type: "transcript_notice",
+            title: item.notice.presentation.title,
+            ...(item.notice.presentation.content
+              ? { content: item.notice.presentation.content }
+              : {}),
+            tone: item.notice.severity === "error" ? "error" : "default",
+          });
+        }
+      }
+    }
+    for (const message of messages.values()) this.syncProtocolMessage(message);
   }
 
   private syncProtocolMessage(message: SessionProtocolMessage): void {
@@ -1946,7 +1735,6 @@ export class SessionChatController {
   }
 
   private renderSnapshot(snapshot: SessionProtocolSnapshot): void {
-    this.snapshot = snapshot;
     for (const item of getRenderableTimelineItems(snapshot, this.ephemeralTimelineItems.values())) {
       const viewMessageId = this.getViewMessageId(item.id);
       if (item.type === "notice") {
@@ -1969,11 +1757,10 @@ export class SessionChatController {
         this.renderProtocolMessage(item.message, viewMessageId);
       }
     }
-    this.syncSnapshotToolAndAgentUi(snapshot);
   }
 
   private hydrateRunningSnapshotState(): void {
-    if (this.snapshot.lifecycle !== "running") {
+    if (mainAgent(this.snapshot).lifecycle !== "running") {
       return;
     }
 
@@ -1992,8 +1779,6 @@ export class SessionChatController {
   }
 
   private syncRenderedHistory(snapshot: SessionProtocolSnapshot): void {
-    this.snapshot = snapshot;
-
     const items = getRenderableTimelineItems(snapshot, this.ephemeralTimelineItems.values());
     const snapshotIds = new Set(items.map((item) => this.getViewMessageId(item.id)));
     const staleIds = this.renderedMessageIds.filter((id) => !snapshotIds.has(id));
@@ -2044,7 +1829,6 @@ export class SessionChatController {
     }
 
     this.updateStreamingStateFromSnapshot(snapshot);
-    this.syncSnapshotToolAndAgentUi(snapshot);
   }
 
   private buildProtocolMessageModel(message: SessionProtocolMessage): ChatMessageModel | undefined {
@@ -2066,7 +1850,7 @@ export class SessionChatController {
 
     if (
       message.message.role === "toolResult" &&
-      this.snapshot.tools[(message.message as ToolResultMessage).toolCallId]
+      mainAgent(this.snapshot).tools[(message.message as ToolResultMessage).toolCallId]
     ) {
       return undefined;
     }
@@ -2086,19 +1870,20 @@ export class SessionChatController {
 
   private syncProgramStatus(previous?: SessionProtocolSnapshot): void {
     if (this.disposed) return;
-    if (previous?.pendingUserMessages.revision !== this.snapshot.pendingUserMessages.revision) {
+    const agent = mainAgent(this.snapshot);
+    if (!previous || mainAgent(previous).pendingUserMessages !== agent.pendingUserMessages) {
       this.view.setPendingUserMessages(
-        this.snapshot.pendingUserMessages.messages.filter((m) => m.mode !== "record"),
+        agent.pendingUserMessages.messages.filter((m) => m.mode !== "record"),
       );
     }
-    if (this.snapshot.lifecycle === "running") {
+    if (agent.lifecycle === "running") {
       this.setProgramStatus("working");
       return;
     }
     if (previous && this.programStatus !== "working") return;
-    const reason = this.snapshot.idleReason;
+    const reason = agent.idleReason;
     if (reason?.status === "failed" || reason?.status === "blocked") {
-      const last = this.snapshot.messages.findLast((entry) => entry.message.role === "assistant");
+      const last = agent.messages.findLast((entry) => entry.message.role === "assistant");
       if (
         reason.status === "blocked" ||
         !last ||
@@ -2114,7 +1899,7 @@ export class SessionChatController {
   }
 
   private updateStreamingStateFromSnapshot(snapshot: SessionProtocolSnapshot): void {
-    if (snapshot.lifecycle === "running") {
+    if (mainAgent(snapshot).lifecycle === "running") {
       this.startObservedSessionTurn();
       return;
     }
@@ -2125,41 +1910,17 @@ export class SessionChatController {
     return isMessageInTimeline(this.snapshot, messageId);
   }
 
-  private syncSnapshotToolAndAgentUi(snapshot: SessionProtocolSnapshot): void {
+  private syncSubagentUi(): void {
+    const { agents } = this.session.subagentActivities;
     this.view.reconcileSubagentUiSession(
-      Object.values(snapshot.agents).map((agent) => {
-        const activityState = this.subagentActivities.agents[agent.id];
+      workerRuns(this.snapshot).map((state) => {
+        const activity = agents[state.id];
         return {
-          state: structuredClone(agent),
-          activities:
-            activityState?.runRevision === agent.run.revision
-              ? structuredClone(activityState.activities)
-              : [],
+          state,
+          activities: activity?.runRevision === state.run.revision ? activity.activities : [],
         };
       }),
     );
-  }
-
-  private async syncFromSessionSnapshot(
-    ephemeralTimelineItemIdsToDiscard?: ReadonlySet<string>,
-  ): Promise<boolean> {
-    try {
-      const snapshot = await this.session.snapshot();
-      const previousSnapshot = this.snapshot;
-      for (const id of ephemeralTimelineItemIdsToDiscard ?? []) {
-        this.ephemeralTimelineItems.delete(id);
-      }
-      if (snapshot.revision < this.snapshot.revision) return true;
-      this.syncRenderedHistory(snapshot);
-      this.syncProgramStatus(previousSnapshot);
-      this.refreshStatus();
-      return true;
-    } catch (error) {
-      this.view.addTranscriptNotice("failed to refresh session", "error", [
-        (error as Error).message,
-      ]);
-      return false;
-    }
   }
 
   private finishObservedSessionTurn(): void {
@@ -2175,7 +1936,7 @@ export class SessionChatController {
     if (
       !this.pendingIdleNotification ||
       this.isWorking ||
-      this.snapshot.pendingUserMessages.messages.length > 0
+      mainAgent(this.snapshot).pendingUserMessages.messages.length > 0
     ) {
       return;
     }
@@ -2226,45 +1987,6 @@ export class SessionChatController {
     );
   }
 
-  private async recoverFromRevisionGap(): Promise<void> {
-    if (this.snapshotRecovery) {
-      return;
-    }
-
-    this.snapshotRecovery = this.syncFromSessionSnapshotAfterRevisionGap()
-      .then((synced) => {
-        if (synced) {
-          return this.replaySnapshotRecoveryDeltas();
-        }
-      })
-      .finally(() => {
-        this.snapshotRecovery = undefined;
-      });
-    await this.snapshotRecovery;
-  }
-
-  private syncFromSessionSnapshotAfterRevisionGap(): Promise<boolean> {
-    return this.syncFromSessionSnapshot(new Set(this.ephemeralTimelineItems.keys()));
-  }
-
-  private async replaySnapshotRecoveryDeltas(): Promise<void> {
-    while (this.snapshotRecoveryDeltas.length > 0) {
-      const deltas = this.snapshotRecoveryDeltas.splice(0);
-      for (let index = 0; index < deltas.length; index++) {
-        const delta = deltas[index]!;
-        const previousSnapshot = this.snapshot;
-        if (this.tryApplySdkDelta(delta)) {
-          this.syncProgramStatus(previousSnapshot);
-          continue;
-        }
-        if (!(await this.syncFromSessionSnapshotAfterRevisionGap())) {
-          this.snapshotRecoveryDeltas.unshift(delta, ...deltas.slice(index + 1));
-          return;
-        }
-      }
-    }
-  }
-
   private startLocalUiSession(): void {
     this.renderSegment += 1;
     this.viewMessageIds.clear();
@@ -2305,8 +2027,7 @@ export class SessionChatController {
     try {
       const threshold = parseAutoCompactThreshold(input);
       if (threshold !== undefined) {
-        const result = await this.session.setAutoCompactThreshold(threshold);
-        if (result.revision > this.snapshot.revision) await this.syncFromSessionSnapshot();
+        await this.session.setAutoCompactThreshold(threshold);
       }
       this.view.addTranscriptNotice("auto-compact", "default", [
         formatAutoCompactThreshold(this.snapshot.settings),
@@ -2328,8 +2049,7 @@ export class SessionChatController {
     const next = allowed[(index + 1) % allowed.length] ?? allowed[0]!;
 
     try {
-      const result = await this.session.setReasoning(next);
-      if (result.revision > this.snapshot.revision) await this.syncFromSessionSnapshot();
+      await this.session.setReasoning(next);
     } catch (error) {
       this.view.addTranscriptNotice("failed to change reasoning", "error", [
         (error as Error).message,
@@ -2380,8 +2100,7 @@ export class SessionChatController {
     }
 
     try {
-      const snapshot = await this.session.setPersona(persona.id);
-      if (snapshot.revision > this.snapshot.revision) this.syncRenderedHistory(snapshot);
+      await this.session.setPersona(persona.id);
       this.refreshStatus();
       this.view.showFooterNotice(
         `switched to ${persona.label} (${this.snapshot.bootstrap.model.id})`,
@@ -2428,8 +2147,6 @@ export class SessionChatController {
 
     try {
       const result = await this.session.reload();
-      if (result.snapshot.revision > this.snapshot.revision)
-        this.syncRenderedHistory(result.snapshot);
       this.refreshStatus();
 
       for (const warning of result.warnings) {
@@ -2455,10 +2172,7 @@ export class SessionChatController {
     this.refreshStatus();
 
     try {
-      const result = await this.session.compact();
-      if (result.snapshot.revision > this.snapshot.revision) {
-        this.syncRenderedHistory(result.snapshot);
-      }
+      await this.session.compact();
     } catch (error) {
       const message = (error as Error).message || "compaction failed";
       this.view.addTranscriptNotice("failed to compact session", "error", [message]);
@@ -2476,7 +2190,7 @@ export class SessionChatController {
     }
     const next = enabled ?? !this.autoSpeak;
     if (next && !this.autoSpeak) {
-      this.lastAutoSpeakMessageId = this.snapshot.messages.findLast((entry) =>
+      this.lastAutoSpeakMessageId = mainAgent(this.snapshot).messages.findLast((entry) =>
         isAssistantMessage(entry.message),
       )?.id;
     }
@@ -2491,7 +2205,9 @@ export class SessionChatController {
 
   private queueAutoSpeak(): void {
     if (!this.autoSpeak) return;
-    const entry = this.snapshot.messages.findLast((entry) => isAssistantMessage(entry.message));
+    const entry = mainAgent(this.snapshot).messages.findLast((entry) =>
+      isAssistantMessage(entry.message),
+    );
     if (!entry || entry.id === this.lastAutoSpeakMessageId || !isAssistantMessage(entry.message))
       return;
     this.lastAutoSpeakMessageId = entry.id;
@@ -2511,7 +2227,7 @@ export class SessionChatController {
       this.listenTransition ||
       this.listenActivityLabel ||
       this.speakTask ||
-      this.snapshot.pendingUserMessages.messages.length > 0
+      mainAgent(this.snapshot).pendingUserMessages.messages.length > 0
     )
       return;
     void this.speakLastAssistantMessage(message);
@@ -2653,11 +2369,11 @@ export class SessionChatController {
   }
 
   private hasRunningCompactionOperation(snapshot: SessionProtocolSnapshot): boolean {
-    return snapshot.timeline.items.some((item) => {
+    return mainAgent(snapshot).timeline.items.some((item) => {
       if (item.type !== "operation") {
         return false;
       }
-      const operation = snapshot.operations[item.operationId];
+      const operation = mainAgent(snapshot).operations[item.operationId];
       return (
         operation?.status === "running" &&
         (operation.kind === "auto-compaction" || operation.kind === "manual-compaction")
@@ -2666,7 +2382,7 @@ export class SessionChatController {
   }
 
   private getContextUsageString(): string {
-    const current = this.snapshot.messages.findLast(
+    const current = mainAgent(this.snapshot).messages.findLast(
       (entry) => entry.modelVisible && isAssistantMessage(entry.message),
     );
     const last = current && isAssistantMessage(current.message) ? current.message : undefined;
@@ -2721,8 +2437,8 @@ export class SessionChatController {
   }
 
   private getLastAssistantMessage(): AssistantMessage | undefined {
-    for (let index = this.snapshot.messages.length - 1; index >= 0; index -= 1) {
-      const message = this.snapshot.messages[index]?.message;
+    for (let index = mainAgent(this.snapshot).messages.length - 1; index >= 0; index -= 1) {
+      const message = mainAgent(this.snapshot).messages[index]?.message;
       if (isAssistantMessage(message)) {
         return message;
       }
@@ -2740,7 +2456,7 @@ export class SessionChatController {
     let read = 0;
     let write = 0;
     let output = 0;
-    for (const entry of this.snapshot.messages) {
+    for (const entry of mainAgent(this.snapshot).messages) {
       if (!isAssistantMessage(entry.message)) {
         continue;
       }
@@ -2778,7 +2494,7 @@ export class SessionChatController {
   }
 
   private getContextFilePaths(): string[] {
-    const systemPrompt = this.snapshot.messages.find(
+    const systemPrompt = mainAgent(this.snapshot).messages.find(
       (entry) => entry.modelVisible && entry.message.role === "system",
     )?.message.content;
     if (typeof systemPrompt !== "string") {
@@ -2800,7 +2516,7 @@ export class SessionChatController {
       ]);
       return;
     }
-    const entry = this.snapshot.messages.findLast(
+    const entry = mainAgent(this.snapshot).messages.findLast(
       (entry) =>
         entry.state === "committed" &&
         isAssistantMessage(entry.message) &&
@@ -3097,8 +2813,10 @@ function getRenderableTimelineItems(
   snapshot: SessionProtocolSnapshot,
   ephemeralItems: Iterable<SessionProtocolTimelineItem>,
 ): RenderableTimelineItem[] {
-  const messagesById = new Map(snapshot.messages.map((message) => [message.id, message]));
-  const items = [...snapshot.timeline.items, ...ephemeralItems].sort(
+  const messagesById = new Map(
+    mainAgent(snapshot).messages.map((message) => [message.id, message]),
+  );
+  const items = [...mainAgent(snapshot).timeline.items, ...ephemeralItems].sort(
     (left, right) => left.sequence - right.sequence,
   );
 
@@ -3128,7 +2846,7 @@ function getRenderableTimelineItems(
       ];
     }
     if (item.type === "tool") {
-      const tool = snapshot.tools[item.toolId];
+      const tool = mainAgent(snapshot).tools[item.toolId];
       return tool ? [{ type: "tool", id: item.id, model: buildToolUiModel(snapshot, tool) }] : [];
     }
     return [];
@@ -3167,7 +2885,7 @@ function getMessageOutcomeNotice(
 }
 
 function isMessageInTimeline(snapshot: SessionProtocolSnapshot, messageId: string): boolean {
-  return snapshot.timeline.items.some(
+  return mainAgent(snapshot).timeline.items.some(
     (item) => item.type === "message" && item.messageId === messageId,
   );
 }
@@ -3275,7 +2993,7 @@ function buildToolUiModel(
   snapshot: SessionProtocolSnapshot,
   tool: SessionProtocolToolRun,
 ): ToolUiModel {
-  const facet = Object.values(snapshot.facets).find(
+  const facet = Object.values(mainAgent(snapshot).facets).find(
     (candidate) =>
       candidate.kind === "tau.tool-ui-events" &&
       candidate.subject.type === "tool" &&
@@ -3291,7 +3009,7 @@ function buildToolUiModel(
 function getToolPresentation(
   snapshot: SessionProtocolSnapshot,
   tool: SessionProtocolToolRun,
-  facet: SessionProtocolSnapshot["facets"][string] | undefined,
+  facet: SessionProtocolAgent["facets"][string] | undefined,
 ) {
   if (facet?.kind !== "tau.tool-ui-events" || facet.version !== TOOL_UI_FACET_VERSION) {
     return buildRecoveredToolPresentation(snapshot, tool);
@@ -3334,8 +3052,8 @@ function getRecoveredToolResult(
   }
 
   const resultEntry = tool.resultMessageId
-    ? snapshot.messages.find((entry) => entry.id === tool.resultMessageId)
-    : snapshot.messages.find(
+    ? mainAgent(snapshot).messages.find((entry) => entry.id === tool.resultMessageId)
+    : mainAgent(snapshot).messages.find(
         (entry) =>
           entry.message.role === "toolResult" && entry.message.toolCallId === tool.toolCallId,
       );
@@ -3352,60 +3070,4 @@ function getRecoveredToolResult(
   }
 
   return tool.error?.trim() || tool.summary?.trim() || undefined;
-}
-
-function subagentUiEventsFromAgentRun(
-  agent: SessionProtocolSnapshot["agents"][string],
-  startedType: "subagent_spawned" | "subagent_run_started" = "subagent_spawned",
-): SubagentEvent[] {
-  const state = structuredClone(agent);
-  const events: SubagentEvent[] = [{ type: startedType, state }];
-  if (agent.run.interruptRequested) {
-    events.push({ type: "subagent_interrupt_requested", state });
-  }
-  if (agent.run.status !== "running") {
-    events.push({ type: "subagent_finished", state });
-  }
-  return events;
-}
-
-function subagentUiEventsForAgentDelta(
-  previous: SessionProtocolSnapshot["agents"][string] | undefined,
-  next: SessionProtocolSnapshot["agents"][string],
-): SubagentEvent[] {
-  if (!previous) {
-    return subagentUiEventsFromAgentRun(next);
-  }
-  if (previous.run.revision !== next.run.revision) {
-    return subagentUiEventsFromAgentRun(next, "subagent_run_started");
-  }
-
-  const state = structuredClone(next);
-  const events: SubagentEvent[] = [];
-  if (!previous.run.interruptRequested && next.run.interruptRequested) {
-    events.push({ type: "subagent_interrupt_requested", state });
-  }
-  if (previous.run.status === "running" && next.run.status !== "running") {
-    events.push({ type: "subagent_finished", state });
-    return events;
-  }
-  if (agentStateChanged(previous, next)) {
-    events.push({ type: "subagent_updated", state });
-  }
-  return events;
-}
-
-function agentStateChanged(
-  previous: SessionProtocolSnapshot["agents"][string],
-  next: SessionProtocolSnapshot["agents"][string],
-): boolean {
-  return (
-    previous.costTotal !== next.costTotal ||
-    previous.usage.input !== next.usage.input ||
-    previous.usage.output !== next.usage.output ||
-    previous.usage.cacheRead !== next.usage.cacheRead ||
-    previous.usage.cacheWrite !== next.usage.cacheWrite ||
-    previous.usage.contextWindowUsageTokens !== next.usage.contextWindowUsageTokens ||
-    previous.usage.contextWindow !== next.usage.contextWindow
-  );
 }

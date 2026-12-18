@@ -1,12 +1,19 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { AgentState } from "../core/agent/agent_runtime.js";
+import { buildToolRecoveryUserMessage, completeToolResults } from "../core/agent/tool_recovery.js";
 import { getEffectiveAutoCompactThresholdTokens } from "../core/session/auto_compaction_threshold.js";
 import {
   normalizeSpeechToTextKeywords,
   SPEECH_TO_TEXT_MAX_VOCABULARY_CHARACTERS,
 } from "../core/utils/speech_to_text_keywords.js";
 import { formatTauHiddenSystemBlock } from "../core/utils/user_metadata.js";
-import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
+import type {
+  SessionProtocolAgent,
+  SessionProtocolIdleReason,
+  SessionProtocolMessage,
+  SessionProtocolSnapshot,
+} from "../protocol/session_protocol.js";
 import {
   modelMessageSchema,
   projectSessionProtocolNoticePresentation,
@@ -51,10 +58,25 @@ const storedSessionMigrations = new Map<number, StoredSessionMigration>([
 
 function migrateStoredSessionV19ToV20(value: unknown) {
   if (!isRecord(value)) return value;
-  const { turns, ...snapshot } = value;
+  const clean = removeLegacyCompactionContinuations(value);
+  if (!isRecord(clean) || typeof clean.sessionId !== "string" || !isRecord(clean.agents))
+    return value;
+  const {
+    turns,
+    sessionId,
+    agents: workers,
+    agentState,
+    messages,
+    lifecycle,
+    timeline,
+    tools,
+    operations,
+    facets,
+    ...snapshot
+  } = clean;
   const last = isRecord(turns) ? Object.values(turns).at(-1) : undefined;
   const outcome = isRecord(last) && isRecord(last.outcome) ? last.outcome : undefined;
-  let idleReason: SessionProtocolSnapshot["idleReason"] = null;
+  let idleReason: SessionProtocolIdleReason | null = null;
   if (outcome?.status === "completed") idleReason = { status: "completed" };
   if (outcome?.status === "aborted") idleReason = { status: "interrupted" };
   if (outcome?.status === "failed" || outcome?.status === "blocked")
@@ -62,19 +84,117 @@ function migrateStoredSessionV19ToV20(value: unknown) {
       status: outcome.status,
       message: String(outcome.message ?? outcome.errorMessage ?? "session failed"),
     };
-  return {
-    ...snapshot,
-    idleReason,
-    pendingUserMessages: { revision: 0, messages: [] },
-    clientKeys: {},
-    conversations: {},
-    pendingCalls: {},
-    ...(isRecord(snapshot.timeline) &&
-    typeof snapshot.timeline.epoch === "number" &&
-    snapshot.timeline.epoch > 1
-      ? { incompleteTranscripts: [snapshot.sessionId] }
-      : {}),
+  const agents: Record<string, unknown> = {
+    [sessionId]: {
+      id: sessionId,
+      parentId: null,
+      agentState,
+      messages,
+      lifecycle,
+      idleReason,
+      timeline,
+      tools,
+      operations,
+      facets,
+      pendingUserMessages: { revision: 0, messages: [] },
+      pendingCalls: [],
+      ...(isRecord(timeline) && typeof timeline.epoch === "number" && timeline.epoch > 1
+        ? { incompleteTranscript: true }
+        : {}),
+    },
   };
+  for (const [key, item] of Object.entries(workers)) {
+    if (!isRecord(item) || key === sessionId) throw new Error("invalid saved worker");
+    const { id, parentId, availability, pendingInput, ...worker } = item;
+    agents[key] = {
+      id,
+      parentId: worker.depth === 1 ? sessionId : parentId,
+      worker,
+      lifecycle: availability,
+      idleReason: null,
+      pendingUserMessages: { revision: 0, messages: pendingInput ?? [] },
+      pendingCalls: [],
+      agentState: { revision: 0, modelContextKey: LEGACY_SESSION_MODEL_CONTEXT_KEY },
+      missingHistory: true,
+      messages: [],
+      timeline: { sequence: 0, items: [] },
+      tools: {},
+      operations: {},
+      facets: {},
+    };
+  }
+  return { ...snapshot, sessionId, agents, clientKeys: {}, unavailable: {} };
+}
+
+// Released snapshots could commit the assistant, tool results and cards separately, even
+// in the middle of a conversation. Restore those associations once when importing them.
+export function repairImportedConversation(agent: SessionProtocolAgent) {
+  const timestamp = Date.now();
+  const entries: SessionProtocolMessage[] = [];
+  for (let index = 0; index < agent.messages.length; index++) {
+    const entry = agent.messages[index]!;
+    entries.push(entry);
+    const assistant = entry.message;
+    if (
+      !entry.modelVisible ||
+      assistant.role !== "assistant" ||
+      !("stopReason" in assistant) ||
+      assistant.stopReason === "error" ||
+      assistant.stopReason === "aborted"
+    )
+      continue;
+    const calls = assistant.content.filter((block) => block.type === "toolCall");
+    if (!calls.length) continue;
+    const saved = new Map<string, SessionProtocolMessage>();
+    while (agent.messages[index + 1]?.message.role === "toolResult") {
+      const result = agent.messages[++index]!;
+      if (result.message.role === "toolResult") saved.set(result.message.toolCallId, result);
+      entries.push(result);
+    }
+    const results = completeToolResults(
+      calls,
+      [...saved.values()].flatMap(({ message }) =>
+        message.role === "toolResult" ? [message] : [],
+      ),
+      timestamp,
+    );
+    let missing = false;
+    for (const result of results) {
+      const prior = saved.get(result.toolCallId);
+      const id = prior?.id ?? `history-${randomUUID()}`;
+      const tool = agent.tools[result.toolCallId];
+      if (!prior) {
+        missing = true;
+        if (tool?.status === "queued")
+          result.content = [
+            { type: "text", text: "Tool execution was cancelled before it started." },
+          ];
+        entries.push({ id, state: "committed", modelVisible: true, message: result });
+      }
+      if (!tool || tool.status === "streaming" || tool.resultMessageId) continue;
+      tool.resultMessageId = id;
+      if (tool.status === "queued" || tool.status === "running") {
+        tool.status = prior ? (result.isError ? "failed" : "succeeded") : "cancelled";
+        tool.finishedAt = result.timestamp;
+        if (!prior && result.content[0]?.type === "text") tool.error = result.content[0].text;
+      }
+    }
+    if (missing)
+      entries.push({
+        id: `history-${randomUUID()}`,
+        state: "committed",
+        modelVisible: true,
+        message: buildToolRecoveryUserMessage({
+          errorMessage: "Session recovery found tool calls without persisted results.",
+          toolCalls: calls,
+          toolResults: results,
+          continueOriginalRequest: false,
+          timestamp,
+        }),
+      });
+  }
+  agent.agentState.revision += entries.length - agent.messages.length;
+  agent.messages = entries;
 }
 
 export class UnsupportedStoredSessionVersionError extends Error {
@@ -86,16 +206,6 @@ export class UnsupportedStoredSessionVersionError extends Error {
     );
     this.name = "UnsupportedStoredSessionVersionError";
   }
-}
-
-export function createStoredSessionDocument(
-  snapshot: SessionProtocolSnapshot,
-): StoredSessionDocument {
-  return {
-    format: STORED_SESSION_DOCUMENT_FORMAT,
-    version: STORED_SESSION_DOCUMENT_VERSION,
-    snapshot,
-  };
 }
 
 export function parseStoredSessionDocument(value: unknown): StoredSessionDocument {
@@ -116,15 +226,16 @@ export function parseStoredSessionDocument(value: unknown): StoredSessionDocumen
     version += 1;
   }
 
-  const validated = validateSessionProtocolResult(
-    "session.snapshot",
-    removeLegacyCompactionContinuations(snapshot),
-  );
+  const validated = validateSessionProtocolResult("session.snapshot", snapshot);
   if (!validated.ok) {
     throw new Error(validated.error.message);
   }
 
-  return createStoredSessionDocument(validated.value);
+  return {
+    format: STORED_SESSION_DOCUMENT_FORMAT,
+    version: STORED_SESSION_DOCUMENT_VERSION,
+    snapshot: validated.value,
+  };
 }
 
 function decodeStoredSessionDocument(value: unknown): {
@@ -979,11 +1090,6 @@ const subagentStateDocumentSchema = z.object({
     historyEntries: z.array(z.object({ id: z.string().min(1), message: modelMessageSchema })),
   }),
 });
-
-/** A native subagent's conversation, saved beside its parent session. */
-export function createSubagentStateDocument(state: AgentState) {
-  return { version: 1, state };
-}
 
 export function parseSubagentStateDocument(value: unknown): AgentState {
   const version = z.object({ version: z.number().int() }).parse(value).version;

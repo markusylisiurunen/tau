@@ -114,6 +114,7 @@ function createRuntime(options = {}) {
   if (options.maxModelSubturns) spec.maxModelSubturns = options.maxModelSubturns;
   const runtime = new AgentRuntime({
     notifications: options.notifications,
+    state: options.state,
     spec,
     eventSink,
     clock: options.clock ?? { now: () => Date.now() },
@@ -316,8 +317,7 @@ describe("AgentRuntime", () => {
         .map((event) => event.historyEntryId),
     ).toEqual([firstId, secondId]);
     const state = runtime.snapshot();
-    const restored = createRuntime().runtime;
-    restored.restoreState(state);
+    const restored = createRuntime({ state }).runtime;
     const stream = setStreams(restored, [createStream([], createAssistant(persona, "done"))]);
     await restored.runTurn();
     const context = stream.mock.calls[0][0];
@@ -360,32 +360,26 @@ describe("AgentRuntime", () => {
     expect(failing.snapshot()).toEqual(before);
   });
 
-  it.each(["user", "system", "assistant"])(
+  it.each(["user", "system"])(
     "serializes %s commits against other history insertions",
     async (kind) => {
       const gate = deferred();
       const error = new Error("persistence failed");
-      const { runtime, persona } = createRuntime({
+      const { runtime } = createRuntime({
         eventSink: async () => {
           await gate.promise;
           throw error;
         },
       });
       const before = runtime.snapshot();
-      const assistant = createAssistant(persona, "interrupted", { stopReason: "aborted" });
       const pending =
         kind === "user"
           ? runtime.commitUserText("request")
-          : kind === "system"
-            ? runtime.commitSystemMessage("instruction", { type: "instruction", version: 1 })
-            : runtime.commitInterruptedAssistant(assistant, "interrupted-1");
+          : runtime.commitSystemMessage("instruction", { type: "instruction", version: 1 });
       const rejected = expect(pending).rejects.toThrow(error);
       await expect(
         runtime.commitSystemMessage("another", { type: "instruction", version: 1 }),
       ).rejects.toThrow(`${kind} message commit is pending`);
-      await expect(runtime.commitInterruptedAssistant(assistant, "interrupted-2")).rejects.toThrow(
-        `${kind} message commit is pending`,
-      );
       await expect(runtime.commitUserText("another request")).rejects.toThrow(
         `${kind} message commit is pending`,
       );
@@ -416,6 +410,7 @@ describe("AgentRuntime", () => {
 
     const result = await runtime.submit("run until the limit");
 
+    expect(events.find((event) => event.type === "tool_call_admitted").contentIndex).toBe(1);
     expect(result).toMatchObject({
       aborted: false,
       limitReached: {
@@ -1134,12 +1129,15 @@ describe("AgentRuntime", () => {
     const { runtime } = createRuntime({ persona });
     setStreams(runtime, [createStream([], createAssistant(persona, "answer"))]);
     await runtime.submit("x".repeat(180_000));
-    runtime.restoreState({ ...runtime.snapshot(), usageCheckpoint: undefined });
-    const before = runtime.snapshot();
-    const stream = setStreams(runtime, []);
-    await expect(runtime.compact()).rejects.toThrow();
+    const restored = createRuntime({
+      persona,
+      state: { ...runtime.snapshot(), usageCheckpoint: undefined },
+    }).runtime;
+    const before = restored.snapshot();
+    const stream = setStreams(restored, []);
+    await expect(restored.compact()).rejects.toThrow();
     expect(stream).not.toHaveBeenCalled();
-    expect(runtime.snapshot()).toEqual(before);
+    expect(restored.snapshot()).toEqual(before);
   });
 
   it.each(["manual", "automatic"])(
@@ -1224,7 +1222,7 @@ describe("AgentRuntime", () => {
     );
   });
 
-  it("does not report compaction failure after a committed success event cannot be delivered", async () => {
+  it("keeps the previous context when the sink rejects a compaction", async () => {
     const events = [];
     const { runtime, persona } = createRuntime({
       eventSink: async (event) => {
@@ -1240,12 +1238,13 @@ describe("AgentRuntime", () => {
     ]);
 
     await runtime.submit("first request");
+    const before = runtime.snapshot();
     await expect(runtime.compact()).rejects.toThrow("sink unavailable");
 
     expect(events.filter((event) => event.type === "compaction_end")).toEqual([
       expect.objectContaining({ type: "compaction_end", outcome: "compacted" }),
     ]);
-    expect(runtime.rawHistory).toHaveLength(1);
+    expect(runtime.snapshot()).toEqual(before);
   });
 
   it("does not retry the last request when pending input is cancelled during compaction", async () => {

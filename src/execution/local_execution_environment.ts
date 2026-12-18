@@ -77,10 +77,6 @@ export class LocalExecutionEnvironmentResolver implements ExecutionEnvironmentRe
     });
   }
 
-  canRestore(snapshot: SessionProtocolExecutionEnvironmentSnapshot): boolean {
-    return snapshot.kind === "local";
-  }
-
   async restore(snapshot: SessionProtocolExecutionEnvironmentSnapshot) {
     if (snapshot.kind !== "local") {
       throw new Error(`unsupported execution environment kind '${snapshot.kind}'`);

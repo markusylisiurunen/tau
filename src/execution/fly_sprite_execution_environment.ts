@@ -87,10 +87,6 @@ export class FlySpriteExecutionEnvironmentResolver implements ExecutionEnvironme
     return this.createEnvironment(input);
   }
 
-  canRestore(snapshot: SessionProtocolExecutionEnvironmentSnapshot): boolean {
-    return snapshot.kind === "fly-sprite";
-  }
-
   async restore(snapshot: SessionProtocolExecutionEnvironmentSnapshot) {
     if (snapshot.kind !== "fly-sprite") {
       throw new Error(`unsupported execution environment kind '${snapshot.kind}'`);

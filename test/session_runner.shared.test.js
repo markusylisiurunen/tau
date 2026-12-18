@@ -252,6 +252,7 @@ describe("session runner", () => {
           toolName: toolCall.name,
           contentIndex: 1,
         },
+        { type: "tool_call_completed", contentIndex: 1, toolCall },
         {
           type: "assistant_partial",
           snapshot: {
@@ -435,6 +436,7 @@ describe("session runner", () => {
     expect(events).toContainEqual({
       type: "tool_result",
       outcome: "blocked",
+      activity: admission.activityEvent.activity,
       message: expect.objectContaining({
         toolCallId: call.id,
         isError: true,

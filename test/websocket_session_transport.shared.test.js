@@ -5,7 +5,7 @@ import {
   runWebSocketSessionServer,
   WebSocketSessionServer,
 } from "../dist/core/modes/websocket_server.js";
-import { SESSION_PROTOCOL_VERSION } from "../dist/protocol/session_protocol.js";
+import { mainAgent, SESSION_PROTOCOL_VERSION } from "../dist/protocol/session_protocol.js";
 import { createTauSdkClientFromTransport } from "../dist/sdk/session.js";
 import { WebSocketSessionProtocolTransport } from "../dist/transport/websocket_session_transport.js";
 import { createProtocolExecResult } from "./helpers/session_protocol_fixtures.js";
@@ -133,8 +133,8 @@ describe("WebSocketSessionProtocolTransport", () => {
       const transport = new WebSocketSessionProtocolTransport({ url });
       const client = await createTauSdkClientFromTransport(transport);
       const session = await client.sessions.create(localCreateInput);
-      const deltas = [];
-      const unsubscribe = session.onDelta((delta) => deltas.push(delta));
+      const revisions = [];
+      const unsubscribe = session.subscribe((state) => revisions.push(state.revision));
 
       await expect(session.send("hello")).resolves.toEqual({ messageId: "history-1" });
       await expect(session.waitForIdle()).resolves.toEqual({ status: "completed" });
@@ -142,7 +142,7 @@ describe("WebSocketSessionProtocolTransport", () => {
         createProtocolExecResult({ output: "/repo\n" }),
       );
 
-      expect(deltas).toMatchObject([{ sessionId: "session-1", toRevision: 2 }]);
+      expect(revisions).toEqual([1, 2, 3]);
 
       unsubscribe();
       await client.close();
@@ -158,9 +158,9 @@ describe("WebSocketSessionProtocolTransport", () => {
       const idle = session.waitForIdle();
       const { messageId } = await session.send("run tests", { mode: "queue" });
       const queued = { id: messageId, mode: "queue", text: "run tests" };
-      expect((await session.snapshot()).pendingUserMessages.messages).toEqual([queued]);
+      expect(mainAgent(session.state).pendingUserMessages.messages).toEqual([queued]);
       await expect(session.cancelPendingMessages()).resolves.toEqual({ cancelled: [queued] });
-      expect((await session.snapshot()).pendingUserMessages.messages).toEqual([]);
+      expect(mainAgent(session.state).pendingUserMessages.messages).toEqual([]);
       await session.interrupt();
       await expect(idle).resolves.toEqual({ status: "interrupted" });
       await client.close();
@@ -512,7 +512,7 @@ describe("WebSocketSessionProtocolTransport", () => {
 
     await expect(idle).resolves.toBeInstanceOf(Error);
     expect(hostedSession.interruptActiveWork).toHaveBeenCalled();
-    expect((await hostedSession.snapshot()).lifecycle).toBe("idle");
+    expect(mainAgent(await hostedSession.snapshot()).lifecycle).toBe("idle");
     expect(sessions.size).toBe(0);
   });
 

@@ -66,7 +66,6 @@ async function bootstrap(fx, cwd, options = {}) {
   return resolveSessionBootstrap({
     cwd,
     runtime: await loadRuntimeConfig(cwd, fx.deps(cwd), loadModelResolver()),
-    recovering: false,
     hostProviders: { apiKeys: { openai: "host-key" } },
     ...options,
   });
@@ -213,11 +212,15 @@ describe("resolveSessionBootstrap", () => {
     try {
       const { project } = writeConflictingProjects(fx);
       const defaults = await bootstrap(fx, project);
+      const stored = defaults.personas.find((persona) => persona.id !== defaults.persona.id);
       const recovered = await bootstrap(fx, project, {
-        recovering: true,
-        personaRequest: { persona: "missing-persona" },
+        recoveredPersona: stored,
+        personaRequest: {
+          selection: { personaId: "missing-persona", autoCompactThresholdTokens: 50_000 },
+        },
       });
-      expect(recovered.persona.id).toBe(defaults.persona.id);
+      expect(recovered.persona).toEqual(stored);
+      expect(recovered.initialAutoCompactThresholdTokens).toBeUndefined();
     } finally {
       fx.cleanup();
     }

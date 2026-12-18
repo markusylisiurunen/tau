@@ -62,6 +62,7 @@ type ModelRunnerEvent =
   | ModelRetryEvent
   | RunnerAssistantPartialEvent
   | Omit<Extract<AgentEvent, { type: "assistant_text_completed" }>, "historyEntryId">
+  | { type: "tool_call_completed"; contentIndex: number; toolCall: ToolCall }
   | RunnerToolCallStreamingEvent
   | RunnerToolCallDiscardedEvent;
 type ToolRunnerEvent =
@@ -140,7 +141,6 @@ export async function* runModelSubturn(
     const accumulator = emitPartials ? new MessageAccumulator() : undefined;
     let lastPartialEmittedAt = 0;
     let hasPendingPartial = false;
-    let emittedCompletedToolCallCount = 0;
     const toolCallOrder: number[] = [];
     const completedToolCalls = new Map<
       number,
@@ -204,10 +204,6 @@ export async function* runModelSubturn(
       hasPendingPartial = false;
       if (!snapshot.hasTextStarted && !snapshot.hasAnyThinking && snapshot.toolCalls.length === 0) {
         return;
-      }
-      if (snapshot.toolCalls.length > emittedCompletedToolCallCount) {
-        hasEmittedCompletedToolCall = true;
-        emittedCompletedToolCallCount = snapshot.toolCalls.length;
       }
       yield { type: "assistant_partial", snapshot };
       lastPartialEmittedAt = Date.now();
@@ -346,6 +342,8 @@ export async function* runModelSubturn(
             toolCallOrder.shift();
             completedToolCalls.delete(contentIndex);
             streamingToolCalls.delete(contentIndex);
+            hasEmittedCompletedToolCall = true;
+            yield { type: "tool_call_completed", contentIndex, toolCall: completed.toolCall };
             accumulator.processEvent(completed);
             hasPendingPartial = true;
             yield* emitPartialIfPending();
@@ -531,6 +529,10 @@ export class SequentialToolCallRunner implements AsyncIterable<ToolRunnerEvent> 
     start: () => void;
   } {
     const timestamp = this.options.now?.() ?? Date.now();
+    const activityEvent =
+      prepared.type === "ready"
+        ? createToolQueuedEvent(prepared)
+        : createToolBlockedEvent(prepared.toolCall, prepared.message);
     return {
       lifecycleEvent:
         prepared.type === "ready"
@@ -547,15 +549,12 @@ export class SequentialToolCallRunner implements AsyncIterable<ToolRunnerEvent> 
               reason: prepared.message,
               timestamp,
             },
-      activityEvent:
-        prepared.type === "ready"
-          ? createToolQueuedEvent(prepared)
-          : createToolBlockedEvent(prepared.toolCall, prepared.message),
-      start: () => this.enqueuePrepared(prepared),
+      activityEvent,
+      start: () => this.enqueuePrepared(prepared, activityEvent.activity),
     };
   }
 
-  private enqueuePrepared(prepared: PreparedToolCall): void {
+  private enqueuePrepared(prepared: PreparedToolCall, activity: ToolActivity): void {
     if (this.finished) {
       throw new Error("cannot enqueue a tool call after finishing the runner");
     }
@@ -587,9 +586,10 @@ export class SequentialToolCallRunner implements AsyncIterable<ToolRunnerEvent> 
               timestamp: next.value.message.timestamp,
             });
           }
-          this.publish({ type: "tool_result", ...next.value });
+          this.publish({ type: "tool_result", ...next.value, activity });
           return;
         }
+        if (next.value.type === "tool_activity") activity = next.value.activity;
         this.publish(next.value);
       }
     });

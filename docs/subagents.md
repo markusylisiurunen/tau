@@ -63,7 +63,9 @@ In the TUI, Alt+Down selects a running subagent and Ctrl+G interrupts it. Interr
 
 ## Lifetime
 
-Subagents are saved with their session. They keep running when clients detach, and after the host unloads the session or restarts they come back idle with their conversation, so the main agent can send a follow-up to the same ID. After a restart, native workers keep pending messages in their conversation without acting on them. If a subagent's model or project instructions cannot be loaded, the session does not open until that is fixed.
+Subagents keep running when clients detach. When Tau reopens a session, its workers come back idle under the same IDs. After a restart, native workers keep pending messages in their conversation without acting on them.
+
+If Tau cannot load a worker's model or working directory, its conversation stays readable and other agents can still run. Fix the problem and reopen the session to resume that worker.
 
 Running subagents keep their setup after `/reload`. Subagents are recorded in [history](history.md) as child sessions.
 

@@ -1,5 +1,4 @@
 import { z } from "zod";
-import type { AgentState } from "../agent/agent_runtime.js";
 import type { AgentEvent } from "../agent/events.js";
 import type { UsageLogEntry } from "../usage/logs.js";
 import type { SubagentActivity } from "./types.js";
@@ -34,24 +33,10 @@ export const traceItemSchema = z.discriminatedUnion("kind", [
 ]);
 export type TraceItem = z.infer<typeof traceItemSchema>;
 
-export type NativeStreamEvent = Extract<
-  AgentEvent,
-  {
-    type:
-      | "assistant_start"
-      | "assistant_partial"
-      | "assistant_text_completed"
-      | "tool_call_admitted"
-      | "tool_result_buffered"
-      | "tool_run_started";
-  }
->;
-
 export type SubagentRuntimeEvent =
-  | { type: "native_event"; event: NativeStreamEvent }
+  | { type: "native_event"; event: AgentEvent }
   | { type: "activity"; activity: SubagentActivity }
   | { type: "external_session"; id: string }
-  | { type: "native_state"; state: AgentState; through?: string }
   | {
       type: "usage";
       entry: Omit<UsageLogEntry, "sessionId" | "agent">;

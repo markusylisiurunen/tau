@@ -1,5 +1,9 @@
 import { vi } from "vitest";
-import { SESSION_PROTOCOL_VERSION } from "../../dist/protocol/session_protocol.js";
+import {
+  applySessionProtocolDelta,
+  mainAgent,
+  SESSION_PROTOCOL_VERSION,
+} from "../../dist/protocol/session_protocol.js";
 import { createProtocolExecResult, createProtocolSnapshot } from "./session_protocol_fixtures.js";
 
 export function createHost(options = {}) {
@@ -12,20 +16,18 @@ export function createHost(options = {}) {
     const listeners = new Set();
     let snapshot = createProtocolSnapshot({ sessionId });
     let nextMessageId = 1;
-    function publish(update) {
-      const fromRevision = snapshot.revision;
-      snapshot = { ...snapshot, ...update, revision: fromRevision + 1 };
-      for (const listener of listeners) {
-        listener({
-          version: SESSION_PROTOCOL_VERSION,
-          type: "session.delta",
-          sessionId,
-          fromRevision,
-          toRevision: snapshot.revision,
-          cause: { type: "resync" },
-          delta: { type: "snapshot.reset", snapshot },
-        });
-      }
+    function publish(changes, cause = { type: "user-message" }) {
+      const delta = {
+        version: SESSION_PROTOCOL_VERSION,
+        type: "session.delta",
+        sessionId,
+        fromRevision: snapshot.revision,
+        toRevision: snapshot.revision + 1,
+        cause,
+        changes,
+      };
+      snapshot = applySessionProtocolDelta(snapshot, delta);
+      for (const listener of listeners) listener(delta);
     }
     const session = {
       sessionId,
@@ -38,40 +40,71 @@ export function createHost(options = {}) {
       onSubagentActivities: () => () => {},
       async send({ text, mode }) {
         const messageId = `history-${nextMessageId++}`;
-        if (snapshot.lifecycle === "running") {
-          publish({
-            pendingUserMessages: {
-              revision: snapshot.pendingUserMessages.revision + 1,
-              messages: [...snapshot.pendingUserMessages.messages, { id: messageId, text, mode }],
-            },
-          });
-        } else {
-          publish(
-            createProtocolSnapshot({
-              sessionId,
-              lifecycle: holdWork ? "running" : "idle",
-              idleReason: holdWork ? null : { status: "completed" },
-              historyEntries: [
-                { id: messageId, message: { role: "user", content: [{ type: "text", text }] } },
-              ],
-            }),
-          );
-        }
+        const running = mainAgent(snapshot).lifecycle === "running";
+        const accepted = {
+          type: "input.accepted",
+          agentId: sessionId,
+          input: { id: messageId, text, mode },
+        };
+        const consumed = { type: "input.consumed", agentId: sessionId, messageId, timestamp: 1 };
+        publish(running ? [accepted] : [accepted, consumed]);
+        if (!running && !holdWork)
+          publish([{ type: "agent.idle", agentId: sessionId, reason: { status: "completed" } }]);
         return { messageId };
       },
       async retry() {},
       async cancelPendingMessages() {
-        const { messages: cancelled, revision } = snapshot.pendingUserMessages;
-        publish({ pendingUserMessages: { revision: revision + 1, messages: [] } });
+        const { messages: cancelled } = mainAgent(snapshot).pendingUserMessages;
+        publish([{ type: "input.cancelled", agentId: sessionId, ids: cancelled.map((m) => m.id) }]);
         return { cancelled };
+      },
+      async compact() {
+        publish(
+          [
+            {
+              type: "context.compacted",
+              agentId: sessionId,
+              messageId: "summary",
+              through: mainAgent(snapshot).messages.at(-1).id,
+              summary: { role: "user", content: [{ type: "text", text: "summary" }], timestamp: 2 },
+            },
+          ],
+          { type: "compaction", kind: "manual" },
+        );
+        return { revision: snapshot.revision };
+      },
+      async reload() {
+        publish(
+          [
+            {
+              type: "environment.resolved",
+              catalog: snapshot.catalog,
+              unavailable: {},
+              prompt: snapshot.bootstrap.prompt,
+              systemPrompt: "reloaded",
+            },
+          ],
+          { type: "configuration" },
+        );
+        return {
+          revision: snapshot.revision,
+          warnings: [],
+          counts: { personas: 1, prompts: 1, skills: 0 },
+        };
+      },
+      async setPersona(personaId) {
+        publish([{ type: "settings.changed", settings: { ...snapshot.settings, personaId } }], {
+          type: "configuration",
+        });
+        return { revision: snapshot.revision };
       },
       async interrupt() {
         const interrupted = session.interruptActiveWork();
         return { interrupted, cancelled: [] };
       },
       interruptActiveWork: vi.fn(() => {
-        if (snapshot.lifecycle !== "running") return false;
-        publish({ lifecycle: "idle", idleReason: { status: "interrupted" } });
+        if (mainAgent(snapshot).lifecycle !== "running") return false;
+        publish([{ type: "agent.idle", agentId: sessionId, reason: { status: "interrupted" } }]);
         return true;
       }),
       async waitForActiveWork() {},
@@ -81,9 +114,7 @@ export function createHost(options = {}) {
       async submitEphemeralThread() {
         throw ephemeralSubmitError;
       },
-      async snapshot() {
-        return snapshot;
-      },
+      snapshot: vi.fn(async () => snapshot),
     };
     sessions.set(sessionId, session);
     return session;

@@ -22,28 +22,26 @@ function createNoticeDelta(sessionId, revision, text) {
     fromRevision: revision,
     toRevision: revision + 1,
     cause: { type: "notice" },
-    delta: {
-      type: "snapshot.patch",
-      changes: [
-        {
-          type: "timeline.append",
-          item: {
-            type: "notice",
-            id: `notice-${revision}-${text}`,
-            sequence: revision,
-            createdAt: revision,
-            notice: {
-              kind: "tau.test.notice",
-              version: 1,
-              severity: "info",
-              subject: { type: "session" },
-              presentation: { title: text },
-              data: {},
-            },
+    changes: [
+      {
+        type: "notice",
+        agentId: sessionId,
+        item: {
+          type: "notice",
+          id: `notice-${revision}-${text}`,
+          sequence: revision,
+          createdAt: revision,
+          notice: {
+            kind: "tau.test.notice",
+            version: 1,
+            severity: "info",
+            subject: { type: "session" },
+            presentation: { title: text },
+            data: {},
           },
         },
-      ],
-    },
+      },
+    ],
   };
 }
 
@@ -89,10 +87,22 @@ function createAgentDelta(sessionId, revision, event) {
     fromRevision: revision,
     toRevision: revision + 1,
     cause: { type: "agent-run" },
-    delta: {
-      type: "snapshot.patch",
-      changes: [{ type: "agent.set", agent }],
-    },
+    changes: [
+      event.type === "finished"
+        ? {
+            type: "agent.idle",
+            agentId: agent.id,
+            reason: { status: "completed" },
+            run: agent.run,
+          }
+        : {
+            type: "agent.spawned",
+            agentId: agent.id,
+            parentId: sessionId,
+            modelContextKey: "model",
+            worker: { ...agent, depth: 1 },
+          },
+    ],
   };
 }
 
@@ -274,10 +284,7 @@ function createHarness(options = {}) {
           fromRevision,
           toRevision: snapshot.revision,
           cause: { type: "configuration" },
-          delta: {
-            type: "snapshot.patch",
-            changes: [{ type: "settings.set", settings: snapshot.settings }],
-          },
+          changes: [{ type: "settings.changed", settings: snapshot.settings }],
         });
         return { revision: snapshot.revision, settings: snapshot.settings };
       },
@@ -295,7 +302,7 @@ function createHarness(options = {}) {
           },
         });
         return {
-          snapshot: await hostedSession.snapshot(),
+          revision: (await hostedSession.snapshot()).revision,
         };
       },
       interruptActiveWork: vi.fn(() => {
@@ -418,10 +425,8 @@ async function waitFor(predicate, timeoutMs = 2000) {
 function deltaHasNotice(line, text) {
   return (
     line.type === "session.delta" &&
-    line.delta?.type === "snapshot.patch" &&
-    line.delta.changes.some(
-      (change) =>
-        change.type === "timeline.append" && change.item.notice?.presentation.title === text,
+    line.changes.some(
+      (change) => change.type === "notice" && change.item.notice?.presentation.title === text,
     )
   );
 }
@@ -429,8 +434,10 @@ function deltaHasNotice(line, text) {
 function deltaHasAgent(line, id) {
   return (
     line.type === "session.delta" &&
-    line.delta?.type === "snapshot.patch" &&
-    line.delta.changes.some((change) => change.type === "agent.set" && change.agent.id === id)
+    line.changes.some(
+      (change) =>
+        change.agentId === id && (change.type === "agent.spawned" || change.type === "agent.idle"),
+    )
   );
 }
 
@@ -624,7 +631,6 @@ describe("SessionProtocolHandler", () => {
         (line) =>
           line.type === "session.delta" &&
           line.sessionId === "session-1" &&
-          line.delta?.type === "snapshot.patch" &&
           line.cause?.type === "configuration",
       ),
     );
@@ -633,7 +639,7 @@ describe("SessionProtocolHandler", () => {
         sessionId: "session-1",
         toRevision: expect.any(Number),
         cause: { type: "configuration" },
-        delta: expect.objectContaining({ type: "snapshot.patch" }),
+        changes: expect.any(Array),
       }),
     );
 

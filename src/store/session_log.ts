@@ -6,14 +6,17 @@ import {
   createSessionProtocolDeltaMessage,
   type SessionProtocolDeltaMessage,
   type SessionProtocolSnapshot as Snapshot,
-  sessionProtocolDeltaMessageSchema,
   sessionSnapshotFields,
 } from "../protocol/session_protocol.js";
-import { validateSessionStoreSnapshot } from "./session_store.js";
+import {
+  durableSnapshot,
+  unboundEnvironment,
+  validateSessionStoreSnapshot,
+} from "./session_store.js";
 
 const header = z.strictObject({
   format: z.literal("tau-session-log"),
-  version: z.literal(2),
+  version: z.literal(3),
   sessionId: z.string().min(1),
   executionEnvironment: sessionSnapshotFields.executionEnvironment,
 });
@@ -30,16 +33,6 @@ export async function readSessionHeader(path: string, sessionId: string) {
   } finally {
     await file.close();
   }
-}
-
-function reset(snapshot: Snapshot) {
-  return createSessionProtocolDeltaMessage({
-    sessionId: snapshot.sessionId,
-    fromRevision: null,
-    toRevision: snapshot.revision,
-    cause: { type: "resync" },
-    delta: { type: "snapshot.reset", snapshot },
-  });
 }
 
 export class SessionLog {
@@ -62,25 +55,13 @@ export class SessionLog {
       const raw = JSON.parse(decoder.decode(bytes.subarray(this.length, end)));
       if (this.length === 0) {
         if (header.parse(raw).sessionId !== this.sessionId) throw new Error("session id mismatch");
+      } else if (!this.snapshot) {
+        if (raw.type !== "session.created" || raw.sessionId !== this.sessionId)
+          throw new Error("invalid initial session state");
+        this.snapshot = validateSessionStoreSnapshot({ ...raw, ...unboundEnvironment(raw.model) });
       } else {
-        const event = sessionProtocolDeltaMessageSchema.parse(raw) as SessionProtocolDeltaMessage;
-        if (
-          event.sessionId !== this.sessionId ||
-          event.toRevision <= (this.snapshot?.revision ?? 0)
-        )
-          throw new Error("invalid session event order");
-        if (event.delta.type === "snapshot.reset") this.snapshot = event.delta.snapshot;
-        else {
-          if (
-            !this.snapshot ||
-            event.fromRevision === null ||
-            event.fromRevision < this.snapshot.revision
-          )
-            throw new Error("missing session event predecessor");
-          // Live text deltas advance the wire revision but are never written to disk.
-          this.snapshot.revision = event.fromRevision;
-          this.snapshot = applySessionProtocolDelta(this.snapshot, event);
-        }
+        const event = createSessionProtocolDeltaMessage({ ...raw, sessionId: this.sessionId });
+        this.snapshot = applySessionProtocolDelta(this.snapshot, event);
       }
       this.length = end + 1;
     }
@@ -88,13 +69,15 @@ export class SessionLog {
     validateSessionStoreSnapshot(this.snapshot);
   }
 
-  async commit(next: Snapshot, event: SessionProtocolDeltaMessage = reset(next)) {
-    if (event.sessionId !== this.sessionId || event.toRevision !== next.revision)
-      throw new Error("session event does not match stored state");
-    if (!this.snapshot) return this.initialize(next);
-    if (next.revision <= this.snapshot.revision)
+  async commit(next: Snapshot, event?: SessionProtocolDeltaMessage) {
+    if (this.snapshot && next.revision <= this.snapshot.revision)
       throw new Error("session revision did not advance");
-    const bytes = Buffer.from(`${JSON.stringify(event)}\n`);
+    if (!event) return this.initialize(next);
+    if (!this.snapshot || event.sessionId !== this.sessionId || event.toRevision !== next.revision)
+      throw new Error("session event does not match stored state");
+    const stored = applySessionProtocolDelta(this.snapshot, event);
+    const { fromRevision, toRevision, cause, changes } = event;
+    const bytes = Buffer.from(`${JSON.stringify({ fromRevision, toRevision, cause, changes })}\n`);
     const file = await open(this.path, "a");
     try {
       try {
@@ -107,18 +90,21 @@ export class SessionLog {
       await file.close();
     }
     this.length += bytes.length;
-    this.snapshot = next;
+    this.snapshot = stored;
   }
 
-  async initialize(next: Snapshot) {
+  async initialize(snapshot: Snapshot) {
+    const next = durableSnapshot(snapshot);
     const path = `${this.path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
     const first = header.parse({
       format: "tau-session-log",
-      version: 2,
+      version: 3,
       sessionId: this.sessionId,
       executionEnvironment: next.executionEnvironment,
     });
-    const data = `${JSON.stringify(first)}\n${JSON.stringify(reset(next))}\n`;
+    const { catalog: _, unavailable: __, bootstrap, ...state } = next;
+    const initial = { type: "session.created", ...state, model: bootstrap.model };
+    const data = `${JSON.stringify(first)}\n${JSON.stringify(initial)}\n`;
     try {
       await writeFile(path, data, { flag: "wx", mode: 0o600 });
       await chmod(path, 0o600);

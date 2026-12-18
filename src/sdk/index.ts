@@ -19,7 +19,7 @@ export {
   TAU_CODE_MODE_MAX_OUTPUT_TOKENS,
 } from "../code_mode/runtime.js";
 export type {
-  SessionProtocolDelta,
+  SessionProtocolDeltaCause,
   SessionProtocolFeedbackEvent,
   SessionProtocolFeedbackTone,
   SessionProtocolIdleReason,
@@ -32,10 +32,7 @@ export type {
   SessionProtocolSubagentActivitiesState,
   SessionProtocolSubagentActivity,
 } from "../protocol/index.js";
-export {
-  applySessionProtocolDelta,
-  applySessionProtocolSubagentActivitiesMessage,
-} from "../protocol/index.js";
+export { mainAgent, type SessionProtocolAgent, workerRuns } from "../protocol/session_protocol.js";
 export type {
   SessionProtocolDeltaListener,
   SessionProtocolEphemeralListener,
@@ -89,8 +86,6 @@ export type {
   TauSdkClientToolExecutionEnvironment,
   TauSdkClientToolResult,
   TauSdkCreateSessionInput,
-  TauSdkDelta,
-  TauSdkDeltaListener,
   TauSdkEphemeral,
   TauSdkEphemeralCloseResult,
   TauSdkEphemeralCreateResult,
@@ -105,6 +100,7 @@ export type {
   TauSdkResolvePromptResult,
   TauSdkSession,
   TauSdkSessionCancelPendingMessagesResult,
+  TauSdkSessionChange,
   TauSdkSessionClient,
   TauSdkSessionCompactResult,
   TauSdkSessionExecOptions,
@@ -112,6 +108,7 @@ export type {
   TauSdkSessionIdleReason,
   TauSdkSessionInterruptResult,
   TauSdkSessionInterruptSubagentResult,
+  TauSdkSessionListener,
   TauSdkSessionProtocolMethod,
   TauSdkSessionReloadResult,
   TauSdkSessionRetryResult,
@@ -122,11 +119,9 @@ export type {
   TauSdkSessionSetAutoCompactThresholdResult,
   TauSdkSessionSetPersonaResult,
   TauSdkSessionSetReasoningResult,
-  TauSdkSessionSnapshotResult,
   TauSdkSessionSummary,
   TauSdkSessionUnobserveResult,
   TauSdkSubagentActivitiesListener,
-  TauSdkSubagentActivitiesMessage,
   TauSdkSubagentActivitiesState,
   TauSdkTransportClientOptions,
   TauSdkWebSocketClientOptions,

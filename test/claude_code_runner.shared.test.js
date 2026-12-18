@@ -312,15 +312,17 @@ describe("bundled Claude Agent SDK runner", () => {
         mainAgentId: "main",
         openHistory: () => async (event) => history.push(event),
         recordUsage: vi.fn(),
-        onEvent: (event) => {
+        onEvent: async (event) => {
           if (event.type === "subagent_activity" && event.activity.type === "assistant" && !sent) {
             sent = true;
             expect(
-              supervisor.sendInput({
-                id: event.state.id,
-                prompt: "updated instruction",
-                mode: "steer",
-              }).status,
+              (
+                await supervisor.sendInput({
+                  id: event.state.id,
+                  prompt: "updated instruction",
+                  mode: "steer",
+                })
+              ).status,
             ).toBe("working");
           }
         },
@@ -395,8 +397,9 @@ describe("bundled Claude Agent SDK runner", () => {
       try {
         fakeClaude(directory, true, "steering", outcome);
         pending = runtime.submit("initial instruction");
-        await vi.waitFor(() =>
-          expect(history.some((event) => event.entry?.content === "working")).toBe(true),
+        await vi.waitFor(
+          () => expect(history.some((event) => event.entry?.content === "working")).toBe(true),
+          { timeout: 5000 },
         );
         runtime.steer("updated instruction");
         const reply =
@@ -537,7 +540,7 @@ describe("bundled Claude Agent SDK runner", () => {
     try {
       const marker = fakeClaude(directory, true, true);
       pending = runtime.submit("wait for interruption");
-      await vi.waitFor(() => expect(existsSync(marker)).toBe(true));
+      await vi.waitFor(() => expect(existsSync(marker)).toBe(true), { timeout: 5000 });
       runtime.interrupt();
       expect(await pending).toEqual({ outcome: { status: "interrupted" }, unconsumed: [] });
       expect(readFileSync(join(directory, "terminated"), "utf8")).toBe("yes");

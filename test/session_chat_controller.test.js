@@ -26,10 +26,13 @@ import {
 import { LocalSessionHost } from "../dist/host/local_session_host.js";
 import {
   applySessionProtocolDelta,
+  mainAgent,
   SESSION_PROTOCOL_VERSION,
 } from "../dist/protocol/session_protocol.js";
+import { createTauSdkClientFromTransport } from "../dist/sdk/session.js";
 import { FileSessionStore } from "../dist/store/file_session_store.js";
 import { MemorySessionStore } from "../dist/store/memory_session_store.js";
+import { InProcessSessionProtocolTransport } from "../dist/transport/in_process_session_transport.js";
 import * as listenCapture from "../dist/tui/listen_capture.js";
 import { SessionChatController } from "../dist/tui/session_chat_controller.js";
 import { runSpeechPlaybackTask } from "../dist/tui/speech_playback.js";
@@ -74,28 +77,12 @@ function createSnapshot(historyEntries = []) {
   });
 }
 
-function historyEntriesFromSnapshot(snapshot) {
-  return snapshot.messages
-    .filter((entry) => entry.id !== "system" && entry.modelVisible)
-    .map((entry) => ({ id: entry.id, message: entry.message }));
-}
-
-function updateSnapshot(snapshot, overrides = {}) {
+function updateSnapshot(snapshot, overrides) {
   return createProtocolSnapshot({
     sessionId: snapshot.sessionId,
-    revision: overrides.revision ?? snapshot.revision,
-    lifecycle: overrides.lifecycle ?? snapshot.lifecycle,
-    costTotal: overrides.costTotal ?? snapshot.costTotal,
-    catalog: overrides.catalog ?? snapshot.catalog,
+    catalog: snapshot.catalog,
     executionEnvironment: snapshot.executionEnvironment,
-    historyEntries: overrides.historyEntries ?? historyEntriesFromSnapshot(snapshot),
-    settings: overrides.settings ?? snapshot.settings,
-    messages: overrides.messages,
-    timeline: overrides.timeline,
-    tools: overrides.tools ?? snapshot.tools,
-    operations: overrides.operations ?? snapshot.operations,
-    agents: overrides.agents ?? snapshot.agents,
-    facets: overrides.facets ?? snapshot.facets,
+    ...overrides,
   });
 }
 
@@ -130,7 +117,8 @@ function createAssistantToolCallMessage(toolCalls) {
 function createAgentRun({ status = "running", finalText = "", finishedAt = 2, ...overrides } = {}) {
   return {
     id: "agent-1",
-
+    parentId: "session-1",
+    depth: 1,
     title: "Inspect state",
     availability: status === "running" ? "running" : "idle",
     model: { provider: "anthropic", id: "claude-opus-4-8", reasoning: "medium" },
@@ -165,154 +153,35 @@ function createAgentRun({ status = "running", finalText = "", finishedAt = 2, ..
   };
 }
 
-function createMessageAppendDelta(sessionId, fromRevision, message, state = "committed") {
-  return {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.delta",
-    sessionId,
-    fromRevision,
-    toRevision: fromRevision + 1,
-    cause: {
-      type: message.message.role === "assistant" ? "assistant-message" : "user-message",
-    },
-    delta: {
-      type: "snapshot.patch",
-      changes: [
-        ...(state === "draft" ? [{ type: "lifecycle.set", lifecycle: "running" }] : []),
-        {
-          type: "message.append",
-          message: { ...message, state },
-        },
-        {
-          type: "timeline.append",
-          item: {
-            type: "message",
-            id: `timeline-${message.id}`,
-            sequence: fromRevision + 1,
-            createdAt: message.message.timestamp ?? 0,
-            messageId: message.id,
-          },
-        },
-      ],
-    },
-  };
-}
-
-function createMessageReplaceDelta(sessionId, fromRevision, message, reason = "assistant-message") {
-  return {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.delta",
-    sessionId,
-    fromRevision,
-    toRevision: fromRevision + 1,
-    cause: { type: reason },
-    delta: {
-      type: "snapshot.patch",
-      changes: [
-        {
-          type: "message.replace",
-          message,
-        },
-        { type: "lifecycle.set", lifecycle: "idle" },
-      ],
-    },
-  };
-}
-
-function createResetDelta(sessionId, fromRevision, snapshot, reason = "configuration") {
-  return {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.delta",
-    sessionId,
-    fromRevision,
-    toRevision: snapshot.revision,
-    cause: typeof reason === "string" ? { type: reason } : reason,
-    delta: { type: "snapshot.reset", snapshot },
-  };
-}
-
 class FakeSession {
-  id = "session-1";
   listeners = new Set();
   ephemeralListeners = new Set();
   subagentActivitiesListeners = new Set();
-  subagentActivitiesValue = { revision: 1, agents: {} };
+  subagentActivities = { revision: 1, agents: {} };
   operationLog = [];
-  emitSubmitEvents = true;
   rejectSubmit = false;
   send = vi.fn(async (text, options = {}) => {
-    if (options.mode === "record") {
-      const messageId = "recorded-user";
-      const delta = createMessageAppendDelta(this.id, this.snapshotValue.revision, {
-        id: messageId,
-        state: "committed",
-        modelVisible: true,
-        message: { role: "user", content: [{ type: "text", text }], timestamp: 1 },
-      });
-      delta.delta.changes.push({ type: "client-key.set", clientKey: options.clientKey, messageId });
-      this.snapshotValue = applySessionProtocolDelta(this.snapshotValue, delta);
-      for (const listener of this.listeners) listener(delta);
-      return { messageId };
-    }
-    if (options.mode === "queue") return { messageId: "queue-1" };
-
-    if (this.rejectSubmit) {
-      throw new Error("submit rejected");
-    }
-    const historyEntryId = "generated-user";
-    if (this.emitSubmitEvents) {
-      this.emit({
-        type: "user_message",
-        historyEntryId,
-        message: { role: "user", content: [{ type: "text", text }], timestamp: 1 },
-      });
-      this.emit({
-        type: "assistant_start",
-        historyEntryId: "assistant-1",
-      });
-      this.emit({
-        type: "assistant_final",
-        historyEntryId: "assistant-1",
-        message: {
-          ...createAssistantMessage(`session reply to ${text}`),
-        },
-      });
-    }
-    this.snapshotValue = createSnapshot([
+    if (this.rejectSubmit) throw new Error("submit rejected");
+    const messageId = `user-${this.state.revision}`;
+    if (options.mode === "queue") return { messageId };
+    this.publish([
       {
-        id: historyEntryId,
-        message: { role: "user", content: [{ type: "text", text }] },
-      },
-      {
-        id: "assistant-1",
-        message: createAssistantMessage(`session reply to ${text}`),
+        type: "input.consumed",
+        messageId,
+        content: [{ type: "text", text }],
+        timestamp: 1,
+        clientKey: options.clientKey,
       },
     ]);
-    return { messageId: historyEntryId };
+    if (options.mode !== "record") {
+      this.beginReply();
+      this.finishReply(`session reply to ${text}`);
+    }
+    return { messageId };
   });
   retry = vi.fn(async () => {
-    const historyEntryId = "assistant-retry";
-    const message = {
-      ...createAssistantMessage("session retry reply"),
-    };
-    if (this.emitSubmitEvents) {
-      this.emit({
-        type: "assistant_start",
-        historyEntryId,
-      });
-      this.emit({
-        type: "assistant_final",
-        historyEntryId,
-        message,
-      });
-    }
-    this.snapshotValue = updateSnapshot(this.snapshotValue, {
-      revision: this.snapshotValue.revision + 1,
-      historyEntries: [
-        ...historyEntriesFromSnapshot(this.snapshotValue),
-        { id: historyEntryId, message },
-      ],
-    });
+    this.beginReply();
+    this.finishReply("session retry reply");
     return {};
   });
   exec = vi.fn(async (command, options = {}) => {
@@ -329,38 +198,6 @@ class FakeSession {
   });
   cancelPendingMessages = vi.fn(async () => ({ cancelled: [] }));
   interrupt = vi.fn(async () => ({ interrupted: true, cancelled: [] }));
-  setReasoning = vi.fn(async (reasoning) => {
-    this.snapshotValue = updateSnapshot(this.snapshotValue, {
-      revision: this.snapshotValue.revision + 1,
-      settings: { ...this.snapshotValue.settings, reasoning },
-    });
-    return { revision: this.snapshotValue.revision, settings: this.snapshotValue.settings };
-  });
-  setPersona = vi.fn(async (personaId) => {
-    this.snapshotValue = updateSnapshot(this.snapshotValue, {
-      revision: this.snapshotValue.revision + 1,
-      settings: { ...this.snapshotValue.settings, personaId },
-    });
-    return this.snapshotValue;
-  });
-  reload = vi.fn(async () => {
-    this.snapshotValue = updateSnapshot(this.snapshotValue, {
-      revision: this.snapshotValue.revision + 1,
-      catalog: {
-        ...this.snapshotValue.catalog,
-        prompts: [...this.snapshotValue.catalog.prompts, { id: "reloaded", label: "Reloaded" }],
-      },
-    });
-    return {
-      snapshot: this.snapshotValue,
-      warnings: ["reload warning"],
-      counts: {
-        personas: this.snapshotValue.catalog.personas.length,
-        prompts: this.snapshotValue.catalog.prompts.length,
-        skills: this.snapshotValue.catalog.skills.length,
-      },
-    };
-  });
   resolvePrompt = vi.fn(async (promptId) => {
     if (promptId === "fix") {
       return { promptId, text: "fix the bug" };
@@ -375,25 +212,6 @@ class FakeSession {
       .filter((path) => path.includes(query))
       .slice(0, limit),
   }));
-  compact = vi.fn(async () => {
-    const compactionMessage = "compacted summary";
-    this.snapshotValue = updateSnapshot(this.snapshotValue, {
-      revision: this.snapshotValue.revision + 1,
-      historyEntries: [
-        {
-          id: "summary-entry",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: compactionMessage }],
-          },
-        },
-      ],
-    });
-    return {
-      snapshot: this.snapshotValue,
-    };
-  });
-
   interruptSubagent = vi.fn(async (subagentId) => ({
     found: subagentId === "subagent-1",
   }));
@@ -432,11 +250,13 @@ class FakeSession {
   unobserve = vi.fn(async () => ({ unobserved: true }));
 
   constructor(snapshot = createSnapshot()) {
-    this.snapshotValue = snapshot;
+    this.state = snapshot;
+    this.id = snapshot.sessionId;
   }
 
-  onDelta(listener) {
+  subscribe(listener) {
     this.listeners.add(listener);
+    listener(this.state, null);
     return () => this.listeners.delete(listener);
   }
 
@@ -445,101 +265,44 @@ class FakeSession {
     return () => this.ephemeralListeners.delete(listener);
   }
 
-  subagentActivities() {
-    return structuredClone(this.subagentActivitiesValue);
-  }
-
   onSubagentActivities(listener) {
     this.subagentActivitiesListeners.add(listener);
-    listener({
-      version: SESSION_PROTOCOL_VERSION,
-      type: "session.subagentActivities",
-      sessionId: this.id,
-      revision: this.subagentActivitiesValue.revision,
-      changes: Object.entries(this.subagentActivitiesValue.agents).map(([agentId, state]) => ({
-        type: "agent.set",
-        agentId,
-        state: structuredClone(state),
-      })),
-    });
+    listener(this.subagentActivities);
     return () => this.subagentActivitiesListeners.delete(listener);
   }
 
-  async snapshot() {
-    return this.snapshotValue;
+  publish(changes, cause = { type: "maintenance" }) {
+    const previous = this.state;
+    this.state = applySessionProtocolDelta(previous, {
+      version: SESSION_PROTOCOL_VERSION,
+      type: "session.delta",
+      sessionId: this.id,
+      fromRevision: previous.revision,
+      toRevision: previous.revision + 1,
+      cause,
+      changes: changes.map((change) => ({ agentId: this.id, ...change })),
+    });
+    for (const listener of this.listeners) listener(this.state, { previous, cause });
   }
 
-  emit(event) {
-    const fromRevision = this.snapshotValue.revision;
-    for (const listener of this.listeners) {
-      if (event.type === "user_message") {
-        const message = {
-          id: event.historyEntryId,
-          state: "committed",
-          modelVisible: true,
-          message: event.message,
-        };
-        this.snapshotValue = updateSnapshot(this.snapshotValue, {
-          revision: fromRevision + 1,
-          messages: [...this.snapshotValue.messages, message],
-        });
-        listener(createMessageAppendDelta(this.id, fromRevision, message));
-      }
-      if (event.type === "assistant_start") {
-        const draftMessage = {
-          id: event.historyEntryId,
-          state: "draft",
-          modelVisible: false,
-          message: { role: "assistant", timestamp: 1, content: [] },
-        };
-        this.snapshotValue = updateSnapshot(this.snapshotValue, {
-          revision: fromRevision + 1,
-          lifecycle: "running",
-          messages: [...this.snapshotValue.messages, draftMessage],
-          timeline: {
-            ...this.snapshotValue.timeline.items,
-            sequence: this.snapshotValue.timeline.sequence + 1,
-            items: [
-              ...this.snapshotValue.timeline.items,
-              {
-                type: "message",
-                id: `timeline-${event.historyEntryId}`,
-                sequence: this.snapshotValue.timeline.sequence + 1,
-                createdAt: draftMessage.message.timestamp,
-                messageId: event.historyEntryId,
-              },
-            ],
-          },
-        });
-        listener(createMessageAppendDelta(this.id, fromRevision, draftMessage, "draft"));
-      }
-      if (event.type === "assistant_final") {
-        const finalMessage = {
-          id: event.historyEntryId,
-          state: "committed",
-          modelVisible: true,
-          message: event.message,
-        };
-        this.snapshotValue = updateSnapshot(this.snapshotValue, {
-          revision: this.snapshotValue.revision + 1,
-          lifecycle: "idle",
-          messages: this.snapshotValue.messages.some(
-            (message) => message.id === event.historyEntryId,
-          )
-            ? this.snapshotValue.messages.map((message) =>
-                message.id === event.historyEntryId ? finalMessage : message,
-              )
-            : [...this.snapshotValue.messages, finalMessage],
-        });
-        listener(createMessageReplaceDelta(this.id, this.snapshotValue.revision - 1, finalMessage));
-      }
-    }
+  beginReply() {
+    this.publish([
+      { type: "agent.started" },
+      { type: "assistant.started", messageId: `assistant-${this.state.revision}`, timestamp: 1 },
+    ]);
   }
 
-  emitUpdate(_update, sessionRevision = this.snapshotValue.revision) {
-    for (const listener of this.listeners) {
-      listener(createResetDelta(this.id, sessionRevision, this.snapshotValue, "maintenance"));
-    }
+  finishReply(text, reason = { status: "completed" }) {
+    const { content, ...metadata } = createAssistantMessage(text);
+    this.publish([
+      {
+        type: "assistant.completed",
+        messageId: mainAgent(this.state).messages.at(-1).id,
+        content,
+        metadata,
+      },
+      { type: "agent.idle", reason },
+    ]);
   }
 }
 
@@ -636,10 +399,6 @@ class FakeView {
     const copy = structuredClone(model);
     this.localToolModels.push(copy);
     this.toolModels = [copy];
-  }
-  subagentEvents = [];
-  handleSubagentEvent(event) {
-    this.subagentEvents.push(event);
   }
   resetToolUiSession = vi.fn();
   reconcileToolUiSession = vi.fn((models) => {
@@ -860,7 +619,6 @@ async function createControllerHarness({
     config: { ...config, speech: { ...EMPTY_CLIENT_CONFIG.speech, ...config?.speech } },
     view,
     session,
-    snapshot: await session.snapshot(),
     targetLabel: "ws://host",
     ...options,
   });
@@ -875,19 +633,19 @@ describe("SessionChatController", () => {
       "/home/session/repo/src/AGENTS.md",
       "/home/session/repo/AGENTS.md",
     ];
-    session.snapshotValue.messages.find(
+    mainAgent(session.state).messages.find(
       (entry) => entry.message.role === "system",
     ).message.content = buildProjectContextBlock({
       agentsFiles: paths,
       childAgentsFiles: [],
       readFile: () => "instructions",
     });
-    session.snapshotValue.catalog.skills = ["zulu", "alpha", "bravo"].map((name) => ({
+    session.state.catalog.skills = ["zulu", "alpha", "bravo"].map((name) => ({
       name,
       description: name,
       path: `/skills/${name}/SKILL.md`,
     }));
-    session.snapshotValue.catalog.mcp = { status: "available", servers: ["z-server", "a-server"] };
+    session.state.catalog.mcp = { status: "available", servers: ["z-server", "a-server"] };
     const { controller, view } = await createControllerHarness({
       session,
       configuredClientToolNames: ["review", "browser"],
@@ -908,7 +666,7 @@ describe("SessionChatController", () => {
 
   it("keeps unavailable MCP feedback as an indented text entry", async () => {
     const session = new FakeSession();
-    session.snapshotValue.catalog.mcp = { status: "unavailable", reason: "remote-execution" };
+    session.state.catalog.mcp = { status: "unavailable", reason: "remote-execution" };
     const { controller, view } = await createControllerHarness({ session });
     controller.start();
     const { body } = view.messages.find((message) => message.model.type === "app_intro").model;
@@ -924,78 +682,23 @@ describe("SessionChatController", () => {
     const speak = vi.spyOn(controller, "speakLastAssistantMessage").mockResolvedValue();
     controller.start();
     await controller.onUserInput("/auto-speak on");
-    const publish = (changes) => {
-      const delta = {
-        version: SESSION_PROTOCOL_VERSION,
-        type: "session.delta",
-        sessionId: session.id,
-        fromRevision: session.snapshotValue.revision,
-        toRevision: session.snapshotValue.revision + 1,
-        cause: { type: "notice" },
-        delta: { type: "snapshot.patch", changes },
-      };
-      session.snapshotValue = applySessionProtocolDelta(session.snapshotValue, delta);
-      for (const listener of session.listeners) listener(delta);
-    };
-    publish([{ type: "lifecycle.set", lifecycle: "running" }]);
-    publish([
-      {
-        type: "message.append",
-        message: {
-          id: "answer",
-          state: "committed",
-          modelVisible: true,
-          message: createAssistantMessage("partial answer"),
-        },
-      },
-    ]);
+    session.beginReply();
     expect(view.programStatuses.at(-1)).toBe("working");
-    publish([
-      { type: "lifecycle.set", lifecycle: "idle" },
-      { type: "idle-reason.set", idleReason: { status: "failed", message: "provider failed" } },
-    ]);
+    session.finishReply("partial answer", { status: "failed", message: "provider failed" });
     expect(view.programStatuses.at(-1)).toBe("error");
     expect(speak).not.toHaveBeenCalled();
     const reports = view.programStatuses.length;
-    publish([{ type: "lifecycle.set", lifecycle: "idle" }]);
+    session.publish([{ type: "feedback.shown" }]);
     expect(view.programStatuses).toHaveLength(reports);
     await controller.dispose();
     expect(view.programStatuses.at(-1)).toBe("clear");
   });
 
-  it("reports settlement replayed during revision-gap recovery", async () => {
+  it("updates terminal status when a resync reports a completed run", async () => {
     const { session, controller, view } = await createControllerHarness();
     controller.start();
-    session.snapshotValue = updateSnapshot(session.snapshotValue, { lifecycle: "running" });
-    await controller.syncFromSessionSnapshot();
-    const running = structuredClone(session.snapshotValue);
-    let resolveSnapshot;
-    session.snapshot = () =>
-      new Promise((resolve) => {
-        resolveSnapshot = resolve;
-      });
-    const recovery = controller.recoverFromRevisionGap();
-    const delta = {
-      version: SESSION_PROTOCOL_VERSION,
-      type: "session.delta",
-      sessionId: session.id,
-      fromRevision: running.revision,
-      toRevision: running.revision + 1,
-      cause: { type: "assistant-message" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          { type: "lifecycle.set", lifecycle: "idle" },
-          { type: "idle-reason.set", idleReason: { status: "completed" } },
-        ],
-      },
-    };
-    for (const listener of session.listeners) listener(delta);
-    resolveSnapshot(running);
-    await recovery;
-    expect(view.programStatuses).toEqual(["idle", "working", "done"]);
-    session.snapshot = async () => controller.snapshot;
-    await controller.syncFromSessionSnapshotAfterRevisionGap();
+    session.publish([{ type: "agent.started" }]);
+    session.publish([{ type: "agent.idle", reason: { status: "completed" } }], { type: "resync" });
     expect(view.programStatuses).toEqual(["idle", "working", "done"]);
     await controller.dispose();
   });
@@ -1040,25 +743,11 @@ describe("SessionChatController", () => {
       config: EMPTY_CLIENT_CONFIG,
       view,
       session,
-      snapshot,
       targetLabel: "in-process",
     });
     controller.start();
 
-    for (const listener of session.listeners) {
-      listener({
-        version: SESSION_PROTOCOL_VERSION,
-        type: "session.delta",
-        sessionId: session.id,
-        fromRevision: 1,
-        toRevision: 2,
-        cause: { type: "notice" },
-        delta: {
-          type: "snapshot.patch",
-          changes: [{ type: "timeline.advance", sequence: 2 }],
-        },
-      });
-    }
+    session.publish([{ type: "feedback.shown" }]);
     const ephemeralItem = {
       type: "notice",
       id: "ephemeral-2",
@@ -1095,21 +784,7 @@ describe("SessionChatController", () => {
         data: {},
       },
     };
-    for (const listener of session.listeners) {
-      listener({
-        version: SESSION_PROTOCOL_VERSION,
-        type: "session.delta",
-        sessionId: session.id,
-        fromRevision: 2,
-        toRevision: 3,
-        cause: { type: "notice" },
-        delta: {
-          type: "snapshot.patch",
-          changes: [{ type: "timeline.append", item: durableItem }],
-        },
-      });
-    }
-
+    session.publish([{ type: "notice", item: durableItem }]);
     expect(view.messages.map((message) => message.id)).toEqual([
       "view-1",
       "user-1",
@@ -1134,37 +809,19 @@ describe("SessionChatController", () => {
         timestamp: 2,
       },
     };
-    const delta = {
-      version: SESSION_PROTOCOL_VERSION,
-      type: "session.delta",
-      sessionId: session.id,
-      fromRevision: 1,
-      toRevision: 2,
-      cause: { type: "compaction", kind: "auto" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          { type: "context.compacted", through: "original", summary },
-          {
-            type: "timeline.append",
-            item: {
-              type: "message",
-              id: "timeline-summary",
-              sequence: 2,
-              createdAt: 2,
-              messageId: "summary",
-            },
-          },
-        ],
-      },
-    };
-    session.snapshotValue = applySessionProtocolDelta(session.snapshotValue, delta);
-    for (const listener of session.listeners) {
-      listener(delta);
-      listener(delta);
-    }
+    session.publish(
+      [
+        {
+          type: "context.compacted",
+          through: "original",
+          messageId: summary.id,
+          summary: summary.message,
+        },
+      ],
+      { type: "compaction", kind: "auto" },
+    );
     const attached = await createControllerHarness({
-      session: new FakeSession(session.snapshotValue),
+      session: new FakeSession(session.state),
     });
     attached.controller.start();
     for (const current of [view, attached.view]) {
@@ -1194,7 +851,7 @@ describe("SessionChatController", () => {
     }
   });
 
-  it("stops visible running state when submit fails before snapshot recovery returns", async () => {
+  it("stops visible running state when submit fails", async () => {
     const session = new FakeSession();
     session.rejectSubmit = true;
     const view = new FakeView();
@@ -1205,7 +862,6 @@ describe("SessionChatController", () => {
     });
 
     controller.start();
-    session.snapshot = vi.fn(async () => await new Promise(() => {}));
     controller.getInputHandlers().onSubmit("hello session");
     await flush();
 
@@ -1261,63 +917,11 @@ describe("SessionChatController", () => {
     );
   });
 
-  it("ignores stale snapshot reset deltas", async () => {
-    const currentSnapshot = updateSnapshot(createSnapshot(), {
-      revision: 5,
-      historyEntries: [
-        {
-          id: "current-user",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: "current state" }],
-          },
-        },
-      ],
-    });
-    const staleSnapshot = updateSnapshot(createSnapshot(), {
-      revision: 4,
-      historyEntries: [
-        {
-          id: "stale-user",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: "stale state" }],
-          },
-        },
-      ],
-    });
-    const session = new FakeSession(currentSnapshot);
-    const view = new FakeView();
-    const { controller } = await createControllerHarness({
-      view,
-      session,
-    });
-    controller.start();
-
-    for (const listener of session.listeners) {
-      listener(createResetDelta(session.id, 3, staleSnapshot, "maintenance"));
-    }
-    await flush();
-
-    expect(controller.snapshot.revision).toBe(5);
-    expect(view.messages).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: "current-user",
-          model: { type: "user", text: "current state" },
-        }),
-      ]),
-    );
-    expect(view.messages).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ id: "stale-user" })]),
-    );
-  });
-
   it("keeps the working indicator until the main agent stops, even after input is accepted", async () => {
     const { session, view, controller } = await createControllerHarness();
     controller.start();
     session.send.mockImplementationOnce(async () => {
-      session.emit({ type: "assistant_start", historyEntryId: "assistant" });
+      session.beginReply();
       return { messageId: "user" };
     });
     await controller.onUserInput("hello");
@@ -1325,11 +929,7 @@ describe("SessionChatController", () => {
     controller.getInputHandlers().onQueueSubmit("later");
     await flush();
     expect(session.send).toHaveBeenLastCalledWith("later", { mode: "queue" });
-    session.emit({
-      type: "assistant_final",
-      historyEntryId: "assistant",
-      message: createAssistantMessage("reply"),
-    });
+    session.finishReply("reply");
     expect(view.workingIconStops).toBe(1);
     await controller.dispose();
   });
@@ -1439,19 +1039,7 @@ describe("SessionChatController", () => {
     requester.view.editorText = "draft";
     observer.view.editorText = "observer draft";
     session.interrupt.mockImplementationOnce(async () => {
-      const delta = {
-        version: SESSION_PROTOCOL_VERSION,
-        type: "session.delta",
-        sessionId: session.id,
-        fromRevision: 1,
-        toRevision: 2,
-        cause: { type: "user-message" },
-        delta: {
-          type: "snapshot.patch",
-          changes: [{ type: "pending.set", pendingUserMessages: { revision: 2, messages: [] } }],
-        },
-      };
-      for (const listener of session.listeners) listener(delta);
+      session.publish([{ type: "input.cancelled", ids: messages.map((message) => message.id) }]);
       return { interrupted: true, cancelled: messages };
     });
     expect(observer.view.pendingUserMessages).toEqual(messages);
@@ -1521,68 +1109,36 @@ describe("SessionChatController", () => {
       config: EMPTY_CLIENT_CONFIG,
       view,
       session,
-      snapshot: await session.snapshot(),
       targetLabel: "local",
     });
 
     controller.start();
     const addMessageSpy = vi.spyOn(view, "addMessage");
-    const nextMessage = {
-      id: "history-2",
-      state: "committed",
-      modelVisible: true,
-      message: {
-        role: "user",
+    session.publish([
+      {
+        type: "notice",
+        item: {
+          type: "notice",
+          id: "notice-between",
+          sequence: 2,
+          createdAt: 2,
+          notice: {
+            kind: "tau.test.notice",
+            version: 1,
+            severity: "info",
+            subject: { type: "session" },
+            presentation: { title: "between" },
+            data: {},
+          },
+        },
+      },
+      {
+        type: "input.consumed",
+        messageId: "history-2",
         content: [{ type: "text", text: "second" }],
         timestamp: 3,
       },
-    };
-    const delta = {
-      version: SESSION_PROTOCOL_VERSION,
-      type: "session.delta",
-      sessionId: session.id,
-      fromRevision: 3,
-      toRevision: 4,
-      cause: { type: "maintenance" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          {
-            type: "timeline.append",
-            item: {
-              type: "notice",
-              id: "notice-between",
-              sequence: snapshot.timeline.sequence + 1,
-              createdAt: 2,
-              notice: {
-                kind: "tau.test.notice",
-                version: 1,
-                severity: "info",
-                subject: { type: "session" },
-                presentation: { title: "between" },
-                data: {},
-              },
-            },
-          },
-          { type: "message.append", message: nextMessage },
-          {
-            type: "timeline.append",
-            item: {
-              type: "message",
-              id: "timeline-history-2",
-              sequence: snapshot.timeline.sequence + 2,
-              createdAt: 3,
-              messageId: nextMessage.id,
-            },
-          },
-        ],
-      },
-    };
-    session.snapshotValue = applySessionProtocolDelta(session.snapshotValue, delta);
-    for (const listener of session.listeners) {
-      listener(delta);
-    }
-
+    ]);
     expect(addMessageSpy.mock.calls).toEqual([
       [{ type: "transcript_notice", title: "between", tone: "default" }, "notice-between"],
       [{ type: "user", text: "second" }, "history-2"],
@@ -1594,89 +1150,12 @@ describe("SessionChatController", () => {
     await controller.dispose();
   });
 
-  it("replays deltas delivered while revision-gap recovery is pending", async () => {
-    const baseSnapshot = createSnapshot();
-    const gapMessage = {
-      id: "gap-user",
-      state: "committed",
-      modelVisible: true,
-      message: {
-        role: "user",
-        content: [{ type: "text", text: "included in recovery snapshot" }],
-        timestamp: 1,
-      },
-    };
-    const recoveredSnapshot = updateSnapshot(baseSnapshot, {
-      revision: 3,
-      historyEntries: [{ id: gapMessage.id, message: gapMessage.message }],
-    });
-    const postRecoveryMessage = {
-      id: "post-recovery-user",
-      state: "committed",
-      modelVisible: true,
-      message: {
-        role: "user",
-        content: [{ type: "text", text: "arrived after snapshot response" }],
-        timestamp: 2,
-      },
-    };
-    const session = new FakeSession(baseSnapshot);
-    const gapDelta = createMessageAppendDelta(session.id, 2, gapMessage);
-    const postRecoveryDelta = createMessageAppendDelta(session.id, 3, postRecoveryMessage);
-    const view = new FakeView();
-    const controller = new SessionChatController({
-      config: EMPTY_CLIENT_CONFIG,
-      view,
-      session,
-      snapshot: baseSnapshot,
-      targetLabel: "local",
-    });
-    let emittedPostRecoveryDelta = false;
-    vi.spyOn(session, "snapshot").mockImplementation(() =>
-      Promise.resolve(recoveredSnapshot).then((snapshot) => {
-        if (!emittedPostRecoveryDelta) {
-          emittedPostRecoveryDelta = true;
-          session.snapshotValue = applySessionProtocolDelta(snapshot, postRecoveryDelta);
-          for (const listener of session.listeners) {
-            listener(postRecoveryDelta);
-          }
-        }
-        return snapshot;
-      }),
-    );
-
-    controller.start();
-    for (const listener of session.listeners) {
-      listener(gapDelta);
-    }
-    await flush();
-
-    expect(view.messages).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: "gap-user",
-          model: expect.objectContaining({
-            text: "included in recovery snapshot",
-          }),
-        }),
-        expect.objectContaining({
-          id: "post-recovery-user",
-          model: expect.objectContaining({
-            text: "arrived after snapshot response",
-          }),
-        }),
-      ]),
-    );
-    expect(controller.snapshot.revision).toBe(4);
-    await controller.dispose();
-  });
-
   it("opens a filesystem snapshot with an older tool presentation facet", async () => {
     const baseSnapshot = createSnapshot();
     const result = Array.from({ length: 10 }, (_, index) => `result ${index + 1}`).join("\n");
     const snapshot = updateSnapshot(baseSnapshot, {
       messages: [
-        ...baseSnapshot.messages,
+        ...mainAgent(baseSnapshot).messages,
         {
           id: "assistant-tools",
           state: "committed",
@@ -1746,10 +1225,7 @@ describe("SessionChatController", () => {
         },
       },
     });
-    const directory = join(
-      tmpdir(),
-      `tau-old-tool-presentation-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-    );
+    const directory = await mkdtemp(join(tmpdir(), "tau-old-tool-presentation-"));
     try {
       const store = new FileSessionStore({ directory });
       await store.commitSessionSnapshot(snapshot);
@@ -1809,6 +1285,13 @@ describe("SessionChatController", () => {
     const snapshot = updateSnapshot(createSnapshot(), {
       revision: 3,
       costTotal: 0.42,
+      pendingCalls: [
+        {
+          messageId: "assistant-tools",
+          call: { type: "toolCall", id: "tool-a", name: "bash", arguments: { command: "echo a" } },
+          started: false,
+        },
+      ],
       historyEntries: [
         {
           id: "assistant-tools",
@@ -1853,35 +1336,7 @@ describe("SessionChatController", () => {
     const resetCount = view.resetToolUiSession.mock.calls.length;
     const updateMessageSpy = vi.spyOn(view, "updateMessage");
     const updateAssistantMessageSpy = vi.spyOn(view, "updateAssistantMessage");
-    const delta = {
-      version: SESSION_PROTOCOL_VERSION,
-      type: "session.delta",
-      sessionId: session.id,
-      fromRevision: 3,
-      toRevision: 4,
-      cause: { type: "tool-run" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          {
-            type: "tool.set",
-            tool: {
-              id: "tool-a",
-              toolCallId: "tool-a",
-              toolName: "bash",
-              call: { messageId: "assistant-tools", contentIndex: 0 },
-              status: "running",
-              facetIds: ["tool-ui-tool-a"],
-            },
-          },
-        ],
-      },
-    };
-    session.snapshotValue = applySessionProtocolDelta(session.snapshotValue, delta);
-
-    for (const listener of session.listeners) {
-      listener(delta);
-    }
+    session.publish([{ type: "tool.started", toolCallId: "tool-a", timestamp: 2 }]);
 
     expect(view.resetToolUiSession).toHaveBeenCalledTimes(resetCount);
     expect(view.toolModels).toEqual([
@@ -1896,33 +1351,7 @@ describe("SessionChatController", () => {
     expect(updateAssistantMessageSpy).not.toHaveBeenCalled();
     updateMessageSpy.mockClear();
 
-    const facetDelta = {
-      version: SESSION_PROTOCOL_VERSION,
-      type: "session.delta",
-      sessionId: session.id,
-      fromRevision: 4,
-      toRevision: 5,
-      cause: { type: "tool-run" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          {
-            type: "facet.set",
-            facet: {
-              id: "tool-ui-tool-a",
-              subject: { type: "tool", id: "tool-a" },
-              kind: "tau.tool-ui-events",
-              version: TOOL_UI_FACET_VERSION,
-              data: { events: [queuedEvent, startedEvent] },
-            },
-          },
-        ],
-      },
-    };
-    session.snapshotValue = applySessionProtocolDelta(session.snapshotValue, facetDelta);
-    for (const listener of session.listeners) {
-      listener(facetDelta);
-    }
+    session.publish([{ type: "tool.activity", activity: startedEvent }]);
 
     expect(view.resetToolUiSession).toHaveBeenCalledTimes(resetCount);
     expect(view.toolModels).toEqual([
@@ -1936,7 +1365,7 @@ describe("SessionChatController", () => {
     expect(updateMessageSpy.mock.calls[0]?.[1].type).toBe("tool");
     expect(updateAssistantMessageSpy).not.toHaveBeenCalled();
     expect(view.status.footer.sessionCost).toBe("$0.42");
-    expect(controller.snapshot.tools["tool-a"].status).toBe("running");
+    expect(mainAgent(controller.snapshot).tools["tool-a"].status).toBe("running");
     await controller.dispose();
   });
 
@@ -1958,7 +1387,7 @@ describe("SessionChatController", () => {
         },
       }),
     );
-    session.subagentActivitiesValue = {
+    session.subagentActivities = {
       revision: 2,
       agents: {
         [initialAgent.id]: {
@@ -1975,28 +1404,15 @@ describe("SessionChatController", () => {
 
     controller.start();
     const resetCount = view.resetToolUiSession.mock.calls.length;
-    view.subagentEvents.splice(0);
-    const delta = {
-      version: SESSION_PROTOCOL_VERSION,
-      type: "session.delta",
-      sessionId: session.id,
-      fromRevision: 3,
-      toRevision: 4,
-      cause: { type: "agent-run" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          { type: "cost.set", costTotal: 0.02 },
-          { type: "agent.set", agent: nextAgent },
-        ],
+    session.publish([
+      {
+        type: "agent.usage",
+        agentId: nextAgent.id,
+        costTotal: nextAgent.costTotal,
+        usage: nextAgent.usage,
       },
-    };
-    session.snapshotValue = applySessionProtocolDelta(session.snapshotValue, delta);
-
-    for (const listener of session.listeners) {
-      listener(delta);
-    }
-    session.subagentActivitiesValue = {
+    ]);
+    session.subagentActivities = {
       revision: 3,
       agents: {
         [initialAgent.id]: {
@@ -2008,24 +1424,10 @@ describe("SessionChatController", () => {
         },
       },
     };
-    for (const listener of session.subagentActivitiesListeners) {
-      listener({
-        version: SESSION_PROTOCOL_VERSION,
-        type: "session.subagentActivities",
-        sessionId: session.id,
-        revision: session.subagentActivitiesValue.revision,
-        changes: [
-          {
-            type: "agent.set",
-            agentId: initialAgent.id,
-            state: structuredClone(session.subagentActivitiesValue.agents[initialAgent.id]),
-          },
-        ],
-      });
-    }
+    for (const listener of session.subagentActivitiesListeners)
+      listener(session.subagentActivities);
 
     expect(view.resetToolUiSession).toHaveBeenCalledTimes(resetCount);
-    expect(view.subagentEvents).toEqual([expect.objectContaining({ type: "subagent_updated" })]);
     expect(view.subagentSnapshots).toEqual([
       expect.objectContaining({
         state: expect.objectContaining({ id: "agent-1", costTotal: 0.02 }),
@@ -2252,26 +1654,15 @@ describe("SessionChatController", () => {
     const session = new FakeSession();
     session.send = vi.fn(async (text, options = {}) => {
       const historyEntryId = "host-generated-review-id";
-      const message = {
-        id: historyEntryId,
-        state: "committed",
-        modelVisible: true,
-        message: {
-          role: "user",
+      session.publish([
+        {
+          type: "input.consumed",
+          messageId: historyEntryId,
           content: [{ type: "text", text }],
           timestamp: 1,
+          clientKey: options.clientKey,
         },
-      };
-      const delta = createMessageAppendDelta(session.id, session.snapshotValue.revision, message);
-      delta.delta.changes.push({
-        type: "client-key.set",
-        clientKey: options.clientKey,
-        messageId: historyEntryId,
-      });
-      session.snapshotValue = applySessionProtocolDelta(session.snapshotValue, delta);
-      for (const listener of session.listeners) {
-        listener(delta);
-      }
+      ]);
       throw new Error("connection closed");
     });
     const view = new FakeView();
@@ -2327,7 +1718,6 @@ describe("SessionChatController", () => {
       config: EMPTY_CLIENT_CONFIG,
       view,
       session,
-      snapshot: await session.snapshot(),
       createSession,
       targetLabel: "ws://host",
       diffToolLauncher: launchInlineDiffTool,
@@ -2372,7 +1762,6 @@ describe("SessionChatController", () => {
     deferred.resolve({
       text: "loaded",
       cancelled: [],
-      snapshot: await session.snapshot(),
       removedEntryIds: [],
     });
     await task;
@@ -3012,15 +2401,15 @@ describe("SessionChatController", () => {
     });
     let controller;
     const view = new FakeView();
+    const client = await createTauSdkClientFromTransport(
+      new InProcessSessionProtocolTransport({ host }),
+    );
     try {
       const hosted = await host.createSession({
         executionEnvironment: { kind: "local", cwd: "/repo" },
         attributes: { source: "test" },
       });
-      const session = new FakeSession();
-      session.id = hosted.sessionId;
-      session.snapshot = () => hosted.snapshot();
-      session.onDelta = (listener) => hosted.onDelta(listener);
+      const session = await client.sessions.observe(hosted.sessionId);
       ({ controller } = await createControllerHarness({ session, view, deps: createMockDeps() }));
       const speak = vi.spyOn(controller, "speakLastAssistantMessage").mockResolvedValue();
       controller.start();
@@ -3039,8 +2428,6 @@ describe("SessionChatController", () => {
       await hosted.waitForActiveWork();
       expect(speak).toHaveBeenCalledTimes(1);
       expect(view.programStatuses.at(-1)).toBe("done");
-      await controller.syncFromSessionSnapshot();
-      expect(view.programStatuses.at(-1)).toBe("done");
       const reports = view.programStatuses.length;
       await hosted.retry();
       await hosted.waitForActiveWork();
@@ -3048,6 +2435,7 @@ describe("SessionChatController", () => {
       expect(view.programStatuses.slice(reports)).toEqual(["working", "done"]);
     } finally {
       await controller?.dispose();
+      await client.close();
       await host.shutdown();
     }
   });
@@ -3224,41 +2612,24 @@ describe("SessionChatController", () => {
     expect(streamAborted).toHaveBeenCalledOnce();
   });
 
-  it("applies replacement-session deltas buffered during listener installation", async () => {
+  it("shows the replacement session's current state after the divider", async () => {
     const session = new FakeSession(updateSnapshot(createSnapshot(), { revision: 10 }));
-    const nextSession = new FakeSession();
-    nextSession.id = "session-2";
-    nextSession.snapshotValue = {
-      ...nextSession.snapshotValue,
-      sessionId: "session-2",
-    };
     const message = {
       id: "next-session-message",
-      state: "committed",
-      modelVisible: true,
       message: {
         role: "user",
         content: [{ type: "text", text: "arrived during handoff" }],
         timestamp: 1,
       },
     };
-    const delta = createMessageAppendDelta(
-      nextSession.id,
-      nextSession.snapshotValue.revision,
-      message,
+    const nextSession = new FakeSession(
+      createProtocolSnapshot({ sessionId: "session-2", historyEntries: [message] }),
     );
-    nextSession.onDelta = vi.fn((listener) => {
-      nextSession.listeners.add(listener);
-      nextSession.snapshotValue = applySessionProtocolDelta(nextSession.snapshotValue, delta);
-      listener(delta);
-      return () => nextSession.listeners.delete(listener);
-    });
     const view = new FakeView();
     const controller = new SessionChatController({
       config: EMPTY_CLIENT_CONFIG,
       view,
       session,
-      snapshot: await session.snapshot(),
       createSession: vi.fn(async () => nextSession),
       targetLabel: "ws://host",
     });
@@ -3278,12 +2649,7 @@ describe("SessionChatController", () => {
 
   it("serializes concurrent new-session requests", async () => {
     const session = new FakeSession();
-    const nextSession = new FakeSession();
-    nextSession.id = "session-2";
-    nextSession.snapshotValue = {
-      ...nextSession.snapshotValue,
-      sessionId: "session-2",
-    };
+    const nextSession = new FakeSession(createProtocolSnapshot({ sessionId: "session-2" }));
     const sessionCreated = deferred();
     const createSession = vi.fn(async () => await sessionCreated.promise);
     const view = new FakeView();
@@ -3291,7 +2657,6 @@ describe("SessionChatController", () => {
       config: EMPTY_CLIENT_CONFIG,
       view,
       session,
-      snapshot: await session.snapshot(),
       createSession,
       targetLabel: "ws://host",
     });
@@ -3316,19 +2681,16 @@ describe("SessionChatController", () => {
     expect(nextSession.ephemeralListeners.size).toBe(1);
   });
 
-  it("unobserves a newly created session when its initial snapshot fails", async () => {
+  it("keeps the current observation when session creation fails", async () => {
     const session = new FakeSession();
-    const nextSession = new FakeSession();
-    nextSession.snapshot = vi.fn(async () => {
+    const createSession = vi.fn(async () => {
       throw new Error("snapshot unavailable");
     });
-    const createSession = vi.fn(async () => nextSession);
     const view = new FakeView();
     const controller = new SessionChatController({
       config: EMPTY_CLIENT_CONFIG,
       view,
       session,
-      snapshot: await session.snapshot(),
       createSession,
       targetLabel: "ws://host",
     });
@@ -3336,8 +2698,6 @@ describe("SessionChatController", () => {
 
     await controller.onUserInput("/new");
 
-    expect(nextSession.unobserve).toHaveBeenCalledTimes(1);
-    expect(nextSession.ephemeralListeners.size).toBe(0);
     expect(session.unobserve).not.toHaveBeenCalled();
     expect(session.listeners.size).toBe(1);
     expect(view.feedback).toContainEqual({

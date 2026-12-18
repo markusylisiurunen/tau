@@ -1,11 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import { mainAgent } from "../dist/protocol/session_protocol.js";
 import { createTauSdkClientFromTransport } from "../dist/sdk/session.js";
 import { TauSessionProtocolResponseError } from "../dist/transport/errors.js";
 import { InProcessSessionProtocolTransport } from "../dist/transport/in_process_session_transport.js";
-import {
-  createProtocolExecResult,
-  createProtocolSnapshot,
-} from "./helpers/session_protocol_fixtures.js";
+import { createProtocolExecResult } from "./helpers/session_protocol_fixtures.js";
 import { createHost } from "./helpers/transport_host.js";
 
 const localCreateInput = {
@@ -19,48 +17,26 @@ describe("InProcessSessionProtocolTransport", () => {
     const transport = new InProcessSessionProtocolTransport({ host });
     const client = await createTauSdkClientFromTransport(transport);
     const session = await client.sessions.create(localCreateInput);
-    const deltas = [];
-    const unsubscribe = session.onDelta((delta) => deltas.push(delta));
+    const revisions = [];
+    const unsubscribe = session.subscribe((state) => revisions.push(state.revision));
 
     await expect(session.send("hello")).resolves.toEqual({ messageId: "history-1" });
     await expect(session.waitForIdle()).resolves.toEqual({ status: "completed" });
 
-    expect(deltas).toMatchObject([{ sessionId: "session-1", toRevision: 2 }]);
+    expect(revisions).toEqual([1, 2, 3]);
 
-    await expect(session.snapshot()).resolves.toEqual(
-      createProtocolSnapshot({
-        sessionId: "session-1",
-        revision: 2,
-        idleReason: { status: "completed" },
-        historyEntries: [
-          {
-            id: "history-1",
-            message: { role: "user", content: [{ type: "text", text: "hello" }] },
-          },
-        ],
-      }),
-    );
-
+    const afterSend = session.state;
+    expect(mainAgent(afterSend).messages.at(-1)).toMatchObject({
+      id: "history-1",
+      message: { role: "user", content: [{ type: "text", text: "hello" }] },
+    });
     await expect(session.retry()).resolves.toEqual({});
 
     await expect(session.exec("pwd")).resolves.toEqual(
       createProtocolExecResult({ output: "/repo\n" }),
     );
 
-    await expect(session.snapshot()).resolves.toEqual(
-      createProtocolSnapshot({
-        sessionId: "session-1",
-        revision: 2,
-        idleReason: { status: "completed" },
-        historyEntries: [
-          {
-            id: "history-1",
-            message: { role: "user", content: [{ type: "text", text: "hello" }] },
-          },
-        ],
-      }),
-    );
-
+    expect(session.state).toBe(afterSend);
     unsubscribe();
     await client.close();
     expect(sessions.size).toBe(1);
@@ -68,23 +44,40 @@ describe("InProcessSessionProtocolTransport", () => {
     const reconnectedTransport = new InProcessSessionProtocolTransport({ host });
     const reconnectedClient = await createTauSdkClientFromTransport(reconnectedTransport);
     const reconnectedSession = await reconnectedClient.sessions.observe("session-1");
-    await expect(reconnectedSession.snapshot()).resolves.toEqual(
-      createProtocolSnapshot({
-        sessionId: "session-1",
-        revision: 2,
-        idleReason: { status: "completed" },
-        historyEntries: [
-          {
-            id: "history-1",
-            message: { role: "user", content: [{ type: "text", text: "hello" }] },
-          },
-        ],
-      }),
-    );
-
+    expect(reconnectedSession.state).toEqual(afterSend);
     await reconnectedSession.unobserve();
     await reconnectedClient.close();
     expect(sessions.size).toBe(1);
+  });
+
+  it("uses only local state for repeated sends, idle waits and settings commands", async () => {
+    const { host, sessions } = createHost();
+    const client = await createTauSdkClientFromTransport(
+      new InProcessSessionProtocolTransport({ host }),
+    );
+    try {
+      const session = await client.sessions.create(localCreateInput);
+      const hosted = sessions.get(session.id);
+      hosted.snapshot.mockClear();
+      for (let n = 0; n < 3; n++) {
+        const { messageId } = await session.send(`task ${n}`);
+        expect(await session.waitForIdle()).toEqual({ status: "completed" });
+        expect(mainAgent(session.state).messages.at(-1).id).toBe(messageId);
+      }
+      expect(await session.compact()).toEqual({ revision: session.state.revision });
+      expect(mainAgent(session.state).messages.at(-1).id).toBe("summary");
+      expect(await session.reload()).toEqual({
+        revision: session.state.revision,
+        counts: { personas: 1, prompts: 1, skills: 0 },
+        warnings: [],
+      });
+      expect(mainAgent(session.state).messages[0].message.content).toBe("reloaded");
+      expect(await session.setPersona("another")).toEqual({ revision: session.state.revision });
+      expect(session.state.settings.personaId).toBe("another");
+      expect(hosted.snapshot).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
   });
 
   it("shares pending state and cancels pending messages through the sdk", async () => {
@@ -97,9 +90,9 @@ describe("InProcessSessionProtocolTransport", () => {
     const idle = session.waitForIdle();
     const { messageId } = await session.send("run tests", { mode: "queue" });
     const queued = { id: messageId, mode: "queue", text: "run tests" };
-    expect((await session.snapshot()).pendingUserMessages.messages).toEqual([queued]);
+    expect(mainAgent(session.state).pendingUserMessages.messages).toEqual([queued]);
     await expect(session.cancelPendingMessages()).resolves.toEqual({ cancelled: [queued] });
-    expect((await session.snapshot()).pendingUserMessages.messages).toEqual([]);
+    expect(mainAgent(session.state).pendingUserMessages.messages).toEqual([]);
     await session.interrupt();
     await expect(idle).resolves.toEqual({ status: "interrupted" });
     await client.close();
@@ -110,16 +103,16 @@ describe("InProcessSessionProtocolTransport", () => {
     const transport = new InProcessSessionProtocolTransport({ host });
     const client = await createTauSdkClientFromTransport(transport);
     const session = await client.sessions.create(localCreateInput);
-    const deltas = [];
-    session.onDelta(() => {
+    const revisions = [];
+    session.subscribe(() => {
       throw new Error("listener failed");
     });
-    session.onDelta((delta) => deltas.push(delta));
+    session.subscribe((state) => revisions.push(state.revision));
 
     await expect(session.send("hello")).resolves.toEqual({ messageId: "history-1" });
     await expect(session.waitForIdle()).resolves.toEqual({ status: "completed" });
 
-    expect(deltas).toHaveLength(1);
+    expect(revisions).toEqual([1, 2, 3]);
     await client.close();
   });
 
@@ -134,9 +127,10 @@ describe("InProcessSessionProtocolTransport", () => {
     const submit = session.waitForIdle();
     const submitClosed = expect(submit).rejects.toBeInstanceOf(Error);
 
-    await client.close();
+    await transport.close();
     await submitClosed;
-    expect((await heldSession.snapshot()).lifecycle).toBe("running");
+    await client.close();
+    expect(mainAgent(await heldSession.snapshot()).lifecycle).toBe("running");
     expect(heldSession.interruptActiveWork).not.toHaveBeenCalled();
     expect(sessions.size).toBe(1);
 
@@ -144,24 +138,12 @@ describe("InProcessSessionProtocolTransport", () => {
     const reconnectedClient = await createTauSdkClientFromTransport(reconnectedTransport);
     const reconnectedSession = await reconnectedClient.sessions.observe("session-1");
 
-    await expect(reconnectedSession.snapshot()).resolves.toEqual(
-      createProtocolSnapshot({
-        sessionId: "session-1",
-        revision: 2,
-        lifecycle: "running",
-        historyEntries: [
-          {
-            id: "history-1",
-            message: { role: "user", content: [{ type: "text", text: "long turn" }] },
-          },
-        ],
-      }),
-    );
+    expect(reconnectedSession.state).toEqual(await heldSession.snapshot());
     await expect(reconnectedSession.interrupt()).resolves.toEqual({
       interrupted: true,
       cancelled: [],
     });
-    expect((await heldSession.snapshot()).lifecycle).toBe("idle");
+    expect(mainAgent(await heldSession.snapshot()).lifecycle).toBe("idle");
 
     await reconnectedSession.unobserve();
     await reconnectedClient.close();

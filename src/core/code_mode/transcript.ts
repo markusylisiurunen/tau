@@ -20,8 +20,8 @@ function position(transcript: Transcript, id: string) {
   return index;
 }
 
-async function entry(item: TranscriptItem) {
-  return { id: item.id, epoch: item.epoch, ...transcriptMessage(await item.load()) };
+function entry(item: TranscriptItem) {
+  return { id: item.id, epoch: item.epoch, ...transcriptMessage(item.message) };
 }
 
 function preview(content: ReturnType<typeof transcriptMessage>["content"]) {
@@ -52,7 +52,7 @@ export function createTranscriptPackage(transcript: () => Transcript) {
         const entries = [];
         for (const item of items) {
           signal.throwIfAborted();
-          const value = await entry(item);
+          const value = entry(item);
           const text = JSON.stringify(value);
           entries.push(
             Buffer.byteLength(text) <= 4096
@@ -60,7 +60,7 @@ export function createTranscriptPackage(transcript: () => Transcript) {
               : {
                   id: item.id,
                   epoch: item.epoch,
-                  role: item.role,
+                  role: item.message.role,
                   preview: preview(value.content),
                   truncated: true,
                 },
@@ -80,7 +80,7 @@ export function createTranscriptPackage(transcript: () => Transcript) {
         ]),
         async ([id, options]) => {
           const log = transcript();
-          const value = await entry(log.items[position(log, id)]!);
+          const value = entry(log.items[position(log, id)]!);
           const json = JSON.stringify(value);
           const cursor = options?.cursor;
           if (!cursor && json.length <= chunkSize) return value;

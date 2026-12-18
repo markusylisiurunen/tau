@@ -2,12 +2,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { HistoryEntry } from "../agent/agent_runtime.js";
 import { stripTauUserMetadataFromMessage } from "../utils/user_metadata.js";
 
-export type TranscriptItem = {
-  id: string;
-  epoch: number;
-  role: Message["role"];
-  load: () => Promise<Message>;
-};
+export type TranscriptItem = HistoryEntry & { epoch: number };
 
 export function transcriptMessage(message: Message) {
   const projected = stripTauUserMetadataFromMessage(message);
@@ -41,14 +36,22 @@ export function transcriptMessage(message: Message) {
   return { role, timestamp, content };
 }
 
-/** Logical order, independent of append order. The first call of an epoch may already
- * have its input committed when the handoff is appended. */
+/** Compaction replaces the active window but keeps the covered prefix addressable by ID. */
 export class Transcript {
   readonly items: TranscriptItem[] = [];
   readonly positions = new Map<string, number>();
   epoch = 1;
   incomplete = false;
   private start = 0;
+
+  fork(): Transcript {
+    const copy = new Transcript();
+    copy.epoch = this.epoch;
+    copy.incomplete = this.incomplete;
+    copy.start = this.start;
+    for (const item of this.items) copy.add(item);
+    return copy;
+  }
 
   add(item: TranscriptItem): void {
     if (this.positions.has(item.id)) throw new Error(`duplicate transcript entry: ${item.id}`);
@@ -57,58 +60,21 @@ export class Transcript {
   }
 
   update(entries: readonly HistoryEntry[], through?: string): void {
-    this.prepare(entries, through)();
-  }
-
-  /** Validate the transition now, publish its offsets only once the write is synced. */
-  prepare(
-    entries: readonly HistoryEntry[],
-    through?: string,
-    source?: { ids: ReadonlySet<string>; load: (id: string) => Promise<Message> },
-  ): () => void {
-    const visible = entries.filter(
-      ({ message }) =>
-        message.role !== "assistant" ||
-        (message.stopReason !== "error" && message.stopReason !== "aborted"),
-    );
-    const boundary = through === undefined ? undefined : this.positions.get(through);
-    if (through !== undefined && (boundary === undefined || boundary < this.start))
-      throw new Error("unknown handoff boundary");
-    const start = boundary === undefined ? this.start : boundary + 1;
-    const epoch = this.epoch + (through === undefined ? 0 : 1);
-    let common = 0;
-    if (through === undefined && source) {
-      while (
-        common < visible.length &&
-        this.items[start + common]?.id === visible[common]!.id &&
-        !source?.ids.has(visible[common]!.id)
-      )
-        common++;
+    if (through !== undefined) {
+      const boundary = this.positions.get(through);
+      if (boundary === undefined || boundary < this.start)
+        throw new Error("unknown handoff boundary");
+      this.start = boundary + 1;
+      this.epoch++;
     }
-    const ids = new Set<string>();
-    const additions = visible.slice(common).map(({ id, message }) => {
-      const at = this.positions.get(id);
-      if ((at !== undefined && at < start + common) || ids.has(id))
-        throw new Error(`duplicate transcript entry: ${id}`);
-      ids.add(id);
-      const old = at === undefined ? undefined : this.items[at];
-      const load = !source
-        ? async () => message
-        : source.ids.has(id)
-          ? bindLoad(source.load, id)
-          : old?.load;
-      if (!load) throw new Error(`missing transcript record: ${id}`);
-      return { id, epoch, role: message.role, load };
-    });
-    return () => {
-      this.epoch = epoch;
-      this.start = start;
-      while (this.items.length > start + common) this.positions.delete(this.items.pop()!.id);
-      for (const item of additions) this.add(item);
-    };
+    while (this.items.length > this.start) this.positions.delete(this.items.pop()!.id);
+    for (const { id, message } of entries) {
+      if (
+        message.role === "assistant" &&
+        (message.stopReason === "error" || message.stopReason === "aborted")
+      )
+        continue;
+      this.add({ id, message, epoch: this.epoch });
+    }
   }
-}
-
-function bindLoad(load: (id: string) => Promise<Message>, id: string) {
-  return () => load(id);
 }

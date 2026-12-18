@@ -1,8 +1,10 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
+import type { SessionProtocolPendingUserMessage } from "../../protocol/session_protocol.js";
 import type { ToolCardLine, ToolCardWrap } from "../tools/presentation.js";
 import type { Persona, PersonaSettings, ReasoningEffort } from "../types.js";
 import type { AntigravityEffort, AntigravityModel } from "./antigravity_models.js";
 import type { ClaudeCodeEffort, ClaudeCodeModel } from "./claude_code_models.js";
+import type { NativeStreamEvent } from "./events.js";
 
 export type SubagentLaunchModel = (
   | { kind: "native"; model: Model<Api>; reasoning: ReasoningEffort }
@@ -72,6 +74,7 @@ export type SubagentStateSnapshot = {
   workingDirectory: string;
   createdAt: number;
   externalSessionId?: string;
+  pendingInput?: SessionProtocolPendingUserMessage[];
   run: SubagentRunSnapshot;
   costTotal: number;
   usage: SubagentUsageSnapshot;
@@ -108,6 +111,7 @@ export type SubagentActivity =
     };
 
 export type SubagentEvent =
+  | { type: "subagent_event"; state: SubagentStateSnapshot; event: NativeStreamEvent }
   | { type: "subagent_spawned"; state: SubagentStateSnapshot }
   | { type: "subagent_run_started"; state: SubagentStateSnapshot }
   | { type: "subagent_updated"; state: SubagentStateSnapshot }

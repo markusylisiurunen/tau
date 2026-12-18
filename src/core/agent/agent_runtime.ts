@@ -43,9 +43,13 @@ import {
   isTauUserMessageHidden,
   prependTauHiddenSystemMessages,
   stripTauUserMetadataFromMessage,
-  type TauUserMetadata,
 } from "../utils/user_metadata.js";
-import type { AgentCompactionResult, AgentEvent, AgentEventSink } from "./events.js";
+import type {
+  AgentCompactionResult,
+  AgentEvent,
+  AgentEventSink,
+  CompletedToolRun,
+} from "./events.js";
 import {
   createNotificationDelivery,
   formatNotificationDelivery,
@@ -125,59 +129,31 @@ type ModelSubturnLimit = {
   message: string;
 };
 
-export type AgentSubturnResult = {
+export type AgentTurnResult = {
+  skipped?: true;
   aborted: boolean;
   blocked?: AutoCompactionBlockedTurn;
   limitReached?: ModelSubturnLimit;
   finalMessage?: AssistantMessage;
 };
 
-export type AgentTurnResult = AgentSubturnResult & {
-  terminalResult: AgentSubturnResult;
+export type AgentInput = { historyEntryId: string; text: string; record?: boolean };
+
+export type AgentRunOptions = {
+  notificationHistoryEntryId?: string;
+  retry?: boolean;
+  /** The owner keeps input cancellable during compaction. Only take() reserves it. */
+  pendingInput?: {
+    peek(): readonly AgentInput[];
+    take(): Promise<readonly AgentInput[]>;
+  };
 };
 
-type SteeringAssociation = {
-  turnId: string;
-  historyEntryId: string;
-};
-
-type SteeringResult = SteeringAssociation & {
-  result: AgentSubturnResult;
-};
-
-export type SteeringSubmission = {
-  id: string;
-  applied: Promise<SteeringAssociation>;
-  result: Promise<SteeringResult>;
-};
-
-export type CancelledSteeringSubmission = {
-  id: string;
-  text: string;
-};
-
-type AgentTurnSpec = {
-  turnId: string;
-  historyEntryId: string;
-  modelContextKey: string;
-  model: ModelExecutor;
-  modelNotice?: string;
-  attribution: AgentSpec["attribution"];
-  systemPrompt: string;
-  tools: ToolRegistry;
-  streamOptions: TauStreamOptions;
-  retryPolicy: AgentSpec["retryPolicy"];
-  maxModelSubturns: number;
-  autoCompactThresholdTokens: number | null;
-};
+type ModelCallSettings = AgentSpec & { modelContextKey: string };
 
 type SingleSubturnResult = {
   finalMessage?: AssistantMessage;
   continueAfterToolRecovery: boolean;
-};
-
-type SubturnRetryBudget = {
-  remaining: number;
 };
 
 export function createAgentSpec(options: {
@@ -327,30 +303,9 @@ export class AgentRuntime {
   private modelContextKey: string;
   private usageCheckpoint?: AgentUsageCheckpoint;
   private activeAbortController?: AbortController;
-  private submitPending = false;
   private historyCommitPending?: "user" | "system" | "assistant";
   private manualCompactionPending = false;
-  private stopAtBoundaryRequested = false;
-  private pendingSteering: Array<{
-    id: string;
-    text: string;
-    metadata: TauUserMetadata[];
-    applied: Promise<SteeringAssociation>;
-    resolveApplied: (association: SteeringAssociation) => void;
-    resolveResult: (result: SteeringResult) => void;
-    rejectApplied: (error: Error) => void;
-    rejectResult: (error: Error) => void;
-  }> = [];
   private readonly notifications?: NotificationInbox;
-  /** Whether recorded text joins the running turn; cleared in the same step as its last drain. */
-  private recordsJoinTurn = false;
-  /** Text recorded during a turn, added at its next step boundary or when it ends. */
-  private pendingRecords: Array<{
-    text: string;
-    historyEntryId?: string;
-    resolve: (historyEntryId: string) => void;
-    reject: (error: Error) => void;
-  }> = [];
   private disposed = false;
   private agentId: string;
 
@@ -436,7 +391,6 @@ export class AgentRuntime {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.rejectPendingRecords(new Error("agent was disposed"));
     this.interrupt();
     this.closeProviderSessions();
   }
@@ -463,7 +417,7 @@ export class AgentRuntime {
 
   async commitSystemMessage(content: string, metadata: SystemMessageMetadata): Promise<string> {
     this.assertHistoryMutable();
-    if (this.status !== "idle" || this.submitPending) {
+    if (this.status !== "idle") {
       throw new Error("cannot commit a system message while an agent turn is pending or running");
     }
     const message = parseIntermediateSystemMessage({
@@ -529,7 +483,7 @@ export class AgentRuntime {
     historyEntryId: string,
   ): Promise<void> {
     this.assertHistoryMutable();
-    if (this.status !== "idle" || this.submitPending || message.stopReason !== "aborted") {
+    if (this.status !== "idle" || message.stopReason !== "aborted") {
       throw new Error("only an idle agent can commit an interrupted assistant message");
     }
     await this.commitHistoryMessage(message, historyEntryId, (id, revision) => ({
@@ -617,61 +571,15 @@ export class AgentRuntime {
   }
 
   async submit(text: string, options?: { historyEntryId?: string }): Promise<AgentTurnResult> {
-    if (this.status === "running" || this.submitPending) {
-      throw new Error("agent is already running");
-    }
-    this.assertHistoryMutable();
-    this.submitPending = true;
-    try {
-      await this.commitUserText(text, options);
-      return await this.runTurn();
-    } finally {
-      this.submitPending = false;
-    }
-  }
-
-  /**
-   * Adds user text without starting a turn. During a turn, the text joins it at the next step
-   * boundary, or is added when the turn ends.
-   */
-  record(text: string, options: { historyEntryId?: string } = {}): Promise<string> {
-    if (!this.recordsJoinTurn) return this.commitUserText(text, options);
-    return new Promise((resolve, reject) => {
-      this.pendingRecords.push({ text, ...options, resolve, reject });
+    const inputs = [{ text, historyEntryId: this.createHistoryEntryId(options?.historyEntryId) }];
+    const result = await this.runTurn({
+      pendingInput: {
+        peek: () => inputs,
+        take: async () => inputs.splice(0),
+      },
     });
-  }
-
-  /**
-   * Drains until empty, because text can arrive while an earlier record is being saved. The final
-   * drain of a turn stops joining records once the queue is empty, so none can be left behind.
-   */
-  private async commitPendingRecords(options: { final?: boolean } = {}): Promise<boolean> {
-    let committed = false;
-    for (let record = this.pendingRecords.shift(); record; record = this.pendingRecords.shift()) {
-      try {
-        const options = record.historyEntryId ? { historyEntryId: record.historyEntryId } : {};
-        record.resolve(await this.commitUserText(record.text, options));
-        committed = true;
-      } catch (error) {
-        const failure = error instanceof Error ? error : new Error(String(error));
-        record.reject(failure);
-        this.rejectPendingRecords(failure);
-        throw error;
-      }
-    }
-    if (options.final) this.recordsJoinTurn = false;
-    return committed;
-  }
-
-  private rejectPendingRecords(error: Error): void {
-    for (const record of this.pendingRecords.splice(0)) record.reject(error);
-  }
-
-  /** Delivers recorded text and notifications at a step boundary. */
-  private async commitPendingInput(): Promise<boolean> {
-    const recorded = await this.commitPendingRecords();
-    const notified = await this.commitNotifications();
-    return recorded || notified;
+    if (result.blocked && inputs.length) await this.commitUserText(text, options);
+    return result;
   }
 
   async commitNotifications(historyEntryId?: string): Promise<boolean> {
@@ -699,67 +607,6 @@ export class AgentRuntime {
     return true;
   }
 
-  steer(text: string, options: { metadata?: readonly TauUserMetadata[] } = {}): SteeringSubmission {
-    if (this.status !== "running") {
-      throw new Error("cannot steer an idle agent");
-    }
-    const normalized = text.trim();
-    if (!normalized) {
-      throw new Error("steering input must not be empty");
-    }
-    this.stopAtBoundaryRequested = true;
-    let resolveApplied!: (association: SteeringAssociation) => void;
-    let rejectApplied!: (error: Error) => void;
-    const applied = new Promise<SteeringAssociation>((resolve, reject) => {
-      resolveApplied = resolve;
-      rejectApplied = reject;
-    });
-    let resolveResult!: (result: SteeringResult) => void;
-    let rejectResult!: (error: Error) => void;
-    const result = new Promise<SteeringResult>((resolve, reject) => {
-      resolveResult = resolve;
-      rejectResult = reject;
-    });
-    const id = `steering-${randomUUID()}`;
-    this.pendingSteering.push({
-      id,
-      text: normalized,
-      metadata: structuredClone([...(options.metadata ?? [])]),
-      applied,
-      resolveApplied,
-      resolveResult,
-      rejectApplied,
-      rejectResult,
-    });
-    return { id, applied, result };
-  }
-
-  cancelSteering(): CancelledSteeringSubmission[] {
-    const cancelled = this.pendingSteering.splice(0);
-    if (cancelled.length > 0) {
-      this.stopAtBoundaryRequested = false;
-      const error = new Error("steering submission was cancelled");
-      for (const submission of cancelled) {
-        submission.rejectApplied(error);
-        submission.rejectResult(error);
-      }
-    }
-    return cancelled.map(({ id, text }) => ({ id, text }));
-  }
-
-  requestStopAtBoundary(): boolean {
-    if (this.status !== "running") return false;
-    this.stopAtBoundaryRequested = true;
-    return true;
-  }
-
-  cancelStopAtBoundary(): boolean {
-    if (this.status !== "running" || !this.stopAtBoundaryRequested) return false;
-    if (this.pendingSteering.length > 0) return false;
-    this.stopAtBoundaryRequested = false;
-    return true;
-  }
-
   interrupt(): boolean {
     const controller = this.activeAbortController;
     if (!controller || controller.signal.aborted) return false;
@@ -767,146 +614,28 @@ export class AgentRuntime {
     return true;
   }
 
-  /**
-   * Runs a turn from the latest user message, or, with `notificationHistoryEntryId`, a turn that
-   * starts by delivering pending notifications under that ID. Text recorded while either one
-   * starts joins the turn.
-   */
-  async runTurn(options: { notificationHistoryEntryId?: string } = {}): Promise<AgentTurnResult> {
+  async runTurn(options: AgentRunOptions = {}): Promise<AgentTurnResult> {
+    if (this.activeAbortController) throw new Error("agent is already running");
     this.assertHistoryMutable();
-    if (this.activeAbortController) {
-      throw new Error("agent is already running");
-    }
-    if (options.notificationHistoryEntryId === undefined) {
-      this.getCurrentTurnUserHistoryEntryId();
-    }
-
     const controller = new AbortController();
     this.activeAbortController = controller;
-    this.recordsJoinTurn = true;
-    let initialResult: AgentSubturnResult | undefined;
-    const associatedSteering: typeof this.pendingSteering = [];
-
     try {
-      if (
-        options.notificationHistoryEntryId !== undefined &&
-        !(await this.commitNotifications(options.notificationHistoryEntryId))
-      ) {
-        throw new Error("no notifications to deliver");
-      }
-      // The turn belongs to the message that started it, not to notifications delivered with it.
-      let turnSpec = this.captureTurnSettings();
-      const applySteering = async (continueTurn: boolean) => {
-        const pending = this.pendingSteering.splice(0);
-        associatedSteering.push(...pending);
-        this.stopAtBoundaryRequested = false;
-        await this.commitPendingInput();
-        const steeringHistoryEntryId = await this.commitUserTextWithModelNotice(
-          formatSteeringUserMessage(
-            pending.map((item) => item.text),
-            pending.flatMap((item) => item.metadata),
-          ),
-          turnSpec.modelNotice,
-          { origin: "steering" },
-        );
-        if (continueTurn) turnSpec = this.continueTurnSettings(turnSpec);
-        for (const submission of pending) {
-          submission.resolveApplied({
-            turnId: turnSpec.turnId,
-            historyEntryId: steeringHistoryEntryId,
-          });
-        }
-      };
-      await this.commitNotifications();
-      while (true) {
-        await this.deliver({
-          type: "turn_started",
-          turnId: turnSpec.turnId,
-          historyEntryId: turnSpec.historyEntryId,
-        });
-        const stream = this.processTurn(controller.signal, turnSpec, () => applySteering(false));
-        let result: AgentSubturnResult;
-        try {
-          while (true) {
-            const next = await stream.next();
-            if (next.done) {
-              result = next.value;
-              break;
-            }
-            await this.deliver(next.value);
-          }
-        } catch (error) {
-          controller.abort();
-          await stream.return?.({ aborted: true });
-          throw error;
-        }
-
-        initialResult ??= result;
-        const outcome =
-          result.limitReached || result.finalMessage?.stopReason === "error"
-            ? "failed"
-            : result.blocked
-              ? "blocked"
-              : result.aborted
-                ? "interrupted"
-                : this.stopAtBoundaryRequested
-                  ? "stopped"
-                  : "completed";
-        await this.deliver({
-          type: "turn_finished",
-          turnId: turnSpec.turnId,
-          historyEntryId: turnSpec.historyEntryId,
-          outcome,
-          ...(result.limitReached
-            ? { failure: result.limitReached }
-            : result.blocked
-              ? { failure: result.blocked }
-              : {}),
-        });
-        for (const submission of associatedSteering.splice(0)) {
-          submission.resolveResult({
-            ...(await submission.applied),
-            result,
-          });
-        }
-
-        if (
-          controller.signal.aborted ||
-          result.blocked ||
-          result.limitReached ||
-          this.pendingSteering.length === 0
-        ) {
-          if (this.pendingSteering.length > 0) {
-            this.rejectPendingSteering(new Error("steering was not applied before the turn ended"));
-          }
-          await this.commitPendingRecords({ final: true });
-          return { ...initialResult, terminalResult: result };
-        }
-
-        await applySteering(true);
-      }
-    } catch (error) {
-      const steeringError = error instanceof Error ? error : new Error(String(error));
-      for (const submission of associatedSteering.splice(0)) {
-        submission.rejectApplied(steeringError);
-        submission.rejectResult(steeringError);
-      }
-      this.rejectPendingSteering(steeringError);
-      this.rejectPendingRecords(steeringError);
-      throw error;
+      const result = await this.runModelLoop(controller, options);
+      const failure = result.blocked ?? result.limitReached;
+      await this.deliver({
+        type: "run_finished",
+        outcome: result.aborted
+          ? "interrupted"
+          : result.blocked
+            ? "blocked"
+            : result.limitReached || result.finalMessage?.stopReason === "error"
+              ? "failed"
+              : "completed",
+        ...(failure ? { failure } : {}),
+      });
+      return result;
     } finally {
-      if (this.activeAbortController === controller) {
-        this.activeAbortController = undefined;
-        this.recordsJoinTurn = false;
-        this.stopAtBoundaryRequested = false;
-      }
-    }
-  }
-
-  private rejectPendingSteering(error: Error): void {
-    for (const submission of this.pendingSteering.splice(0)) {
-      submission.rejectApplied(error);
-      submission.rejectResult(error);
+      this.activeAbortController = undefined;
     }
   }
 
@@ -1113,137 +842,143 @@ export class AgentRuntime {
     return generated;
   }
 
-  private getCurrentTurnUserHistoryEntryId(): string {
-    for (let i = this.historyEntries.length - 1; i >= 0; i -= 1) {
-      const entry = this.historyEntries[i]!;
-      if (entry.message.role === "user") {
-        return entry.id;
-      }
-    }
-
-    throw new Error("cannot process turn without a user history entry");
-  }
-
-  private captureTurnSettings(): AgentTurnSpec {
-    return {
-      turnId: `turn-${randomUUID()}`,
-      historyEntryId: this.getCurrentTurnUserHistoryEntryId(),
-      modelContextKey: getModelContextKey(this.currentSpec),
-      model: this.currentSpec.model,
-      ...(this.currentSpec.modelNotice ? { modelNotice: this.currentSpec.modelNotice } : {}),
-      attribution: { ...this.currentSpec.attribution },
-      systemPrompt: this.currentSpec.systemPrompt,
-      tools: this.currentSpec.tools,
-      streamOptions: structuredClone(this.currentSpec.streamOptions),
-      retryPolicy: { ...this.currentSpec.retryPolicy },
-      maxModelSubturns: this.currentSpec.maxModelSubturns,
-      autoCompactThresholdTokens: this.currentSpec.autoCompactThresholdTokens,
-    };
-  }
-
-  private continueTurnSettings(turnSettings: AgentTurnSpec): AgentTurnSpec {
-    return {
-      ...turnSettings,
-      turnId: `turn-${randomUUID()}`,
-      historyEntryId: this.getCurrentTurnUserHistoryEntryId(),
-    };
-  }
-
-  private async *processTurn(
-    signal: AbortSignal,
-    turnSettings: AgentTurnSpec,
-    applySteering: () => Promise<void>,
-  ): AsyncGenerator<AgentEvent, AgentSubturnResult, void> {
-    let subturns = 0;
-    let needsAnotherSubturn = false;
+  private async runModelLoop(
+    controller: AbortController,
+    options: AgentRunOptions,
+  ): Promise<AgentTurnResult> {
+    const { signal } = controller;
+    const { pendingInput, notificationHistoryEntryId, retry } = options;
     let lastFinalMessage: AssistantMessage | undefined;
-    let retryBudget: SubturnRetryBudget = { remaining: turnSettings.retryPolicy.maxRetries };
-
-    while (subturns < turnSettings.maxModelSubturns && !signal.aborted) {
-      needsAnotherSubturn = false;
-      if (this.shouldRunAutoCompaction(turnSettings)) {
-        const failure = await this.compactAtBoundary(signal, turnSettings);
+    let needsContinuation = false;
+    const { maxModelSubturns } = this.currentSpec;
+    for (let step = 0; step < maxModelSubturns && !signal.aborted; step++) {
+      const incoming = pendingInput?.peek() ?? [];
+      const notifications = this.notifications?.signal();
+      if (
+        step > 0 &&
+        !needsContinuation &&
+        !incoming.some((input) => !input.record) &&
+        !notifications
+      )
+        break;
+      if (this.shouldRunAutoCompaction(incoming, step > 0)) {
+        const failure = await this.compactAtBoundary(signal);
         if (failure) return failure;
         if (signal.aborted) break;
-        // A handoff before the first call cannot settle a turn: there is no answer yet.
-        if (this.stopAtBoundaryRequested && lastFinalMessage) break;
-        if (this.pendingSteering.length) await applySteering();
       }
 
-      subturns += 1;
-      const { finalMessage, continueAfterToolRecovery } = yield* this.runSingleSubturn(
-        signal,
-        turnSettings,
-        retryBudget,
+      const inputs = (await pendingInput?.take()) ?? [];
+      const hasInput = inputs.some((input) => !input.record);
+      for (const { text, historyEntryId, record } of inputs) {
+        const steering = step > 0 && !record;
+        await this.commitUserTextWithModelNotice(
+          steering ? formatSteeringUserMessage(text) : text,
+          this.currentSpec.modelNotice,
+          { historyEntryId, origin: steering ? "steering" : "input" },
+        );
+      }
+      const notified = await this.commitNotifications(
+        step === 0 ? notificationHistoryEntryId : undefined,
       );
-      if (finalMessage) lastFinalMessage = finalMessage;
+      if (!hasInput && !notified && !needsContinuation) {
+        if (step > 0) break;
+        if (!retry && (pendingInput || notificationHistoryEntryId))
+          return { aborted: signal.aborted, skipped: true };
+      }
+      if (signal.aborted) break;
+      if (!this.historyEntries.some(({ message }) => message.role === "user"))
+        throw new Error("cannot process a request without a user history entry");
 
-      if (signal.aborted || this.stopAtBoundaryRequested || finalMessage?.stopReason === "aborted")
-        break;
-      const hasToolCalls =
-        finalMessage?.stopReason === "toolUse" &&
-        finalMessage.content.some((content) => content.type === "toolCall");
-      // New input continues the turn only when another subturn can still answer it.
-      const delivered =
-        subturns < turnSettings.maxModelSubturns &&
-        finalMessage?.stopReason !== "error" &&
-        (await this.commitPendingInput());
-      if (!continueAfterToolRecovery && !hasToolCalls && !delivered) break;
-      needsAnotherSubturn = true;
-      if (!continueAfterToolRecovery) {
-        retryBudget = { remaining: turnSettings.retryPolicy.maxRetries };
+      // A call and the tools it admits use the same settings. The next call sees live changes.
+      const stream = this.runSingleSubturn(signal, {
+        ...this.currentSpec,
+        modelContextKey: this.modelContextKey,
+      });
+      let result: SingleSubturnResult;
+      try {
+        while (true) {
+          const next = await stream.next();
+          if (next.done) {
+            result = next.value;
+            break;
+          }
+          await this.deliver(next.value);
+        }
+      } catch (error) {
+        controller.abort();
+        await stream.return({ continueAfterToolRecovery: false });
+        throw error;
+      }
+      const { finalMessage, continueAfterToolRecovery } = result;
+      if (finalMessage) lastFinalMessage = finalMessage;
+      if (signal.aborted || finalMessage?.stopReason === "aborted")
+        return { aborted: true, finalMessage };
+      if (!continueAfterToolRecovery && finalMessage?.stopReason === "error") break;
+      needsContinuation =
+        continueAfterToolRecovery ||
+        (finalMessage?.stopReason === "toolUse" &&
+          finalMessage.content.some((content) => content.type === "toolCall"));
+      if (step + 1 === maxModelSubturns && needsContinuation) {
+        return {
+          aborted: false,
+          finalMessage,
+          limitReached: {
+            reason: "model-subturn-limit",
+            message: `stopped after ${maxModelSubturns} model attempt${maxModelSubturns === 1 ? "" : "s"} without producing a final response`,
+          },
+        };
       }
     }
-
-    const limitReached =
-      needsAnotherSubturn && subturns >= turnSettings.maxModelSubturns && !signal.aborted;
-    const limitMessage = limitReached
-      ? `stopped after ${turnSettings.maxModelSubturns} model attempt${turnSettings.maxModelSubturns === 1 ? "" : "s"} without producing a final response`
-      : undefined;
     return {
       aborted: signal.aborted,
-      ...(limitMessage
-        ? { limitReached: { reason: "model-subturn-limit" as const, message: limitMessage } }
-        : {}),
       ...(lastFinalMessage ? { finalMessage: lastFinalMessage } : {}),
     };
   }
 
-  private async compactAtBoundary(
-    signal: AbortSignal,
-    settings: AgentTurnSpec,
-  ): Promise<AgentSubturnResult | undefined> {
+  private async compactAtBoundary(signal: AbortSignal): Promise<AgentTurnResult | undefined> {
     try {
-      await this.compactWindow("threshold", signal, settings);
+      await this.compactWindow("threshold", signal, this.currentSpec);
     } catch (error) {
       if (!(error instanceof CompactionSummaryError)) throw error;
       if (signal.aborted) return { aborted: true };
       return {
         aborted: false,
-        blocked: {
-          reason: "auto-compaction-failed",
-          message: error instanceof Error ? error.message : String(error),
-        },
+        blocked: { reason: "auto-compaction-failed", message: error.message },
       };
     }
     return undefined;
   }
 
-  private shouldRunAutoCompaction(turnSettings: AgentTurnSpec): boolean {
-    const thresholdTokens = this.getAutoCompactionThresholdTokens(turnSettings);
-    if (thresholdTokens <= 0) {
-      return this.modelHistory.length > 0;
-    }
-
-    const usageTokens = this.getFreshContextUsageEstimateTokens(turnSettings.modelContextKey);
-    return usageTokens !== undefined && usageTokens >= thresholdTokens;
-  }
-
-  private getAutoCompactionThresholdTokens(turnSettings: AgentTurnSpec): number {
-    return getEffectiveAutoCompactThresholdTokens(
-      turnSettings.model.model.contextWindow,
-      turnSettings.autoCompactThresholdTokens,
+  private shouldRunAutoCompaction(incoming: readonly AgentInput[], steering: boolean): boolean {
+    const { model, autoCompactThresholdTokens, systemPrompt, modelNotice } = this.currentSpec;
+    const threshold = getEffectiveAutoCompactThresholdTokens(
+      model.model.contextWindow,
+      autoCompactThresholdTokens,
     );
+    if (threshold <= 0) return this.historyEntries.length > 0;
+    let estimate =
+      this.getFreshContextUsageEstimateTokens(this.modelContextKey) ??
+      bytesToTokens(Buffer.byteLength(systemPrompt)) +
+        this.modelHistory.reduce((total, message) => total + estimateMessageTokens(message), 0);
+    const tokenCount = (text: string) =>
+      estimateMessageTokens(
+        stripTauUserMetadataFromMessage({
+          role: "user",
+          content: [{ type: "text", text }],
+          timestamp: this.clock.now(),
+        }),
+      );
+    for (const { text, record } of incoming)
+      estimate += tokenCount(
+        prependModelNotice(
+          steering && !record ? formatSteeringUserMessage(text) : text,
+          modelNotice,
+        ),
+      );
+    const notifications = this.notifications?.signal();
+    if (notifications)
+      estimate += tokenCount(formatNotificationDelivery(createNotificationDelivery(notifications)));
+    return estimate >= threshold;
   }
 
   private getFreshContextUsageEstimateTokens(
@@ -1273,20 +1008,19 @@ export class AgentRuntime {
 
   private async *runSingleSubturn(
     signal: AbortSignal,
-    turnSettings: AgentTurnSpec,
-    retryBudget: SubturnRetryBudget,
+    settings: ModelCallSettings,
   ): AsyncGenerator<AgentEvent, SingleSubturnResult, void> {
     const historyEntryId = this.createHistoryEntryId();
     const startEvent: AgentEvent = { type: "assistant_start", historyEntryId };
     yield startEvent;
     const context: Context = {
-      systemPrompt: turnSettings.systemPrompt,
+      systemPrompt: settings.systemPrompt,
       messages: [...this.modelHistory],
-      tools: turnSettings.tools.schemas,
+      tools: settings.tools.schemas,
     };
 
     const baseOptions: TauStreamOptions = {
-      ...turnSettings.streamOptions,
+      ...settings.streamOptions,
       signal,
       sessionId: this.agentId,
     };
@@ -1300,17 +1034,30 @@ export class AgentRuntime {
     }
     baseOptions.signal = subturnAbortController.signal;
     const modelStream = runModelSubturn({
-      model: turnSettings.model.model,
-      streamModel: (modelContext, options) => turnSettings.model.stream(modelContext, options),
+      model: settings.model.model,
+      streamModel: (modelContext, options) => settings.model.stream(modelContext, options),
       context,
       streamOptions: baseOptions,
       signal: subturnAbortController.signal,
       emitPartials: true,
       retry: {
-        shouldRetryAfterError: ({ error, model }) => shouldAutoRetry({ model, error }),
-        onRetry: () => consumeSubturnRetry(retryBudget),
-        maxRetries: retryBudget.remaining,
-        delayMs: turnSettings.retryPolicy.delayMs,
+        shouldRetryAfterError: ({ error, model }) =>
+          shouldAutoRetry({
+            model,
+            error:
+              error instanceof Error
+                ? createFailedAssistantMessage({
+                    model,
+                    snapshot: undefined,
+                    toolCalls: [],
+                    errorMessage: error.message,
+                    aborted: signal.aborted,
+                    timestamp: this.clock.now(),
+                  })
+                : error,
+          }),
+        maxRetries: settings.retryPolicy.maxRetries,
+        delayMs: settings.retryPolicy.delayMs,
         feedback: {
           tone: "default",
           title: "retrying after transient error",
@@ -1321,17 +1068,17 @@ export class AgentRuntime {
     });
     const toolRunner = new SequentialToolCallRunner(
       {
-        toolRegistry: turnSettings.tools,
+        toolRegistry: settings.tools,
         executionContext: {
           agentId: this.agentId,
-          turnId: turnSettings.turnId,
+          turnId: historyEntryId,
         },
         now: this.clock.now,
       },
       subturnAbortController.signal,
     );
     const toolStream = toolRunner[Symbol.asyncIterator]();
-    const pendingToolResults: ToolResultMessage[] = [];
+    const pendingToolResults: CompletedToolRun[] = [];
     const recoveryToolResults: ToolResultMessage[] = [];
     const admittedToolCalls: ToolCall[] = [];
     const admittedToolCallIds = new Set<string>();
@@ -1365,13 +1112,9 @@ export class AgentRuntime {
           if (!(next.error instanceof ProviderStreamError)) {
             throw next.error;
           }
-          if (signal.aborted && admittedToolCalls.length === 0) {
-            throw next.error;
-          }
-
           const errorMessage = next.error.message;
           finalMessage = createFailedAssistantMessage({
-            model: turnSettings.model.model,
+            model: settings.model.model,
             snapshot: latestAssistantSnapshot,
             toolCalls: admittedToolCalls,
             errorMessage,
@@ -1381,20 +1124,18 @@ export class AgentRuntime {
           modelDone = true;
           void toolRunner.finish().catch(() => undefined);
           if (admittedToolCalls.length > 0) {
-            toolRecoveryMode = signal.aborted
-              ? "stop"
-              : consumeSubturnRetry(retryBudget)
-                ? "continue"
-                : "stop";
-            recoveryToolResults.push(...pendingToolResults.splice(0));
+            toolRecoveryMode = signal.aborted ? "stop" : "continue";
+            recoveryToolResults.push(
+              ...pendingToolResults.splice(0).map((result) => result.message),
+            );
           }
           this.addMessage(finalMessage, { historyEntryId });
           yield {
             type: "assistant_final",
             historyEntryId,
             message: finalMessage,
-            personaId: turnSettings.attribution.personaId,
-            reasoningEffort: turnSettings.attribution.reasoningEffort,
+            personaId: settings.attribution.personaId,
+            reasoningEffort: settings.attribution.reasoningEffort,
             revision: this.revision,
           };
           continue;
@@ -1406,7 +1147,9 @@ export class AgentRuntime {
         if (next.source === "model") {
           if (next.result.done) {
             modelDone = true;
-            finalMessage = next.result.value;
+            finalMessage = signal.aborted
+              ? { ...next.result.value, stopReason: "aborted" }
+              : next.result.value;
             void toolRunner.finish().catch(() => undefined);
 
             const reconciliation = reconcileAdmittedToolCalls(finalMessage, admittedToolCalls);
@@ -1414,12 +1157,12 @@ export class AgentRuntime {
             toolRecoveryMode = reconciliation.recover
               ? finalMessage.stopReason === "aborted" || signal.aborted
                 ? "stop"
-                : consumeSubturnRetry(retryBudget)
-                  ? "continue"
-                  : "stop"
+                : "continue"
               : undefined;
             if (toolRecoveryMode) {
-              recoveryToolResults.push(...pendingToolResults.splice(0));
+              recoveryToolResults.push(
+                ...pendingToolResults.splice(0).map((result) => result.message),
+              );
             }
 
             this.addMessage(finalMessage, { historyEntryId });
@@ -1428,13 +1171,13 @@ export class AgentRuntime {
               finalMessage.stopReason !== "error" &&
               finalMessage.stopReason !== "aborted" &&
               usage &&
-              turnSettings.modelContextKey === this.modelContextKey &&
-              finalMessage.provider === turnSettings.model.model.provider &&
-              finalMessage.model === turnSettings.model.model.id
+              settings.modelContextKey === this.modelContextKey &&
+              finalMessage.provider === settings.model.model.provider &&
+              finalMessage.model === settings.model.model.id
             ) {
               this.usageCheckpoint = {
                 historyEntryId,
-                modelContextKey: turnSettings.modelContextKey,
+                modelContextKey: settings.modelContextKey,
                 tokens:
                   (usage.input ?? 0) +
                   (usage.cacheRead ?? 0) +
@@ -1446,8 +1189,8 @@ export class AgentRuntime {
               type: "assistant_final",
               historyEntryId,
               message: finalMessage,
-              personaId: turnSettings.attribution.personaId,
-              reasoningEffort: turnSettings.attribution.reasoningEffort,
+              personaId: settings.attribution.personaId,
+              reasoningEffort: settings.attribution.reasoningEffort,
               revision: this.revision,
             };
             if (this.usageCheckpoint?.historyEntryId === historyEntryId) {
@@ -1462,11 +1205,12 @@ export class AgentRuntime {
 
             if (!toolRecoveryMode) {
               for (const toolResult of pendingToolResults.splice(0)) {
-                const toolHistoryEntryId = this.addMessage(toolResult);
+                const toolHistoryEntryId = this.addMessage(toolResult.message);
                 const toolEvent: AgentEvent = {
                   type: "tool_result",
                   historyEntryId: toolHistoryEntryId,
-                  message: toolResult,
+                  message: toolResult.message,
+                  outcome: toolResult.outcome,
                   revision: this.revision,
                 };
                 yield toolEvent;
@@ -1477,6 +1221,13 @@ export class AgentRuntime {
 
           const event = next.result.value;
           try {
+            if (event.type === "assistant_text_completed") {
+              if (!signal.aborted) yield { ...event, historyEntryId };
+              continue;
+            }
+            if (event.type === "model_retry_started") {
+              latestAssistantSnapshot = undefined;
+            }
             if (event.type === "tool_call_streaming") {
               const replacesToolCallId = streamingToolCallIdsByContentIndex.get(event.contentIndex);
               if (signal.aborted || admittedToolCallIds.has(event.toolCallId)) {
@@ -1538,16 +1289,9 @@ export class AgentRuntime {
                     }
                   }
                   const admission = toolRunner.prepare(admittedToolCall);
+                  yield { type: "tool_call_admitted", historyEntryId, toolCall: admittedToolCall };
                   admissions.push({
-                    events: [
-                      {
-                        type: "tool_call_admitted",
-                        historyEntryId,
-                        toolCall: admittedToolCall,
-                      },
-                      admission.lifecycleEvent,
-                      admission.activityEvent,
-                    ],
+                    events: [admission.lifecycleEvent, admission.activityEvent],
                     start: admission.start,
                   });
                   continue;
@@ -1561,7 +1305,9 @@ export class AgentRuntime {
                   ? "model returned a tool call with an empty ID"
                   : `model returned duplicate tool call ID '${admittedToolCall.id}'`;
                 admittedToolCalls.push(toolCall);
+                admittedToolCallIds.add(toolCall.id);
                 const admission = toolRunner.prepareRejected(toolCall, message);
+                yield { type: "tool_call_admitted", historyEntryId, toolCall };
                 admissions.push({
                   events: [admission.lifecycleEvent, admission.activityEvent],
                   start: admission.start,
@@ -1617,10 +1363,15 @@ export class AgentRuntime {
               (!modelDone || toolRecoveryMode) &&
               admittedToolCallIds.has(event.message.toolCallId)
             ) {
-              yield { type: "tool_result_buffered", historyEntryId, message: event.message };
+              yield {
+                type: "tool_result_buffered",
+                historyEntryId,
+                message: event.message,
+                outcome: event.outcome,
+              };
             }
             if (!modelDone) {
-              pendingToolResults.push(event.message);
+              pendingToolResults.push(event);
               continue;
             }
             if (toolRecoveryMode) {
@@ -1654,7 +1405,7 @@ export class AgentRuntime {
           errorMessage: finalMessage.errorMessage,
           toolCalls: admittedToolCalls,
           toolResults: completeRecoveryToolResults,
-          continueOriginalRequest: toolRecoveryMode === "continue",
+          continueOriginalRequest: toolRecoveryMode === "continue" && !signal.aborted,
           timestamp,
         });
         const recoveryHistoryEntryId = this.addMessage(recoveryMessage);
@@ -1732,14 +1483,6 @@ function createFailedAssistantMessage(options: {
     errorMessage: options.errorMessage,
     timestamp: options.timestamp,
   };
-}
-
-function consumeSubturnRetry(budget: SubturnRetryBudget): boolean {
-  if (budget.remaining === 0) {
-    return false;
-  }
-  budget.remaining -= 1;
-  return true;
 }
 
 function reconcileAdmittedToolCalls(

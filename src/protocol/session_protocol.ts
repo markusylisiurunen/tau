@@ -6,6 +6,7 @@ import type {
   ThinkingContent,
   Tool,
   ToolCall,
+  ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { type ZodError, z } from "zod";
 import { MODEL_IMAGE_MAX_BYTES, SUPPORTED_IMAGE_TYPES } from "../core/utils/model_image.js";
@@ -17,7 +18,7 @@ import {
 import { environmentVariablesSchema } from "./environment_variables.js";
 import { type IntermediateSystemMessage, isIntermediateSystemMessage } from "./system_message.js";
 
-export const SESSION_PROTOCOL_VERSION = 22 as const;
+export const SESSION_PROTOCOL_VERSION = 23 as const;
 export const MIN_AUTO_COMPACT_THRESHOLD_TOKENS = 50_000;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES = 16;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_CONTENT_BLOCKS = 1024;
@@ -55,10 +56,7 @@ export const SESSION_PROTOCOL_METHODS = [
   "session.collect",
   "session.observe",
   "session.unobserve",
-  "session.record",
-  "session.submit",
-  "session.queue",
-  "session.steer",
+  "session.send",
   "session.cancelPendingMessages",
   "session.retry",
   "session.exec",
@@ -173,19 +171,12 @@ export type SessionProtocolSessionIdParams = {
   sessionId: string;
 };
 export type SessionProtocolUnobserveParams = SessionProtocolSessionIdParams;
-export type SessionProtocolUserMessageParams = {
-  sessionId: string;
+export type SessionProtocolSendParams = SessionProtocolSessionIdParams & {
   text: string;
-  historyEntryId?: string;
+  mode: "steer" | "queue" | "record";
+  clientKey?: string;
 };
-export type SessionProtocolSubmitParams = SessionProtocolUserMessageParams;
-export type SessionProtocolQueueParams = SessionProtocolUserMessageParams;
-export type SessionProtocolSteerParams = SessionProtocolSessionIdParams & { text: string };
 export type SessionProtocolCancelPendingMessagesParams = SessionProtocolSessionIdParams;
-export type SessionProtocolRecordParams = SessionProtocolSessionIdParams & {
-  text: string;
-  historyEntryId?: string;
-};
 export type SessionProtocolRetryParams = SessionProtocolSessionIdParams;
 export type SessionProtocolExecParams = SessionProtocolSessionIdParams & {
   execId: string;
@@ -297,10 +288,7 @@ export type SessionProtocolParamsByMethod = {
   "session.collect": SessionProtocolSessionIdParams;
   "session.observe": SessionProtocolSessionIdParams;
   "session.unobserve": SessionProtocolUnobserveParams;
-  "session.record": SessionProtocolRecordParams;
-  "session.submit": SessionProtocolSubmitParams;
-  "session.queue": SessionProtocolQueueParams;
-  "session.steer": SessionProtocolSteerParams;
+  "session.send": SessionProtocolSendParams;
   "session.cancelPendingMessages": SessionProtocolCancelPendingMessagesParams;
   "session.retry": SessionProtocolRetryParams;
   "session.exec": SessionProtocolExecParams;
@@ -329,49 +317,14 @@ export type SessionProtocolInitializeResult = {
   alreadyInitialized: boolean;
 };
 
-export type SessionProtocolTurnOutcome =
-  | {
-      status: "completed";
-      stopReason: "stop" | "length" | "toolUse";
-    }
-  | {
-      status: "failed";
-      stopReason: "error";
-      errorMessage?: string;
-    }
-  | {
-      status: "aborted";
-      stopReason: "aborted";
-    }
-  | {
-      status: "blocked";
-      reason: "auto-compaction-failed";
-      message: string;
-    };
+export type SessionProtocolIdleReason =
+  { status: "completed" | "interrupted" } | { status: "failed" | "blocked"; message: string };
 
-export type SessionProtocolTurnRecord =
-  | { userHistoryEntryId: string; state: "running" }
-  | {
-      userHistoryEntryId: string;
-      state: "settled";
-      outcome: SessionProtocolTurnOutcome;
-    };
-
-export type SessionProtocolTurnResult = {
-  turn: SessionProtocolTurnOutcome;
-};
-
-export type SessionProtocolUserMessageTurnResult = SessionProtocolTurnResult & {
-  response: string;
-  userHistoryEntryId: string;
-};
-export type SessionProtocolSubmitResult = SessionProtocolUserMessageTurnResult;
-export type SessionProtocolQueueResult = SessionProtocolUserMessageTurnResult;
-export type SessionProtocolSteerResult = SessionProtocolUserMessageTurnResult;
+export type SessionProtocolSendResult = { messageId: string };
 
 export type SessionProtocolPendingUserMessage = {
   id: string;
-  mode: "queue" | "steer";
+  mode: SessionProtocolSendParams["mode"];
   text: string;
 };
 
@@ -433,7 +386,6 @@ export type SessionProtocolCreateResult = {
 
 export type SessionProtocolObserveResult = {
   snapshot: SessionProtocolSnapshot;
-  pendingUserMessages: SessionProtocolPendingUserMessagesState;
   subagentActivities: SessionProtocolSubagentActivitiesState;
 };
 
@@ -441,12 +393,7 @@ export type SessionProtocolCancelPendingMessagesResult = {
   cancelled: SessionProtocolPendingUserMessage[];
 };
 
-export type SessionProtocolRecordResult = {
-  snapshot: SessionProtocolSnapshot;
-  userHistoryEntryId: string;
-};
-
-export type SessionProtocolRetryResult = SessionProtocolTurnResult;
+export type SessionProtocolRetryResult = Record<string, never>;
 
 export type SessionProtocolExecResult = {
   output: string;
@@ -783,7 +730,6 @@ export type SessionProtocolTimelineItem =
     };
 
 export type SessionProtocolTimeline = {
-  epoch: number;
   sequence: number;
   items: SessionProtocolTimelineItem[];
 };
@@ -926,6 +872,9 @@ export type SessionProtocolAgentStateSnapshot = {
 };
 
 export type SessionProtocolSnapshot = {
+  conversations: Record<string, z.infer<typeof conversationSchema>>;
+  pendingCalls: Record<string, z.infer<typeof pendingCallSchema>[]>;
+  incompleteTranscripts?: string[];
   sessionId: string;
   attributes: Record<string, string>;
   createdAt: number;
@@ -938,7 +887,9 @@ export type SessionProtocolSnapshot = {
   catalog: SessionProtocolContentCatalogSnapshot;
   executionEnvironment: SessionProtocolExecutionEnvironmentSnapshot;
   messages: SessionProtocolMessage[];
-  turns: Record<string, SessionProtocolTurnRecord>;
+  idleReason: SessionProtocolIdleReason | null;
+  pendingUserMessages: SessionProtocolPendingUserMessagesState;
+  clientKeys: Record<string, string>;
   timeline: SessionProtocolTimeline;
   tools: Record<string, SessionProtocolToolRun>;
   operations: Record<string, SessionProtocolOperation>;
@@ -1033,6 +984,7 @@ export type SessionProtocolAgentRun = {
   createdAt: number;
   /** The external CLI session an external subagent resumes, once reported. */
   externalSessionId?: string;
+  pendingInput?: SessionProtocolPendingUserMessage[];
   run: SessionProtocolAgentRunState;
   costTotal: number;
   usage: {
@@ -1057,7 +1009,7 @@ export type SessionProtocolFacet = {
 
 export type SessionProtocolInterruptResult = {
   interrupted: boolean;
-  isTurnRunning: boolean;
+  cancelled: SessionProtocolPendingUserMessage[];
 };
 
 export type SessionProtocolCompactResult = { snapshot: SessionProtocolSnapshot };
@@ -1116,10 +1068,7 @@ export type SessionProtocolResultByMethod = {
   "session.collect": { disposed: boolean };
   "session.observe": SessionProtocolObserveResult;
   "session.unobserve": SessionProtocolUnobserveResult;
-  "session.record": SessionProtocolRecordResult;
-  "session.submit": SessionProtocolSubmitResult;
-  "session.queue": SessionProtocolQueueResult;
-  "session.steer": SessionProtocolSteerResult;
+  "session.send": SessionProtocolSendResult;
   "session.cancelPendingMessages": SessionProtocolCancelPendingMessagesResult;
   "session.retry": SessionProtocolRetryResult;
   "session.exec": SessionProtocolExecResult;
@@ -1203,19 +1152,21 @@ export type SessionProtocolDeltaCause =
     }
   | {
       type: "compaction";
-      previousEpoch: number;
-      epoch: number;
       kind: "auto" | "manual";
     }
   | { type: "resync" };
 
 export type SessionProtocolChange =
+  | z.infer<typeof conversationChangeSchema>
   | { type: "agent-state.set"; agentState: SessionProtocolAgentStateSnapshot }
   | { type: "lifecycle.set"; lifecycle: SessionProtocolSessionLifecycle }
   | { type: "cost.set"; costTotal: number }
   | { type: "settings.set"; settings: SessionProtocolSettingsSnapshot }
-  | { type: "turn.set"; turn: SessionProtocolTurnRecord }
+  | { type: "idle-reason.set"; idleReason: SessionProtocolIdleReason | null }
+  | { type: "pending.set"; pendingUserMessages: SessionProtocolPendingUserMessagesState }
+  | { type: "client-key.set"; clientKey: string; messageId: string }
   | { type: "message.append"; message: SessionProtocolMessage }
+  | { type: "message.insert"; after: string; message: SessionProtocolMessage }
   | { type: "message.replace"; message: SessionProtocolMessage }
   | {
       type: "message.content.append";
@@ -1226,11 +1177,10 @@ export type SessionProtocolChange =
     }
   | { type: "timeline.append"; item: SessionProtocolTimelineItem }
   | { type: "timeline.remove"; id: string }
-  | { type: "timeline.advance"; epoch: number; sequence: number }
+  | { type: "timeline.advance"; sequence: number }
   | { type: "tool.set"; tool: SessionProtocolToolRun }
   | { type: "tool.remove"; id: string }
   | { type: "operation.set"; operation: SessionProtocolOperation }
-  | { type: "operation.remove"; id: string }
   | { type: "agent.set"; agent: SessionProtocolAgentRun }
   | { type: "agent.remove"; id: string }
   | { type: "facet.set"; facet: SessionProtocolFacet }
@@ -1315,7 +1265,6 @@ export type SessionProtocolFeedbackEvent = {
 
 export type SessionProtocolEphemeralTimelineEvent = {
   type: "timeline.item";
-  epoch: number;
   item: Extract<SessionProtocolTimelineItem, { type: "notice" }>;
 };
 
@@ -1331,13 +1280,6 @@ export type SessionProtocolEphemeralMessage = {
   event: SessionProtocolEphemeralEvent;
 };
 
-export type SessionProtocolPendingUserMessagesMessage = {
-  version: typeof SESSION_PROTOCOL_VERSION;
-  type: "session.pendingUserMessages";
-  sessionId: string;
-  state: SessionProtocolPendingUserMessagesState;
-};
-
 export type SessionProtocolSubagentActivitiesMessage = {
   version: typeof SESSION_PROTOCOL_VERSION;
   type: "session.subagentActivities";
@@ -1350,7 +1292,6 @@ export type SessionProtocolOutgoingMessage =
   | SessionProtocolResponseMessage
   | SessionProtocolDeltaMessage
   | SessionProtocolEphemeralMessage
-  | SessionProtocolPendingUserMessagesMessage
   | SessionProtocolSubagentActivitiesMessage
   | SessionProtocolClientToolMessage
   | SessionProtocolReadyMessage;
@@ -1359,7 +1300,6 @@ export type SessionProtocolParsedOutgoingMessage =
   | SessionProtocolParsedResponseMessage
   | SessionProtocolDeltaMessage
   | SessionProtocolEphemeralMessage
-  | SessionProtocolPendingUserMessagesMessage
   | SessionProtocolSubagentActivitiesMessage
   | SessionProtocolClientToolMessage
   | SessionProtocolReadyMessage;
@@ -1428,7 +1368,6 @@ const nonEmptyStringSchema = z
   .string()
   .min(1)
   .refine((value) => value.trim().length > 0);
-const historyEntryIdSchema = nonEmptyStringSchema.transform((value) => value.trim());
 const noticeTitleSchema = nonEmptyStringSchema
   .max(SESSION_PROTOCOL_NOTICE_TITLE_MAX_CHARS)
   .refine(
@@ -1652,7 +1591,6 @@ const sessionProtocolOutgoingRoutingSchema = z
       "ready",
       "session.delta",
       "session.ephemeral",
-      "session.pendingUserMessages",
       "session.subagentActivities",
       "session.clientTool.call",
       "session.clientTool.cancel",
@@ -1713,22 +1651,14 @@ const sessionProtocolInitializeParamsSchema = z
   })
   .strip();
 
-const sessionProtocolUserMessageParamsSchema = z
+const sessionProtocolSendParamsSchema = z
   .object({
     sessionId: nonEmptyStringSchema,
     text: nonEmptyStringSchema,
-    historyEntryId: historyEntryIdSchema.optional(),
+    mode: z.enum(["steer", "queue", "record"]),
+    clientKey: nonEmptyStringSchema.optional(),
   })
   .strip();
-
-const sessionProtocolSteerParamsSchema = z
-  .object({
-    sessionId: nonEmptyStringSchema,
-    text: nonEmptyStringSchema,
-  })
-  .strip();
-
-const sessionProtocolRecordParamsSchema = sessionProtocolUserMessageParamsSchema;
 
 const sessionProtocolExecParamsSchema = z
   .object({
@@ -2207,33 +2137,9 @@ const sessionProtocolMessagePayloadSchema = z.union([
   sessionProtocolDraftAssistantMessageSchema,
 ]) as z.ZodType<SessionProtocolMessagePayload>;
 
-const sessionProtocolTurnOutcomeSchema = z.discriminatedUnion("status", [
-  z
-    .object({
-      status: z.literal("completed"),
-      stopReason: z.enum(["stop", "length", "toolUse"]),
-    })
-    .strip(),
-  z
-    .object({
-      status: z.literal("failed"),
-      stopReason: z.literal("error"),
-      errorMessage: z.string().optional(),
-    })
-    .strip(),
-  z
-    .object({
-      status: z.literal("aborted"),
-      stopReason: z.literal("aborted"),
-    })
-    .strip(),
-  z
-    .object({
-      status: z.literal("blocked"),
-      reason: z.literal("auto-compaction-failed"),
-      message: z.string(),
-    })
-    .strip(),
+const sessionProtocolIdleReasonSchema = z.union([
+  z.object({ status: z.enum(["completed", "interrupted"]) }),
+  z.object({ status: z.enum(["failed", "blocked"]), message: z.string() }),
 ]);
 
 const sessionProtocolMessageSchema = z
@@ -2358,31 +2264,10 @@ const sessionProtocolTimelineItemSchema = z.discriminatedUnion("type", [
 
 const sessionProtocolTimelineSchema = z
   .object({
-    epoch: z.number().int().positive(),
     sequence: z.number().int().nonnegative(),
     items: z.array(sessionProtocolTimelineItemSchema),
   })
-  .strip()
-  .superRefine((timeline, ctx) => {
-    let previousSequence = 0;
-    for (const [index, item] of timeline.items.entries()) {
-      if (item.sequence <= previousSequence) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["items", index, "sequence"],
-          message: "timeline item sequences must be strictly increasing",
-        });
-      }
-      if (item.sequence > timeline.sequence) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["items", index, "sequence"],
-          message: "timeline item sequence exceeds the timeline high-water sequence",
-        });
-      }
-      previousSequence = item.sequence;
-    }
-  });
+  .strip();
 
 const sessionProtocolToolRunBaseSchema = z.object({
   id: nonEmptyStringSchema,
@@ -2500,6 +2385,10 @@ const sessionProtocolAgentRunSchema = z
     workingDirectory: nonEmptyStringSchema,
     createdAt: z.number().finite(),
     externalSessionId: nonEmptyStringSchema.optional(),
+    pendingInput: z
+      .array(z.lazy(() => sessionProtocolPendingUserMessageSchema))
+      .max(64)
+      .optional(),
     run: sessionProtocolAgentRunStateSchema,
     costTotal: z.number().finite(),
     usage: sessionProtocolAgentUsageSchema,
@@ -2541,18 +2430,64 @@ export const sessionProtocolAgentStateSnapshotSchema = z
   })
   .strip();
 
-const sessionProtocolTurnRecordSchema = z.discriminatedUnion("state", [
-  z.object({ userHistoryEntryId: nonEmptyStringSchema, state: z.literal("running") }).strip(),
-  z
-    .object({
-      userHistoryEntryId: nonEmptyStringSchema,
-      state: z.literal("settled"),
-      outcome: sessionProtocolTurnOutcomeSchema,
-    })
-    .strip(),
-]);
+const sessionProtocolPendingUserMessageSchema = z
+  .object({
+    id: nonEmptyStringSchema,
+    mode: z.enum(["queue", "steer", "record"]),
+    text: nonEmptyStringSchema,
+  })
+  .strip();
+
+const sessionProtocolPendingUserMessagesStateSchema = z
+  .object({
+    revision: z.number().int().nonnegative(),
+    messages: z.array(sessionProtocolPendingUserMessageSchema),
+  })
+  .strip()
+  .superRefine((state, ctx) => {
+    const ids = new Set<string>();
+    for (const message of state.messages) {
+      if (ids.has(message.id)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["messages"],
+          message: `duplicate pending user message id '${message.id}'`,
+        });
+      }
+      ids.add(message.id);
+    }
+  }) as z.ZodType<SessionProtocolPendingUserMessagesState>;
+
+// z.record drops the own key "__proto__", which is a valid client key.
+const clientKeysSchema = z.custom<Record<string, string>>(
+  (value) =>
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.entries(value).every(([key, id]) => key.trim() && typeof id === "string" && id.trim()),
+);
+
+const admittedCallSchema: z.ZodType<ToolCall> = modelToolCallSchema.extend({
+  arguments: z.record(z.string(), z.json()),
+});
+const bufferedResultSchema: z.ZodType<ToolResultMessage> = modelToolResultMessageSchema.extend({
+  details: z.json().optional(),
+});
+const pendingCallSchema = z.object({
+  started: z.boolean(),
+  messageId: nonEmptyStringSchema,
+  call: admittedCallSchema,
+  result: bufferedResultSchema.optional(),
+});
+const conversationSchema = z.object({
+  agentState: sessionProtocolAgentStateSnapshotSchema,
+  messages: z.array(sessionProtocolMessageSchema),
+});
 
 export const sessionSnapshotFields = {
+  conversations: z.record(nonEmptyStringSchema, conversationSchema),
+  pendingCalls: z.record(nonEmptyStringSchema, z.array(pendingCallSchema)),
+  incompleteTranscripts: z.array(nonEmptyStringSchema).optional(),
   sessionId: nonEmptyStringSchema,
   attributes: sessionAttributesSchema,
   createdAt: z.number().finite().nonnegative(),
@@ -2565,7 +2500,9 @@ export const sessionSnapshotFields = {
   catalog: sessionProtocolContentCatalogSnapshotSchema,
   executionEnvironment: sessionProtocolExecutionEnvironmentSnapshotSchema,
   messages: z.array(sessionProtocolMessageSchema),
-  turns: z.record(nonEmptyStringSchema, sessionProtocolTurnRecordSchema),
+  idleReason: sessionProtocolIdleReasonSchema.nullable(),
+  pendingUserMessages: sessionProtocolPendingUserMessagesStateSchema,
+  clientKeys: clientKeysSchema,
   timeline: sessionProtocolTimelineSchema,
   tools: z.record(nonEmptyStringSchema, sessionProtocolToolRunSchema),
   operations: z.record(nonEmptyStringSchema, sessionProtocolOperationSchema),
@@ -2573,293 +2510,295 @@ export const sessionSnapshotFields = {
   facets: z.record(nonEmptyStringSchema, sessionProtocolFacetSchema),
 };
 
-const sessionProtocolSnapshotSchema = z
-  .object(sessionSnapshotFields)
-  .strip()
-  .superRefine((snapshot, ctx) => {
-    const messagesById = new Map<string, SessionProtocolMessage>();
-    for (const message of snapshot.messages) {
-      if (messagesById.has(message.id)) {
+// Patches have already passed structural validation. Check their references without
+// parsing and cloning every message in the session again.
+const snapshotReferences = z.custom<SessionProtocolSnapshot>().superRefine((snapshot, ctx) => {
+  const messagesById = new Map<string, SessionProtocolMessage>();
+  for (const message of snapshot.messages) {
+    if (messagesById.has(message.id)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["messages"],
+        message: `duplicate message id '${message.id}'`,
+      });
+    }
+    if (message.message.role === "system") {
+      const isInitialPrompt = message === snapshot.messages[0];
+      const isIntermediate = "metadata" in message.message;
+      if (isInitialPrompt === isIntermediate) {
         ctx.addIssue({
           code: "custom",
           path: ["messages"],
-          message: `duplicate message id '${message.id}'`,
+          message: isInitialPrompt
+            ? "the initial system prompt must not have intermediate metadata"
+            : "intermediate system messages require metadata",
         });
       }
-      if (message.message.role === "system") {
-        const isInitialPrompt = message === snapshot.messages[0];
-        const isIntermediate = "metadata" in message.message;
-        if (isInitialPrompt === isIntermediate) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["messages"],
-            message: isInitialPrompt
-              ? "the initial system prompt must not have intermediate metadata"
-              : "intermediate system messages require metadata",
-          });
-        }
-      }
-      messagesById.set(message.id, message);
     }
-    const checkpoint = snapshot.agentState.usageCheckpoint;
-    if (checkpoint) {
-      if (checkpoint.modelContextKey !== snapshot.agentState.modelContextKey) {
+    messagesById.set(message.id, message);
+  }
+  const checkpoint = snapshot.agentState.usageCheckpoint;
+  if (checkpoint) {
+    if (checkpoint.modelContextKey !== snapshot.agentState.modelContextKey) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["agentState", "usageCheckpoint", "modelContextKey"],
+        message: "usage checkpoint model context key must match agent state",
+      });
+    }
+    const checkpointMessage = messagesById.get(checkpoint.historyEntryId);
+    const checkpointAssistant =
+      checkpointMessage?.message.role === "assistant" && "stopReason" in checkpointMessage.message
+        ? checkpointMessage.message
+        : undefined;
+    if (
+      !checkpointMessage?.modelVisible ||
+      checkpointMessage.state !== "committed" ||
+      !checkpointAssistant ||
+      checkpointAssistant.stopReason === "aborted" ||
+      checkpointAssistant.stopReason === "error"
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["agentState", "usageCheckpoint", "historyEntryId"],
+        message: "usage checkpoint must reference a completed model-visible assistant response",
+      });
+    }
+  }
+
+  const subjectExists = (subject: SessionProtocolSubject): boolean =>
+    subject.type === "session" ||
+    (subject.type === "message" && messagesById.has(subject.id)) ||
+    (subject.type === "tool" && snapshot.tools[subject.id] !== undefined) ||
+    (subject.type === "agent" && snapshot.agents[subject.id] !== undefined) ||
+    (subject.type === "operation" && snapshot.operations[subject.id] !== undefined);
+
+  const timelineIds = new Set<string>();
+  const timelineToolIds = new Set<string>();
+  const timelineOperationIds = new Set<string>();
+  let previousTimelineSequence = 0;
+  for (const item of snapshot.timeline.items) {
+    if (timelineIds.has(item.id)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["timeline", "items"],
+        message: `duplicate timeline item id '${item.id}'`,
+      });
+    }
+    timelineIds.add(item.id);
+    if (item.sequence <= previousTimelineSequence || item.sequence > snapshot.timeline.sequence) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["timeline", "items"],
+        message: `timeline item '${item.id}' has invalid sequence '${item.sequence}'`,
+      });
+    }
+    previousTimelineSequence = item.sequence;
+    if (item.type === "message" && !messagesById.has(item.messageId)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["timeline", "items"],
+        message: `timeline message item '${item.id}' references unknown message '${item.messageId}'`,
+      });
+    }
+    if (item.type === "tool") {
+      if (timelineToolIds.has(item.toolId)) {
         ctx.addIssue({
           code: "custom",
-          path: ["agentState", "usageCheckpoint", "modelContextKey"],
-          message: "usage checkpoint model context key must match agent state",
+          path: ["timeline", "items"],
+          message: `tool '${item.toolId}' has multiple timeline items`,
         });
       }
-      const checkpointMessage = messagesById.get(checkpoint.historyEntryId);
-      const checkpointAssistant =
-        checkpointMessage?.message.role === "assistant" && "stopReason" in checkpointMessage.message
-          ? checkpointMessage.message
+      timelineToolIds.add(item.toolId);
+      if (snapshot.tools[item.toolId] === undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["timeline", "items"],
+          message: `timeline tool item '${item.id}' references unknown tool '${item.toolId}'`,
+        });
+      }
+    }
+    if (item.type === "operation") {
+      if (timelineOperationIds.has(item.operationId)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["timeline", "items"],
+          message: `operation '${item.operationId}' has multiple timeline items`,
+        });
+      }
+      timelineOperationIds.add(item.operationId);
+      if (snapshot.operations[item.operationId] === undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["timeline", "items"],
+          message: `timeline operation item '${item.id}' references unknown operation '${item.operationId}'`,
+        });
+      }
+    }
+    if (item.type === "notice" && !subjectExists(item.notice.subject)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["timeline", "items"],
+        message: `timeline notice '${item.id}' references an unknown ${item.notice.subject.type} subject`,
+      });
+    }
+  }
+
+  for (const [id, operation] of Object.entries(snapshot.operations)) {
+    if (!timelineOperationIds.has(id)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["operations", id],
+        message: `operation '${id}' has no timeline item`,
+      });
+    }
+    if (id !== operation.id) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["operations", id],
+        message: `operation map key '${id}' does not match embedded id '${operation.id}'`,
+      });
+    }
+  }
+
+  for (const [id, tool] of Object.entries(snapshot.tools)) {
+    if (!timelineToolIds.has(id)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["tools", id],
+        message: `tool '${id}' has no timeline item`,
+      });
+    }
+    if (id !== tool.id || id !== tool.toolCallId) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["tools", id],
+        message: `tool map key '${id}' does not match embedded identity`,
+      });
+    }
+    for (const facetId of tool.facetIds) {
+      const facet = snapshot.facets[facetId];
+      if (facet === undefined || facet.subject.type !== "tool" || facet.subject.id !== id) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["tools", id, "facetIds"],
+          message: `tool '${id}' references invalid facet '${facetId}'`,
+        });
+      }
+    }
+    if (tool.status === "streaming") {
+      const originMessage = messagesById.get(tool.origin.messageId);
+      if (
+        originMessage === undefined ||
+        originMessage.state !== "draft" ||
+        originMessage.message.role !== "assistant"
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["tools", id, "origin"],
+          message: `streaming tool '${id}' does not reference a draft assistant message`,
+        });
+      }
+      continue;
+    }
+
+    const callMessage = messagesById.get(tool.call.messageId);
+    if (callMessage === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["tools", id, "call", "messageId"],
+        message: `tool '${id}' references unknown call message '${tool.call.messageId}'`,
+      });
+    } else {
+      const callContent =
+        callMessage.message.role === "assistant"
+          ? callMessage.message.content[tool.call.contentIndex]
           : undefined;
       if (
-        !checkpointMessage?.modelVisible ||
-        checkpointMessage.state !== "committed" ||
-        !checkpointAssistant ||
-        checkpointAssistant.stopReason === "aborted" ||
-        checkpointAssistant.stopReason === "error"
+        typeof callContent !== "object" ||
+        callContent === null ||
+        !("type" in callContent) ||
+        callContent.type !== "toolCall" ||
+        !("id" in callContent) ||
+        callContent.id !== tool.toolCallId ||
+        !("name" in callContent) ||
+        callContent.name !== tool.toolName
       ) {
         ctx.addIssue({
           code: "custom",
-          path: ["agentState", "usageCheckpoint", "historyEntryId"],
-          message: "usage checkpoint must reference a completed model-visible assistant response",
+          path: ["tools", id, "call"],
+          message: `tool '${id}' does not match its call message content`,
         });
       }
     }
-
-    const subjectExists = (subject: SessionProtocolSubject): boolean =>
-      subject.type === "session" ||
-      (subject.type === "message" && messagesById.has(subject.id)) ||
-      (subject.type === "tool" && snapshot.tools[subject.id] !== undefined) ||
-      (subject.type === "agent" && snapshot.agents[subject.id] !== undefined) ||
-      (subject.type === "operation" && snapshot.operations[subject.id] !== undefined);
-
-    const timelineIds = new Set<string>();
-    const timelineSequences = new Set<number>();
-    const timelineToolIds = new Set<string>();
-    const timelineOperationIds = new Set<string>();
-    let previousTimelineSequence = 0;
-    for (const item of snapshot.timeline.items) {
-      if (timelineIds.has(item.id)) {
+    if (tool.resultMessageId !== undefined) {
+      const resultMessage = messagesById.get(tool.resultMessageId);
+      if (resultMessage === undefined) {
         ctx.addIssue({
           code: "custom",
-          path: ["timeline", "items"],
-          message: `duplicate timeline item id '${item.id}'`,
+          path: ["tools", id, "resultMessageId"],
+          message: `tool '${id}' references unknown result message '${tool.resultMessageId}'`,
         });
-      }
-      timelineIds.add(item.id);
-      if (
-        timelineSequences.has(item.sequence) ||
-        item.sequence <= previousTimelineSequence ||
-        item.sequence > snapshot.timeline.sequence
+      } else if (
+        resultMessage.message.role !== "toolResult" ||
+        resultMessage.message.toolCallId !== tool.toolCallId ||
+        resultMessage.message.toolName !== tool.toolName
       ) {
         ctx.addIssue({
           code: "custom",
-          path: ["timeline", "items"],
-          message: `timeline item '${item.id}' has invalid sequence '${item.sequence}'`,
-        });
-      }
-      timelineSequences.add(item.sequence);
-      previousTimelineSequence = item.sequence;
-      if (item.type === "message" && !messagesById.has(item.messageId)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["timeline", "items"],
-          message: `timeline message item '${item.id}' references unknown message '${item.messageId}'`,
-        });
-      }
-      if (item.type === "tool") {
-        if (timelineToolIds.has(item.toolId)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["timeline", "items"],
-            message: `tool '${item.toolId}' has multiple timeline items`,
-          });
-        }
-        timelineToolIds.add(item.toolId);
-        if (snapshot.tools[item.toolId] === undefined) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["timeline", "items"],
-            message: `timeline tool item '${item.id}' references unknown tool '${item.toolId}'`,
-          });
-        }
-      }
-      if (item.type === "operation") {
-        if (timelineOperationIds.has(item.operationId)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["timeline", "items"],
-            message: `operation '${item.operationId}' has multiple timeline items`,
-          });
-        }
-        timelineOperationIds.add(item.operationId);
-        if (snapshot.operations[item.operationId] === undefined) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["timeline", "items"],
-            message: `timeline operation item '${item.id}' references unknown operation '${item.operationId}'`,
-          });
-        }
-      }
-      if (item.type === "notice" && !subjectExists(item.notice.subject)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["timeline", "items"],
-          message: `timeline notice '${item.id}' references an unknown ${item.notice.subject.type} subject`,
+          path: ["tools", id, "resultMessageId"],
+          message: `tool '${id}' does not match its result message`,
         });
       }
     }
+  }
 
-    for (const [id, operation] of Object.entries(snapshot.operations)) {
-      if (!timelineOperationIds.has(id)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["operations", id],
-          message: `operation '${id}' has no timeline item`,
-        });
-      }
-      if (id !== operation.id) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["operations", id],
-          message: `operation map key '${id}' does not match embedded id '${operation.id}'`,
-        });
-      }
+  if (snapshot.lifecycle === "idle" && snapshot.pendingUserMessages.messages.length > 0) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["pendingUserMessages"],
+      message: "idle session has pending input",
+    });
+  }
+  for (const pending of snapshot.pendingUserMessages.messages) {
+    if (messagesById.has(pending.id)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["pendingUserMessages"],
+        message: `pending message '${pending.id}' is already in history`,
+      });
     }
+  }
 
-    for (const [id, tool] of Object.entries(snapshot.tools)) {
-      if (!timelineToolIds.has(id)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["tools", id],
-          message: `tool '${id}' has no timeline item`,
-        });
-      }
-      if (id !== tool.id || id !== tool.toolCallId) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["tools", id],
-          message: `tool map key '${id}' does not match embedded identity`,
-        });
-      }
-      for (const facetId of tool.facetIds) {
-        const facet = snapshot.facets[facetId];
-        if (facet === undefined || facet.subject.type !== "tool" || facet.subject.id !== id) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["tools", id, "facetIds"],
-            message: `tool '${id}' references invalid facet '${facetId}'`,
-          });
-        }
-      }
-      if (tool.status === "streaming") {
-        const originMessage = messagesById.get(tool.origin.messageId);
-        if (
-          originMessage === undefined ||
-          originMessage.state !== "draft" ||
-          originMessage.message.role !== "assistant"
-        ) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["tools", id, "origin"],
-            message: `streaming tool '${id}' does not reference a draft assistant message`,
-          });
-        }
-        continue;
-      }
-
-      const callMessage = messagesById.get(tool.call.messageId);
-      if (callMessage === undefined) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["tools", id, "call", "messageId"],
-          message: `tool '${id}' references unknown call message '${tool.call.messageId}'`,
-        });
-      } else {
-        const callContent =
-          callMessage.message.role === "assistant"
-            ? callMessage.message.content[tool.call.contentIndex]
-            : undefined;
-        if (
-          typeof callContent !== "object" ||
-          callContent === null ||
-          !("type" in callContent) ||
-          callContent.type !== "toolCall" ||
-          !("id" in callContent) ||
-          callContent.id !== tool.toolCallId ||
-          !("name" in callContent) ||
-          callContent.name !== tool.toolName
-        ) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["tools", id, "call"],
-            message: `tool '${id}' does not match its call message content`,
-          });
-        }
-      }
-      if (tool.resultMessageId !== undefined) {
-        const resultMessage = messagesById.get(tool.resultMessageId);
-        if (resultMessage === undefined) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["tools", id, "resultMessageId"],
-            message: `tool '${id}' references unknown result message '${tool.resultMessageId}'`,
-          });
-        } else if (
-          resultMessage.message.role !== "toolResult" ||
-          resultMessage.message.toolCallId !== tool.toolCallId ||
-          resultMessage.message.toolName !== tool.toolName
-        ) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["tools", id, "resultMessageId"],
-            message: `tool '${id}' does not match its result message`,
-          });
-        }
-      }
+  for (const [id, agent] of Object.entries(snapshot.agents)) {
+    if (id !== agent.id) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["agents", id],
+        message: `agent map key '${id}' does not match embedded id '${agent.id}'`,
+      });
     }
+  }
 
-    for (const [id, turn] of Object.entries(snapshot.turns)) {
-      if (id !== turn.userHistoryEntryId) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["turns", id],
-          message: `turn map key '${id}' does not match embedded user history entry id '${turn.userHistoryEntryId}'`,
-        });
-      }
+  for (const [id, facet] of Object.entries(snapshot.facets)) {
+    if (id !== facet.id) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["facets", id],
+        message: `facet map key '${id}' does not match embedded id '${facet.id}'`,
+      });
     }
+    if (!subjectExists(facet.subject)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["facets", id, "subject"],
+        message: `facet '${id}' references unknown ${facet.subject.type} subject`,
+      });
+    }
+  }
+});
 
-    for (const [id, agent] of Object.entries(snapshot.agents)) {
-      if (id !== agent.id) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["agents", id],
-          message: `agent map key '${id}' does not match embedded id '${agent.id}'`,
-        });
-      }
-    }
-
-    for (const [id, facet] of Object.entries(snapshot.facets)) {
-      if (id !== facet.id) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["facets", id],
-          message: `facet map key '${id}' does not match embedded id '${facet.id}'`,
-        });
-      }
-      if (!subjectExists(facet.subject)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["facets", id, "subject"],
-          message: `facet '${id}' references unknown ${facet.subject.type} subject`,
-        });
-      }
-    }
-  }) as z.ZodType<SessionProtocolSnapshot>;
+const sessionProtocolSnapshotSchema = z.object(sessionSnapshotFields).pipe(snapshotReferences);
 
 const sessionProtocolDeltaCauseSchema = z.union([
   z
@@ -2881,15 +2820,55 @@ const sessionProtocolDeltaCauseSchema = z.union([
   z
     .object({
       type: z.literal("compaction"),
-      previousEpoch: z.number().int().positive(),
-      epoch: z.number().int().positive(),
       kind: z.enum(["auto", "manual"]),
     })
     .strip(),
   z.object({ type: z.literal("resync") }).strip(),
 ]);
 
+const conversationChangeSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("configuration.set"),
+    bootstrap: sessionProtocolBootstrapSnapshotSchema,
+    catalog: sessionProtocolContentCatalogSnapshotSchema,
+  }),
+  z.object({
+    type: z.literal("tool.started"),
+    agentId: nonEmptyStringSchema,
+    toolCallId: nonEmptyStringSchema,
+  }),
+  z.object({
+    type: z.literal("context.compacted"),
+    through: nonEmptyStringSchema,
+    summary: sessionProtocolMessageSchema,
+  }),
+  z.object({
+    type: z.literal("agent.messages"),
+    agentId: nonEmptyStringSchema,
+    agentState: sessionProtocolAgentStateSnapshotSchema,
+    messages: z.array(sessionProtocolMessageSchema),
+    through: nonEmptyStringSchema.optional(),
+  }),
+  z.object({
+    type: z.literal("tool.admitted"),
+    agentId: nonEmptyStringSchema,
+    messageId: nonEmptyStringSchema,
+    call: admittedCallSchema,
+  }),
+  z.object({
+    type: z.literal("tool.buffered"),
+    agentId: nonEmptyStringSchema,
+    messageId: nonEmptyStringSchema,
+    result: bufferedResultSchema,
+  }),
+  z.object({
+    type: z.literal("tool.settled"),
+    agentId: nonEmptyStringSchema,
+    ids: z.array(nonEmptyStringSchema),
+  }),
+]);
 const sessionProtocolChangeSchema = z.discriminatedUnion("type", [
+  ...conversationChangeSchema.options,
   z
     .object({
       type: z.literal("agent-state.set"),
@@ -2916,10 +2895,29 @@ const sessionProtocolChangeSchema = z.discriminatedUnion("type", [
     .strip(),
   z
     .object({
-      type: z.literal("turn.set"),
-      turn: sessionProtocolTurnRecordSchema,
+      type: z.literal("idle-reason.set"),
+      idleReason: sessionProtocolIdleReasonSchema.nullable(),
     })
     .strip(),
+  z
+    .object({
+      type: z.literal("pending.set"),
+      pendingUserMessages: sessionProtocolPendingUserMessagesStateSchema,
+    })
+    .strip(),
+  z
+    .object({
+      type: z.literal("client-key.set"),
+      clientKey: nonEmptyStringSchema,
+      messageId: nonEmptyStringSchema,
+    })
+    .strip(),
+  z.object({
+    type: z.literal("message.insert"),
+    after: nonEmptyStringSchema,
+    message: sessionProtocolMessageSchema,
+  }),
+  z.object({ type: z.literal("agent.remove"), id: nonEmptyStringSchema }),
   z
     .object({
       type: z.literal("message.append"),
@@ -2956,7 +2954,6 @@ const sessionProtocolChangeSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("timeline.advance"),
-      epoch: z.number().int().positive(),
       sequence: z.number().int().positive(),
     })
     .strip(),
@@ -2980,20 +2977,8 @@ const sessionProtocolChangeSchema = z.discriminatedUnion("type", [
     .strip(),
   z
     .object({
-      type: z.literal("operation.remove"),
-      id: nonEmptyStringSchema,
-    })
-    .strip(),
-  z
-    .object({
       type: z.literal("agent.set"),
       agent: sessionProtocolAgentRunSchema,
-    })
-    .strip(),
-  z
-    .object({
-      type: z.literal("agent.remove"),
-      id: nonEmptyStringSchema,
     })
     .strip(),
   z
@@ -3025,7 +3010,7 @@ const sessionProtocolDeltaSchema = z.discriminatedUnion("type", [
     .strip(),
 ]) as z.ZodType<SessionProtocolDelta>;
 
-const sessionProtocolDeltaMessageSchema = z
+export const sessionProtocolDeltaMessageSchema = z
   .object({
     version: z.literal(SESSION_PROTOCOL_VERSION),
     type: z.literal("session.delta"),
@@ -3080,18 +3065,25 @@ const sessionProtocolDeltaMessageSchema = z
         message: "snapshot.reset revision must equal toRevision",
       });
     }
-    if (message.cause.type === "compaction") {
-      if (
-        message.delta.type !== "snapshot.reset" ||
-        message.cause.epoch !== message.cause.previousEpoch + 1 ||
-        message.delta.snapshot.timeline.epoch !== message.cause.epoch
-      ) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["cause"],
-          message: "compaction cause must reset the snapshot to the next timeline epoch",
-        });
-      }
+    if (
+      message.delta.type === "snapshot.reset" &&
+      message.delta.snapshot.sessionId !== message.sessionId
+    )
+      ctx.addIssue({
+        code: "custom",
+        path: ["delta", "snapshot", "sessionId"],
+        message: "snapshot.reset session id mismatch",
+      });
+    const handoffs =
+      message.delta.type === "snapshot.patch"
+        ? message.delta.changes.filter((change) => change.type === "context.compacted").length
+        : 0;
+    if (message.cause.type === "compaction" ? handoffs !== 1 : handoffs !== 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["cause"],
+        message: "compaction must advance to the next context window",
+      });
     }
   });
 
@@ -3123,7 +3115,6 @@ const sessionProtocolFeedbackEventSchema = z
 const sessionProtocolEphemeralTimelineEventSchema = z
   .object({
     type: z.literal("timeline.item"),
-    epoch: z.number().int().positive(),
     item: sessionProtocolTimelineItemSchema.refine(
       (item) => item.type === "notice",
       "ephemeral timeline items must be notices",
@@ -3143,43 +3134,6 @@ const sessionProtocolEphemeralMessageSchema = z
     type: z.literal("session.ephemeral"),
     sessionId: nonEmptyStringSchema,
     event: sessionProtocolEphemeralEventSchema,
-  })
-  .strip();
-
-const sessionProtocolPendingUserMessageSchema = z
-  .object({
-    id: nonEmptyStringSchema,
-    mode: z.enum(["queue", "steer"]),
-    text: nonEmptyStringSchema,
-  })
-  .strip();
-
-const sessionProtocolPendingUserMessagesStateSchema = z
-  .object({
-    revision: z.number().int().positive(),
-    messages: z.array(sessionProtocolPendingUserMessageSchema),
-  })
-  .strip()
-  .superRefine((state, ctx) => {
-    const ids = new Set<string>();
-    for (const message of state.messages) {
-      if (ids.has(message.id)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["messages"],
-          message: `duplicate pending user message id '${message.id}'`,
-        });
-      }
-      ids.add(message.id);
-    }
-  }) as z.ZodType<SessionProtocolPendingUserMessagesState>;
-
-const sessionProtocolPendingUserMessagesMessageSchema = z
-  .object({
-    version: z.literal(SESSION_PROTOCOL_VERSION),
-    type: z.literal("session.pendingUserMessages"),
-    sessionId: nonEmptyStringSchema,
-    state: sessionProtocolPendingUserMessagesStateSchema,
   })
   .strip();
 
@@ -3324,7 +3278,6 @@ const sessionProtocolCreateResultSchema = z
 const sessionProtocolObserveResultSchema = z
   .object({
     snapshot: sessionProtocolSnapshotSchema,
-    pendingUserMessages: sessionProtocolPendingUserMessagesStateSchema,
     subagentActivities: sessionProtocolSubagentActivitiesStateSchema,
   })
   .strip();
@@ -3348,33 +3301,12 @@ const sessionProtocolListResultSchema = z
   })
   .strip();
 
-const sessionProtocolSubmitResultSchema = z
-  .object({
-    turn: sessionProtocolTurnOutcomeSchema,
-  })
-  .strip();
-
-const sessionProtocolTurnResultSchema = sessionProtocolSubmitResultSchema;
-
-const sessionProtocolRetryResultSchema = sessionProtocolTurnResultSchema;
-
-const sessionProtocolSubmitWithUserResultSchema = sessionProtocolTurnResultSchema
-  .extend({
-    response: z.string(),
-    userHistoryEntryId: nonEmptyStringSchema,
-  })
-  .strip();
+const sessionProtocolSendResultSchema = z.object({ messageId: nonEmptyStringSchema });
+const sessionProtocolRetryResultSchema = z.object({});
 
 const sessionProtocolCancelPendingMessagesResultSchema = z
   .object({
     cancelled: z.array(sessionProtocolPendingUserMessageSchema),
-  })
-  .strip();
-
-const sessionProtocolRecordResultSchema = z
-  .object({
-    snapshot: sessionProtocolSnapshotSchema,
-    userHistoryEntryId: nonEmptyStringSchema,
   })
   .strip();
 
@@ -3406,7 +3338,7 @@ const sessionProtocolSampleResultSchema = z
 const sessionProtocolInterruptResultSchema = z
   .object({
     interrupted: z.boolean(),
-    isTurnRunning: z.boolean(),
+    cancelled: z.array(sessionProtocolPendingUserMessageSchema),
   })
   .strip();
 
@@ -3595,26 +3527,6 @@ export function createSessionProtocolEphemeralMessage(options: {
   return parsedMessage.data as SessionProtocolEphemeralMessage;
 }
 
-export function createSessionProtocolPendingUserMessagesMessage(options: {
-  sessionId: string;
-  state: SessionProtocolPendingUserMessagesState;
-}): SessionProtocolPendingUserMessagesMessage {
-  const message = {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.pendingUserMessages",
-    sessionId: options.sessionId,
-    state: options.state,
-  };
-  const parsedMessage = sessionProtocolPendingUserMessagesMessageSchema.safeParse(message);
-  if (!parsedMessage.success) {
-    throw new Error(
-      `session protocol pending user messages message is invalid: ${formatZodError(parsedMessage.error)}`,
-    );
-  }
-
-  return parsedMessage.data as SessionProtocolPendingUserMessagesMessage;
-}
-
 export function applySessionProtocolSubagentActivitiesMessage(
   state: SessionProtocolSubagentActivitiesState,
   message: SessionProtocolSubagentActivitiesMessage,
@@ -3656,23 +3568,6 @@ export function createSessionProtocolSubagentActivitiesMessage(options: {
   return parsedMessage.data as SessionProtocolSubagentActivitiesMessage;
 }
 
-function validateSnapshotResetCause(
-  snapshot: SessionProtocolSnapshot,
-  message: SessionProtocolDeltaMessage,
-): void {
-  if (message.delta.type !== "snapshot.reset") {
-    return;
-  }
-  if (
-    message.cause.type === "compaction" &&
-    message.cause.previousEpoch !== snapshot.timeline.epoch
-  ) {
-    throw new Error(
-      `compaction delta previous epoch ${message.cause.previousEpoch} does not match current timeline epoch ${snapshot.timeline.epoch}`,
-    );
-  }
-}
-
 export function applySessionProtocolDelta(
   snapshot: SessionProtocolSnapshot,
   message: SessionProtocolDeltaMessage,
@@ -3684,7 +3579,6 @@ export function applySessionProtocolDelta(
   }
 
   if (message.delta.type === "snapshot.reset") {
-    validateSnapshotResetCause(snapshot, message);
     return structuredClone(message.delta.snapshot);
   }
 
@@ -3694,21 +3588,74 @@ export function applySessionProtocolDelta(
     );
   }
 
-  const contentAppendSnapshot = applyContentAppendDelta(snapshot, message);
-  if (contentAppendSnapshot) {
-    return contentAppendSnapshot;
-  }
-
-  const structurallySharedSnapshot = applyStructurallySharedPatch(snapshot, message);
-  if (structurallySharedSnapshot) {
-    validateAppliedSnapshotChanges(snapshot, structurallySharedSnapshot, message.delta.changes);
-    return structurallySharedSnapshot;
-  }
-
-  const next = structuredClone(snapshot);
-  next.revision = message.toRevision;
+  const next = { ...snapshot, revision: message.toRevision };
   for (const change of message.delta.changes) {
     switch (change.type) {
+      case "configuration.set":
+        next.catalog = structuredClone(change.catalog);
+        next.bootstrap = structuredClone(change.bootstrap);
+        break;
+      case "context.compacted":
+        if (next.messages === snapshot.messages) next.messages = [...snapshot.messages];
+        compactConversation(next.messages, change.through, change.summary);
+        break;
+      case "agent.messages": {
+        if (next.conversations === snapshot.conversations)
+          next.conversations = { ...snapshot.conversations };
+        const conversations = next.conversations;
+        const messages = [...(conversations[change.agentId]?.messages ?? [])];
+        if (change.through) {
+          if (change.messages.length !== 1) throw new Error("expected one handoff");
+          compactConversation(messages, change.through, change.messages[0]!);
+        } else {
+          for (const entry of change.messages) {
+            const index = messages.findIndex((m) => m.id === entry.id);
+            if (index < 0) messages.push(structuredClone(entry));
+            else messages[index] = structuredClone(entry);
+          }
+        }
+        conversations[change.agentId] = {
+          agentState: structuredClone(change.agentState),
+          messages,
+        };
+        break;
+      }
+      case "tool.admitted":
+      case "tool.started":
+      case "tool.buffered":
+      case "tool.settled": {
+        const { agentId } = change;
+        let calls = [...(next.pendingCalls[agentId] ?? [])];
+        if (change.type === "tool.admitted") {
+          if (calls.some((c) => c.call.id === change.call.id))
+            throw new Error("duplicate admitted tool call");
+          calls.push({
+            messageId: change.messageId,
+            call: structuredClone(change.call),
+            started: false,
+          });
+        } else if (change.type === "tool.settled") {
+          calls = calls.filter((c) => !change.ids.includes(c.call.id));
+        } else {
+          const id = change.type === "tool.started" ? change.toolCallId : change.result.toolCallId;
+          const index = calls.findIndex((item) => item.call.id === id);
+          const call = calls[index];
+          if (!call || call.result) throw new Error(`unexpected ${change.type} for '${id}'`);
+          if (change.type === "tool.started") {
+            if (call.started) throw new Error(`tool '${id}' already started`);
+            calls[index] = { ...call, started: true };
+          } else {
+            if (call.messageId !== change.messageId)
+              throw new Error("tool result belongs to another response");
+            calls[index] = { ...call, result: structuredClone(change.result) };
+          }
+        }
+        if (next.pendingCalls === snapshot.pendingCalls)
+          next.pendingCalls = { ...snapshot.pendingCalls };
+        if (calls.length) next.pendingCalls[agentId] = calls;
+        else delete next.pendingCalls[agentId];
+        break;
+      }
       case "agent-state.set":
         next.agentState = structuredClone(change.agentState);
         break;
@@ -3721,13 +3668,29 @@ export function applySessionProtocolDelta(
       case "settings.set":
         next.settings = structuredClone(change.settings);
         break;
-      case "turn.set":
-        setSessionProtocolTurn(next.turns, change.turn);
+      case "idle-reason.set":
+        next.idleReason = structuredClone(change.idleReason);
         break;
+      case "pending.set":
+        next.pendingUserMessages = structuredClone(change.pendingUserMessages);
+        break;
+      case "client-key.set":
+        if (next.clientKeys === snapshot.clientKeys) next.clientKeys = { ...snapshot.clientKeys };
+        setClientKey(next.clientKeys, change.clientKey, change.messageId);
+        break;
+      case "message.insert": {
+        const index = next.messages.findIndex((entry) => entry.id === change.after);
+        if (index < 0) throw new Error("missing message predecessor");
+        if (next.messages === snapshot.messages) next.messages = [...snapshot.messages];
+        next.messages.splice(index + 1, 0, structuredClone(change.message));
+        break;
+      }
       case "message.append":
+        if (next.messages === snapshot.messages) next.messages = [...snapshot.messages];
         next.messages.push(structuredClone(change.message));
         break;
       case "message.replace": {
+        if (next.messages === snapshot.messages) next.messages = [...snapshot.messages];
         const index = next.messages.findIndex((entry) => entry.id === change.message.id);
         if (index === -1) {
           next.messages.push(structuredClone(change.message));
@@ -3737,10 +3700,13 @@ export function applySessionProtocolDelta(
         break;
       }
       case "message.content.append": {
+        if (next.messages === snapshot.messages) next.messages = [...snapshot.messages];
         appendMessageContent(next, change);
         break;
       }
       case "timeline.append":
+        if (next.timeline === snapshot.timeline)
+          next.timeline = { ...snapshot.timeline, items: [...snapshot.timeline.items] };
         if (change.item.sequence <= next.timeline.sequence) {
           throw new Error(
             `timeline append sequence ${change.item.sequence} must exceed current timeline sequence ${next.timeline.sequence}`,
@@ -3750,12 +3716,13 @@ export function applySessionProtocolDelta(
         next.timeline.sequence = change.item.sequence;
         break;
       case "timeline.remove":
+        if (next.timeline === snapshot.timeline)
+          next.timeline = { ...snapshot.timeline, items: [...snapshot.timeline.items] };
         next.timeline.items = next.timeline.items.filter((item) => item.id !== change.id);
         break;
       case "timeline.advance":
-        if (next.timeline.epoch !== change.epoch) {
-          throw new Error("timeline advance epoch does not match the active epoch");
-        }
+        if (next.timeline === snapshot.timeline)
+          next.timeline = { ...snapshot.timeline, items: [...snapshot.timeline.items] };
         if (change.sequence <= next.timeline.sequence) {
           throw new Error(
             `timeline advance sequence ${change.sequence} must exceed current timeline sequence ${next.timeline.sequence}`,
@@ -3764,27 +3731,31 @@ export function applySessionProtocolDelta(
         next.timeline.sequence = change.sequence;
         break;
       case "tool.set":
+        if (next.tools === snapshot.tools) next.tools = { ...snapshot.tools };
         next.tools[change.tool.id] = structuredClone(change.tool);
         break;
       case "tool.remove":
+        if (next.tools === snapshot.tools) next.tools = { ...snapshot.tools };
         delete next.tools[change.id];
         break;
       case "operation.set":
+        if (next.operations === snapshot.operations) next.operations = { ...snapshot.operations };
         next.operations[change.operation.id] = structuredClone(change.operation);
         break;
-      case "operation.remove":
-        delete next.operations[change.id];
-        break;
-      case "agent.set":
-        next.agents[change.agent.id] = structuredClone(change.agent);
-        break;
       case "agent.remove":
+        if (next.agents === snapshot.agents) next.agents = { ...snapshot.agents };
         delete next.agents[change.id];
         break;
+      case "agent.set":
+        if (next.agents === snapshot.agents) next.agents = { ...snapshot.agents };
+        next.agents[change.agent.id] = structuredClone(change.agent);
+        break;
       case "facet.set":
+        if (next.facets === snapshot.facets) next.facets = { ...snapshot.facets };
         next.facets[change.facet.id] = structuredClone(change.facet);
         break;
       case "facet.remove":
+        if (next.facets === snapshot.facets) next.facets = { ...snapshot.facets };
         delete next.facets[change.id];
         break;
     }
@@ -3792,6 +3763,21 @@ export function applySessionProtocolDelta(
 
   validateAppliedSnapshotChanges(snapshot, next, message.delta.changes);
   return next;
+}
+
+function compactConversation(
+  messages: SessionProtocolMessage[],
+  through: string,
+  summary: SessionProtocolMessage,
+) {
+  const end = messages.findIndex((m) => m.id === through && m.modelVisible);
+  if (end < 0) throw new Error("unknown handoff boundary");
+  for (let i = 0; i <= end; i++) {
+    const entry = messages[i]!;
+    if (entry.id !== "system" && entry.modelVisible)
+      messages[i] = { ...entry, modelVisible: false };
+  }
+  messages.splice(end + 1, 0, structuredClone(summary));
 }
 
 function validateAppliedSnapshotChanges(
@@ -3802,7 +3788,7 @@ function validateAppliedSnapshotChanges(
   if (!changes.some((change) => changeCanInvalidateSnapshot(previous, change))) {
     return;
   }
-  const parsed = sessionProtocolSnapshotSchema.safeParse(snapshot);
+  const parsed = snapshotReferences.safeParse(snapshot);
   if (!parsed.success) {
     throw new Error(`session delta produced an invalid snapshot: ${formatZodError(parsed.error)}`);
   }
@@ -3813,10 +3799,10 @@ function changeCanInvalidateSnapshot(
   change: SessionProtocolChange,
 ): boolean {
   switch (change.type) {
-    case "lifecycle.set":
     case "cost.set":
     case "settings.set":
-    case "turn.set":
+    case "idle-reason.set":
+    case "client-key.set":
     case "agent.set":
       return false;
     case "tool.set": {
@@ -3827,17 +3813,30 @@ function changeCanInvalidateSnapshot(
       const previous = snapshot.facets[change.facet.id];
       return !previous || !hasSameFacetSubject(previous, change.facet);
     }
+    case "lifecycle.set":
+    case "pending.set":
+      return true;
+    case "configuration.set":
+    case "tool.started":
+    case "tool.admitted":
+    case "tool.buffered":
+    case "tool.settled":
+    case "agent.messages":
+      return false;
+    case "context.compacted":
     case "agent-state.set":
     case "message.append":
+    case "message.insert":
+    case "agent.remove":
     case "message.replace":
+      return true;
     case "message.content.append":
+      return false;
     case "timeline.append":
     case "timeline.remove":
     case "timeline.advance":
     case "tool.remove":
     case "operation.set":
-    case "operation.remove":
-    case "agent.remove":
     case "facet.remove":
       return true;
   }
@@ -3880,221 +3879,28 @@ function hasSameFacetSubject(previous: SessionProtocolFacet, facet: SessionProto
   );
 }
 
-function setSessionProtocolTurn(
-  turns: SessionProtocolSnapshot["turns"],
-  turn: SessionProtocolTurnRecord,
-): void {
-  const previous = Object.hasOwn(turns, turn.userHistoryEntryId)
-    ? turns[turn.userHistoryEntryId]
-    : undefined;
-  if (previous?.state === "settled" && JSON.stringify(previous) !== JSON.stringify(turn)) {
-    throw new Error(`settled turn '${turn.userHistoryEntryId}' cannot be changed`);
+function setClientKey(keys: Record<string, string>, clientKey: string, messageId: string): void {
+  if (Object.hasOwn(keys, clientKey) && keys[clientKey] !== messageId) {
+    throw new Error(`client key '${clientKey}' is already bound to another message`);
   }
-  Object.defineProperty(turns, turn.userHistoryEntryId, {
+  Object.defineProperty(keys, clientKey, {
     configurable: true,
     enumerable: true,
-    value: structuredClone(turn),
+    value: messageId,
     writable: true,
   });
-}
-
-function applyStructurallySharedPatch(
-  snapshot: SessionProtocolSnapshot,
-  message: SessionProtocolDeltaMessage,
-): SessionProtocolSnapshot | undefined {
-  if (message.delta.type !== "snapshot.patch") {
-    return undefined;
-  }
-
-  const topLevelChanges: Partial<
-    Pick<SessionProtocolSnapshot, "agentState" | "lifecycle" | "costTotal" | "settings">
-  > = {};
-  let nextMessages: SessionProtocolSnapshot["messages"] | undefined;
-  let nextTimeline: SessionProtocolSnapshot["timeline"] | undefined;
-  let nextTurns: SessionProtocolSnapshot["turns"] | undefined;
-  let nextTools: SessionProtocolSnapshot["tools"] | undefined;
-  let nextOperations: SessionProtocolSnapshot["operations"] | undefined;
-  let nextAgents: SessionProtocolSnapshot["agents"] | undefined;
-  let nextFacets: SessionProtocolSnapshot["facets"] | undefined;
-
-  const cloneMessages = () => {
-    nextMessages ??= [...snapshot.messages];
-    return nextMessages;
-  };
-  const cloneTimeline = () => {
-    nextTimeline ??= { ...snapshot.timeline, items: [...snapshot.timeline.items] };
-    return nextTimeline;
-  };
-  const cloneTurns = () => {
-    nextTurns ??= { ...snapshot.turns };
-    return nextTurns;
-  };
-  const cloneTools = () => {
-    nextTools ??= { ...snapshot.tools };
-    return nextTools;
-  };
-  const cloneOperations = () => {
-    nextOperations ??= { ...snapshot.operations };
-    return nextOperations;
-  };
-  const cloneAgents = () => {
-    nextAgents ??= { ...snapshot.agents };
-    return nextAgents;
-  };
-  const cloneFacets = () => {
-    nextFacets ??= { ...snapshot.facets };
-    return nextFacets;
-  };
-
-  for (const change of message.delta.changes) {
-    switch (change.type) {
-      case "agent-state.set":
-        topLevelChanges.agentState = structuredClone(change.agentState);
-        break;
-      case "lifecycle.set":
-        topLevelChanges.lifecycle = change.lifecycle;
-        break;
-      case "cost.set":
-        topLevelChanges.costTotal = change.costTotal;
-        break;
-      case "settings.set":
-        topLevelChanges.settings = structuredClone(change.settings);
-        break;
-      case "turn.set":
-        setSessionProtocolTurn(cloneTurns(), change.turn);
-        break;
-      case "message.append":
-        cloneMessages().push(structuredClone(change.message));
-        break;
-      case "message.replace": {
-        const messages = cloneMessages();
-        const index = messages.findIndex((entry) => entry.id === change.message.id);
-        if (index === -1) {
-          messages.push(structuredClone(change.message));
-        } else {
-          messages[index] = structuredClone(change.message);
-        }
-        break;
-      }
-      case "timeline.append": {
-        const timeline = cloneTimeline();
-        if (change.item.sequence <= timeline.sequence) {
-          throw new Error(
-            `timeline append sequence ${change.item.sequence} must exceed current timeline sequence ${timeline.sequence}`,
-          );
-        }
-        timeline.items.push(structuredClone(change.item));
-        timeline.sequence = change.item.sequence;
-        break;
-      }
-      case "timeline.advance": {
-        const timeline = cloneTimeline();
-        if (timeline.epoch !== change.epoch) {
-          throw new Error("timeline advance epoch does not match the active epoch");
-        }
-        if (change.sequence <= timeline.sequence) {
-          throw new Error(
-            `timeline advance sequence ${change.sequence} must exceed current timeline sequence ${timeline.sequence}`,
-          );
-        }
-        timeline.sequence = change.sequence;
-        break;
-      }
-      case "tool.set":
-        cloneTools()[change.tool.id] = structuredClone(change.tool);
-        break;
-      case "tool.remove":
-        delete cloneTools()[change.id];
-        break;
-      case "operation.set":
-        cloneOperations()[change.operation.id] = structuredClone(change.operation);
-        break;
-      case "operation.remove":
-        delete cloneOperations()[change.id];
-        break;
-      case "agent.set":
-        cloneAgents()[change.agent.id] = structuredClone(change.agent);
-        break;
-      case "agent.remove":
-        delete cloneAgents()[change.id];
-        break;
-      case "facet.set":
-        cloneFacets()[change.facet.id] = structuredClone(change.facet);
-        break;
-      case "facet.remove":
-        delete cloneFacets()[change.id];
-        break;
-      default:
-        return undefined;
-    }
-  }
-
-  return {
-    ...snapshot,
-    ...topLevelChanges,
-    revision: message.toRevision,
-    ...(nextMessages ? { messages: nextMessages } : {}),
-    ...(nextTimeline ? { timeline: nextTimeline } : {}),
-    ...(nextTurns ? { turns: nextTurns } : {}),
-    ...(nextTools ? { tools: nextTools } : {}),
-    ...(nextOperations ? { operations: nextOperations } : {}),
-    ...(nextAgents ? { agents: nextAgents } : {}),
-    ...(nextFacets ? { facets: nextFacets } : {}),
-  };
-}
-
-function applyContentAppendDelta(
-  snapshot: SessionProtocolSnapshot,
-  message: SessionProtocolDeltaMessage,
-): SessionProtocolSnapshot | undefined {
-  if (
-    message.delta.type !== "snapshot.patch" ||
-    message.delta.changes.length !== 1 ||
-    message.delta.changes[0]?.type !== "message.content.append"
-  ) {
-    return undefined;
-  }
-
-  const change = message.delta.changes[0];
-  const messageIndex = snapshot.messages.findIndex((entry) => entry.id === change.messageId);
-  if (messageIndex === -1) {
-    throw new Error(`message.content.append targets unknown message '${change.messageId}'`);
-  }
-
-  const target = snapshot.messages[messageIndex]!;
-  if (target.message.role !== "assistant" || !Array.isArray(target.message.content)) {
-    throw new Error(`message.content.append targets non-assistant message '${change.messageId}'`);
-  }
-  if (target.state !== "draft") {
-    throw new Error(`message.content.append targets non-draft message '${change.messageId}'`);
-  }
-
-  const nextMessages = [...snapshot.messages];
-  const nextTarget: SessionProtocolMessage = {
-    ...target,
-    message: {
-      ...target.message,
-      content: target.message.content.map((item) => ({ ...item })),
-    },
-  };
-  nextMessages[messageIndex] = nextTarget;
-  const next: SessionProtocolSnapshot = {
-    ...snapshot,
-    revision: message.toRevision,
-    messages: nextMessages,
-  };
-  appendMessageContent(next, change);
-  return next;
 }
 
 function appendMessageContent(
   snapshot: SessionProtocolSnapshot,
   change: Extract<SessionProtocolChange, { type: "message.content.append" }>,
 ): void {
-  const entry = snapshot.messages.find((message) => message.id === change.messageId);
-  if (!entry) {
+  const index = snapshot.messages.findLastIndex((message) => message.id === change.messageId);
+  if (index < 0) {
     throw new Error(`message.content.append targets unknown message '${change.messageId}'`);
   }
+  const entry = structuredClone(snapshot.messages[index]!);
+  snapshot.messages[index] = entry;
   const message = entry.message;
   if (message.role !== "assistant" || !Array.isArray(message.content)) {
     throw new Error(`message.content.append targets non-assistant message '${change.messageId}'`);
@@ -4428,10 +4234,6 @@ export function parseSessionProtocolOutgoingLine(line: string): SessionProtocolO
     return parseSessionProtocolEphemeralMessage(parsed);
   }
 
-  if (routing.data.type === "session.pendingUserMessages") {
-    return parseSessionProtocolPendingUserMessagesMessage(parsed);
-  }
-
   if (routing.data.type === "session.subagentActivities") {
     return parseSessionProtocolSubagentActivitiesMessage(parsed);
   }
@@ -4475,21 +4277,9 @@ export function validateSessionProtocolParams(
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolUnobserveParams>;
 export function validateSessionProtocolParams(
-  method: "session.record",
+  method: "session.send",
   params: unknown,
-): SessionProtocolParamsValidationResult<SessionProtocolRecordParams>;
-export function validateSessionProtocolParams(
-  method: "session.submit",
-  params: unknown,
-): SessionProtocolParamsValidationResult<SessionProtocolSubmitParams>;
-export function validateSessionProtocolParams(
-  method: "session.queue",
-  params: unknown,
-): SessionProtocolParamsValidationResult<SessionProtocolQueueParams>;
-export function validateSessionProtocolParams(
-  method: "session.steer",
-  params: unknown,
-): SessionProtocolParamsValidationResult<SessionProtocolSteerParams>;
+): SessionProtocolParamsValidationResult<SessionProtocolSendParams>;
 export function validateSessionProtocolParams(
   method: "session.cancelPendingMessages",
   params: unknown,
@@ -4595,13 +4385,12 @@ export function validateSessionProtocolParams(
       return validateSessionIdParams("session.observe", params);
     case "session.unobserve":
       return validateSessionIdParams("session.unobserve", params);
-    case "session.record":
-      return validateRecordParams(params);
-    case "session.submit":
-    case "session.queue":
-      return validateUserMessageParams(method, params);
-    case "session.steer":
-      return validateSteerParams(params);
+    case "session.send": {
+      const parsed = sessionProtocolSendParamsSchema.safeParse(params);
+      return parsed.success
+        ? { ok: true, value: parsed.data }
+        : invalidParams(formatZodError(parsed.error));
+    }
     case "session.exec":
       return validateExecParams(params);
     case "session.cancelExec":
@@ -4692,14 +4481,10 @@ export function validateSessionProtocolResult(
       return validateResult(method, result, sessionProtocolClientToolResultResultSchema);
     case "session.list":
       return validateResult(method, result, sessionProtocolListResultSchema);
-    case "session.submit":
-    case "session.queue":
-    case "session.steer":
-      return validateResult(method, result, sessionProtocolSubmitWithUserResultSchema);
+    case "session.send":
+      return validateResult(method, result, sessionProtocolSendResultSchema);
     case "session.cancelPendingMessages":
       return validateResult(method, result, sessionProtocolCancelPendingMessagesResultSchema);
-    case "session.record":
-      return validateResult(method, result, sessionProtocolRecordResultSchema);
     case "session.retry":
       return validateResult(method, result, sessionProtocolRetryResultSchema);
     case "session.exec":
@@ -4771,83 +4556,6 @@ function validateInitializeParams(
         version: parsed.data.client.version,
         ...(parsed.data.client.tools !== undefined ? { tools: parsed.data.client.tools } : {}),
       },
-    },
-  };
-}
-
-function validateUserMessageParams(
-  method: "session.submit" | "session.queue",
-  params: unknown,
-): SessionProtocolParamsValidationResult<SessionProtocolUserMessageParams> {
-  const parsed = sessionProtocolUserMessageParamsSchema.safeParse(params);
-  if (!parsed.success) {
-    const message = hasIssue(parsed.error, [], "invalid_type")
-      ? `${method} params must be an object`
-      : hasIssue(parsed.error, ["sessionId"])
-        ? `${method} params.sessionId must be a non-empty string`
-        : hasIssue(parsed.error, ["text"])
-          ? `${method} params.text must be a non-empty string`
-          : hasIssue(parsed.error, ["historyEntryId"])
-            ? `${method} params.historyEntryId must be a non-empty string when provided`
-            : `${method} params are invalid: ${formatZodError(parsed.error)}`;
-    return invalidParams(message);
-  }
-
-  return {
-    ok: true,
-    value: {
-      sessionId: parsed.data.sessionId,
-      text: parsed.data.text,
-      ...(parsed.data.historyEntryId !== undefined
-        ? { historyEntryId: parsed.data.historyEntryId }
-        : {}),
-    },
-  };
-}
-
-function validateSteerParams(
-  params: unknown,
-): SessionProtocolParamsValidationResult<SessionProtocolSteerParams> {
-  const parsed = sessionProtocolSteerParamsSchema.safeParse(params);
-  if (!parsed.success) {
-    const message = hasIssue(parsed.error, [], "invalid_type")
-      ? "session.steer params must be an object"
-      : hasIssue(parsed.error, ["sessionId"])
-        ? "session.steer params.sessionId must be a non-empty string"
-        : hasIssue(parsed.error, ["text"])
-          ? "session.steer params.text must be a non-empty string"
-          : `session.steer params are invalid: ${formatZodError(parsed.error)}`;
-    return invalidParams(message);
-  }
-
-  return { ok: true, value: parsed.data };
-}
-
-function validateRecordParams(
-  params: unknown,
-): SessionProtocolParamsValidationResult<SessionProtocolRecordParams> {
-  const parsed = sessionProtocolRecordParamsSchema.safeParse(params);
-  if (!parsed.success) {
-    const message = hasIssue(parsed.error, [], "invalid_type")
-      ? "session.record params must be an object"
-      : hasIssue(parsed.error, ["sessionId"])
-        ? "session.record params.sessionId must be a non-empty string"
-        : hasIssue(parsed.error, ["text"])
-          ? "session.record params.text must be a non-empty string"
-          : hasIssue(parsed.error, ["historyEntryId"])
-            ? "session.record params.historyEntryId must be a non-empty string when provided"
-            : `session.record params are invalid: ${formatZodError(parsed.error)}`;
-    return invalidParams(message);
-  }
-
-  return {
-    ok: true,
-    value: {
-      sessionId: parsed.data.sessionId,
-      text: parsed.data.text,
-      ...(parsed.data.historyEntryId !== undefined
-        ? { historyEntryId: parsed.data.historyEntryId }
-        : {}),
     },
   };
 }
@@ -5366,34 +5074,6 @@ function parseSessionProtocolEphemeralMessage(
   return {
     ok: true,
     message: ephemeralMessage.data as SessionProtocolEphemeralMessage,
-  };
-}
-
-function parseSessionProtocolPendingUserMessagesMessage(
-  payload: unknown,
-): SessionProtocolOutgoingParseResult {
-  const fail = (message: string) =>
-    outgoingParseFailure(
-      "session.pendingUserMessages",
-      null,
-      SESSION_PROTOCOL_ERROR_CODES.invalidRequest,
-      message,
-    );
-
-  const message = sessionProtocolPendingUserMessagesMessageSchema.safeParse(payload);
-  if (!message.success) {
-    if (hasIssue(message.error, ["sessionId"])) {
-      return fail("session.pendingUserMessages.sessionId must be a non-empty string");
-    }
-    if (hasIssue(message.error, ["state"])) {
-      return fail("session.pendingUserMessages.state is invalid");
-    }
-    return fail(`invalid session.pendingUserMessages message: ${formatZodError(message.error)}`);
-  }
-
-  return {
-    ok: true,
-    message: message.data as SessionProtocolPendingUserMessagesMessage,
   };
 }
 

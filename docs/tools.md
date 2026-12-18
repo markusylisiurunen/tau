@@ -58,4 +58,4 @@ Each agent can have 64 job records, and each job keeps the last 24 MiB of output
 
 ## Checking what a session has
 
-`tau --debug --persona <id>` prints the tool schemas of a new local session. A turn keeps the tools it started with, so persona changes, reloads, and clients attaching apply from the next turn.
+`tau --debug --persona <id>` prints the tool schemas of a new local session. Each model call keeps the tools it started with. Persona changes and reloads require an idle agent.

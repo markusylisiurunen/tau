@@ -38,6 +38,7 @@ export function resolveSessionBootstrap(options: {
   cwd: string;
   runtime: SessionRuntimeConfigResult;
   recovering: boolean;
+  recoveredPersona?: Persona;
   hostProviders: HostProviderConfig;
   personaRequest?: SessionPersonaRequest;
   onDiagnostic?: (diagnostic: SessionConfigWarningsDiagnostic) => void;
@@ -54,7 +55,7 @@ export function resolveSessionBootstrap(options: {
       // A failing diagnostics listener must not block the session.
     }
   }
-  if (runtime.personas.length === 0) {
+  if (!options.recoveredPersona && runtime.personas.length === 0) {
     throw new Error(
       `no personas available for execution environment cwd '${cwd}'. add a custom persona or enable built-ins.`,
     );
@@ -65,14 +66,15 @@ export function resolveSessionBootstrap(options: {
   const selection = "selection" in request ? request.selection : undefined;
   return {
     persona:
-      "selection" in request
+      options.recoveredPersona ??
+      ("selection" in request
         ? resolvePersonaSelection(
             runtime.personas,
             runtime.config.defaultPersona,
             request.selection.personaId,
             request.selection,
           )
-        : selectPersona(runtime, request),
+        : selectPersona(runtime, request)),
     ...(selection?.autoCompactThresholdTokens !== undefined
       ? { initialAutoCompactThresholdTokens: selection.autoCompactThresholdTokens }
       : {}),

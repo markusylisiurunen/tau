@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { AgentRuntime } from "../dist/core/agent/agent_runtime.js";
 import {
   mainAgentCapabilities,
   unavailable,
@@ -16,6 +15,7 @@ import { BashJobRegistry } from "../dist/core/tools/bash_jobs.js";
 import { ToolCatalog } from "../dist/core/tools/catalog.js";
 import { CodeJobRegistry } from "../dist/core/tools/code_jobs.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
+import { ModelRuntime } from "../dist/core/utils/model_stream.js";
 import { ClientToolBroker } from "../dist/host/client_tool_broker.js";
 
 function createAssistant(text, options = {}) {
@@ -159,8 +159,12 @@ describe("AgentSupervisor", () => {
     const cutRecord = getRecord(supervisor, cut.id);
     cutRecord.runtime.agent.spec.model.stream = () => createStream(createAssistant("late"), gate);
     await vi.waitFor(() => expect(cutRecord.runtime.agent.status).toBe("running"));
-    supervisor.sendInput({ id: cut.id, prompt: "queued", mode: "queue" });
+    await supervisor.scope("main").sendInput({ id: cut.id, prompt: "queued", mode: "queue" });
+    await supervisor.scope("main").sendInput({ id: cut.id, prompt: "steer", mode: "steer" });
     const saved = [done, cut].map(({ id }) => supervisor.getSnapshot(id));
+    // Simulate a restart after saving the first input but before clearing it from pending.
+    const first = (await store.read(cut.id)).historyEntries[0];
+    saved[1].pendingInput.unshift({ id: first.id, mode: "steer", text: "do work" });
     saved.push({ ...saved[0], id: "missing" });
     supervisor.dispose();
     release();
@@ -187,6 +191,11 @@ describe("AgentSupervisor", () => {
       reason: "interrupted",
       pending: { queue: 0, steer: 0 },
     });
+    expect(saved[1].pendingInput.map(({ text }) => text)).toEqual(["do work", "steer", "queued"]);
+    expect((await store.read(cut.id)).historyEntries.map(({ id }) => id)).toEqual(
+      saved[1].pendingInput.map(({ id }) => id),
+    );
+    expect(reopened.getSnapshot(cut.id).pendingInput).toBeUndefined();
     await expect(reopened.getLastResponse(done.id)).resolves.toBe("first answer");
 
     const record = getRecord(reopened, done.id);
@@ -322,15 +331,13 @@ describe("AgentSupervisor", () => {
       onEvent: () => {},
       recordUsage: () => {},
     });
-    const submit = vi.spyOn(AgentRuntime.prototype, "submit").mockImplementation(async function () {
-      expect(this.spec.tools.get("prefill_input")).toBeUndefined();
-      expect(this.spec.tools.get("spawn_agent")).toBeUndefined();
-      return {
-        finalMessage: createAssistant("done"),
-        aborted: false,
-        terminalResult: { finalMessage: createAssistant("done"), aborted: false },
-      };
-    });
+    const submit = vi
+      .spyOn(ModelRuntime.prototype, "streamModel")
+      .mockImplementation((_model, context) => {
+        expect(context.tools.map((tool) => tool.name)).not.toContain("prefill_input");
+        expect(context.tools.map((tool) => tool.name)).not.toContain("spawn_agent");
+        return createStream(createAssistant("done"));
+      });
     try {
       const main = ToolCatalog.createSessionRegistry({
         notifications: new NotificationInbox(),
@@ -380,6 +387,35 @@ describe("AgentSupervisor", () => {
     } finally {
       submit.mockRestore();
       registration.unregister();
+      supervisor.dispose();
+    }
+  });
+
+  it("rejects unpublished input without running it on a later submission", async () => {
+    const supervisor = new AgentSupervisor({
+      store: createMemorySubagentStateStore(),
+      mainAgentId: "main",
+      onEvent: async (event) => {
+        if (event.state.pendingInput?.some(({ text }) => text === "rejected"))
+          throw new Error("save failed");
+      },
+      recordUsage: () => {},
+    });
+    try {
+      const scoped = supervisor.scope("main");
+      await expect(scoped.spawn(createSpawnOptions({ prompt: "rejected" }))).rejects.toThrow();
+      expect(supervisor.list()).toEqual([]);
+      const { id } = supervisor.spawn(createSpawnOptions());
+      const agent = getRecord(supervisor, id).runtime.agent;
+      agent.spec.model.stream = vi.fn(() => createStream(createAssistant("done")));
+      await supervisor.waitForAgents([id]);
+      await expect(scoped.sendInput({ id, mode: "steer", prompt: "rejected" })).rejects.toThrow();
+      await supervisor.waitForAgents([id]);
+      await scoped.sendInput({ id, mode: "queue", prompt: "accepted" });
+      await supervisor.waitForAgents([id]);
+      expect(agent.spec.model.stream).toHaveBeenCalledTimes(2);
+      expect(agent.rawHistory.filter(({ role }) => role === "user")).toHaveLength(2);
+    } finally {
       supervisor.dispose();
     }
   });
@@ -464,7 +500,7 @@ describe("AgentSupervisor", () => {
     });
     const spawned = supervisor.spawn(createSpawnOptions());
     const record = getRecord(supervisor, spawned.id);
-    record.runtime.agent.submit = vi.fn(async () => {
+    record.runtime.agent.runTurn = vi.fn(async () => {
       markSubmitStarted();
       await submitGate;
       return { aborted: false, stopReason: "stop" };
@@ -556,11 +592,9 @@ it("isolates main and sibling jobs while retaining child jobs across follow-ups"
     mainAgentId: "main",
     onEvent: () => {},
   });
-  const submit = vi.spyOn(AgentRuntime.prototype, "submit").mockResolvedValue({
-    finalMessage: createAssistant("done"),
-    aborted: false,
-    terminalResult: { finalMessage: createAssistant("done"), aborted: false },
-  });
+  const submit = vi
+    .spyOn(ModelRuntime.prototype, "streamModel")
+    .mockImplementation(() => createStream(createAssistant("done")));
   const backend = createLocalToolExecutionBackend();
   backend.runBash = vi.fn(
     (_command, options) =>
@@ -738,6 +772,68 @@ describe("worker conversation scheduling", () => {
     supervisor.dispose();
   });
 
+  it("publishes completed blocks and records pending input without waking a failed worker", async () => {
+    const store = createMemorySubagentStateStore();
+    const stream = Promise.withResolvers();
+    const admission = Promise.withResolvers();
+    const events = [];
+    const supervisor = new AgentSupervisor({
+      store,
+      mainAgentId: "main",
+      onEvent: async (event) => {
+        if (event.type === "subagent_event") events.push(event.event);
+        if (event.type === "subagent_updated" && event.state.pendingInput?.length)
+          await admission.promise;
+      },
+      recordUsage: () => {},
+    });
+    try {
+      const { id } = supervisor.spawn(createSpawnOptions());
+      const { agent } = getRecord(supervisor, id).runtime;
+      agent.spec.model.stream = vi.fn(() => ({
+        async *[Symbol.asyncIterator]() {
+          yield { type: "text_end", contentIndex: 0, content: "first" };
+          yield { type: "text_end", contentIndex: 1, content: " second" };
+          await stream.promise;
+          throw new Error("provider failed");
+        },
+      }));
+      await vi.waitFor(() =>
+        expect(events.at(-1)).toMatchObject({ type: "assistant_text_completed", contentIndex: 1 }),
+      );
+      const drafts = events.filter(({ type }) => type === "assistant_partial");
+      expect(drafts.map(({ snapshot }) => snapshot.text)).toEqual(["first", "first second"]);
+      expect(
+        events.filter(({ type }) => type === "assistant_text_completed").map(({ text }) => text),
+      ).toEqual(["first", " second"]);
+      const sent = supervisor
+        .scope("main")
+        .sendInput({ id, mode: "queue", prompt: "remember this" });
+      const pending = supervisor.getSnapshot(id).pendingInput[0];
+      stream.resolve();
+      await vi.waitFor(async () =>
+        expect((await store.read(id)).historyEntries.at(-1).message.role).toBe("assistant"),
+      );
+      admission.resolve();
+      await sent;
+      await supervisor.waitForAgents([id]);
+      expect(supervisor.read(id)).toMatchObject({
+        status: "idle",
+        reason: "failed",
+        pending: { queue: 0, steer: 0 },
+      });
+      expect((await store.read(id)).historyEntries.at(-1)).toMatchObject({
+        id: pending.id,
+        message: { role: "user" },
+      });
+      expect(agent.spec.model.stream).toHaveBeenCalledOnce();
+    } finally {
+      admission.resolve();
+      stream.resolve();
+      supervisor.dispose();
+    }
+  });
+
   it("does not return an earlier turn's answer when a follow-up has no text", async () => {
     const supervisor = new AgentSupervisor({
       store: createMemorySubagentStateStore(),
@@ -803,10 +899,9 @@ it("cancels a background program’s wait without stopping its worker", async ()
   });
   const jobs = new AgentJobRegistry();
   const codeJobs = new CodeJobRegistry();
-  const submit = vi.spyOn(AgentRuntime.prototype, "submit").mockImplementation(async () => {
-    await gate;
-    return { terminalResult: { finalMessage: createAssistant("done"), aborted: false } };
-  });
+  const submit = vi
+    .spyOn(ModelRuntime.prototype, "streamModel")
+    .mockImplementation(() => createStream(createAssistant("done"), gate));
   try {
     const registry = ToolCatalog.createSessionRegistry({
       notifications: new NotificationInbox(),

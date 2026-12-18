@@ -14,7 +14,6 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import type { SubagentStateStore } from "../core/subagents/state_store.js";
 import { getSummaryCompactionMetadataFromMessage } from "../core/utils/user_metadata.js";
 import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
 import { currentProcessIdentity, isProcessAlive, readProcessIdentity } from "./process_identity.js";
@@ -30,6 +29,7 @@ import {
   type SessionHeader,
   type SessionStore,
   type SessionStoreCommitOptions,
+  storedMessage,
   validateSessionStoreSnapshot,
 } from "./session_store.js";
 
@@ -101,27 +101,6 @@ export class FileSessionStore implements SessionStore {
     }
   }
 
-  subagentStates(sessionId: string): SubagentStateStore {
-    return {
-      transcript: (id) => {
-        const log = this.logs.get(sessionId);
-        if (!log) throw new Error("session is not open");
-        return log.transcript(id);
-      },
-      admit: (agentId, messageId, call) =>
-        this.withLog(sessionId, (log) => log.admit(agentId, messageId, call)),
-      bufferResult: (agentId, messageId, message) =>
-        this.withLog(sessionId, (log) => log.bufferResult(agentId, messageId, message)),
-      read: (id) => this.withLog(sessionId, async (log) => structuredClone(log.workers.get(id))),
-      save: (id, state, through) =>
-        this.withLog(sessionId, async (log) => {
-          if (id !== state.agentId || !log.snapshot)
-            throw new Error("missing parent session or mismatched worker id");
-          await log.saveWorker(state, through);
-        }),
-    };
-  }
-
   async acquireSession(sessionId: string): Promise<() => Promise<void>> {
     await this.ensureDirectoryPermissions();
     const lockPath = this.sessionLeasePath(sessionId);
@@ -142,10 +121,10 @@ export class FileSessionStore implements SessionStore {
     snapshot: SessionProtocolSnapshot,
     options: SessionStoreCommitOptions = {},
   ): Promise<void> {
-    const validated = validateSessionStoreSnapshot(snapshot);
+    const validated = options.event ? snapshot : validateSessionStoreSnapshot(snapshot);
     await this.withLog(validated.sessionId, async (log) => {
       assertExpectedSessionRevision(validated.sessionId, options.expectedRevision, log.snapshot);
-      await log.commit(validated, options.through);
+      await log.commit(validated, options.event);
     });
   }
 
@@ -183,7 +162,6 @@ export class FileSessionStore implements SessionStore {
   private async openLog(sessionId: string, writable: boolean): Promise<SessionLog> {
     const legacyPath = this.snapshotPath(sessionId);
     const log = new SessionLog(sessionId, `${legacyPath}l`);
-    const owned = this.leased.has(sessionId);
     const file = await open(log.path, writable ? "r+" : "r").catch((error) => {
       if (isNotFound(error)) return undefined;
       throw error;
@@ -191,11 +169,10 @@ export class FileSessionStore implements SessionStore {
     if (file) {
       try {
         if (writable) await file.chmod(PRIVATE_FILE_MODE);
-        await log.scan(file, writable && owned);
+        await log.scan(file, writable);
       } finally {
         await file.close();
       }
-      if (writable && owned) await log.recoverCalls();
       return log;
     }
     const snapshot = await this.loadSessionUnlocked(sessionId);
@@ -204,6 +181,7 @@ export class FileSessionStore implements SessionStore {
       log.snapshot = snapshot;
       return log;
     }
+    const workers = new Map<string, import("../core/agent/agent_runtime.js").AgentState>();
     for (const id of Object.keys(snapshot.agents)) {
       const path = join(`${legacyPath}.subagents`, snapshotFilename(id));
       const raw = await readFile(path, "utf8").catch((error) => {
@@ -220,25 +198,31 @@ export class FileSessionStore implements SessionStore {
           return undefined;
         }
       })();
-      if (state?.agentId === id) log.workers.set(id, state);
+      if (state?.agentId === id) workers.set(id, state);
     }
     // A summary in an older conversation means its earlier windows were discarded.
-    const incomplete = new Set<string>();
+    const incomplete = new Set(snapshot.incompleteTranscripts);
     if (
-      snapshot.timeline.epoch > 1 ||
       conversationEntries(snapshot).some((entry) =>
         getSummaryCompactionMetadataFromMessage(entry.message),
       )
     )
       incomplete.add(sessionId);
-    for (const [id, state] of log.workers)
+    for (const [id, state] of workers)
       if (
         state.historyEntries.some((entry) => getSummaryCompactionMetadataFromMessage(entry.message))
       )
         incomplete.add(id);
-    await log.initialize(snapshot, incomplete);
+    for (const [id, { historyEntries, agentId: _, ...agentState }] of workers) {
+      snapshot.conversations[id] = {
+        agentState,
+        messages: historyEntries.map(storedMessage),
+      };
+    }
+    if (incomplete.size) snapshot.incompleteTranscripts = [...incomplete];
+    await log.initialize(snapshot);
     await rm(legacyPath);
-    for (const id of log.workers.keys())
+    for (const id of workers.keys())
       await rm(join(`${legacyPath}.subagents`, snapshotFilename(id)));
     return log;
   }

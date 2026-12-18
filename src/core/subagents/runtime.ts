@@ -40,10 +40,6 @@ export interface SubagentRuntime {
   ): Promise<TraceAnswers[R["type"]]>;
   readonly model: SubagentStateSnapshot["model"];
   readonly contextWindow: number;
-  readonly pendingSteering: number;
-  // Settlement includes event delivery and all steering deliveries, even after failure.
-  submit(prompt: string): Promise<SubagentRuntimeSettlement>;
-  steer(prompt: string): void;
   interrupt(): void;
   dispose(): void;
 }
@@ -76,7 +72,7 @@ export type SubagentLaunch =
 export function createSubagentRuntime(
   launch: SubagentLaunch,
   options: SubagentRuntimeOptions,
-): SubagentRuntime {
+): NativeSubagentRuntime | ClaudeCodeRuntime | AntigravityRuntime {
   if (launch.kind === "native") {
     return new NativeSubagentRuntime(launch.config, options, launch.restored);
   }

@@ -434,6 +434,7 @@ describe("session runner", () => {
     expect(sendCall).not.toHaveBeenCalled();
     expect(events).toContainEqual({
       type: "tool_result",
+      outcome: "blocked",
       message: expect.objectContaining({
         toolCallId: call.id,
         isError: true,

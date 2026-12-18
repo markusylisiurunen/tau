@@ -139,7 +139,7 @@ Remote sessions shape the architecture: client, host, and execution environment 
 
 `src/core/agent/agent_runtime.ts` is the one runtime for main sessions, native subagents, and ephemeral threads. Subturns, retries, compaction, steering, and recovery live there, and a new mode reuses them instead of getting its own runner.
 
-- A logical turn captures its full `AgentSpec` for all its subturns and steering. Settings changes apply from the next turn.
+- Read reasoning and the compaction threshold before each model call. Persona and model changes and reload require idle.
 - Each `AgentRuntime` has one required `AgentEventSink`, and semantic events are awaited: mutate durable state, emit, wait for acknowledgement, then continue. A sink failure aborts execution. Recovery and every observer rely on this order, so new events should follow it.
 
 **Subagents.** `AgentSupervisor` holds one flat pool of agents per session. Parent IDs and depth decide policy, such as who may manage whom, and never select a different execution path.
@@ -149,19 +149,19 @@ Remote sessions shape the architecture: client, host, and execution environment 
 - Native children inherit the immediate parent's prompt, model, settings, working directory, and eligible tools. A worker in another directory rebuilds only target-dependent context, and persona and tool policy stay with the parent.
 - Native and Claude Code runtimes implement one contract, `src/core/subagents/runtime.ts`, so a new runtime adds an adapter that feeds the history recorder in `src/core/history/recorder.ts` and answers trace requests from its own conversation. An adapter records input only after the worker consumes it, and never invents a result for a tool call that did not finish, because history must show only what the worker did. The supervisor owns queued input, and a runtime only delivers steering into its active turn.
 - Only input from an ancestor wakes an idle worker. Its jobs, notifications, and finishing children do not.
-- A worker's conversation lives only in its own state: a native worker's saved `AgentState`, or its Claude Code session, read through the Agent SDK on the execution environment. The trace, replies, and reopening read it there, so do not keep a copy. Queued input, steering, and notification settings stay in memory.
+- Native conversations share the session log. Claude Code owns its conversation on the execution environment, so read it through the Agent SDK.
 - Claude Code workers resolve their own model, instructions, skills, credentials, and MCP servers on the execution environment. They cannot start subagents. Never copy Claude credentials to the host or forward Tau's MCP connections to Claude Code.
 
 ## Sessions and protocol
 
 `src/protocol/session_protocol.ts` owns wire types, parsers, the snapshot schema, delta application, and limits. Import limits and field lists from there so copies cannot drift. Test payload bounds, including UTF-8 projection, at the protocol and host boundaries.
 
-- **Snapshot.** It projects the active window for clients. Ordered deltas must reproduce it exactly. The session log retains earlier windows, so compaction never deletes messages or workers. Keep these independent counters apart: snapshot revision, agent revision, model context key, timeline epoch, pending-message revision, and subagent-activity revision. Render order comes from `timeline.items` and tool outcome from snapshot status. Model context and the rendered transcript are different sets.
+- **Snapshot.** The host, clients, and session log replay use the same reducer. Render from `timeline.items` and read tool outcomes from snapshot status. Compaction changes model context without removing earlier messages or workers.
 - **Transitions.** Compaction and resync carry structured delta causes, and notices carry a `kind`. Clients switch on those and on the request outcome, never on titles, IDs, counts, content, or timing. `tau.*` notice kinds are reserved.
-- **Turns.** Every accepted turn has a receipt in `turns`: persist it as running before model work, and its settlement before returning the result. Provider failures and interruptions are assistant-message state. A failed or blocked turn without a failed assistant message settles exactly once as a core notice.
+- **Input.** Persist accepted input before starting work. A client key identifies one message for the life of the session, even after cancellation. Idle requires empty queues, and the idle reason describes the agent, not an individual request.
 - **Durable writes.** One mutation queue per session serializes durable writes with projections. Publish only state built on a committed predecessor, and roll back when persistence fails.
-- **Recovery.** Child processes do not survive a restart, so recovery normalizes unrecoverable tool state and aborts running receipts and work in place. Subagents reopen idle from their own state, with configuration rebuilt from the parent's current persona and catalog, and a subagent turn the restart cut off is marked interrupted. Recovery never replays that turn or its queued input, because a tool may already have acted before the restart.
-- **Live channels.** Assistant streaming uses the shared protocol path, also in the TUI. Partial tool arguments never enter the protocol. `session.pendingUserMessages`, `session.subagentActivities`, and `session.ephemeral` stay separate from the snapshot and are never persisted. Themes, prompt bodies, and path autocomplete stay out of the snapshot, and searchable history cannot recover a session.
+- **Recovery.** Reopen idle and move pending input into history. Never repeat an admitted tool call: it may already have acted. Keep saved results and distinguish unknown outcomes from calls that never started.
+- **Streaming.** Publish drafts through the shared delta path. Save completed blocks and tool calls, never partial arguments. Subagent activity and ephemeral notices are live only. Searchable history cannot recover a session.
 - **Retention.** Attached clients, a retention hold, and running work are independent reasons to stay loaded, and operations that use the execution environment count as running work. Retention duration is client policy, so the host has no default.
 - **Instructions in messages.** Tau keeps exactly one native system prompt, stored first. New instructions go into user messages as leading `<system>...</system>\n` blocks through `src/core/utils/user_metadata.ts`, including in storage migrations. `src/protocol/system_message.ts` supports existing native intermediate system messages, but do not add new ones. Snapshot user text is raw, so strip metadata before model calls and display, and hide `<system>` blocks only in user messages.
 

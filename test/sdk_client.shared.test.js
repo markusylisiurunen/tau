@@ -5,8 +5,6 @@ import {
 } from "../dist/protocol/session_protocol.js";
 import {
   createTauSdkClientFromTransport,
-  getTauSdkSessionTurnOutcome,
-  getTauSdkSessionTurnRecord,
   TauSessionClientError,
   TauTransportError,
 } from "../dist/sdk/index.js";
@@ -141,17 +139,12 @@ class FakeSessionProtocolTransport {
           return { found: params.subagentId === "subagent-1" };
         case "session.list":
           return { sessions: [{ sessionId: "session-1", lifecycle: "idle" }] };
-        case "session.submit":
-        case "session.queue":
-        case "session.steer":
-          return {
-            userHistoryEntryId: params.historyEntryId ?? "entry-1",
-            turn: { status: "completed", stopReason: "stop" },
-          };
+        case "session.send":
+          return { messageId: "entry-1" };
         case "session.cancelPendingMessages":
           return { cancelled: [] };
         case "session.retry":
-          return { turn: { status: "completed", stopReason: "stop" } };
+          return {};
         case "session.exec":
           return createProtocolExecResult({ output: "raw output" });
         case "session.cancelExec":
@@ -176,22 +169,8 @@ class FakeSessionProtocolTransport {
               timestamp: 1,
             },
           };
-        case "session.record":
-          return {
-            snapshot: createProtocolSnapshot({
-              sessionId: params.sessionId,
-              revision: 6,
-              historyEntries: [
-                {
-                  id: params.historyEntryId ?? "added-user",
-                  message: { role: "user", content: [{ type: "text", text: params.text }] },
-                },
-              ],
-            }),
-            userHistoryEntryId: params.historyEntryId ?? "added-user",
-          };
         case "session.interrupt":
-          return { interrupted: true, isTurnRunning: false };
+          return { interrupted: true, cancelled: [] };
         case "session.unobserve":
           return { unobserved: true };
         case "session.clientTool.ack":
@@ -208,7 +187,6 @@ class FakeSessionProtocolTransport {
 
   requests = [];
   listeners = new Set();
-  pendingUserMessagesListeners = new Set();
   subagentActivitiesListeners = new Set();
   clientToolListeners = new Set();
   failureListeners = new Set();
@@ -226,13 +204,6 @@ class FakeSessionProtocolTransport {
 
   onEphemeral() {
     return () => {};
-  }
-
-  onPendingUserMessages(listener) {
-    this.pendingUserMessagesListeners.add(listener);
-    return () => {
-      this.pendingUserMessagesListeners.delete(listener);
-    };
   }
 
   onSubagentActivities(listener) {
@@ -262,12 +233,6 @@ class FakeSessionProtocolTransport {
     }
   }
 
-  emitPendingUserMessages(message) {
-    for (const listener of this.pendingUserMessagesListeners) {
-      listener(message);
-    }
-  }
-
   emitSubagentActivities(message) {
     for (const listener of this.subagentActivitiesListeners) {
       listener(message);
@@ -287,15 +252,6 @@ class FakeSessionProtocolTransport {
   }
 }
 
-function createPendingUserMessagesMessage(sessionId, messages = [], revision = 1) {
-  return {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.pendingUserMessages",
-    sessionId,
-    state: { revision, messages },
-  };
-}
-
 function createSubagentActivitiesMessage(sessionId, revision, changes) {
   return {
     version: SESSION_PROTOCOL_VERSION,
@@ -309,7 +265,6 @@ function createSubagentActivitiesMessage(sessionId, revision, changes) {
 function createObserveResult(sessionId, snapshot = createSnapshot(sessionId)) {
   return {
     snapshot,
-    pendingUserMessages: { revision: 1, messages: [] },
     subagentActivities: { revision: 1, agents: {} },
   };
 }
@@ -327,31 +282,6 @@ async function waitForFakeRequest(transport, predicate, timeoutMs = 2000) {
 }
 
 describe("sdk_client", () => {
-  it("reads running and settled turns from the canonical snapshot ledger", () => {
-    const running = { userHistoryEntryId: "running-turn", state: "running" };
-    const outcome = { status: "completed", stopReason: "stop" };
-    const settled = { userHistoryEntryId: "settled-turn", state: "settled", outcome };
-    const snapshot = createProtocolSnapshot({
-      turns: { "running-turn": running, "settled-turn": settled },
-    });
-
-    expect(getTauSdkSessionTurnRecord(snapshot, "running-turn")).toEqual(running);
-    expect(getTauSdkSessionTurnOutcome(snapshot, "running-turn")).toBeUndefined();
-    expect(getTauSdkSessionTurnRecord(snapshot, "settled-turn")).toEqual(settled);
-    expect(getTauSdkSessionTurnOutcome(snapshot, "settled-turn")).toEqual(outcome);
-    for (const unknownId of ["missing-turn", "__proto__", "constructor", "toString"]) {
-      expect(getTauSdkSessionTurnRecord(snapshot, unknownId)).toBeUndefined();
-      expect(getTauSdkSessionTurnOutcome(snapshot, unknownId)).toBeUndefined();
-    }
-
-    const prototypeTurn = { userHistoryEntryId: "__proto__", state: "settled", outcome };
-    const prototypeSnapshot = createProtocolSnapshot({
-      turns: Object.fromEntries([["__proto__", prototypeTurn]]),
-    });
-    expect(getTauSdkSessionTurnRecord(prototypeSnapshot, "__proto__")).toEqual(prototypeTurn);
-    expect(getTauSdkSessionTurnOutcome(prototypeSnapshot, "__proto__")).toEqual(outcome);
-  });
-
   it("creates the same sdk session facade from an arbitrary session protocol transport", async () => {
     const transport = new FakeSessionProtocolTransport();
     const client = await createTauSdkClientFromTransport(transport, {
@@ -366,22 +296,6 @@ describe("sdk_client", () => {
     expect(transport.connectTimeoutMs).toBe(42);
 
     const readySession = await client.sessions.observe("session-1");
-    expect(readySession.pendingUserMessages()).toEqual({ revision: 1, messages: [] });
-    const pendingUserMessageStates = [];
-    readySession.onPendingUserMessages((message) => pendingUserMessageStates.push(message.state));
-    transport.emitPendingUserMessages(
-      createPendingUserMessagesMessage(
-        "session-1",
-        [{ id: "queue-1", mode: "queue", text: "queued" }],
-        2,
-      ),
-    );
-    expect(readySession.pendingUserMessages()).toEqual({
-      revision: 2,
-      messages: [{ id: "queue-1", mode: "queue", text: "queued" }],
-    });
-    expect(pendingUserMessageStates.at(-1)).toEqual(readySession.pendingUserMessages());
-
     expect(readySession.subagentActivities()).toEqual({ revision: 1, agents: {} });
     const subagentActivityMessages = [];
     readySession.onSubagentActivities((message) => subagentActivityMessages.push(message));
@@ -406,38 +320,20 @@ describe("sdk_client", () => {
     );
     expect(readySession.subagentActivities()).toEqual({ revision: 3, agents: {} });
 
-    await expect(readySession.submit("hello", { historyEntryId: "entry-custom" })).resolves.toEqual(
-      {
-        userHistoryEntryId: "entry-custom",
-        turn: { status: "completed", stopReason: "stop" },
-      },
-    );
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.submit",
-      params: {
-        sessionId: "session-1",
-        text: "hello",
-        historyEntryId: "entry-custom",
-      },
-    });
-
-    await expect(readySession.queue("queued")).resolves.toEqual({
-      userHistoryEntryId: "entry-1",
-      turn: { status: "completed", stopReason: "stop" },
+    await expect(readySession.send("hello", { clientKey: "entry-custom" })).resolves.toEqual({
+      messageId: "entry-1",
     });
     expect(transport.requests.at(-1)).toEqual({
-      method: "session.queue",
-      params: { sessionId: "session-1", text: "queued" },
+      method: "session.send",
+      params: { sessionId: "session-1", text: "hello", clientKey: "entry-custom", mode: "steer" },
     });
-
-    await expect(readySession.steer("steer")).resolves.toEqual({
-      userHistoryEntryId: "entry-1",
-      turn: { status: "completed", stopReason: "stop" },
-    });
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.steer",
-      params: { sessionId: "session-1", text: "steer" },
-    });
+    for (const mode of ["queue", "record"]) {
+      await readySession.send("message", { mode });
+      expect(transport.requests.at(-1)).toEqual({
+        method: "session.send",
+        params: { sessionId: "session-1", text: "message", mode },
+      });
+    }
 
     await expect(readySession.cancelPendingMessages()).resolves.toEqual({ cancelled: [] });
     expect(transport.requests.at(-1)).toEqual({
@@ -445,9 +341,7 @@ describe("sdk_client", () => {
       params: { sessionId: "session-1" },
     });
 
-    await expect(readySession.retry()).resolves.toEqual({
-      turn: { status: "completed", stopReason: "stop" },
-    });
+    await expect(readySession.retry()).resolves.toEqual({});
     expect(transport.requests.at(-1)).toEqual({
       method: "session.retry",
       params: { sessionId: "session-1" },
@@ -490,26 +384,6 @@ describe("sdk_client", () => {
       },
     });
 
-    await expect(readySession.record("review", { historyEntryId: "review-1" })).resolves.toEqual({
-      snapshot: expect.objectContaining({
-        sessionId: "session-1",
-        revision: 6,
-        messages: expect.arrayContaining([
-          expect.objectContaining({
-            id: "review-1",
-            message: expect.objectContaining({
-              role: "user",
-              content: [{ type: "text", text: "review" }],
-            }),
-          }),
-        ]),
-      }),
-      userHistoryEntryId: "review-1",
-    });
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.record",
-      params: { sessionId: "session-1", text: "review", historyEntryId: "review-1" },
-    });
     await expect(readySession.setReasoning("high")).resolves.toEqual(
       expect.objectContaining({
         settings: expect.objectContaining({ reasoning: "high" }),
@@ -744,29 +618,49 @@ describe("sdk_client", () => {
     await client.close();
   });
 
-  it("keeps pending user message updates newer than the observe bootstrap", async () => {
+  it("waits through the snapshot race without consuming buffered observer deltas", async () => {
     const transport = new FakeSessionProtocolTransport();
-    transport.onRequest = (method, params) => {
-      if (method !== "session.observe") {
-        return undefined;
-      }
-      transport.emitPendingUserMessages(
-        createPendingUserMessagesMessage(
-          params.sessionId,
-          [{ id: "queue-1", mode: "queue", text: "queued during bootstrap" }],
-          2,
-        ),
-      );
-      return createObserveResult(params.sessionId);
-    };
     const client = await createTauSdkClientFromTransport(transport);
-
     const session = await client.sessions.observe("session-1");
+    await expect(session.waitForIdle()).resolves.toBeNull();
+    const reason = { status: "blocked", message: "compaction failed" };
+    const idle = createNoticeDelta(session.id, 1, "idle");
+    idle.delta.changes = [
+      { type: "lifecycle.set", lifecycle: "idle" },
+      { type: "idle-reason.set", idleReason: reason },
+    ];
+    transport.onRequest = (method) => {
+      if (method === "session.snapshot") {
+        transport.emitDelta(idle);
+        return createProtocolSnapshot({ lifecycle: "running" });
+      }
+    };
+    await expect(session.waitForIdle()).resolves.toEqual(reason);
+    const listener = vi.fn();
+    session.onDelta(listener);
+    expect(listener).toHaveBeenCalledExactlyOnceWith(idle);
+    await client.close();
+  });
 
-    expect(session.pendingUserMessages()).toEqual({
-      revision: 2,
-      messages: [{ id: "queue-1", mode: "queue", text: "queued during bootstrap" }],
-    });
+  it("resynchronizes an idle waiter across a gap and rejects it on detach or transport loss", async () => {
+    const transport = new FakeSessionProtocolTransport();
+    const client = await createTauSdkClientFromTransport(transport);
+    const session = await client.sessions.observe("session-1");
+    const running = createProtocolSnapshot({ lifecycle: "running" });
+    let snapshot = running;
+    transport.onRequest = (method) => (method === "session.snapshot" ? snapshot : undefined);
+    const waiting = session.waitForIdle();
+    snapshot = createProtocolSnapshot({ revision: 6, idleReason: { status: "interrupted" } });
+    transport.emitDelta(createNoticeDelta(session.id, 5, "after gap"));
+    await expect(waiting).resolves.toEqual(snapshot.idleReason);
+    snapshot = running;
+    const detached = expect(session.waitForIdle()).rejects.toBeInstanceOf(TauSessionClientError);
+    await session.unobserve();
+    await detached;
+    const other = await client.sessions.observe("session-1");
+    const lost = expect(other.waitForIdle()).rejects.toBeInstanceOf(TauTransportError);
+    transport.emitFailure(new TauTransportError("disconnected"));
+    await lost;
     await client.close();
   });
 

@@ -7,14 +7,14 @@ This is the protocol that clients use to control sessions hosted by `tau serve`.
 Each WebSocket text message is one JSON object. Authentication and deployment are in [remote sessions](remote-sessions.md). The server speaks first, and the versions must match exactly:
 
 ```json
-{ "version": 22, "type": "ready", "methods": ["initialize", "session.create"] }
+{ "version": 23, "type": "ready", "methods": ["initialize", "session.create"] }
 ```
 
 Use the `version` the server sends. Then send `initialize`, optionally advertising client tools:
 
 ```json
 {
-  "version": 22,
+  "version": 23,
   "type": "request",
   "id": "init-1",
   "method": "initialize",
@@ -25,8 +25,8 @@ Use the `version` the server sends. Then send `initialize`, optionally advertisi
 Responses echo the request ID. A request can stay open while other messages arrive, so route responses by `id` and streamed messages by `sessionId`.
 
 ```json
-{ "version": 22, "type": "response", "id": "req-42", "ok": true, "result": {} }
-{ "version": 22, "type": "response", "id": "req-42", "ok": false, "error": { "code": "busy", "message": "..." } }
+{ "version": 23, "type": "response", "id": "req-42", "ok": true, "result": {} }
+{ "version": 23, "type": "response", "id": "req-42", "ok": false, "error": { "code": "busy", "message": "..." } }
 ```
 
 Error codes are `parse_error`, `invalid_request`, `method_not_found`, `invalid_params`, `not_found`, `busy`, `cancelled`, and `internal_error`. Branch on the code, never on the message.
@@ -48,27 +48,29 @@ params: {
 result: { sessionId: string }
 ```
 
-With `notifications`, subagents and [background code jobs](code-mode.md#background-programs) can notify the main agent and start a turn if it is idle. Set it to `false` when the end of a turn means the work is done, as in automations. The agent then waits within the turn for results it needs.
+With `notifications`, subagents and [background code jobs](code-mode.md#background-programs) can wake the main agent while it is idle. Set it to `false` for automations that need the agent to wait for results before it stops.
 
-`session.create` does not observe a session. `session.observe` starts updates on this connection and returns three starting states: `snapshot`, `pendingUserMessages`, and `subagentActivities`. Install all three before processing later messages. Several connections can observe one session, and each can change it.
+`session.create` does not observe a session. `session.observe` starts updates on this connection. Install the returned `snapshot` and `subagentActivities` before processing later messages. Several connections can observe and change one session.
 
-The **snapshot** is the saved state of a session. Important fields:
+The **snapshot** includes:
 
 - `revision`, `lifecycle` (`idle` or `running`), `settings`, `costTotal`
+- `idleReason`: `null` before the first run or while running, otherwise a `status` (`completed`, `interrupted`, `failed`, or `blocked`) and a `message` for failures and blocks
+- `pendingUserMessages`: accepted input still waiting for the main agent
+- `clientKeys`: the message ID for each key the client supplied
 - `bootstrap` and `catalog`: the selected model and prompt, and available personas, prompts, skills, and MCP servers
 - `executionEnvironment`: kind, identity, `cwd`, and home
-- `messages`: what the model sees
+- `messages`: the main conversation, including drafts and earlier context windows
+- `agents` and `conversations`: subagent state and native workers’ messages
 - `timeline`: what to render, in order, referencing messages, `tools`, and `operations`
-- `turns`: a record for each accepted turn, keyed by `userHistoryEntryId`
-- `agents`: subagents
 
-Render from `timeline.items`, because some model-visible messages have no timeline item. User text is stored raw, so remove Tau metadata and leading `<system>...</system>` blocks before showing it. Use `turns` to find out what happened to a request, and do not infer outcomes from notices or message counts.
+Render from `timeline.items`. A message can belong to the model’s context (`modelVisible`) without appearing on the timeline, and earlier messages stay on the timeline after compaction. Remove Tau metadata and leading `<system>...</system>` blocks from user text before showing it.
 
 **Deltas** update the snapshot:
 
 ```json
 {
-  "version": 22,
+  "version": 23,
   "type": "session.delta",
   "sessionId": "...",
   "fromRevision": 8,
@@ -88,19 +90,37 @@ Render from `timeline.items`, because some model-visible messages have no timeli
 }
 ```
 
-`fromRevision` must match your revision. Apply all changes in order as one unit. A `snapshot.reset` carries a complete new snapshot, and its cause is `compaction` or `resync`. If a revision is unexpected, stop applying and call `session.snapshot`.
+Apply each patch as one unit. If `fromRevision` differs from your revision, stop applying patches and fetch `session.snapshot`. A `snapshot.reset` replaces the whole state. Compaction sends a `context.compacted` change with the last covered message ID and the handoff.
 
-Three other channels are separate from the snapshot, are not saved, and are empty after recovery:
+Two channels carry live updates outside the snapshot:
 
-- `session.pendingUserMessages` replaces the whole pending list when its own revision is newer.
 - `session.subagentActivities` carries per-agent changes (`agent.set`, `agent.remove`) with its own revision.
-- `session.ephemeral` carries live notices, which are not guaranteed to arrive and never need a resync. Show a `timeline.item` only if its epoch matches your snapshot.
+- `session.ephemeral` carries live notices that may be missed. Place a `timeline.item` by its sequence number.
 
-## Concurrency
+## Sending input
 
-One main-session turn runs at a time. `session.submit` returns `busy` while a client's turn runs, but waits for a turn the agent started on its own, as `session.queue` always does. `session.retry` returns `busy` during any turn. `session.steer` joins the running turn. Session changes run one at a time across all clients, and waiting client input runs before the agent starts another turn on its own. Waiting input is cancelled when the client that sent it stops observing the session or disconnects.
+```json
+{
+  "version": 23,
+  "type": "request",
+  "id": "req-43",
+  "method": "session.send",
+  "params": {
+    "sessionId": "...",
+    "text": "Fix the tests",
+    "mode": "steer",
+    "clientKey": "task-17"
+  }
+}
+```
 
-`session.record` adds user text without starting a turn and never interrupts one. During a turn, the text joins it at its next step, or is added when the turn ends, and the request returns once the text is in the history. `session.exec`, `session.sample`, and ephemeral threads run alongside everything else.
+The host returns `{ messageId }` once it has saved the input. If you lose the response, resend with the same optional `clientKey` in the same session. You get the original ID, even after cancellation, compaction, or restart. Use a new key for new input.
+
+- `steer` adds all waiting instructions to the next model call.
+- `queue` takes one message when the agent would otherwise stop.
+- `record` adds text to the conversation without starting work. During a run it waits for the next boundary and stays in the conversation even if you cancel pending input.
+
+Both `steer` and `queue` start an idle agent. Accepted messages survive disconnection. To find out why the main agent stopped, read `idleReason` once `lifecycle` is `idle`. The reason applies to the agent, not to an individual message. Subagents can still be running.
 
 ## Client tools
 
@@ -129,24 +149,21 @@ Every request has `params`, even if empty. All `session.*` methods take `session
 | `session.unobserve` | Stop updates without touching the session. |
 | `session.setRetention` | Set or clear the retention period. |
 | `session.collect` | Unload the session if nothing holds it, and report `disposed`. |
-| `session.record` | Append user text without running a turn. |
-| `session.submit` | Append user text and run a turn on an idle session. |
-| `session.queue` | Run a turn now, or when the session is idle. |
-| `session.steer` | Add input to the running turn. |
-| `session.cancelPendingMessages` | Cancel queued and steering input. |
-| `session.retry` | Run a turn from current history. |
-| `session.interrupt` | Stop turns, commands, samples, and maintenance. |
+| `session.send` | Save `text` with a `mode` and optional `clientKey`. |
+| `session.cancelPendingMessages` | Remove and return pending input without interrupting work. |
+| `session.retry` | Resume from current history while idle. |
+| `session.interrupt` | Interrupt the main agent or compaction and return cancelled input. |
 | `session.exec` | Run a command in the execution environment, outside the conversation. |
 | `session.cancelExec` | Cancel one running command. |
 | `session.sample` | Run a standalone model call with supplied context. |
 | `session.snapshot` | Return the current snapshot. |
-| `session.setAutoCompactThreshold` | Set the compaction threshold from the next turn. |
-| `session.setReasoning` | Set reasoning from the next turn. |
-| `session.setPersona` | Apply a persona and optional settings. |
+| `session.setAutoCompactThreshold` | Set the compaction threshold for the next model call. |
+| `session.setReasoning` | Set reasoning for the next model call. |
+| `session.setPersona` | Apply a persona and optional settings while idle. |
 | `session.resolvePrompt` | Load a prompt body. |
 | `session.autocompletePaths` | Suggest paths from the execution environment. |
-| `session.reload` | Reload configuration and content. |
-| `session.compact` | Pass only `sessionId`. Works only while no turn is running and returns `{ snapshot }`. Watch for the compaction reset. |
+| `session.reload` | Reload configuration and content while idle. |
+| `session.compact` | Compact while idle and return `{ snapshot }`. |
 | `session.interruptSubagent` | Interrupt one subagent's run. |
 | `session.ephemeral.create` | Create an unsaved agent context. |
 | `session.ephemeral.submit` | Run or continue an ephemeral thread. |

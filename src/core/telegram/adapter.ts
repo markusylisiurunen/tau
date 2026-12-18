@@ -739,7 +739,11 @@ function formatTelegramSessionCost(total: number): string {
 function getLastAssistantMessage(snapshot: SessionProtocolSnapshot): AssistantMessage | undefined {
   for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
     const message = snapshot.messages[index];
-    if (message?.state === "committed" && isAssistantMessage(message.message)) {
+    if (
+      message?.modelVisible &&
+      message.state === "committed" &&
+      isAssistantMessage(message.message)
+    ) {
       return message.message;
     }
   }
@@ -1480,7 +1484,7 @@ class TelegramAdapterImpl {
       },
       {
         command: "/effort",
-        description: "choose the reasoning effort for future turns",
+        description: "choose the reasoning effort for the next model call",
         handler: async (chatId, args) => this.handleEffort(chatId, args),
       },
       {
@@ -2588,7 +2592,7 @@ class TelegramAdapterImpl {
       this.effortPickers.set(chatId, { token, sessionId: session.id });
       await this.reply(
         chatId,
-        `choose the reasoning effort for future turns. this session is using ${snapshot.settings.reasoning ?? "none"}.`,
+        `choose the reasoning effort for the next model call. this session is using ${snapshot.settings.reasoning ?? "none"}.`,
         {
           replyMarkup: {
             inline_keyboard: [
@@ -2657,7 +2661,7 @@ class TelegramAdapterImpl {
       this.effortPickers.delete(chatId);
       await this.sendSelectionResult(
         chatId,
-        `reasoning effort set to ${reasoning} for future turns.`,
+        `reasoning effort set to ${reasoning} from the next model call.`,
         pickerMessageId,
       );
     } catch (error) {
@@ -2681,7 +2685,7 @@ class TelegramAdapterImpl {
         formatAutoCompactThreshold(result.settings) +
           (threshold === undefined
             ? ""
-            : " changes apply from the next turn; this does not start compaction."),
+            : " the agent checks this threshold before the next model call."),
       );
     } catch (error) {
       await this.reply(chatId, this.formatManagerError(error));

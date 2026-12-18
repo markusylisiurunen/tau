@@ -202,6 +202,28 @@ describe("HostedEphemeralAgentSession", () => {
     ]);
   });
 
+  it("forks the full transcript while keeping later messages on their own branches", async () => {
+    const { session } = await createSession();
+    try {
+      const source = await session.getOrCreateThread("source");
+      source.runtime.spec.model.stream = () => createStream(createAssistant("answer"));
+      await source.submitMessage("before compaction");
+      const first = source.runtime.rawHistoryEntriesSnapshot[0];
+      await source.runtime.compact();
+      const fork = await session.getOrCreateThread("fork", "source");
+      await source.submitMessage("source only");
+      await fork.submitMessage("fork only");
+      const sourceInput = source.runtime.rawHistoryEntriesSnapshot.at(-2).id;
+      const forkInput = fork.runtime.rawHistoryEntriesSnapshot.at(-2).id;
+      expect(fork.runtime.rawHistoryEntriesSnapshot.some(({ id }) => id === first.id)).toBe(false);
+      expect(fork.transcript.items[fork.transcript.positions.get(first.id)]).toMatchObject(first);
+      expect(fork.transcript.positions.has(sourceInput)).toBe(false);
+      expect(source.transcript.positions.has(forkInput)).toBe(false);
+    } finally {
+      session.dispose();
+    }
+  });
+
   it("rejects a partial provider failure", async () => {
     const { session } = await createSession();
     const thread = await session.getOrCreateThread("source");

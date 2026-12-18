@@ -1,10 +1,6 @@
 export const ANTIGRAVITY_PROVIDER = "antigravity";
 
-export const ANTIGRAVITY_MODEL_IDS = [
-  "gemini-4-hydrogen",
-  "gemini-4-neon",
-  "gemini-4-carbon",
-] as const;
+export const ANTIGRAVITY_MODEL_IDS = ["gemini-helium", "gemini-4-neon", "gemini-4-carbon"] as const;
 
 export type AntigravityModelId = (typeof ANTIGRAVITY_MODEL_IDS)[number];
 
@@ -16,7 +12,7 @@ export type AntigravityModel = {
 export type AntigravityEffort = "low" | "medium" | "high" | "xhigh";
 
 const ANTIGRAVITY_MODEL_EFFORTS: Record<AntigravityModelId, readonly AntigravityEffort[]> = {
-  "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
+  "gemini-helium": ["low", "medium", "high", "xhigh"],
   "gemini-4-neon": ["low", "medium", "high", "xhigh"],
   "gemini-4-carbon": ["low", "medium", "high"],
 };

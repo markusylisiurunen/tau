@@ -103,14 +103,14 @@ The `antigravity` provider runs an Antigravity CLI (`agy`) worker on your Antigr
 
 1. Install Antigravity CLI on the execution environment, with `agy` on its login-shell `PATH`.
 2. Sign in there with `agy login`. A login on another machine does not reach it.
-3. Add the combinations to allow (`gemini-4-hydrogen` and `gemini-4-neon` allow `low`, `medium`, `high`, or `xhigh`; `gemini-4-carbon` allows `low`, `medium`, or `high`):
+3. Add the combinations to allow (`gemini-helium` and `gemini-4-neon` allow `low`, `medium`, `high`, or `xhigh`; `gemini-4-carbon` allows `low`, `medium`, or `high`):
 
 ```json
 {
   "subagents": {
     "launchModels": [
       "antigravity/gemini-4-neon:medium",
-      "antigravity/gemini-4-hydrogen:low",
+      "antigravity/gemini-helium:low",
       "antigravity/gemini-4-carbon:high"
     ]
   }

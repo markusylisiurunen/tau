@@ -44,7 +44,7 @@ const configOptions = () => [
     currentValue: config.model,
     options: [
       { value: "gemini-4-neon", name: "Gemini 4 Neon" },
-      { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+      { value: "gemini-helium", name: "Gemini Helium" },
       { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
     ],
   },
@@ -218,8 +218,8 @@ function makeBackend(dir) {
 describe("Antigravity launch models and presets", () => {
   it("parses supported Gemini 4 models and enforces per-model effort limits", () => {
     for (const spec of [
-      "antigravity/gemini-4-hydrogen:low",
-      "antigravity/gemini-4-hydrogen:xhigh",
+      "antigravity/gemini-helium:low",
+      "antigravity/gemini-helium:xhigh",
       "antigravity/gemini-4-neon:medium",
       "antigravity/gemini-4-neon:xhigh",
       "antigravity/gemini-4-carbon:high",
@@ -298,7 +298,7 @@ describe("Antigravity ACP runner and runtime", () => {
         recordUsage,
         openHistory: () => (event) => history.record(event),
       });
-      const launchModel = parseSubagentLaunchModel("antigravity/gemini-4-hydrogen:low", {
+      const launchModel = parseSubagentLaunchModel("antigravity/gemini-helium:low", {
         resolveModel,
       }).launchModel;
       const spawned = supervisor.spawn({

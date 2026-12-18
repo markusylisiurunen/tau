@@ -599,7 +599,7 @@ describe("code composition", () => {
                 ],
               },
             ],
-            { model: "google/gemini-3.8-flash" },
+            { model: "google/gemini-helium" },
           ],
           context({ signal: controller.signal }),
         )

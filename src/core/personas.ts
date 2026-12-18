@@ -138,11 +138,14 @@ const PERSONA_SPECS: PersonaSpec[] = [
     allowedReasoningLevels: ["low", "medium", "high", "xhigh", "max"],
     settings: { reasoning: "medium" },
   },
-  ...["Carbon", "Hydrogen", "Neon"].flatMap((name): PersonaSpec[] => {
-    const modelId = `gemini-4-${name.toLowerCase()}`;
+  ...[
+    { modelId: "gemini-4-carbon", description: "Gemini 4 Carbon" },
+    { modelId: "gemini-helium", description: "Gemini Helium" },
+    { modelId: "gemini-4-neon", description: "Gemini 4 Neon" },
+  ].flatMap(({ modelId, description }): PersonaSpec[] => {
     const google: PersonaSpec = {
       id: modelId,
-      description: `Gemini 4 ${name}`,
+      description,
       provider: "google",
       modelId,
       catalogOnly: true,

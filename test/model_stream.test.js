@@ -608,7 +608,7 @@ test("refreshes the saved Google AI Ultra grant and streams using the configured
       getConfig,
       env: {},
     });
-    const model = runtime.resolveModel("google-ai-ultra", "gemini-4-hydrogen");
+    const model = runtime.resolveModel("google-ai-ultra", "gemini-4-neon");
     const context = { messages: [{ role: "user", content: "Hi", timestamp: 0 }] };
     const message = await runtime
       .streamModel(model, context, {
@@ -677,7 +677,7 @@ test.each(["test-client", "other-client"])(
       });
       vi.stubGlobal("fetch", fetch);
       const runtime = new ModelRuntime({ authStorage, googleAiUltra, getConfig: () => ({}) });
-      const model = runtime.resolveModel(provider, "gemini-4-hydrogen");
+      const model = runtime.resolveModel(provider, "gemini-4-neon");
       const context = { messages: [{ role: "user", content: "Hi", timestamp: 0 }] };
       const request = runtime.streamModel(model, context, { maxRetries: 0 }).result();
       await Promise.race([refreshStarted.promise, request]);

@@ -232,7 +232,7 @@ describe("OpenRouter standalone commands", () => {
         [
           operation,
           "--model",
-          operation === "chat" ? "google/gemini-3.8-flash" : "google/gemini-decision-2",
+          operation === "chat" ? "google/gemini-helium" : "google/gemini-decision-2",
           ...(operation === "chat" ? ["--prompt", "Compare"] : ["--input", "-"]),
           "--video",
           "video",
@@ -631,7 +631,7 @@ describe("OpenRouter standalone commands", () => {
       const options = { ...harness(), cwd, spawnImpl };
       await expect(
         runOpenRouterCommand(
-          ["chat", "--model", "google/gemini-3.8-flash", "--prompt", "x", ...flags],
+          ["chat", "--model", "google/gemini-helium", "--prompt", "x", ...flags],
           options,
         ),
       ).rejects.toThrow();

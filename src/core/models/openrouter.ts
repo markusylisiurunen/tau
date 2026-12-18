@@ -78,16 +78,22 @@ export const openRouterModels: Record<Operation, OpenRouterModel[]> = {
   ],
   chat: [
     {
-      id: "google/gemini-3.8-flash",
-      inputs: ["text", "image", "audio", "video"],
-      reasoning: ["low", "medium", "high"],
-      role: "Audio/video understanding and image-heavy analysis.",
-    },
-    {
       id: "google/gemini-4-carbon",
       inputs: ["text", "image", "audio", "video"],
       reasoning: ["low", "medium", "high"],
       role: "Multimodal analysis of text, images, audio, and video.",
+    },
+    {
+      id: "google/gemini-4-neon",
+      inputs: ["text", "image", "audio", "video"],
+      reasoning: ["low", "medium", "high", "xhigh"],
+      role: "Fast coding and debugging with screenshots or recordings.",
+    },
+    {
+      id: "google/gemini-helium",
+      inputs: ["text", "image", "audio", "video"],
+      reasoning: ["minimal", "low", "medium", "high", "xhigh"],
+      role: "Complex reasoning across documents, images, audio, and video.",
     },
     {
       id: "openai/gpt-6-luna",
@@ -106,6 +112,12 @@ export const openRouterModels: Record<Operation, OpenRouterModel[]> = {
       inputs: ["text", "image"],
       reasoning: ["low", "medium", "high", "xhigh", "max"],
       role: "Coding, debugging, and technical reasoning.",
+    },
+    {
+      id: "openai/gpt-6.3-astra",
+      inputs: ["text", "image", "audio"],
+      reasoning: ["low", "medium", "high", "xhigh", "max"],
+      role: "Difficult coding, engineering, and technical analysis.",
     },
     {
       id: "anthropic/claude-sonnet-5.5",

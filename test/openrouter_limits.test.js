@@ -204,7 +204,7 @@ it("queues large requests before reads, cancels waiters, and releases reservatio
   const video = { kind: "video", path: "video" };
   const input = {
     ...chat,
-    model: "google/gemini-3.8-flash",
+    model: "google/gemini-4-neon",
     messages: [message("Describe", video)],
   };
   const running = requestOpenRouterChat(input, first);
@@ -283,7 +283,7 @@ it.skipIf(spawnSync("ffprobe", ["-version"]).status !== 0)(
               ],
             },
           ],
-          { model: "google/gemini-3.8-flash" },
+          { model: "google/gemini-4-neon" },
         ],
         { signal: signal() },
       );
@@ -302,7 +302,7 @@ it.skipIf(spawnSync("ffprobe", ["-version"]).status !== 0)(
               ],
             },
           ],
-          { model: "google/gemini-3.8-flash" },
+          { model: "google/gemini-4-neon" },
         ],
         { signal: signal() },
       );

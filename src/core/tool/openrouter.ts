@@ -62,7 +62,7 @@ async function printHelp(
               "  --prompt <text> | --prompt-file <path>   required user prompt.",
               "  --system <text> | --system-file <path>   optional explicit system instructions.",
               "  --image <path>          repeatable PNG/JPEG/WebP attachment.",
-              "  --audio <path>          repeatable WAV/MP3 attachment (Gemini only).",
+              "  --audio <path>          repeatable WAV/MP3 attachment (Gemini and Astra).",
               "  --video <path>          repeatable MP4 attachment (Gemini only).",
               "  --reasoning <effort>    model-supported effort; omitted uses provider default.",
             ]

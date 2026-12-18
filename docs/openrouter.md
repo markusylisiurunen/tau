@@ -18,11 +18,13 @@ tau tool openrouter chat --list-models
 | `decisions` | `openai/gpt-6-luna-decisions` | First choice, supports text and images |
 | `decisions` | `google/gemini-decision-2` | Judgments about audio or video |
 | `decisions` | `typesafe/jev-1.16` | High volume when cost matters most |
-| `chat` | `google/gemini-3.8-flash` | First choice for audio, video, and images |
 | `chat` | `google/gemini-4-carbon` | Multimodal analysis |
+| `chat` | `google/gemini-4-neon` | Fast coding and debugging |
+| `chat` | `google/gemini-helium` | Complex reasoning across mixed media |
 | `chat` | `openai/gpt-6-luna` | Cheap extraction and summaries |
 | `chat` | `openai/gpt-6.1-terra` | Visual reasoning, writing, everyday coding |
 | `chat` | `openai/gpt-6.2-sol` | Coding and technical reasoning |
+| `chat` | `openai/gpt-6.3-astra` | Difficult coding and engineering problems |
 | `chat` | `anthropic/claude-sonnet-5.5` | Writing, coding, general reasoning |
 | `chat` | `anthropic/claude-opus-5.5` | Difficult reasoning and second opinions |
 
@@ -74,13 +76,13 @@ Luna accepts at most 200 questions and up to 64 PNG, JPEG, or WebP images. Gemin
 
 ```sh
 tau tool openrouter chat \
-  --model google/gemini-3.8-flash \
+  --model google/gemini-helium \
   --prompt 'Compare this recording with the reference.' \
   --system 'Separate observations from assumptions.' \
   --video ./recording.mp4 --image ./reference.png --reasoning high
 ```
 
-Use `--prompt` or `--prompt-file`, and `--system` or `--system-file`. Attachments are `--image` (PNG, JPEG, WebP), and for Gemini only, `--audio` (WAV, MP3) and `--video` (H.264 MP4). Each can repeat.
+Use `--prompt` or `--prompt-file`, and `--system` or `--system-file`. All chat models accept `--image` (PNG, JPEG, WebP). Gemini and Astra accept `--audio` (WAV, MP3). Only Gemini accepts `--video` (H.264 MP4). Each flag can repeat.
 
 Stdout has `answer` and `finish_reason`. `stop` means a complete answer, `length` means the answer was cut off, and `content_filter` or a `refusal` field means the model refused. Check these, because all of them exit successfully.
 

@@ -11,18 +11,14 @@ import { LocalHistoryStore } from "../dist/core/history/local_history_store.js";
 import { loadModelResolver, resolveModel } from "../dist/core/models/catalog.js";
 import { personas } from "../dist/core/personas.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
-import {
-  buildToolRunPresentation,
-  TOOL_UI_FACET_VERSION,
-} from "../dist/core/tools/presentation.js";
+import { buildToolRunPresentation } from "../dist/core/tools/presentation.js";
 import { buildProjectContextBlock } from "../dist/core/utils/context_builder.js";
 import { SPEECH_TO_TEXT_CLIENT_MAX_DURATION_MS } from "../dist/core/utils/speech_to_text.js";
 import {
   formatTauUserText,
-  prependTauUserMetadata,
+  getTauUserDisplayText,
   splitTauUserText,
-  stripTauUserDisplayText,
-} from "../dist/core/utils/user_metadata.js";
+} from "../dist/core/utils/user_text.js";
 import { LocalSessionHost } from "../dist/host/local_session_host.js";
 import {
   applySessionProtocolDelta,
@@ -30,7 +26,6 @@ import {
   SESSION_PROTOCOL_VERSION,
 } from "../dist/protocol/session_protocol.js";
 import { createTauSdkClientFromTransport } from "../dist/sdk/session.js";
-import { FileSessionStore } from "../dist/store/file_session_store.js";
 import { MemorySessionStore } from "../dist/store/memory_session_store.js";
 import { InProcessSessionProtocolTransport } from "../dist/transport/in_process_session_transport.js";
 import * as listenCapture from "../dist/tui/listen_capture.js";
@@ -39,27 +34,15 @@ import { runSpeechPlaybackTask } from "../dist/tui/speech_playback.js";
 import { CustomEditor } from "../dist/tui/ui/custom_editor.js";
 import { createUiTheme } from "../dist/tui/ui/theme/index.js";
 import {
-  createProtocolBootstrap,
+  createProtocolConfig,
   createProtocolExecResult,
   createProtocolSnapshot,
 } from "./helpers/session_protocol_fixtures.js";
 
-const bootstrap = createProtocolBootstrap();
-const altBootstrap = createProtocolBootstrap({
-  persona: {
-    ...bootstrap.persona,
-    id: "persona-2",
-    label: "Persona 2",
-  },
-});
-
 function createSnapshot(historyEntries = []) {
   return createProtocolSnapshot({
-    sessionId: "session-1",
     catalog: {
-      personas: [bootstrap.persona, altBootstrap.persona],
-      prompts: [{ id: "fix", label: "Fix", template: "fix the bug" }],
-      themes: [{ id: "gold" }],
+      prompts: [{ id: "fix", label: "Fix" }],
       skills: [
         {
           name: "alpha",
@@ -74,15 +57,6 @@ function createSnapshot(historyEntries = []) {
       home: "/home/session",
     },
     historyEntries,
-  });
-}
-
-function updateSnapshot(snapshot, overrides) {
-  return createProtocolSnapshot({
-    sessionId: snapshot.sessionId,
-    catalog: snapshot.catalog,
-    executionEnvironment: snapshot.executionEnvironment,
-    ...overrides,
   });
 }
 
@@ -114,43 +88,8 @@ function createAssistantToolCallMessage(toolCalls) {
   };
 }
 
-function createAgentRun({ status = "running", finalText = "", finishedAt = 2, ...overrides } = {}) {
-  return {
-    id: "agent-1",
-    parentId: "session-1",
-    depth: 1,
-    title: "Inspect state",
-    availability: status === "running" ? "running" : "idle",
-    model: { provider: "anthropic", id: "claude-opus-4-8", reasoning: "medium" },
-    workingDirectory: "/repo",
-    createdAt: 1,
-    run:
-      status === "running"
-        ? {
-            revision: 1,
-            status,
-            startedAt: 1,
-            interruptRequested: false,
-          }
-        : {
-            revision: 1,
-            status,
-            startedAt: 1,
-            finishedAt,
-            interruptRequested: false,
-            response: finalText,
-          },
-    costTotal: 0.01,
-    usage: {
-      input: 10,
-      output: 5,
-      cacheRead: 0,
-      cacheWrite: 0,
-      contextWindowUsageTokens: 15,
-      contextWindow: 200000,
-    },
-    ...overrides,
-  };
+function pendingInput(id, mode, text) {
+  return { id, mode, content: [{ type: "text", text }] };
 }
 
 class FakeSession {
@@ -166,12 +105,14 @@ class FakeSession {
     if (options.mode === "queue") return { messageId };
     this.publish([
       {
-        type: "input.consumed",
+        type: "input.accepted",
         messageId,
+        mode: options.mode ?? "steer",
         content: [{ type: "text", text }],
-        timestamp: 1,
-        clientKey: options.clientKey,
+        ...(options.clientKey ? { clientKey: options.clientKey } : {}),
       },
+      ...(options.mode === "record" ? [] : [{ type: "agent.started" }]),
+      { type: "input.recorded", messageId },
     ]);
     if (options.mode !== "record") {
       this.beginReply();
@@ -271,24 +212,35 @@ class FakeSession {
     return () => this.subagentActivitiesListeners.delete(listener);
   }
 
-  publish(changes, cause = { type: "maintenance" }) {
+  publish(input) {
     const previous = this.state;
+    const events = input.map((event) => ({
+      agentId: this.id,
+      timestamp: previous.revision,
+      ...event,
+    }));
     this.state = applySessionProtocolDelta(previous, {
       version: SESSION_PROTOCOL_VERSION,
       type: "session.delta",
       sessionId: this.id,
       fromRevision: previous.revision,
       toRevision: previous.revision + 1,
-      cause,
-      changes: changes.map((change) => ({ agentId: this.id, ...change })),
+      events,
     });
-    for (const listener of this.listeners) listener(this.state, { previous, cause });
+    for (const listener of this.listeners)
+      listener(this.state, { previous, type: "events", events });
+  }
+
+  resync(snapshot) {
+    const previous = this.state;
+    this.state = snapshot;
+    for (const listener of this.listeners) listener(this.state, { previous, type: "resync" });
   }
 
   beginReply() {
     this.publish([
-      { type: "agent.started" },
-      { type: "assistant.started", messageId: `assistant-${this.state.revision}`, timestamp: 1 },
+      ...(mainAgent(this.state).lifecycle === "idle" ? [{ type: "agent.started" }] : []),
+      { type: "assistant.started", messageId: `assistant-${this.state.revision}` },
     ]);
   }
 
@@ -297,7 +249,7 @@ class FakeSession {
     this.publish([
       {
         type: "assistant.completed",
-        messageId: mainAgent(this.state).messages.at(-1).id,
+        messageId: mainAgent(this.state).draft.id,
         content,
         metadata,
       },
@@ -379,6 +331,9 @@ class FakeView {
   showFooterNotice(text, tone, durationMs = 3000) {
     this.feedback.push({ text, tone });
     this.footerNotices.push({ text, tone, durationMs });
+  }
+  clearFooterNotice() {
+    this.footerNotices = [];
   }
   addTranscriptNotice(text, tone, content) {
     this.feedback.push({ text, tone, ...(content ? { content } : {}) });
@@ -633,9 +588,7 @@ describe("SessionChatController", () => {
       "/home/session/repo/src/AGENTS.md",
       "/home/session/repo/AGENTS.md",
     ];
-    mainAgent(session.state).messages.find(
-      (entry) => entry.message.role === "system",
-    ).message.content = buildProjectContextBlock({
+    mainAgent(session.state).prompt.environment = buildProjectContextBlock({
       agentsFiles: paths,
       childAgentsFiles: [],
       readFile: () => "instructions",
@@ -664,9 +617,26 @@ describe("SessionChatController", () => {
     await controller.dispose();
   });
 
+  it("keeps the saved persona label and reasoning choices when the template is gone", async () => {
+    const session = new FakeSession(
+      createProtocolSnapshot({
+        catalog: { personas: [] },
+        policy: { personaLabel: "Captured", allowedReasoningLevels: ["medium", "high"] },
+        settings: { reasoning: "medium" },
+      }),
+    );
+    session.setReasoning = vi.fn();
+    const { controller, view } = await createControllerHarness({ session });
+    controller.start();
+    expect(view.status.editor.personaName).toBe("Captured");
+    controller.getInputHandlers().onShiftTab();
+    expect(session.setReasoning).toHaveBeenCalledWith("high");
+    await controller.dispose();
+  });
+
   it("keeps unavailable MCP feedback as an indented text entry", async () => {
     const session = new FakeSession();
-    session.state.catalog.mcp = { status: "unavailable", reason: "remote-execution" };
+    session.state.catalog.mcp = { status: "unavailable", reason: "remoteExecution" };
     const { controller, view } = await createControllerHarness({ session });
     controller.start();
     const { body } = view.messages.find((message) => message.model.type === "app_intro").model;
@@ -688,17 +658,100 @@ describe("SessionChatController", () => {
     expect(view.programStatuses.at(-1)).toBe("error");
     expect(speak).not.toHaveBeenCalled();
     const reports = view.programStatuses.length;
-    session.publish([{ type: "feedback.shown" }]);
+    session.publish([{ type: "settings.changed", settings: mainAgent(session.state).settings }]);
     expect(view.programStatuses).toHaveLength(reports);
     await controller.dispose();
     expect(view.programStatuses.at(-1)).toBe("clear");
   });
 
+  it.each(["main", "worker"])(
+    "invalidates queued speech only for a main compaction (%s)",
+    async (target) => {
+      const { session, controller } = await createControllerHarness({ deps: createMockDeps() });
+      const speak = vi.spyOn(controller, "speakLastAssistantMessage").mockResolvedValue();
+      controller.start();
+      await controller.onUserInput("/auto-speak on");
+      const workerId = "worker";
+      const { content, ...metadata } = createAssistantMessage("worker answer");
+      session.publish([
+        {
+          type: "agent.created",
+          agentId: workerId,
+          parentId: session.id,
+          title: "Worker",
+          config: createProtocolConfig({ settings: { notifications: false } }),
+        },
+        { type: "agent.started", agentId: workerId },
+        { type: "assistant.started", agentId: workerId, messageId: "worker-answer" },
+        {
+          type: "assistant.completed",
+          agentId: workerId,
+          messageId: "worker-answer",
+          metadata,
+          content,
+        },
+      ]);
+      session.beginReply();
+      const mainAnswer = mainAgent(session.state).draft.id;
+      // A concurrent shell command keeps speech queued while the compaction arrives.
+      const shell = deferred();
+      session.exec.mockImplementationOnce(() => shell.promise);
+      const command = controller.onUserInput("!!pwd");
+      session.finishReply("main answer");
+      expect(speak).not.toHaveBeenCalled();
+      session.publish([
+        {
+          type: "context.compacted",
+          agentId: target === "main" ? session.id : workerId,
+          throughMessageId: target === "main" ? mainAnswer : "worker-answer",
+          messageId: "summary",
+          content: [{ type: "text", text: "summary" }],
+        },
+        { type: "settings.changed", settings: mainAgent(session.state).settings },
+      ]);
+      shell.resolve(createProtocolExecResult());
+      await command;
+      expect(speak).toHaveBeenCalledTimes(target === "main" ? 0 : 1);
+      await controller.dispose();
+    },
+  );
+
   it("updates terminal status when a resync reports a completed run", async () => {
     const { session, controller, view } = await createControllerHarness();
     controller.start();
-    session.publish([{ type: "agent.started" }]);
-    session.publish([{ type: "agent.idle", reason: { status: "completed" } }], { type: "resync" });
+    session.beginReply();
+    const messageId = mainAgent(session.state).draft.id;
+    session.publish([{ type: "assistant.preview", messageId, text: { append: "stale draft" } }]);
+    for (const listener of session.ephemeralListeners) {
+      listener({
+        version: SESSION_PROTOCOL_VERSION,
+        type: "session.ephemeral",
+        sessionId: session.id,
+        event: {
+          type: "feedback.notice",
+          presentation: "footer",
+          title: "working",
+          tone: "default",
+          durationMs: 2000,
+        },
+      });
+    }
+    expect(view.footerNotices).toHaveLength(1);
+    expect(view.messages.slice(1)).toMatchObject([
+      { id: messageId, model: { type: "assistant_partial", text: "stale draft" } },
+    ]);
+    const message = createAssistantMessage("completed");
+    session.resync(
+      createProtocolSnapshot({
+        revision: 5,
+        idleReason: { status: "completed" },
+        historyEntries: [{ id: messageId, message }],
+      }),
+    );
+    expect(view.footerNotices).toEqual([]);
+    expect(view.messages.slice(1)).toEqual([
+      { id: messageId, model: { type: "assistant", message } },
+    ]);
     expect(view.programStatuses).toEqual(["idle", "working", "done"]);
     await controller.dispose();
   });
@@ -730,67 +783,57 @@ describe("SessionChatController", () => {
     }
   });
 
-  it("merges ephemeral timeline items by sequence", async () => {
-    const snapshot = createSnapshot([
-      {
-        id: "user-1",
-        message: { role: "user", content: [{ type: "text", text: "keep" }] },
-      },
-    ]);
-    const session = new FakeSession(snapshot);
-    const view = new FakeView();
-    const controller = new SessionChatController({
-      config: EMPTY_CLIENT_CONFIG,
-      view,
-      session,
-      targetLabel: "in-process",
-    });
+  it("replaces a retried draft and drops its preview tools on live updates and attach", async () => {
+    const { session, view, controller } = await createControllerHarness();
     controller.start();
-
-    session.publish([{ type: "feedback.shown" }]);
-    const ephemeralItem = {
-      type: "notice",
-      id: "ephemeral-2",
-      sequence: 2,
-      createdAt: 2,
-      notice: {
-        kind: "tau.test.ephemeral",
-        version: 1,
-        severity: "info",
-        subject: { type: "session" },
-        presentation: { title: "ephemeral second" },
-        data: {},
+    session.beginReply();
+    const messageId = mainAgent(session.state).draft.id;
+    session.publish([
+      {
+        type: "assistant.preview",
+        messageId,
+        text: { append: "first" },
+        thinking: { append: "thinking" },
       },
-    };
-    for (const listener of session.ephemeralListeners) {
-      listener({
-        version: SESSION_PROTOCOL_VERSION,
-        type: "session.ephemeral",
-        sessionId: session.id,
-        event: { type: "timeline.item", item: ephemeralItem },
-      });
-    }
-    const durableItem = {
-      type: "notice",
-      id: "durable-3",
-      sequence: 3,
-      createdAt: 3,
-      notice: {
-        kind: "tau.test.durable",
-        version: 1,
-        severity: "warn",
-        subject: { type: "session" },
-        presentation: { title: "durable third" },
-        data: {},
+      {
+        type: "tool.previewed",
+        messageId,
+        contentIndex: 1,
+        toolName: "bash",
+        activity: {
+          type: "tool_call_queued",
+          toolCallId: "tool-a",
+          toolName: "bash",
+          presentation: buildToolRunPresentation({ toolName: "bash", subject: "test" }),
+        },
       },
-    };
-    session.publish([{ type: "notice", item: durableItem }]);
-    expect(view.messages.map((message) => message.id)).toEqual([
-      "view-1",
-      "user-1",
-      "ephemeral-2",
-      "durable-3",
     ]);
+    const attached = await createControllerHarness({ session });
+    attached.controller.start();
+    for (const current of [view, attached.view]) {
+      expect(current.messages.slice(1)).toMatchObject([
+        {
+          id: messageId,
+          model: { type: "assistant_partial", text: "first", thinking: "thinking" },
+        },
+        { model: { type: "tool" } },
+      ]);
+    }
+    session.publish([{ type: "assistant.retried", messageId }]);
+    for (const current of [view, attached.view]) {
+      expect(current.messages.slice(1)).toMatchObject([
+        { id: messageId, model: { type: "assistant_partial", text: "", thinking: "" } },
+      ]);
+    }
+    session.publish([{ type: "assistant.preview", messageId, text: { append: "retry" } }]);
+    session.finishReply("final");
+    for (const current of [view, attached.view]) {
+      expect(current.messages.slice(1)).toEqual([
+        { id: messageId, model: { type: "assistant", message: createAssistantMessage("final") } },
+      ]);
+    }
+    await attached.controller.dispose();
+    await controller.dispose();
   });
 
   it("keeps compacted messages in the live transcript and on attach, including for copy", async () => {
@@ -799,27 +842,17 @@ describe("SessionChatController", () => {
     );
     const { controller, view } = await createControllerHarness({ session });
     controller.start();
-    const summary = {
-      id: "summary",
-      state: "committed",
-      modelVisible: true,
-      message: {
-        role: "user",
-        content: [{ type: "text", text: "compacted summary" }],
-        timestamp: 2,
+    session.publish([
+      {
+        type: "context.compacted",
+        throughMessageId: "original",
+        messageId: "summary",
+        content: [
+          { type: "text", text: "<system>continue</system>\n" },
+          { type: "text", text: "compacted summary" },
+        ],
       },
-    };
-    session.publish(
-      [
-        {
-          type: "context.compacted",
-          through: "original",
-          messageId: summary.id,
-          summary: summary.message,
-        },
-      ],
-      { type: "compaction", kind: "auto" },
-    );
+    ]);
     const attached = await createControllerHarness({
       session: new FakeSession(session.state),
     });
@@ -880,14 +913,8 @@ describe("SessionChatController", () => {
     expect(view.status.footer.type).toBe("regular");
   });
 
-  it("hides raw user-message metadata and hidden system blocks from snapshots", async () => {
-    const rawText = prependTauUserMetadata("<system>hidden</system>\n\nvisible", [
-      {
-        type: "compaction",
-        version: 1,
-        summary: "summary",
-      },
-    ]);
+  it("hides leading system blocks in user messages from snapshots", async () => {
+    const rawText = "<system>hidden</system>\n\nvisible";
     const session = new FakeSession(
       createSnapshot([
         {
@@ -895,6 +922,7 @@ describe("SessionChatController", () => {
           message: {
             role: "user",
             content: [{ type: "text", text: rawText }],
+            timestamp: 1,
           },
         },
       ]),
@@ -955,11 +983,8 @@ describe("SessionChatController", () => {
     editor.onQueueSubmit = handlers.onQueueSubmit;
     view.getEditorText = () => editor.getText();
     view.setEditorText = (text) => editor.setText(text);
-    const pending = (id, mode, text, hiddenSystemMessages) => ({
-      id,
-      mode,
-      text: formatTauUserText({ text, hiddenSystemMessages }),
-    });
+    const pending = (id, mode, text, hiddenSystemMessages) =>
+      pendingInput(id, mode, formatTauUserText({ text, hiddenSystemMessages }));
     try {
       session.cancelPendingMessages.mockResolvedValueOnce({
         cancelled: [pending("draft", "queue", "existing draft", ["draft guidance"])],
@@ -985,10 +1010,10 @@ describe("SessionChatController", () => {
       const first = await submit(1);
       expect(splitTauUserText(first)).toMatchObject({
         displayText: visible,
-        hiddenSystemBlocks: ["A", "B", "A", "draft guidance"].map((text) => ({ text })),
+        hiddenSystemMessages: ["A", "B", "A", "draft guidance"],
       });
       session.cancelPendingMessages.mockResolvedValueOnce({
-        cancelled: [{ id: "restored", mode: "queue", text: first }],
+        cancelled: [pendingInput("restored", "queue", first)],
       });
       await controller.cancelPendingMessagesIntoEditor();
       expect(editor.getText()).toBe(visible);
@@ -996,7 +1021,7 @@ describe("SessionChatController", () => {
       editor.handleInput("unrelated text");
       expect(await submit(3)).toBe("unrelated text");
       session.cancelPendingMessages.mockResolvedValueOnce({
-        cancelled: [{ id: "cleared", mode: "queue", text: first }],
+        cancelled: [pendingInput("cleared", "queue", first)],
       });
       await controller.cancelPendingMessagesIntoEditor();
       editor.setText("");
@@ -1022,10 +1047,7 @@ describe("SessionChatController", () => {
   });
 
   it("restores cancelled input on Escape only in the requesting editor", async () => {
-    const messages = [
-      { id: "q", mode: "queue", text: "queued" },
-      { id: "s", mode: "steer", text: "steering" },
-    ];
+    const messages = [pendingInput("q", "queue", "queued"), pendingInput("s", "steer", "steering")];
     const session = new FakeSession(
       createProtocolSnapshot({
         lifecycle: "running",
@@ -1039,7 +1061,9 @@ describe("SessionChatController", () => {
     requester.view.editorText = "draft";
     observer.view.editorText = "observer draft";
     session.interrupt.mockImplementationOnce(async () => {
-      session.publish([{ type: "input.cancelled", ids: messages.map((message) => message.id) }]);
+      session.publish([
+        { type: "input.cancelled", messageIds: messages.map((message) => message.id) },
+      ]);
       return { interrupted: true, cancelled: messages };
     });
     expect(observer.view.pendingUserMessages).toEqual(messages);
@@ -1063,6 +1087,7 @@ describe("SessionChatController", () => {
           message: {
             role: "user",
             content: [{ type: "text", text: "existing request" }],
+            timestamp: 1,
           },
         },
       ]),
@@ -1094,15 +1119,12 @@ describe("SessionChatController", () => {
   });
 
   it("preserves append order for mixed targeted timeline changes", async () => {
-    const snapshot = updateSnapshot(
-      createSnapshot([
-        {
-          id: "history-1",
-          message: { role: "user", content: [{ type: "text", text: "first" }] },
-        },
-      ]),
-      { revision: 3 },
-    );
+    const snapshot = createSnapshot([
+      {
+        id: "history-1",
+        message: { role: "user", timestamp: 1, content: [{ type: "text", text: "first" }] },
+      },
+    ]);
     const session = new FakeSession(snapshot);
     const view = new FakeView();
     const controller = new SessionChatController({
@@ -1116,72 +1138,62 @@ describe("SessionChatController", () => {
     const addMessageSpy = vi.spyOn(view, "addMessage");
     session.publish([
       {
-        type: "notice",
-        item: {
-          type: "notice",
-          id: "notice-between",
-          sequence: 2,
-          createdAt: 2,
-          notice: {
-            kind: "tau.test.notice",
-            version: 1,
-            severity: "info",
-            subject: { type: "session" },
-            presentation: { title: "between" },
-            data: {},
-          },
-        },
+        type: "notice.recorded",
+        noticeId: "notice-between",
+        kind: "historyUnavailable",
+        severity: "info",
+        title: "between",
       },
       {
-        type: "input.consumed",
+        type: "input.accepted",
+        mode: "record",
         messageId: "history-2",
         content: [{ type: "text", text: "second" }],
-        timestamp: 3,
       },
+      { type: "input.recorded", messageId: "history-2" },
     ]);
+    const noticeId = mainAgent(session.state).timeline.items.find(
+      (item) => item.type === "notice",
+    ).id;
     expect(addMessageSpy.mock.calls).toEqual([
-      [{ type: "transcript_notice", title: "between", tone: "default" }, "notice-between"],
+      [{ type: "transcript_notice", title: "between", tone: "default" }, noticeId],
       [{ type: "user", text: "second" }, "history-2"],
     ]);
-    expect(view.messages.slice(-2).map((message) => message.id)).toEqual([
-      "notice-between",
-      "history-2",
-    ]);
+    expect(view.messages.slice(-2).map((message) => message.id)).toEqual([noticeId, "history-2"]);
     await controller.dispose();
   });
 
-  it("opens a filesystem snapshot with an older tool presentation facet", async () => {
-    const baseSnapshot = createSnapshot();
+  it("renders a tool result from a previous window when its presentation facet is unsupported", async () => {
     const result = Array.from({ length: 10 }, (_, index) => `result ${index + 1}`).join("\n");
-    const snapshot = updateSnapshot(baseSnapshot, {
-      messages: [
-        ...mainAgent(baseSnapshot).messages,
+    const snapshot = createProtocolSnapshot({
+      windows: [
         {
-          id: "assistant-tools",
-          state: "committed",
-          modelVisible: true,
-          message: createAssistantToolCallMessage([
+          entries: [
             {
-              type: "toolCall",
-              id: "tool-a",
-              name: "bash",
-              arguments: { command: "do-not-render-this-command" },
+              id: "assistant-tools",
+              message: createAssistantToolCallMessage([
+                {
+                  type: "toolCall",
+                  id: "tool-a",
+                  name: "bash",
+                  arguments: { command: "do-not-render-this-command" },
+                },
+              ]),
             },
-          ]),
+            {
+              id: "tool-a-result",
+              message: {
+                role: "toolResult",
+                toolCallId: "tool-a",
+                toolName: "bash",
+                content: [{ type: "text", text: result }],
+                isError: false,
+                timestamp: 2,
+              },
+            },
+          ],
         },
-        {
-          id: "tool-a-result",
-          state: "committed",
-          modelVisible: true,
-          message: {
-            role: "toolResult",
-            toolCallId: "tool-a",
-            toolName: "bash",
-            content: [{ type: "text", text: result }],
-            isError: false,
-            timestamp: 2,
-          },
-        },
+        { entries: [] },
       ],
       timeline: [
         {
@@ -1189,6 +1201,7 @@ describe("SessionChatController", () => {
           id: "timeline-assistant-tools",
           messageId: "assistant-tools",
         },
+        { type: "tool", id: "tool:tool-a", toolId: "tool-a" },
         {
           type: "message",
           id: "timeline-tool-a-result",
@@ -1225,48 +1238,37 @@ describe("SessionChatController", () => {
         },
       },
     });
-    const directory = await mkdtemp(join(tmpdir(), "tau-old-tool-presentation-"));
-    try {
-      const store = new FileSessionStore({ directory });
-      await store.commitSessionSnapshot(snapshot);
-      const storedSnapshot = await store.loadSession(snapshot.sessionId);
-      expect(storedSnapshot).toBeDefined();
-      if (!storedSnapshot) throw new Error("expected stored session snapshot");
+    const session = new FakeSession(snapshot);
+    const view = new FakeView();
+    const { controller } = await createControllerHarness({
+      view,
+      session,
+    });
 
-      const session = new FakeSession(storedSnapshot);
-      const view = new FakeView();
-      const { controller } = await createControllerHarness({
-        view,
-        session,
-      });
+    controller.start();
 
-      controller.start();
-
-      expect(view.messages.some((message) => message.id === "tool-a-result")).toBe(false);
-      expect(view.toolModels).toEqual([
-        expect.objectContaining({
-          toolCallId: "tool-a",
-          status: "succeeded",
-          presentation: expect.objectContaining({
-            actionByStatus: expect.objectContaining({ succeeded: "completed" }),
-            subject: "bash",
-            details: [
-              { text: "result 1", wrap: "character" },
-              { text: "result 2", wrap: "character" },
-              { text: "result 3", wrap: "character" },
-              { text: "…4 more lines…", wrap: "word" },
-              { text: "result 8", wrap: "character" },
-              { text: "result 9", wrap: "character" },
-              { text: "result 10", wrap: "character" },
-            ],
-          }),
+    expect(view.messages.some((message) => message.id === "tool-a-result")).toBe(false);
+    expect(view.toolModels).toEqual([
+      expect.objectContaining({
+        toolCallId: "tool-a",
+        status: "succeeded",
+        presentation: expect.objectContaining({
+          actionByStatus: expect.objectContaining({ succeeded: "completed" }),
+          subject: "bash",
+          details: [
+            { text: "result 1", wrap: "character" },
+            { text: "result 2", wrap: "character" },
+            { text: "result 3", wrap: "character" },
+            { text: "…4 more lines…", wrap: "word" },
+            { text: "result 8", wrap: "character" },
+            { text: "result 9", wrap: "character" },
+            { text: "result 10", wrap: "character" },
+          ],
         }),
-      ]);
-      expect(JSON.stringify(view.toolModels)).not.toContain("do-not-render-this-command");
-      await controller.dispose();
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
+      }),
+    ]);
+    expect(JSON.stringify(view.toolModels)).not.toContain("do-not-render-this-command");
+    await controller.dispose();
   });
 
   it("applies tool status and presentation facet deltas independently", async () => {
@@ -1282,50 +1284,17 @@ describe("SessionChatController", () => {
       command: "echo a\necho b",
       presentation: buildToolRunPresentation({ toolName: "bash", subject: "echo a\necho b" }),
     };
-    const snapshot = updateSnapshot(createSnapshot(), {
-      revision: 3,
-      costTotal: 0.42,
-      pendingCalls: [
-        {
-          messageId: "assistant-tools",
-          call: { type: "toolCall", id: "tool-a", name: "bash", arguments: { command: "echo a" } },
-          started: false,
-        },
-      ],
-      historyEntries: [
-        {
-          id: "assistant-tools",
-          message: createAssistantToolCallMessage([
-            {
-              type: "toolCall",
-              id: "tool-a",
-              name: "bash",
-              arguments: { command: "echo a" },
-            },
-          ]),
-        },
-      ],
-      tools: {
-        "tool-a": {
-          id: "tool-a",
-          toolCallId: "tool-a",
-          toolName: "bash",
-          call: { messageId: "assistant-tools", contentIndex: 0 },
-          status: "queued",
-          facetIds: ["tool-ui-tool-a"],
-        },
+    const session = new FakeSession(createProtocolSnapshot({ costTotal: 0.42 }));
+    session.beginReply();
+    session.publish([
+      {
+        type: "tool.called",
+        messageId: mainAgent(session.state).draft.id,
+        contentIndex: 0,
+        call: { type: "toolCall", id: "tool-a", name: "bash", arguments: { command: "echo a" } },
       },
-      facets: {
-        "tool-ui-tool-a": {
-          id: "tool-ui-tool-a",
-          subject: { type: "tool", id: "tool-a" },
-          kind: "tau.tool-ui-events",
-          version: TOOL_UI_FACET_VERSION,
-          data: { events: [queuedEvent] },
-        },
-      },
-    });
-    const session = new FakeSession(snapshot);
+      { type: "tool.activity", activity: queuedEvent },
+    ]);
     const view = new FakeView();
     const { controller } = await createControllerHarness({
       view,
@@ -1370,27 +1339,27 @@ describe("SessionChatController", () => {
   });
 
   it("applies typed subagent activities without replaying tool UI state", async () => {
-    const initialAgent = createAgentRun();
-    const nextAgent = createAgentRun({
-      costTotal: 0.02,
-      usage: {
-        ...initialAgent.usage,
-        output: 15,
-        contextWindowUsageTokens: 25,
-      },
-    });
-    const session = new FakeSession(
-      updateSnapshot(createSnapshot(), {
-        revision: 3,
-        agents: {
-          [initialAgent.id]: initialAgent,
+    const session = new FakeSession();
+    const agentId = "agent-1";
+    session.publish([
+      {
+        type: "agent.created",
+        agentId,
+        parentId: session.id,
+        title: "Inspect state",
+        config: {
+          runtime: "claudeCode",
+          workingDirectory: "/repo",
+          model: { provider: "anthropic", id: "claude-opus-4-8", contextWindow: 200000 },
+          settings: { personaId: "persona-1", reasoning: "medium", relay: false },
         },
-      }),
-    );
+      },
+      { type: "agent.started", agentId },
+    ]);
     session.subagentActivities = {
       revision: 2,
       agents: {
-        [initialAgent.id]: {
+        [agentId]: {
           runRevision: 1,
           activities: [{ type: "assistant", text: "reading files" }],
         },
@@ -1406,16 +1375,23 @@ describe("SessionChatController", () => {
     const resetCount = view.resetToolUiSession.mock.calls.length;
     session.publish([
       {
-        type: "agent.usage",
-        agentId: nextAgent.id,
-        costTotal: nextAgent.costTotal,
-        usage: nextAgent.usage,
+        type: "externalAgent.usageReported",
+        agentId,
+        costTotal: 0.02,
+        usage: {
+          input: 10,
+          output: 15,
+          cacheRead: 0,
+          cacheWrite: 0,
+          contextWindowUsageTokens: 25,
+          contextWindow: 200000,
+        },
       },
     ]);
     session.subagentActivities = {
       revision: 3,
       agents: {
-        [initialAgent.id]: {
+        [agentId]: {
           runRevision: 1,
           activities: [
             { type: "assistant", text: "reading files" },
@@ -1437,7 +1413,13 @@ describe("SessionChatController", () => {
         ],
       }),
     ]);
-    expect(controller.snapshot.agents["agent-1"]).not.toHaveProperty("progress");
+    session.publish([
+      { type: "agent.idle", agentId, reason: { status: "completed" } },
+      { type: "agent.started", agentId },
+    ]);
+    expect(view.subagentSnapshots).toMatchObject([
+      { state: { run: { revision: 2 } }, activities: [] },
+    ]);
     await controller.dispose();
   });
 
@@ -1465,7 +1447,7 @@ describe("SessionChatController", () => {
       expect.stringContaining("Bash command output:"),
       expect.objectContaining({
         mode: "record",
-        clientKey: expect.stringMatching(/^bash-user-/),
+        clientKey: view.localToolModels[0].toolCallId,
       }),
     );
     expect(session.send).toHaveBeenCalledTimes(1);
@@ -1489,14 +1471,7 @@ describe("SessionChatController", () => {
         }),
       ]),
     );
-    expect(view.messages).not.toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: "recorded-user",
-          model: expect.objectContaining({ type: "user" }),
-        }),
-      ]),
-    );
+    expect(view.messages.some(({ model }) => model.type === "user")).toBe(false);
   });
 
   it("runs a direct shell command during a turn without waiting for its output to join", async () => {
@@ -1656,12 +1631,14 @@ describe("SessionChatController", () => {
       const historyEntryId = "host-generated-review-id";
       session.publish([
         {
-          type: "input.consumed",
+          type: "input.accepted",
+          mode: "record",
           messageId: historyEntryId,
           content: [{ type: "text", text }],
           timestamp: 1,
           clientKey: options.clientKey,
         },
+        { type: "input.recorded", messageId: historyEntryId },
       ]);
       throw new Error("connection closed");
     });
@@ -1681,7 +1658,6 @@ describe("SessionChatController", () => {
           model: {
             type: "user",
             text: "returned review from local diff tool",
-            kind: "review",
           },
         }),
       ]),
@@ -1759,11 +1735,7 @@ describe("SessionChatController", () => {
     controller.startListenCapture = vi.fn(async () => {});
     await controller.toggleListenCapture();
     expect(controller.startListenCapture).not.toHaveBeenCalled();
-    deferred.resolve({
-      text: "loaded",
-      cancelled: [],
-      removedEntryIds: [],
-    });
+    deferred.resolve({ cancelled: [] });
     await task;
     await controller.toggleListenCapture();
     expect(controller.startListenCapture).toHaveBeenCalledTimes(1);
@@ -2081,9 +2053,7 @@ describe("SessionChatController", () => {
         cleanup.resolve(cleanedResponse("So, fix the bug."));
         await controller.listenTransition;
         await waitUntil(() => session.send.mock.calls.length === 1);
-        expect(stripTauUserDisplayText(session.send.mock.calls[0][0])).toBe(
-          "draft So, fix the bug.",
-        );
+        expect(getTauUserDisplayText(session.send.mock.calls[0][0])).toBe("draft So, fix the bug.");
         expect(view.status.footer.type).toBe("regular");
         expect(view.transcriptNotices).toEqual([]);
 
@@ -2370,10 +2340,16 @@ describe("SessionChatController", () => {
 
   it("projects real host retry completion into speech and terminal status", async () => {
     const environment = {
-      inspectSession: async () => ({
+      inspectSession: async ({ includeAgentContext, modelResolver }) => ({
         machine: "test",
+        runtime: { bootstrap: { modelResolver } },
         promptBootstrap: {
-          promptContext: { cwd: "/repo", home: "/home/user", platform: "linux" },
+          promptContext: {
+            cwd: "/repo",
+            home: "/home/user",
+            platform: "linux",
+            includeAgentContext,
+          },
           agentsFiles: [],
           warnings: [],
           unknownSkills: [],
@@ -2613,7 +2589,7 @@ describe("SessionChatController", () => {
   });
 
   it("shows the replacement session's current state after the divider", async () => {
-    const session = new FakeSession(updateSnapshot(createSnapshot(), { revision: 10 }));
+    const session = new FakeSession(createProtocolSnapshot({ revision: 10 }));
     const message = {
       id: "next-session-message",
       message: {

@@ -1,13 +1,16 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type {
+  SessionProtocolAgentConfig,
   SessionProtocolAgentRun,
   SessionProtocolAgentRunFailure,
   SessionProtocolIdleReason,
+  SessionProtocolNativeAgentConfig,
   SessionProtocolPendingUserMessage,
+  SessionProtocolPrompt,
 } from "../../protocol/session_protocol.js";
 import type { AgentEvent } from "../agent/events.js";
 import type { ToolCardLine, ToolCardWrap } from "../tools/presentation.js";
-import type { Persona, PersonaSettings, ReasoningEffort } from "../types.js";
+import type { ReasoningEffort } from "../types.js";
 import type { AntigravityEffort, AntigravityModel } from "./antigravity_models.js";
 import type { ClaudeCodeEffort, ClaudeCodeModel } from "./claude_code_models.js";
 
@@ -53,16 +56,25 @@ export type SubagentActivity =
 
 export type SubagentEvent =
   | { type: "subagent_event"; state: SubagentStateSnapshot; event: AgentEvent }
-  | { type: "subagent_spawned"; state: SubagentStateSnapshot; modelContextKey?: string }
+  | { type: "subagent_usage"; state: SubagentStateSnapshot }
+  | { type: "subagent_session_bound"; state: SubagentStateSnapshot & { externalSessionId: string } }
+  | {
+      type: "subagent_spawned";
+      state: SubagentStateSnapshot;
+      config: SessionProtocolAgentConfig;
+      recordedInput?: string;
+    }
   | {
       type: "subagent_run_started";
       state: SubagentStateSnapshot;
       input?: SessionProtocolPendingUserMessage;
+      recordedInput?: string;
     }
   | {
       type: "subagent_updated";
       state: SubagentStateSnapshot;
       input?: SessionProtocolPendingUserMessage;
+      recordedInput?: string;
     }
   | {
       type: "subagent_activity";
@@ -72,14 +84,15 @@ export type SubagentEvent =
   | { type: "subagent_interrupt_requested"; state: SubagentStateSnapshot; cancelled: string[] }
   | { type: "subagent_finished"; state: SubagentStateSnapshot; reason: SessionProtocolIdleReason };
 
-export type NativeSubagentConfig = {
+export type InheritedPrompt = Pick<SessionProtocolPrompt, "shared" | "environment" | "modelNotice">;
+
+export type NativeSubagentConfig = Pick<
+  SessionProtocolNativeAgentConfig,
+  "workingDirectory" | "settings" | "policy"
+> & {
   kind: "native";
-  autoCompactThresholdTokens: number;
-  systemPrompt: string;
   model: Model<Api>;
-  settings: PersonaSettings;
-  workingDirectory: string;
-};
+} & ({ base: InheritedPrompt } | { prompt: SessionProtocolPrompt });
 
 export type ClaudeCodeSubagentConfig = {
   kind: "claude-code";
@@ -100,7 +113,10 @@ export type AntigravitySubagentConfig = {
 export type SubagentRuntimeConfig =
   NativeSubagentConfig | ClaudeCodeSubagentConfig | AntigravitySubagentConfig;
 
-export type ResolveSubagentPrompt = (options: { cwd: string; persona: Persona }) => Promise<string>;
+export type ResolveSubagentPrompt = (options: {
+  cwd: string;
+  includeAgentContext: boolean;
+}) => Promise<string>;
 
 export type SubagentConversationState = {
   id: string;

@@ -1,6 +1,6 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { SessionRuntimeSettings } from "../config/index.js";
-import { prependTauHiddenSystemMessages } from "./user_metadata.js";
+import { formatTauUserText } from "./user_text.js";
 
 export function normalizeModelNoticeKey(provider: string, modelId: string): string {
   return `${provider.trim().toLowerCase()}/${modelId.trim().toLowerCase()}`;
@@ -26,5 +26,5 @@ export function prependModelNotice(text: string, notice?: string): string {
     return text;
   }
 
-  return prependTauHiddenSystemMessages(text, [trimmedNotice]);
+  return formatTauUserText({ text, hiddenSystemMessages: [trimmedNotice] });
 }

@@ -6,15 +6,11 @@ import type {
   Context,
   Message,
   Model,
+  SystemMessage,
   ToolCall,
   ToolResultMessage,
   UserMessage,
 } from "@earendil-works/pi-ai";
-import {
-  parseIntermediateSystemMessage,
-  projectSystemMessage,
-  type SystemMessageMetadata,
-} from "../../protocol/system_message.js";
 import type { CoreClock } from "../runtime/deps.js";
 import type { ModelExecutor } from "../runtime/model_executor.js";
 import { formatSteeringUserMessage } from "../runtime/steering.js";
@@ -30,6 +26,7 @@ import {
   runModelSubturn,
   SequentialToolCallRunner,
 } from "../session/runner.js";
+import { isModelMessage } from "../session/transcript.js";
 import type { ToolRegistry } from "../tools/registry.js";
 import type { ReasoningEffort } from "../types.js";
 import { shouldAutoRetry } from "../utils/auto_retry.js";
@@ -38,17 +35,17 @@ import { prependModelNotice } from "../utils/model_notices.js";
 import type { TauStreamOptions } from "../utils/streaming_settings.js";
 import { bytesToTokens, estimateMessageTokens } from "../utils/token.js";
 import {
+  formatTauHiddenSystemBlock,
   formatTauUserText,
   isTauUserMessageHidden,
-  prependTauHiddenSystemMessages,
-  stripTauUserMetadataFromMessage,
-} from "../utils/user_metadata.js";
+} from "../utils/user_text.js";
 import type {
   AgentCompactionResult,
   AgentContext,
   AgentEvent,
   AgentEventSink,
   CompletedToolRun,
+  TextUserMessage,
 } from "./events.js";
 import { memoryConversation } from "./memory.js";
 import {
@@ -56,7 +53,7 @@ import {
   formatNotificationDelivery,
   type NotificationInbox,
 } from "./notification_inbox.js";
-import { buildToolRecoveryUserMessage, completeToolResults } from "./tool_recovery.js";
+import { buildToolRecoveryUserMessage } from "./tool_recovery.js";
 
 const DEFAULT_RETRY_POLICY = { maxRetries: 1, delayMs: 3_000 } as const;
 const COMPACTION_MAX_ATTEMPTS = 2;
@@ -100,6 +97,7 @@ export type AgentSpec = {
 
 type AgentRuntimeOptions = {
   notifications?: NotificationInbox;
+  bindTools?: () => ToolRegistry;
   spec: AgentSpec;
   eventSink: AgentEventSink;
   clock: CoreClock;
@@ -192,11 +190,13 @@ export class AgentRuntime {
   private historyCommitPending?: "user" | "system";
   private manualCompactionPending = false;
   private readonly notifications?: NotificationInbox;
+  private readonly bindTools?: () => ToolRegistry;
   private disposed = false;
   private readonly agentId: string;
 
   constructor(options: AgentRuntimeOptions) {
     this.notifications = options.notifications;
+    this.bindTools = options.bindTools;
     this.currentSpec = options.spec;
     this.clock = options.clock;
     this.currentModelContextKey = getModelContextKey(options.spec);
@@ -258,6 +258,10 @@ export class AgentRuntime {
     this.currentModelContextKey = getModelContextKey(spec);
   }
 
+  private refreshTools(): void {
+    if (this.bindTools) this.updateSpec({ ...this.currentSpec, tools: this.bindTools() });
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -285,17 +289,16 @@ export class AgentRuntime {
     }
   }
 
-  async commitSystemMessage(content: string, metadata: SystemMessageMetadata): Promise<string> {
+  async commitSystemMessage(content: SystemMessage["content"]): Promise<string> {
     this.assertHistoryMutable();
     if (this.status !== "idle") {
       throw new Error("cannot commit a system message while an agent turn is pending or running");
     }
-    const message = parseIntermediateSystemMessage({
+    const message: SystemMessage = {
       role: "system",
-      content,
-      metadata,
+      content: structuredClone(content),
       timestamp: this.clock.now(),
-    });
+    };
     return await this.commitHistoryMessage({
       type: "system_message",
       historyEntryId: this.createHistoryEntryId(),
@@ -305,29 +308,30 @@ export class AgentRuntime {
   }
 
   async commitUserText(
-    textForModel: string,
-    options?: { historyEntryId?: string; clientKey?: string; origin?: "input" | "steering" },
+    text: string,
+    options?: { historyEntryId?: string; clientKey?: string },
   ): Promise<string> {
     this.assertHistoryMutable();
-    const message: UserMessage = {
+    const message: TextUserMessage = {
       role: "user",
-      content: [
-        { type: "text", text: prependModelNotice(textForModel, this.currentSpec.modelNotice) },
-      ],
+      content: [{ type: "text", text: prependModelNotice(text, this.currentSpec.modelNotice) }],
       timestamp: this.clock.now(),
     };
     return await this.commitHistoryMessage({
       type: "user_message",
       historyEntryId: this.createHistoryEntryId(options?.historyEntryId),
       message,
-      origin: options?.origin ?? "input",
+      text,
       ...(options?.clientKey !== undefined ? { clientKey: options.clientKey } : {}),
       ...this.nextContext(),
     });
   }
 
   private async commitHistoryMessage(
-    event: Extract<AgentEvent, { type: "user_message" | "system_message" }>,
+    event: Extract<
+      AgentEvent,
+      { type: "user_message" | "system_message" | "notification_message" }
+    >,
   ): Promise<string> {
     this.historyCommitPending = event.message.role;
     try {
@@ -339,22 +343,11 @@ export class AgentRuntime {
   }
 
   get history(): readonly Message[] {
-    return this.visibleHistoryEntries.map((entry) =>
-      structuredClone(stripTauUserMetadataFromMessage(entry.message)),
-    );
+    return this.visibleHistoryEntries.map(({ message }) => structuredClone(message));
   }
 
-  private get modelHistory(): readonly Message[] {
-    return this.historyEntries.flatMap((entry) => {
-      const message = projectSystemMessage(stripTauUserMetadataFromMessage(entry.message));
-      if (
-        message.role === "assistant" &&
-        (message.stopReason === "error" || message.stopReason === "aborted")
-      ) {
-        return [];
-      }
-      return [message];
-    });
+  private get modelHistory(): Message[] {
+    return this.historyEntries.map(({ message }) => message).filter(isModelMessage);
   }
 
   private get visibleHistoryEntries(): readonly HistoryEntry[] {
@@ -370,10 +363,7 @@ export class AgentRuntime {
   }
 
   get historyEntriesSnapshot(): readonly HistoryEntry[] {
-    return this.visibleHistoryEntries.map((entry) => ({
-      ...entry,
-      message: structuredClone(stripTauUserMetadataFromMessage(entry.message)),
-    }));
+    return structuredClone(this.visibleHistoryEntries);
   }
 
   get agentIdValue(): string {
@@ -399,16 +389,15 @@ export class AgentRuntime {
     const notifications = inbox.signal();
     if (!notifications) return false;
     const delivery = createNotificationDelivery(notifications);
-    const message: UserMessage = {
+    const message: TextUserMessage = {
       role: "user",
       content: [{ type: "text", text: formatNotificationDelivery(delivery) }],
       timestamp: this.clock.now(),
     };
     await this.commitHistoryMessage({
-      type: "user_message",
+      type: "notification_message",
       historyEntryId: this.createHistoryEntryId(historyEntryId),
       message,
-      origin: "notification",
       notificationTitles: delivery.listed.map((entry) => entry.title),
       omittedNotifications: delivery.omitted,
       ...this.nextContext(),
@@ -458,6 +447,7 @@ export class AgentRuntime {
     if (this.status !== "idle") throw new Error("cannot compact a running agent");
     this.manualCompactionPending = true;
     try {
+      this.refreshTools();
       const result = await this.compactWindow("manual", options.signal, this.currentSpec);
       if (!result) throw new Error("no conversation to compact.");
     } finally {
@@ -470,16 +460,15 @@ export class AgentRuntime {
     signal: AbortSignal | undefined,
     settings: Pick<AgentSpec, "model" | "systemPrompt" | "streamOptions" | "tools">,
   ): Promise<AgentCompactionResult | undefined> {
-    const preparation = prepareSessionCompaction(this.historyEntries);
-    if (!preparation) return undefined;
-    const { covered } = preparation;
+    const covered = prepareSessionCompaction(this.historyEntries);
+    if (!covered) return undefined;
     await this.deliver({ type: "compaction_start", reason });
     let summary: string;
     try {
       summary = await this.runCompactionSummary(
         buildSessionCompactionPrompt(covered),
         {
-          sessionId: `summary-${randomUUID()}`,
+          sessionId: randomUUID(),
           signal,
           streamOptions: settings.streamOptions,
           systemPrompt: settings.systemPrompt,
@@ -505,17 +494,20 @@ export class AgentRuntime {
         cause: error,
       });
     }
-    const id = this.createHistoryEntryId();
-    const text = formatTauUserText({
-      text: `<summary>\n${summary}\n</summary>`,
-      metadata: [{ type: "compaction", version: 1, summary }],
-      hiddenSystemMessages: [COMPACTION_CONTINUATION_GUIDANCE],
-    });
-    const entry: HistoryEntry = {
-      id,
-      message: { role: "user", content: [{ type: "text", text }], timestamp: this.clock.now() },
+    const result: AgentCompactionResult = {
+      through: covered.at(-1)!.id,
+      summary: {
+        id: this.createHistoryEntryId(),
+        message: {
+          role: "user",
+          content: [
+            { type: "text", text: formatTauHiddenSystemBlock(COMPACTION_CONTINUATION_GUIDANCE) },
+            { type: "text", text: `<summary>\n${summary}\n</summary>` },
+          ],
+          timestamp: this.clock.now(),
+        },
+      },
     };
-    const result = { summary: entry, through: covered.at(-1)!.id };
     this.closeProviderSessions();
     await this.deliver({
       type: "compaction_end",
@@ -546,7 +538,10 @@ export class AgentRuntime {
       content: [
         {
           type: "text",
-          text: prependTauHiddenSystemMessages(COMPACTION_REQUEST_TEXT, [summaryPrompt]),
+          text: formatTauUserText({
+            text: COMPACTION_REQUEST_TEXT,
+            hiddenSystemMessages: [summaryPrompt],
+          }),
         },
       ],
       timestamp: this.clock.now(),
@@ -554,18 +549,7 @@ export class AgentRuntime {
     const context: Context = {
       systemPrompt: options.systemPrompt,
       tools: options.tools.schemas,
-      messages: [
-        ...options.messages.flatMap((message) => {
-          if (
-            message.role === "assistant" &&
-            (message.stopReason === "error" || message.stopReason === "aborted")
-          ) {
-            return [];
-          }
-          return [structuredClone(projectSystemMessage(stripTauUserMetadataFromMessage(message)))];
-        }),
-        instruction,
-      ],
+      messages: [...options.messages.filter(isModelMessage), instruction],
     };
     const instructionTokens = estimateMessageTokens(instruction);
     const inputTokens =
@@ -638,7 +622,7 @@ export class AgentRuntime {
       return preferred;
     }
 
-    return `history-${randomUUID()}`;
+    return randomUUID();
   }
 
   private async runModelLoop(
@@ -660,6 +644,7 @@ export class AgentRuntime {
         !notifications
       )
         break;
+      this.refreshTools();
       if (this.shouldRunAutoCompaction(incoming, step > 0)) {
         const failure = await this.compactAtBoundary(signal);
         if (failure) return failure;
@@ -672,7 +657,6 @@ export class AgentRuntime {
         const steering = step > 0 && !record;
         await this.commitUserText(steering ? formatSteeringUserMessage(text) : text, {
           historyEntryId,
-          origin: steering ? "steering" : "input",
         });
       }
       const notified = await this.commitNotifications(
@@ -687,7 +671,8 @@ export class AgentRuntime {
       if (!this.historyEntries.some(({ message }) => message.role === "user"))
         throw new Error("cannot process a request without a user history entry");
 
-      // A call and the tools it admits use the same settings. The next call sees live changes.
+      // Clients can attach or detach while we compact or commit pending input.
+      this.refreshTools();
       const stream = this.runSingleSubturn(signal, {
         ...this.currentSpec,
         modelContextKey: this.modelContextKey,
@@ -759,13 +744,11 @@ export class AgentRuntime {
       bytesToTokens(Buffer.byteLength(systemPrompt)) +
         this.modelHistory.reduce((total, message) => total + estimateMessageTokens(message), 0);
     const tokenCount = (text: string) =>
-      estimateMessageTokens(
-        stripTauUserMetadataFromMessage({
-          role: "user",
-          content: [{ type: "text", text }],
-          timestamp: this.clock.now(),
-        }),
-      );
+      estimateMessageTokens({
+        role: "user",
+        content: [{ type: "text", text }],
+        timestamp: this.clock.now(),
+      });
     for (const { text, record } of incoming)
       estimate += tokenCount(
         prependModelNotice(
@@ -792,15 +775,8 @@ export class AgentRuntime {
       return undefined;
     }
 
-    return entries.slice(checkpointIndex + 1).reduce((total, entry) => {
-      const message = projectSystemMessage(stripTauUserMetadataFromMessage(entry.message));
-      if (
-        message.role === "assistant" &&
-        (message.stopReason === "error" || message.stopReason === "aborted")
-      ) {
-        return total;
-      }
-      return total + estimateMessageTokens(message);
+    return entries.slice(checkpointIndex + 1).reduce((total, { message }) => {
+      return isModelMessage(message) ? total + estimateMessageTokens(message) : total;
     }, checkpoint.tokens);
   }
 
@@ -809,11 +785,10 @@ export class AgentRuntime {
     settings: ModelCallSettings,
   ): AsyncGenerator<AgentEvent, SingleSubturnResult, void> {
     const historyEntryId = this.createHistoryEntryId();
-    const startEvent: AgentEvent = { type: "assistant_start", historyEntryId };
-    yield startEvent;
+    yield { type: "assistant_start", historyEntryId, modelContextKey: settings.modelContextKey };
     const context: Context = {
       systemPrompt: settings.systemPrompt,
-      messages: [...this.modelHistory],
+      messages: this.modelHistory,
       tools: settings.tools.schemas,
     };
 
@@ -965,9 +940,7 @@ export class AgentRuntime {
             const context = this.nextContext();
             const usage = finalMessage.usage;
             if (
-              finalMessage.stopReason !== "error" &&
-              finalMessage.stopReason !== "aborted" &&
-              usage &&
+              isModelMessage(finalMessage) &&
               settings.modelContextKey === this.modelContextKey &&
               finalMessage.provider === settings.model.model.provider &&
               finalMessage.model === settings.model.model.id
@@ -975,11 +948,7 @@ export class AgentRuntime {
               context.usageCheckpoint = {
                 historyEntryId,
                 modelContextKey: settings.modelContextKey,
-                tokens:
-                  (usage.input ?? 0) +
-                  (usage.cacheRead ?? 0) +
-                  (usage.cacheWrite ?? 0) +
-                  (usage.output ?? 0),
+                tokens: usage.input + usage.cacheRead + usage.cacheWrite + usage.output,
               };
             }
             yield {
@@ -997,8 +966,7 @@ export class AgentRuntime {
                 const toolEvent: AgentEvent = {
                   type: "tool_result",
                   historyEntryId: toolHistoryEntryId,
-                  message: toolResult.message,
-                  outcome: toolResult.outcome,
+                  ...toolResult,
                   ...this.nextContext(),
                 };
                 yield toolEvent;
@@ -1058,25 +1026,34 @@ export class AgentRuntime {
               continue;
             }
             if (event.type === "tool_call_completed") {
-              if (signal.aborted) continue;
-              const { contentIndex, toolCall: candidate } = event;
+              const { contentIndex, toolCall } = event;
+              const previewId = streamingToolCallIdsByContentIndex.get(contentIndex);
               streamingToolCallIdsByContentIndex.delete(contentIndex);
-              const invalid = !candidate.id.trim()
-                ? "model returned a tool call with an empty ID"
-                : admittedToolCallIds.has(candidate.id)
-                  ? `model returned duplicate tool call ID '${candidate.id}'`
-                  : undefined;
-              const toolCall = invalid
-                ? { ...candidate, id: `invalid-tool-call-${randomUUID()}` }
-                : candidate;
+              if (previewId && (signal.aborted || previewId !== toolCall.id)) {
+                yield {
+                  type: "tool_call_discarded",
+                  historyEntryId,
+                  toolCallId: previewId,
+                  contentIndex,
+                };
+              }
+              if (signal.aborted) continue;
               admittedToolCallIds.add(toolCall.id);
               admittedToolCalls.push(toolCall);
-              const admission = invalid
-                ? toolRunner.prepareRejected(toolCall, invalid)
-                : toolRunner.prepare(toolCall);
-              yield { type: "tool_call_admitted", historyEntryId, contentIndex, toolCall };
-              yield admission.lifecycleEvent;
-              yield admission.activityEvent;
+              const admission = toolRunner.prepare(toolCall);
+              const call = {
+                type: "tool_call_admitted" as const,
+                historyEntryId,
+                contentIndex,
+                toolCall,
+              };
+              if ("blocked" in admission) {
+                yield { ...call, blocked: admission.blocked };
+              } else {
+                yield call;
+                yield admission.lifecycleEvent;
+                yield admission.activityEvent;
+              }
               admission.start();
               continue;
             }
@@ -1117,38 +1094,22 @@ export class AgentRuntime {
             }
             continue;
           }
-          if (event.type === "tool_result") {
-            if (
-              (!modelDone || toolRecoveryMode) &&
-              admittedToolCallIds.has(event.message.toolCallId)
-            ) {
-              yield {
-                type: "tool_result_buffered",
-                activity: event.activity,
-                historyEntryId,
-                message: event.message,
-                outcome: event.outcome,
-              };
-            }
-            if (!modelDone) {
-              pendingToolResults.push(event);
-              continue;
-            }
-            if (toolRecoveryMode) {
-              recoveryToolResults.push(event.message);
-              continue;
-            }
-
-            const toolHistoryEntryId = this.createHistoryEntryId();
-            const toolEvent: AgentEvent = {
-              ...event,
-              historyEntryId: toolHistoryEntryId,
+          const { type, alreadyBuffered, ...result } = event;
+          if (!alreadyBuffered && (!modelDone || toolRecoveryMode)) {
+            yield { type: "tool_result_buffered", historyEntryId, ...result };
+          }
+          if (!modelDone) {
+            pendingToolResults.push(result);
+          } else if (toolRecoveryMode) {
+            recoveryToolResults.push(result.message);
+          } else {
+            yield {
+              type,
+              ...result,
+              historyEntryId: this.createHistoryEntryId(),
               ...this.nextContext(),
             };
-            yield toolEvent;
-            continue;
           }
-          yield event;
         } finally {
           toolNext = readToolEvent();
         }
@@ -1156,16 +1117,11 @@ export class AgentRuntime {
 
       if (toolRecoveryMode && finalMessage) {
         const timestamp = this.clock.now();
-        const completeRecoveryToolResults = completeToolResults(
-          admittedToolCalls,
-          recoveryToolResults,
-          timestamp,
-        );
         const continueOriginalRequest = toolRecoveryMode === "continue" && !signal.aborted;
         const recoveryMessage = buildToolRecoveryUserMessage({
           errorMessage: finalMessage.errorMessage,
           toolCalls: admittedToolCalls,
-          toolResults: completeRecoveryToolResults,
+          toolResults: recoveryToolResults,
           continueOriginalRequest,
           timestamp,
         });
@@ -1178,7 +1134,7 @@ export class AgentRuntime {
           ...(finalMessage.errorMessage !== undefined
             ? { errorMessage: finalMessage.errorMessage }
             : {}),
-          toolResults: completeRecoveryToolResults,
+          toolResults: recoveryToolResults,
           ...this.nextContext(),
         };
         yield recoveryEvent;
@@ -1257,7 +1213,7 @@ function reconcileAdmittedToolCalls(
   const finalToolCalls = message.content.filter(
     (content): content is ToolCall => content.type === "toolCall",
   );
-  const isTerminalFailure = message.stopReason === "error" || message.stopReason === "aborted";
+  const isTerminalFailure = !isModelMessage(message);
 
   if (admittedToolCalls.length === 0) {
     if (!isTerminalFailure && finalToolCalls.length > 0) {
@@ -1274,9 +1230,23 @@ function reconcileAdmittedToolCalls(
     };
   }
 
-  if (message.stopReason === "toolUse" && isDeepStrictEqual(finalToolCalls, admittedToolCalls)) {
-    return { message, recover: false };
-  }
+  // Providers can add signatures or reorder blocks at finish. Only the calls we actually
+  // admitted can be paired with results; changed arguments need an explicit recovery.
+  const remaining = new Map(admittedToolCalls.map((call) => [call.id, call]));
+  const matches =
+    finalToolCalls.every((block) => {
+      const call = remaining.get(block.id);
+      remaining.delete(block.id);
+      return (
+        call &&
+        call.name === block.name &&
+        call.namespace === block.namespace &&
+        call.argumentsError === block.argumentsError &&
+        isDeepStrictEqual(call.arguments, block.arguments)
+      );
+    }) && remaining.size === 0;
+  if (matches && message.stopReason === "toolUse") return { message, recover: false };
+  if (matches && isTerminalFailure) return { message, recover: true };
 
   const errorMessage = isTerminalFailure
     ? (message.errorMessage ?? `model stream ended with stop reason '${message.stopReason}'`)

@@ -145,7 +145,13 @@ test("SubagentPanelComponent cycles running workers branch by branch", () => {
   states[0] = {
     ...parentA,
     availability: "idle",
-    run: { revision: 1, status: "succeeded", startedAt: 1, finishedAt: 2, response: "done" },
+    run: {
+      revision: 1,
+      status: "succeeded",
+      startedAt: 1,
+      finishedAt: 2,
+      interruptRequested: false,
+    },
   };
   refresh();
   expect(panel.getSelectedId()).toBe("b");
@@ -161,10 +167,18 @@ test("PendingMessagesComponent hides leading instructions in queued and steering
     {
       id: "steer",
       mode: "steer",
-      text: "<system>A</system>\n<system>B</system>\nchange direction",
+      content: [{ type: "text", text: "<system>A</system>\n<system>B</system>\nchange direction" }],
     },
-    { id: "queue", mode: "queue", text: "<system>A</system>\nrun tests\nsecond line" },
-    { id: "literal", mode: "queue", text: "show <system>literal</system> text" },
+    {
+      id: "queue",
+      mode: "queue",
+      content: [{ type: "text", text: "<system>A</system>\nrun tests\nsecond line" }],
+    },
+    {
+      id: "literal",
+      mode: "queue",
+      content: [{ type: "text", text: "show <system>literal</system> text" }],
+    },
   ]);
   const lines = renderLines(component, 80).map((line) => stripAnsi(line));
   expect(lines.slice(1)).toEqual([

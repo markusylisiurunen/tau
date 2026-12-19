@@ -1,26 +1,4 @@
-import {
-  splitTauUserText,
-  stripTauUserDisplayText,
-  stripTauUserMetadata,
-} from "../core/utils/user_metadata.js";
+import { getTauUserDisplayText as displayText } from "../core/utils/user_text.js";
 
-export type TauSdkUserTextProjection = {
-  modelText: string;
-  displayText: string;
-};
-
-export function projectTauUserText(text: string): TauSdkUserTextProjection {
-  const split = splitTauUserText(text);
-  return {
-    modelText: split.modelText,
-    displayText: split.displayText,
-  };
-}
-
-export function getTauUserModelText(text: string): string {
-  return stripTauUserMetadata(text);
-}
-
-export function getTauUserDisplayText(text: string): string {
-  return stripTauUserDisplayText(text);
-}
+// The SDK ships without core declarations, so its public type must stand alone.
+export const getTauUserDisplayText: (text: string) => string = displayText;

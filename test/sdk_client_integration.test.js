@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createTauSdkClient } from "@markusylisiurunen/tau/sdk";
+import { createTauSdkClient, mainAgent } from "@markusylisiurunen/tau/sdk";
 import { describe, expect, it, vi } from "vitest";
 import { LocalExecutionEnvironment } from "../dist/execution/local_execution_environment.js";
 import { createTauSdkClientWithHostConfig } from "../dist/sdk/local_client.js";
@@ -77,7 +77,7 @@ describe("sdk client integration", () => {
       }
     });
   });
-  it("resolves integrations per project and refreshes vocabulary on reload and recovery", async () => {
+  it("reloads project integrations and reopens the saved session with its captured instructions", async () => {
     await withTempHome(async (home) => {
       const writeConfig = async (cwd, name) => {
         await mkdir(join(cwd, ".tau"), { recursive: true });
@@ -105,7 +105,7 @@ describe("sdk client integration", () => {
       await writeConfig(projectB, "ProjectB");
       const client = await createTauSdkClient({ cwd: startup, refreshModelCatalog: false });
       let sessionId;
-      let snapshot;
+      let savedPrompt;
       try {
         const a = await client.sessions.create({
           executionEnvironment: { kind: "local", cwd: projectA },
@@ -127,45 +127,31 @@ describe("sdk client integration", () => {
         await writeConfig(projectA, "Changed");
         const reloaded = await a.reload();
         expect(a.state.catalog).toMatchObject({
-          mcp: { status: "available", servers: ["ProjectA", "global"] },
+          mcp: { status: "available", servers: ["Changed", "global"] },
           speechVocabulary: ["Changed", "Personal"],
         });
-        const { agents, unavailable: _unavailable, ...shared } = a.state;
-        const {
-          id: _id,
-          parentId: _parent,
-          pendingCalls: _calls,
-          ...conversation
-        } = agents[sessionId];
-        snapshot = structuredClone({ ...shared, ...conversation, agents: {} });
-        expect(reloaded.warnings).toHaveLength(1);
+        expect(reloaded.warnings).toEqual([]);
         expect(b.state.catalog.speechVocabulary).toEqual(["ProjectB", "Personal"]);
+        savedPrompt = mainAgent(a.state).prompt;
       } finally {
         await client.close();
       }
-      const storedPath = join(
-        home,
-        ".config",
-        "tau",
-        "sessions",
-        `${Buffer.from(sessionId).toString("base64url")}.json`,
-      );
-      await rm(`${storedPath}l`);
-      const legacy = { format: "tau-session", version: 13, snapshot };
-      legacy.snapshot.catalog.mcpServers = legacy.snapshot.catalog.mcp.servers;
-      delete legacy.snapshot.catalog.mcp;
-      delete legacy.snapshot.catalog.speechVocabulary;
-      await writeFile(storedPath, JSON.stringify(legacy));
+      await writeFile(join(projectA, "AGENTS.md"), "Updated project instructions.");
       const recoveredClient = await createTauSdkClient({
         cwd: startup,
         refreshModelCatalog: false,
       });
       try {
         const recovered = await recoveredClient.sessions.observe(sessionId);
+        expect(mainAgent(recovered.state).prompt).toEqual(savedPrompt);
         expect(recovered.state.catalog).toMatchObject({
           mcp: { status: "available", servers: ["Changed", "global"] },
           speechVocabulary: ["Changed", "Personal"],
         });
+        await recovered.reload();
+        expect(mainAgent(recovered.state).prompt.environment).toContain(
+          "Updated project instructions.",
+        );
       } finally {
         await recoveredClient.close();
       }
@@ -239,14 +225,14 @@ Test persona ${id}.
           attributes: { source: "test" },
         });
         const id = session.id;
-        expect(session.state.settings).toMatchObject({
+        expect(mainAgent(session.state).settings).toMatchObject({
           personaId: "preset-test",
           reasoning: "medium",
           autoCompactThresholdTokens: 80000,
         });
         await session.setReasoning("low");
         await session.reload();
-        expect(session.state.settings.reasoning).toBe("low");
+        expect(mainAgent(session.state).settings.reasoning).toBe("low");
         const before = session.state;
         await expect(
           session.setPersona("workspace-test", { reasoning: "xhigh" }),
@@ -260,12 +246,12 @@ Test persona ${id}.
         });
         expect(session.state).toEqual(before);
         await session.setPersona("preset-test");
-        expect(session.state.settings).toMatchObject({
+        expect(mainAgent(session.state).settings).toMatchObject({
           reasoning: "high",
           autoCompactThresholdTokens: null,
         });
         await session.setPersona(null);
-        expect(session.state.settings).toMatchObject({
+        expect(mainAgent(session.state).settings).toMatchObject({
           personaId: "workspace-test",
           reasoning: "low",
         });
@@ -274,7 +260,9 @@ Test persona ${id}.
           autoCompactThresholdTokens: 90000,
         });
         await session.setReasoning("low");
+        const savedPrompt = mainAgent(session.state).prompt;
         await client.close();
+        await rm(join(directory, "preset-test.md"));
         client = await createTauSdkClientWithHostConfig(
           { cwd: home },
           {},
@@ -284,7 +272,11 @@ Test persona ${id}.
           },
         );
         session = await client.sessions.observe(id);
-        expect(session.state.settings).toMatchObject({
+        expect(mainAgent(session.state).prompt).toEqual(savedPrompt);
+        await expect(session.reload()).rejects.toMatchObject({
+          message: expect.stringContaining("preset-test"),
+        });
+        expect(mainAgent(session.state).settings).toMatchObject({
           personaId: "preset-test",
           reasoning: "low",
           autoCompactThresholdTokens: 90000,

@@ -1,5 +1,12 @@
-import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
-import type { SystemMessageMetadata } from "../../protocol/system_message.js";
+import type { AssistantMessage, Message, SystemMessage } from "@earendil-works/pi-ai";
+import {
+  agentSystemPrompt,
+  modelSnapshot,
+  type SessionProtocolNativeAgentConfig,
+  type SessionProtocolPolicy,
+  type SessionProtocolPrompt,
+  type SessionProtocolSettingsSnapshot,
+} from "../../protocol/session_protocol.js";
 import {
   type AgentRunOptions,
   type AgentRuntime,
@@ -26,10 +33,15 @@ import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import type { ToolRegistry } from "../tools/registry.js";
 import type { Persona, ReasoningEffort } from "../types.js";
 import type { UsageRecorder } from "../usage/logs.js";
+import { resolveModelNotice } from "../utils/model_notices.js";
+import { capturePolicy, captureSettings, personaFromConfig } from "./agent_config.js";
 import { type ResolvedAgentModel, resolveAgentModel } from "./agent_model.js";
 import { type CoreDeps, createDefaultCoreDeps } from "./deps.js";
 import { type ModelSampleInput, sampleModel } from "./model_sampler.js";
-import { composeSessionPrompts, type SessionPromptComposition } from "./session_prompt_composer.js";
+
+import { composeEnvironment, composeMainPrompt } from "./session_prompt_composer.js";
+
+export { personaFromConfig };
 
 export type ChatRuntimePromptContext = {
   cwd: string;
@@ -48,6 +60,7 @@ export type CreateChatRuntimeOptions = {
   sessionId: string;
   createdAt: number;
   persona: Persona;
+  restored?: SessionProtocolNativeAgentConfig;
   autoCompactDefaults?: AutoCompactDefaults;
   /** Whether the main agent gets notifications and starts turns on its own for them. */
   notifications: boolean;
@@ -77,7 +90,9 @@ export class ChatRuntime {
   private readonly userInterruptedSubagents = new Set<string>();
   private currentPersona: Persona;
   private readonly autoCompactDefaults: AutoCompactDefaults | undefined;
-  private autoCompactOverride: number | null = null;
+  private settings: SessionProtocolSettingsSnapshot;
+  private prompt: SessionProtocolPrompt;
+  private policy: SessionProtocolPolicy;
   private currentConfig: SessionRuntimeSettings;
   private readonly hostProviderConfig: Pick<SessionRuntimeSettings, "apiKeys" | "googleAiUltra">;
   private currentModelResolver: ModelResolver;
@@ -90,32 +105,27 @@ export class ChatRuntime {
   private readonly clientTools?: CreateChatRuntimeOptions["clientTools"];
   private readonly resolveSubagentPrompt?: ResolveSubagentPrompt;
   readonly historyQuery: HistoryQuery;
-  readonly mcp: McpManager;
-  private latestPromptComposition: SessionPromptComposition;
+  private currentMcp: McpManager;
 
   static create(options: CreateChatRuntimeOptions): ChatRuntime {
-    const promptComposition = composeSessionPrompts({
-      persona: options.persona,
-      capabilities: mainAgentCapabilities({
-        notifications: options.notifications,
-        config: options.config,
-      }),
-      sessionId: options.sessionId,
-      cwd: options.promptContext.cwd,
-      repoRoot: options.promptContext.repoRoot,
-      repository: options.promptContext.repository,
-      sessionStartedAt: new Date(options.createdAt).toISOString(),
-      platform: options.promptContext.platform,
-      skillsBlock: options.promptContext.skillsBlock,
-      projectContextBlock: options.promptContext.projectContextBlock,
-      mcpServers: options.mcp.listServers(),
-    });
-    return new ChatRuntime(options, promptComposition);
+    return new ChatRuntime(options);
   }
 
-  private constructor(options: CreateChatRuntimeOptions, composition: SessionPromptComposition) {
-    this.currentPersona = structuredClone(options.persona);
-    this.notifications = options.notifications ? new NotificationInbox() : undefined;
+  private constructor(options: CreateChatRuntimeOptions) {
+    const { restored } = options;
+    this.currentPersona = restored ? personaFromConfig(restored) : structuredClone(options.persona);
+    if (
+      restored &&
+      options.persona.model.headers &&
+      options.persona.model.id === restored.model.id &&
+      options.persona.model.provider === restored.model.provider
+    ) {
+      this.currentPersona.model.headers = { ...options.persona.model.headers };
+    }
+    this.notifications =
+      (restored?.settings.notifications ?? options.notifications)
+        ? new NotificationInbox()
+        : undefined;
     this.autoCompactDefaults = structuredClone(options.autoCompactDefaults);
     this.currentConfig = options.config;
     this.hostProviderConfig = structuredClone({
@@ -123,20 +133,27 @@ export class ChatRuntime {
       googleAiUltra: options.config.googleAiUltra,
     });
     this.currentModelResolver = options.modelResolver;
-    this.currentPromptContext = { ...options.promptContext };
+    this.currentPromptContext = {
+      ...options.promptContext,
+      ...(restored && {
+        cwd: restored.workingDirectory,
+        includeAgentContext: restored.policy.includeAgentContext,
+      }),
+    };
     this.sessionIdValue = options.sessionId;
     this.createdAt = options.createdAt;
     this.backend = options.backend;
     this.deps = options.deps ?? createDefaultCoreDeps();
-    this.resolvedModel = resolveAgentModel(this.currentPersona, this.config, {
-      includeModelNotice: true,
-      deps: this.deps,
-    });
+    this.resolvedModel = this.bindModel();
     this.clientTools = options.clientTools;
     this.resolveSubagentPrompt = options.resolveSubagentPrompt;
     this.historyQuery = options.history;
-    this.mcp = options.mcp;
-    this.latestPromptComposition = composition;
+    this.currentMcp = options.mcp;
+    this.policy = restored ? structuredClone(restored.policy) : this.capturePolicy();
+    this.settings = restored ? structuredClone(restored.settings) : this.captureSettings(null);
+    this.prompt = restored
+      ? structuredClone(restored.prompt)
+      : this.composePrompt(composeEnvironment(this.environmentArgs(this.mcp)));
     this.supervisor = new AgentSupervisor({
       mainAgentId: options.sessionId,
       onEvent: options.subagentEventSink,
@@ -153,16 +170,11 @@ export class ChatRuntime {
       ...(options.recordUsage ? { recordUsage: options.recordUsage } : {}),
       deps: this.deps,
     });
-    const tools = this.buildToolRegistry(composition);
     this.agent = this.supervisor.createMainRuntime({
       agentId: options.sessionId,
       notifications: this.notifications,
-      spec: createAgentSpec({
-        ...this.resolvedModel,
-        autoCompactThresholdTokens: this.resolvedAutoCompactThresholdTokens,
-        systemPrompt: composition.baseSystemPrompt,
-        tools,
-      }),
+      spec: this.createSpec(),
+      bindTools: () => ToolCatalog.createSessionRegistry(this.toolOptions()),
       readState: () => options.subagentStates.read(options.sessionId),
       eventSink: async (event) => {
         await options.eventSink(event);
@@ -180,8 +192,24 @@ export class ChatRuntime {
     return this.currentPromptContext;
   }
 
-  get promptComposition(): SessionPromptComposition {
-    return this.latestPromptComposition;
+  get agentConfig(): SessionProtocolNativeAgentConfig {
+    return structuredClone({
+      runtime: "native",
+      workingDirectory: this.promptContext.cwd,
+      model: modelSnapshot(this.currentPersona.model),
+      modelContextKey: this.agent.modelContextKey,
+      settings: this.settings,
+      policy: this.policy,
+      prompt: this.prompt,
+    });
+  }
+
+  get mcp(): McpManager {
+    return this.currentMcp;
+  }
+
+  setMcp(manager: McpManager): void {
+    this.currentMcp = manager;
   }
 
   get config(): SessionRuntimeSettings {
@@ -212,8 +240,8 @@ export class ChatRuntime {
     return this.agent.historyEntriesSnapshot;
   }
 
-  async commitSystemMessage(content: string, metadata: SystemMessageMetadata): Promise<string> {
-    return await this.agent.commitSystemMessage(content, metadata);
+  async commitSystemMessage(content: SystemMessage["content"]): Promise<string> {
+    return await this.agent.commitSystemMessage(content);
   }
 
   async commitUserText(
@@ -224,7 +252,6 @@ export class ChatRuntime {
   }
 
   runTurn(options: AgentRunOptions = {}): Promise<AgentTurnResult> {
-    this.refreshSpec();
     return this.agent.runTurn(options);
   }
 
@@ -266,28 +293,53 @@ export class ChatRuntime {
   setRuntimeConfig(config: SessionRuntimeSettings, modelResolver: ModelResolver): void {
     this.currentConfig = config;
     this.currentModelResolver = modelResolver;
-    this.resolvedModel = resolveAgentModel(this.currentPersona, this.config, {
-      includeModelNotice: true,
-      deps: this.deps,
-    });
+    this.refreshSpec();
+  }
+
+  restoreConfiguration(config: SessionProtocolNativeAgentConfig): void {
+    this.currentPersona = personaFromConfig(config);
+    const model = this.currentModelResolver(config.model.provider, config.model.id);
+    if (model?.headers) this.currentPersona.model.headers = { ...model.headers };
+    this.settings = structuredClone(config.settings);
+    this.policy = structuredClone(config.policy);
+    this.prompt = structuredClone(config.prompt);
+    this.currentPromptContext = {
+      ...this.currentPromptContext,
+      cwd: config.workingDirectory,
+      includeAgentContext: config.policy.includeAgentContext,
+    };
     this.refreshSpec();
   }
 
   get autoCompactOverrideTokens(): number | null {
-    return this.autoCompactOverride;
+    return this.settings.autoCompactThresholdTokens;
   }
 
   private get resolvedAutoCompactThresholdTokens(): number | null {
-    return (
-      this.autoCompactOverride ??
+    return this.autoCompactOverrideTokens ?? this.policy.defaultAutoCompactThresholdTokens;
+  }
+
+  private capturePolicy(): SessionProtocolPolicy {
+    return capturePolicy(
+      this.currentPersona,
       this.autoCompactDefaults?.thresholdTokens ??
-      this.currentPersona.autoCompactThresholdTokens ??
-      null
+        this.currentPersona.autoCompactThresholdTokens ??
+        null,
+      this.promptContext.includeAgentContext,
+    );
+  }
+
+  private captureSettings(override: number | null): SessionProtocolSettingsSnapshot {
+    return captureSettings(
+      this.currentPersona,
+      this.policy,
+      override,
+      this.notifications !== undefined,
     );
   }
 
   setAutoCompactThreshold(thresholdTokens: number | null): void {
-    this.autoCompactOverride = thresholdTokens;
+    this.settings = this.captureSettings(thresholdTokens);
     this.refreshSpec();
   }
 
@@ -296,67 +348,71 @@ export class ChatRuntime {
       ...this.currentPersona,
       settings: { ...this.currentPersona.settings, reasoning },
     };
-    this.resolvedModel = resolveAgentModel(this.currentPersona, this.config, {
-      includeModelNotice: true,
-      deps: this.deps,
-    });
+    this.settings = { ...this.settings, reasoning };
     this.refreshSpec();
   }
 
   setPersona(persona: Persona): void {
-    if (persona.id.toLowerCase() !== this.currentPersona.id.toLowerCase()) {
-      this.autoCompactOverride = null;
-    }
+    const override =
+      persona.id.toLowerCase() === this.currentPersona.id.toLowerCase()
+        ? this.autoCompactOverrideTokens
+        : null;
     this.currentPersona = structuredClone(persona);
-    this.resolvedModel = resolveAgentModel(this.currentPersona, this.config, {
-      includeModelNotice: true,
-      deps: this.deps,
-    });
-    this.rebuildSystemPrompts();
-  }
-
-  updatePromptContext(context: ChatRuntimePromptContext): void {
-    this.currentPromptContext = { ...context };
-    this.rebuildSystemPrompts();
-  }
-
-  private rebuildSystemPrompts(): void {
-    this.latestPromptComposition = this.composePromptSet();
+    this.policy = this.capturePolicy();
+    this.settings = this.captureSettings(override);
+    this.prompt = this.composePrompt(this.prompt.environment);
     this.refreshSpec();
   }
 
+  updatePromptContext(context: ChatRuntimePromptContext, mcp = this.mcp): void {
+    this.currentPromptContext = { ...context };
+    this.policy = { ...this.policy, includeAgentContext: context.includeAgentContext };
+    this.prompt = { ...this.prompt, environment: composeEnvironment(this.environmentArgs(mcp)) };
+    this.refreshSpec();
+  }
+
+  private bindModel(): ResolvedAgentModel {
+    return resolveAgentModel(this.currentPersona, this.config, {
+      deps: this.deps,
+    });
+  }
+
   private refreshSpec(): void {
-    this.agent.updateSpec(
-      createAgentSpec({
-        ...this.resolvedModel,
-        autoCompactThresholdTokens: this.resolvedAutoCompactThresholdTokens,
-        systemPrompt: this.latestPromptComposition.baseSystemPrompt,
-        tools: this.buildToolRegistry(this.latestPromptComposition),
-      }),
-    );
+    this.resolvedModel = this.bindModel();
+    this.agent.updateSpec(this.createSpec());
   }
 
-  private buildToolRegistry(composition: SessionPromptComposition): ToolRegistry {
-    return ToolCatalog.createSessionRegistry(this.toolOptions(composition));
+  private createSpec() {
+    return createAgentSpec({
+      ...this.resolvedModel,
+      modelNotice: this.prompt.modelNotice,
+      autoCompactThresholdTokens: this.resolvedAutoCompactThresholdTokens,
+      systemPrompt: agentSystemPrompt(this.prompt),
+      tools: ToolCatalog.createSessionRegistry(this.toolOptions()),
+    });
   }
 
-  restoreSubagents(saved: Parameters<AgentSupervisor["restore"]>[1]) {
-    return this.supervisor.restore(
-      { ...this.toolOptions(this.latestPromptComposition), callerId: this.sessionId },
-      saved,
-      { notifyOnCompletion: this.capabilities.completionNotifications.available },
-    );
+  restoreSubagents(
+    saved: Parameters<AgentSupervisor["restore"]>[1],
+    resolveRestoredModel: ModelResolver,
+  ) {
+    return this.supervisor.restore({ ...this.toolOptions(), callerId: this.sessionId }, saved, {
+      notifyOnCompletion: this.capabilities.completionNotifications.available,
+      resolveRestoredModel,
+    });
   }
 
-  private toolOptions(composition: SessionPromptComposition) {
+  private toolOptions() {
     return {
       backend: this.backend,
       cwd: this.promptContext.cwd,
       config: this.config,
       persona: this.currentPersona,
-      autoCompactThresholdTokens: this.resolvedAutoCompactThresholdTokens,
-      subagentSystemPrompt: composition.subagentSystemPrompt,
-      modelResolver: this.currentModelResolver,
+      autoCompactThresholdTokens: this.autoCompactOverrideTokens,
+      defaultAutoCompactThresholdTokens: this.policy.defaultAutoCompactThresholdTokens,
+      parentPrompt: this.prompt,
+      includeAgentContext: this.policy.includeAgentContext,
+      modelResolver: (provider: string, id: string) => this.currentModelResolver(provider, id),
       supervisor: this.supervisor,
       notifications: this.notifications ?? new NotificationInbox(),
       capabilities: this.capabilities,
@@ -365,7 +421,7 @@ export class ChatRuntime {
       history: this.historyQuery,
       transcript: () => this.supervisor.transcript(this.sessionId),
       clientTools: this.clientTools,
-      mcp: this.mcp,
+      mcp: () => this.mcp,
       ...(this.resolveSubagentPrompt ? { resolveSubagentPrompt: this.resolveSubagentPrompt } : {}),
     };
   }
@@ -377,19 +433,23 @@ export class ChatRuntime {
     });
   }
 
-  private composePromptSet(): SessionPromptComposition {
-    return composeSessionPrompts({
-      persona: this.currentPersona,
-      capabilities: this.capabilities,
+  private environmentArgs(mcp: McpManager) {
+    return {
+      ...this.promptContext,
       sessionId: this.sessionIdValue,
-      cwd: this.promptContext.cwd,
-      repoRoot: this.promptContext.repoRoot,
-      repository: this.promptContext.repository,
       sessionStartedAt: new Date(this.createdAt).toISOString(),
-      platform: this.promptContext.platform,
-      skillsBlock: this.promptContext.skillsBlock,
-      projectContextBlock: this.promptContext.projectContextBlock,
-      mcpServers: this.mcp.listServers(),
-    });
+      mcpServers: mcp.listServers(),
+    };
+  }
+
+  private composePrompt(environment: string): SessionProtocolPrompt {
+    return composeMainPrompt(
+      {
+        persona: this.currentPersona,
+        capabilities: this.capabilities,
+        modelNotice: resolveModelNotice(this.config, this.currentPersona.model),
+      },
+      environment,
+    );
   }
 }

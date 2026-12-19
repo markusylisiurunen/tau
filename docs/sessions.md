@@ -1,6 +1,6 @@
 # Sessions
 
-A session includes the main agent and the workers it starts. Each native agent has its own conversation. The host saves their work in one event log, so you can pick up where you left off after you detach or the host restarts.
+A session includes the main agent and its workers. The host saves all native agents’ conversations in one private JSONL file per session.
 
 ## Sending messages
 
@@ -10,7 +10,7 @@ Esc interrupts the main agent and returns pending messages to your editor. Alt+�
 
 ## Compaction
 
-Compaction clears the model’s context window. The model writes a short handoff for itself through the last complete exchange. Its next call gets the same instructions and tools, the handoff, and any input it has yet to answer, including attachments. If the handoff fails, the current window stays intact.
+The model writes a handoff through its last successful reply or tool result. Tau starts a new context window with the handoff and keeps later messages verbatim, including notes the model has yet to see. If the handoff fails, the current window stays intact.
 
 Use `/compact` while idle. The full conversation stays on the timeline.
 
@@ -23,13 +23,15 @@ Before each model call, Tau checks the context size including incoming messages.
 
 The minimum is 50,000 tokens, and the last value is also the maximum. Applying a persona clears the session override. A lower threshold can reduce the cost of later requests, but each summary also costs tokens.
 
-Each native agent can read its own earlier messages with `@tau/transcript` in [code mode](code-mode.md), even after a restart or when searchable [history](history.md) is offline. Tau keeps the main conversation and native workers in one private JSONL file per session. Older sessions convert on first open. Earlier windows that the old format discarded remain unavailable.
+Each native agent can read its own earlier messages with `@tau/transcript` in [code mode](code-mode.md), even after a restart or when searchable [history](history.md) is offline.
 
 ## Reload
 
-When a session opens or you run `/reload`, Tau reads configuration, personas, skills, prompt names, and `AGENTS.md` from the working directory. It reads a prompt’s body when you use it. A failed reload leaves the previous configuration in place. MCP servers and running subagents stay as they were.
+Reopening restores each native agent’s saved instructions, model and settings. Editing `AGENTS.md` or removing a persona file does not change them. Built-in tools come from the installed Tau.
 
-The session keeps its selected persona and model. If either is missing, you can read the conversation but must fix the selection before continuing. Switch personas or reload while idle. Reasoning and compaction threshold changes apply to the next model call.
+Wait for **all agents** to be idle before running `/reload`. Tau refreshes the main agent’s instructions, persona and model definitions, project configuration, skill and prompt lists, and [MCP servers](mcp.md). It keeps the selected model, reasoning, explicit compaction threshold and conversations. Existing workers keep their instructions and settings.
+
+Reload fails if the selected persona or model is unavailable. Any failure leaves the previous configuration in place. Reasoning and threshold changes apply to the next model call.
 
 ## Background jobs
 
@@ -43,7 +45,7 @@ After a restart, failure, or block, pending messages move into the conversation 
 
 You can list and read saved sessions even if the working directory is gone or a Sprite is offline. Restore the environment, disconnect all readers and reopen the session to resume work. If only a worker’s directory or model is missing, the other agents can still run.
 
-Once the last client detaches and work has finished, the host unloads the session from memory. The session stays saved. Newer Tau versions open sessions saved by older ones, but older versions cannot read newer sessions, so do not downgrade a host.
+Once clients detach and work finishes, the host can unload the session without deleting its file. Tau opens only version 4 session logs. It leaves unsupported files untouched and out of the session list. [History](history.md) can help you find past work but cannot restore a session.
 
 ## Reopen a saved session
 

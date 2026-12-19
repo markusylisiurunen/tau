@@ -2,13 +2,10 @@ import { z } from "zod";
 import { ANTIGRAVITY_MODEL_IDS } from "./antigravity_models.js";
 import {
   createExternalReadInputSchema,
-  type ExternalTokenUsage,
   externalBaseEventSchemas,
   externalTokenCountSchema,
   externalTokenUsageSchema,
 } from "./external_subagent_protocol.js";
-
-export type AntigravityTokenUsage = ExternalTokenUsage;
 
 export const antigravityInputSchema = z.object({
   prompt: z.string(),

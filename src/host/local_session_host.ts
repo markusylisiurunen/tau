@@ -1,28 +1,30 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { Api, Model } from "@earendil-works/pi-ai";
 
 import type { AgentEvent } from "../core/agent/events.js";
 import { AgentScheduler, formatErrorDiagnostic } from "../core/agent/scheduler.js";
 import { parsePrompt } from "../core/config/content_loader.js";
-import type { SessionConfig } from "../core/config/index.js";
 import type { SessionRuntimeConfigResult } from "../core/config/runtime.js";
 import { AgentHistoryRecorder } from "../core/history/agent_history_recorder.js";
 import type { HistoryManager } from "../core/history/history_manager.js";
 import { HistoryRecorder } from "../core/history/recorder.js";
 import type { HistoryRemoteTarget } from "../core/history/types.js";
 import { McpManager } from "../core/mcp/manager.js";
-import type { LoadedModelResolver } from "../core/models/catalog.js";
+import type { LoadedModelResolver, ModelResolver } from "../core/models/catalog.js";
 import { PersonaSelectionError, resolvePersonaSelection } from "../core/persona_selection.js";
-import { ChatRuntime, type ChatRuntimeEnvironment } from "../core/runtime/chat_runtime.js";
+import { captureSettings } from "../core/runtime/agent_config.js";
+import {
+  ChatRuntime,
+  type ChatRuntimeEnvironment,
+  personaFromConfig,
+} from "../core/runtime/chat_runtime.js";
 import type { CoreDeps } from "../core/runtime/deps.js";
 import { createRuntimePromptContext } from "../core/runtime/runtime_bootstrap.js";
-import {
-  type AutoCompactDefaults,
-  getEffectiveAutoCompactThresholdTokens,
-} from "../core/session/auto_compaction_threshold.js";
-import type { SubagentEvent } from "../core/subagents/types.js";
+import type { AutoCompactDefaults } from "../core/session/auto_compaction_threshold.js";
+import { AgentRequestError } from "../core/subagents/errors.js";
+import { parseSubagentLaunchModel } from "../core/subagents/launch_model.js";
+import type { ResolveSubagentPrompt, SubagentEvent } from "../core/subagents/types.js";
 import type { ToolActivity } from "../core/tools/activity.js";
 import { MAX_COMMAND_CAPTURE_BYTES } from "../core/tools/execution_backend.js";
 import { buildToolRunPresentation } from "../core/tools/presentation.js";
@@ -45,13 +47,11 @@ import type {
   SessionProtocolAutocompletePathsParams,
   SessionProtocolAutocompletePathsResult,
   SessionProtocolCancelPendingMessagesResult,
-  SessionProtocolChange,
   SessionProtocolClientToolPresentation,
   SessionProtocolClientToolResult,
   SessionProtocolCompactResult,
   SessionProtocolContentCatalogSnapshot,
   SessionProtocolCreateParams,
-  SessionProtocolDeltaCause,
   SessionProtocolDeltaMessage,
   SessionProtocolEphemeralCloseResult,
   SessionProtocolEphemeralCreateParams,
@@ -59,14 +59,13 @@ import type {
   SessionProtocolEphemeralMessage,
   SessionProtocolEphemeralSubmitParams,
   SessionProtocolEphemeralSubmitResult,
+  SessionProtocolEvent,
   SessionProtocolExecParams,
   SessionProtocolExecResult,
   SessionProtocolIdleReason,
   SessionProtocolInterruptResult,
   SessionProtocolInterruptSubagentResult,
-  SessionProtocolMessage,
-  SessionProtocolModelSnapshot,
-  SessionProtocolOperation,
+  SessionProtocolNativeAgentConfig,
   SessionProtocolPendingUserMessage,
   SessionProtocolPersonaOverrides,
   SessionProtocolPersonaSnapshot,
@@ -81,34 +80,31 @@ import type {
   SessionProtocolSessionSummary,
   SessionProtocolSettingsUpdateResult,
   SessionProtocolSnapshot,
-  SessionProtocolSubagentActivitiesChange,
+  SessionProtocolSubagentActivitiesEvent,
   SessionProtocolSubagentActivitiesMessage,
   SessionProtocolSubagentActivitiesState,
-  SessionProtocolTimelineItem,
-  SessionProtocolTimelineNotice,
 } from "../protocol/session_protocol.js";
 import {
+  applySessionBatch,
   applySessionProtocolDelta,
-  createSessionAgent,
+  createInitialSessionBatch,
   createSessionProtocolDeltaMessage,
   createSessionProtocolEphemeralMessage,
   createSessionProtocolSubagentActivitiesMessage,
+  durableSessionBatch,
   mainAgent,
+  nativeAgent,
   parseAutoCompactThresholdTokens,
   parseSessionAttributes,
+  pendingUserText,
   projectSessionProtocolNoticePresentation,
   projectSessionProtocolSubagentActivity,
   SESSION_PROTOCOL_MAX_RETENTION_MS,
   SESSION_PROTOCOL_MAX_SUBAGENT_ACTIVITIES,
-  workerRuns,
 } from "../protocol/session_protocol.js";
-import { applySessionChanges } from "../protocol/session_reducer.js";
 import type { SessionStore } from "../store/session_store.js";
 import { ClientToolBroker } from "./client_tool_broker.js";
-import {
-  createExecutionEnvironmentSubagentPromptResolver,
-  resolveDirectoryPromptContext,
-} from "./execution_runtime.js";
+import { createExecutionEnvironmentSubagentPromptResolver } from "./execution_runtime.js";
 import { HostedEphemeralAgentSession } from "./hosted_ephemeral_agent_session.js";
 import { type ReadOnlySession, readOnlySession } from "./read_only_session.js";
 import { promptReferences, type SessionBootstrap } from "./session_bootstrap.js";
@@ -116,7 +112,7 @@ import {
   assistantCompleted,
   readAgent,
   recoverSession,
-  recoveryChanges,
+  recoveryEvents,
   sessionTranscript,
   toolCompleted,
 } from "./session_conversation.js";
@@ -130,9 +126,11 @@ import {
 } from "./session_host.js";
 
 const PATH_AUTOCOMPLETE_CACHE_TTL_MS = 5_000;
-const HISTORY_UNAVAILABLE_NOTICE_ID = "notice-history-unavailable";
 
-export type LocalSessionResolvedBootstrap = SessionBootstrap & { selectionError?: string };
+export type LocalSessionResolvedBootstrap = SessionBootstrap & {
+  selectionError?: string;
+  resolveSavedModel: ModelResolver;
+};
 
 export type LocalSessionBootstrapResolver = (args: {
   cwd: string;
@@ -310,7 +308,7 @@ export class LocalSessionHost implements TauSessionHost {
       runtime: config,
       promptBootstrap,
     } = await executionEnvironment.inspectSession({
-      includeAgentContext: this.sessionOptions.includeAgentContext,
+      includeAgentContext: !snapshot && this.sessionOptions.includeAgentContext,
       modelResolver: this.sessionOptions.getModelResolver(),
     });
     const { cwd, kind } = executionEnvironment.snapshot();
@@ -319,42 +317,35 @@ export class LocalSessionHost implements TauSessionHost {
       : parseSessionAttributes({ ...input.attributes, machine, cwd });
     const createdAt = snapshot?.createdAt ?? this.sessionOptions.environment.now();
     const { defaultBootstrap, resolveSessionBootstrap } = this.sessionOptions;
-    const selection =
-      snapshot &&
-      restoreSelection(
-        snapshot,
-        defaultBootstrap?.personas ?? config.personas,
-        config.bootstrap.modelResolver,
-      );
+    const restored = snapshot && mainAgent(snapshot);
+    const resolveSavedModel = savedModelResolver(
+      config.bootstrap.modelResolver,
+      defaultBootstrap ?? config,
+    );
+    const selection = restored && restoreSelection(restored, resolveSavedModel);
     const bootstrap = cloneResolvedBootstrap(
       defaultBootstrap ??
         resolveSessionBootstrap({ cwd, runtime: config, recoveredPersona: selection?.persona }),
+      resolveSavedModel,
     );
     if (selection) Object.assign(bootstrap, selection);
     if (input) this.applyCreateParamsToBootstrap(bootstrap, input);
 
     const mcp = new McpManager(kind === "local" ? bootstrap.config.mcpServers : {});
-    const mcpServers = mcp.listServers();
-    const catalog = createContentCatalogSnapshot(
-      bootstrap,
-      kind === "local"
-        ? { status: "available", servers: mcpServers.map(({ name }) => name).sort() }
-        : { status: "unavailable", reason: "remote-execution" },
-    );
     let hostedSession: LocalHostedSessionHandle;
     const resolveSubagentPrompt = createExecutionEnvironmentSubagentPromptResolver({
       sessionId,
       executionEnvironment,
-      includeAgentContext: this.sessionOptions.includeAgentContext,
       sessionStartedAt: createdAt,
-      mcpServers,
+      mcpServers: () => runtime.mcp.listServers(),
     });
-    const runtime = ChatRuntime.create({
+    const runtime: ChatRuntime = ChatRuntime.create({
+      restored,
       sessionId,
       createdAt,
       persona: bootstrap.persona,
       autoCompactDefaults: this.sessionOptions.autoCompactDefaults,
-      notifications: snapshot?.settings.notifications ?? input?.notifications ?? true,
+      notifications: restored?.settings.notifications ?? input?.notifications ?? true,
       backend: executionEnvironment.getToolExecutionBackend(),
       clientTools: () => this.clientToolBroker.getToolDefinitions(sessionId),
       modelResolver: bootstrap.modelResolver,
@@ -392,36 +383,50 @@ export class LocalSessionHost implements TauSessionHost {
       deps: this.sessionOptions.deps,
     });
 
-    runtime.setAutoCompactThreshold(
-      snapshot
-        ? snapshot.settings.autoCompactThresholdTokens
-        : input.autoCompactThresholdTokens !== undefined
-          ? input.autoCompactThresholdTokens
-          : (bootstrap.initialAutoCompactThresholdTokens ?? null),
-    );
-
-    const historyWriter = this.history.openSession(
-      { sessionId, attributes, createdAt },
-      this.historyRemote,
-    );
-    hostedSession = new LocalHostedSessionHandle(
-      runtime,
-      catalog,
-      mcp,
-      bootstrap,
-      this.sessionOptions.getModelResolver,
-      this.sessionOptions.includeAgentContext,
-      executionEnvironment,
-      this.store,
-      new AgentHistoryRecorder(historyWriter),
-      attributes,
-      createdAt,
-      snapshot,
-      this.sessionOptions.recordUsage ?? appendUsageLogEntry,
-      lease,
-      (session, error) => this.removeSession(session, error),
-    );
-    return hostedSession;
+    try {
+      let initial: SessionProtocolSnapshot;
+      if (snapshot) initial = snapshot;
+      else {
+        runtime.setAutoCompactThreshold(
+          input.autoCompactThresholdTokens !== undefined
+            ? input.autoCompactThresholdTokens
+            : (bootstrap.initialAutoCompactThresholdTokens ?? null),
+        );
+        const header = { sessionId, executionEnvironment: executionEnvironment.snapshot() };
+        const batch = createInitialSessionBatch({
+          sessionId,
+          attributes,
+          timestamp: createdAt,
+          catalog: createContentCatalogSnapshot(bootstrap, kind, mcp),
+          config: runtime.agentConfig,
+        });
+        initial = applySessionBatch(header, batch);
+        await this.store.commitSessionBatch(header, batch);
+      }
+      const historyWriter = this.history.openSession(
+        { sessionId, attributes, createdAt },
+        this.historyRemote,
+      );
+      hostedSession = new LocalHostedSessionHandle(
+        runtime,
+        bootstrap,
+        this.sessionOptions.getModelResolver,
+        this.sessionOptions.includeAgentContext,
+        executionEnvironment,
+        this.store,
+        new AgentHistoryRecorder(historyWriter),
+        resolveSubagentPrompt,
+        initial,
+        this.sessionOptions.recordUsage ?? appendUsageLogEntry,
+        lease,
+        (session, error) => this.removeSession(session, error),
+      );
+      return hostedSession;
+    } catch (error) {
+      runtime.dispose();
+      await Promise.all([runtime.jobs.dispose(), mcp.close()]);
+      throw error;
+    }
   }
 
   private async acquireSessionLease(sessionId: string): Promise<SessionLease> {
@@ -733,15 +738,25 @@ export class LocalSessionHost implements TauSessionHost {
 
 type SessionLease = { release(): Promise<void> };
 
-type SessionProtocolSimpleDeltaCause = Exclude<
-  SessionProtocolDeltaCause,
-  { type: "compaction" | "resync" }
->["type"];
+function previewUpdate(previous: string, next: string) {
+  return next.startsWith(previous) ? { append: next.slice(previous.length) } : { replace: next };
+}
 
-type LocalDeltaCause = SessionProtocolSimpleDeltaCause | SessionProtocolDeltaCause;
-
-function normalizeDeltaCause(cause: LocalDeltaCause): SessionProtocolDeltaCause {
-  return typeof cause === "string" ? { type: cause } : cause;
+function inputAccepted(
+  agentId: string,
+  input: SessionProtocolPendingUserMessage,
+  timestamp: number,
+  clientKey?: string,
+): SessionProtocolEvent {
+  return {
+    type: "input.accepted",
+    agentId,
+    timestamp,
+    messageId: input.id,
+    mode: input.mode,
+    content: input.content,
+    ...(clientKey !== undefined ? { clientKey } : {}),
+  };
 }
 
 class LocalHostedSessionHandle implements LocalHostedSession {
@@ -775,28 +790,37 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   private readonly scheduler = new AgentScheduler({
     pending: () => this.pendingInputs(this.sessionId),
     accept: async (input, clientKey) => {
-      await this.enqueueMutation(() =>
-        this.commitChanges("user-message", [
-          { type: "input.accepted", agentId: this.sessionId, input, clientKey },
-        ]),
-      );
+      await this.enqueueMutation(() => {
+        const agentId = this.sessionId;
+        const timestamp = Date.now();
+        const events = [inputAccepted(agentId, input, timestamp, clientKey)];
+        if (!this.isRunning) events.push({ type: "agent.started", agentId, timestamp });
+        return this.commitEvents(events);
+      });
       this.notificationWakePaused = false;
     },
-    cancel: async (ids) => {
-      if (ids.length)
-        await this.enqueueMutation(() =>
-          this.commitChanges("user-message", [
-            { type: "input.cancelled", agentId: this.sessionId, ids },
-          ]),
-        );
+    cancel: async (messageIds, interrupt) => {
+      await this.enqueueMutation(() => {
+        const agentId = this.sessionId;
+        const timestamp = Date.now();
+        const events: SessionProtocolEvent[] = [];
+        if (messageIds.length)
+          events.push({ type: "input.cancelled", agentId, timestamp, messageIds });
+        if (interrupt && !mainAgent(this.committedSnapshot).execution?.interruptRequested)
+          events.push({ type: "agent.interruptRequested", agentId, timestamp });
+        return this.commitEvents(events);
+      });
     },
     runTurn: (options) => this.runtime.runTurn(options),
     interrupt: () => {
       this.notificationWakePaused = true;
       this.runtime.interruptTurn();
     },
-    record: async ({ id, text }, clientKey) => {
-      await this.runtime.commitUserText(text, { historyEntryId: id, clientKey });
+    record: async (input, clientKey) => {
+      await this.runtime.commitUserText(pendingUserText(input), {
+        historyEntryId: input.id,
+        clientKey,
+      });
     },
     recover: () => this.recoverExecution(this.sessionId),
     idle: (reason) => this.setIdle(reason),
@@ -805,23 +829,19 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   private maintenance?: AbortController;
   private disposePromise?: Promise<void>;
   private disposing = false;
-  private readonly boundMcpServers: SessionConfig["mcpServers"];
   private projectionFailure?: Error;
   private disposed = false;
 
   constructor(
     readonly runtime: ChatRuntime,
-    private catalog: SessionProtocolContentCatalogSnapshot,
-    private readonly mcp: McpManager,
     private bootstrap: LocalSessionResolvedBootstrap,
     private readonly getModelResolver: () => LoadedModelResolver,
     private readonly includeAgentContext: boolean,
     private readonly executionEnvironment: ExecutionEnvironment,
     private readonly store: SessionStore,
     private readonly historyRecorder: AgentHistoryRecorder,
-    attributes: Record<string, string>,
-    private readonly createdAt: number,
-    committedSnapshot: SessionProtocolSnapshot | undefined,
+    private readonly resolveSubagentPrompt: ResolveSubagentPrompt,
+    committedSnapshot: SessionProtocolSnapshot,
     private readonly recordUsage: UsageRecorder,
     private readonly lease: SessionLease,
     private readonly removeFromHost: (
@@ -829,36 +849,14 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       error?: AggregateError,
     ) => void,
   ) {
-    const reason = committedSnapshot && mainAgent(committedSnapshot).idleReason;
+    const reason = mainAgent(committedSnapshot).idleReason;
     this.notificationWakePaused = !!reason && reason.status !== "completed";
     this.unsubscribeNotifications =
       runtime.notifications?.subscribe(() => {
         this.scheduleNotificationWake();
       }) ?? (() => {});
-    this.boundMcpServers = structuredClone(
-      catalog.mcp.status === "available" ? bootstrap.config.mcpServers : {},
-    );
-    this.persistedRevision = committedSnapshot?.revision ?? 0;
-    this.committedSnapshot = committedSnapshot ?? {
-      revision: 1,
-      sessionId: runtime.sessionId,
-      attributes: structuredClone(attributes),
-      createdAt,
-      ...this.configuration(),
-      executionEnvironment: executionEnvironment.snapshot(),
-      costTotal: 0,
-      clientKeys: {},
-      unavailable: {},
-      agents: {
-        [runtime.sessionId]: {
-          ...createSessionAgent(runtime.sessionId, {
-            revision: 0,
-            modelContextKey: runtime.agent.modelContextKey,
-          }),
-          messages: [this.systemMessage()],
-        },
-      },
-    };
+    this.persistedRevision = committedSnapshot.revision;
+    this.committedSnapshot = committedSnapshot;
   }
 
   get hasActiveWork(): boolean {
@@ -877,7 +875,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
   private assertIdle(): void {
     this.assertActive();
-    if (this.isRunning || this.maintenance) throw new SessionBusyError("session is busy");
+    if (this.isRunning || this.runtime.isTurnRunning || this.maintenance)
+      throw new SessionBusyError("session is busy");
   }
 
   private assertSelectionAvailable(): void {
@@ -910,7 +909,20 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           await this.start("notification");
         } catch (error) {
           this.notificationWakePaused = true;
-          await this.setIdle({ status: "failed", message: formatErrorDiagnostic(error) });
+          this.emitEphemeral(
+            createSessionProtocolEphemeralMessage({
+              sessionId: this.sessionId,
+              event: {
+                type: "feedback.notice",
+                presentation: "footer",
+                tone: "error",
+                durationMs: 5000,
+                title: projectSessionProtocolNoticePresentation(
+                  `failed to start notification: ${formatErrorDiagnostic(error)}`,
+                ).title,
+              },
+            }),
+          );
         }
       });
     }).catch((error) => this.invalidateProjection(error));
@@ -1007,7 +1019,9 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
   private async start(source: "notification" | "retry"): Promise<void> {
     await this.enqueueMutation(() =>
-      this.commitChanges("user-message", [{ type: "agent.started", agentId: this.sessionId }]),
+      this.commitEvents([
+        { type: "agent.started", agentId: this.sessionId, timestamp: Date.now() },
+      ]),
     );
     this.notificationWakePaused = false;
     this.scheduler.start(source);
@@ -1016,8 +1030,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   private async setIdle(reason: SessionProtocolIdleReason): Promise<void> {
     this.notificationWakePaused = reason.status !== "completed";
     await this.enqueueMutation(() =>
-      this.commitChanges("assistant-message", [
-        { type: "agent.idle", agentId: this.sessionId, reason },
+      this.commitEvents([
+        { type: "agent.idle", agentId: this.sessionId, reason, timestamp: Date.now() },
       ]),
     );
     this.scheduleNotificationWake();
@@ -1107,56 +1121,50 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     },
   ): Promise<SessionProtocolSampleResult> {
     this.assertActive();
-    this.assertSelectionAvailable();
-    return await this.runActiveWork(
-      async (signal) => ({
-        message: await this.runtime.sample({ ...options, signal }),
-      }),
-      options.signal,
-    );
-  }
-
-  private settingsSnapshot(): SessionProtocolSnapshot["settings"] {
-    return {
-      autoCompactThresholdTokens: this.runtime.autoCompactOverrideTokens,
-      effectiveAutoCompactThresholdTokens: getEffectiveAutoCompactThresholdTokens(
-        this.runtime.agent.spec.model.model.contextWindow,
-        this.runtime.agent.spec.autoCompactThresholdTokens,
-      ),
-      personaId: this.runtime.persona.id,
-      ...(this.runtime.persona.settings.reasoning !== undefined
-        ? { reasoning: this.runtime.persona.settings.reasoning }
-        : {}),
-      ...(this.runtime.persona.settings.serviceTier !== undefined
-        ? { serviceTier: this.runtime.persona.settings.serviceTier }
-        : {}),
-      notifications: this.runtime.notifications !== undefined,
-    };
+    return await this.runActiveWork(async (signal) => {
+      const { sample } = await this.enqueueMutation(() => {
+        this.assertSelectionAvailable();
+        return { sample: this.runtime.sample({ ...options, signal }) };
+      });
+      return { message: await sample };
+    }, options.signal);
   }
 
   async setAutoCompactThreshold(
     thresholdTokens: number | null,
   ): Promise<SessionProtocolSettingsUpdateResult> {
     parseAutoCompactThresholdTokens(thresholdTokens);
-    return await this.updateSettings(() => this.runtime.setAutoCompactThreshold(thresholdTokens));
+    return await this.updateSettings({ thresholdTokens });
   }
 
   async setReasoning(reasoning: ReasoningEffort): Promise<SessionProtocolSettingsUpdateResult> {
-    return await this.updateSettings(() => {
-      this.runtime.setReasoning(reasoning);
-      this.bootstrap = { ...this.bootstrap, persona: clonePersona(this.runtime.persona) };
-    });
+    return await this.updateSettings({ reasoning });
   }
 
-  private async updateSettings(update: () => void): Promise<SessionProtocolSettingsUpdateResult> {
+  private async updateSettings(
+    update: { reasoning: ReasoningEffort } | { thresholdTokens: number | null },
+  ): Promise<SessionProtocolSettingsUpdateResult> {
     this.assertActive();
-    return await this.enqueueConfigurationMutation(async () => {
-      update();
-      const settings = this.settingsSnapshot();
-      if (!isDeepStrictEqual(settings, this.committedSnapshot.settings)) {
-        await this.commitChanges("configuration", [{ type: "settings.changed", settings }]);
+    return await this.enqueueMutation(async () => {
+      const agent = mainAgent(this.committedSnapshot);
+      const settings =
+        "reasoning" in update
+          ? { ...agent.settings, reasoning: update.reasoning }
+          : captureSettings(
+              this.runtime.persona,
+              agent.policy,
+              update.thresholdTokens,
+              agent.settings.notifications,
+            );
+      if (!isDeepStrictEqual(settings, agent.settings)) {
+        // An active turn can bind the next model call while persistence is pending.
+        await this.commitEvents([
+          { type: "settings.changed", agentId: agent.id, timestamp: Date.now(), settings },
+        ]);
+        if ("reasoning" in update) this.runtime.setReasoning(update.reasoning);
+        else this.runtime.setAutoCompactThreshold(update.thresholdTokens);
       }
-      return { revision: this.committedSnapshot.revision, settings };
+      return { revision: this.committedSnapshot.revision, settings: structuredClone(settings) };
     });
   }
 
@@ -1186,67 +1194,119 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     );
   }
 
-  async reload(): Promise<SessionProtocolReloadResult> {
+  private assertReloadIdle(): void {
     this.assertIdle();
+    if (
+      this.runtime.supervisor.getActiveCount() ||
+      Object.values(this.committedSnapshot.agents).some((agent) => agent.lifecycle !== "idle") ||
+      [...this.ephemeralAgentSessions.values()].some((session) => session.running)
+    )
+      throw new SessionBusyError("all agents must be idle to reload");
+  }
+
+  async reload(): Promise<SessionProtocolReloadResult> {
+    this.assertActive();
     return await this.trackActiveWork(async () => {
-      const runtimeContext = await this.executionEnvironment.inspectSession({
-        includeAgentContext: this.includeAgentContext,
-        modelResolver: this.getModelResolver(),
-      });
-      const runtimeConfig = runtimeContext.runtime;
-      if (runtimeConfig.personas.length === 0) {
-        throw new Error("reload failed: no personas available");
-      }
-
-      const personas = runtimeConfig.personas.map(clonePersona);
-      return await this.admit(() =>
-        this.enqueueConfigurationMutation(async () => {
-          this.assertIdle();
-          const selection = restoreSelection(
-            this.committedSnapshot,
-            personas,
-            runtimeConfig.bootstrap.modelResolver,
-          );
-          this.runtime.setRuntimeConfig(
-            runtimeConfig.config,
-            runtimeConfig.bootstrap.modelResolver.resolveModel,
-          );
-          this.runtime.updatePromptContext(
-            createRuntimePromptContext(runtimeContext.promptBootstrap, runtimeConfig.skills),
-          );
-          this.runtime.setPersona(selection.persona);
-          this.bootstrap = {
-            ...selection,
-            discoveredSkills: structuredClone(runtimeConfig.skills),
-            personas: personas.map(clonePersona),
-            prompts: promptReferences(runtimeConfig.prompts),
-            modelResolver: runtimeConfig.bootstrap.modelResolver.resolveModel,
-            config: runtimeConfig.config,
-          };
-
-          this.catalog = createContentCatalogSnapshot(this.bootstrap, this.catalog.mcp);
-
-          const { revision } = await this.commitConfiguration();
-          return {
-            revision,
-            warnings: [
-              ...runtimeConfig.warnings,
-              ...(selection.selectionError ? [selection.selectionError] : []),
-              ...(this.catalog.mcp.status === "available" &&
-              !isDeepStrictEqual(this.boundMcpServers, runtimeConfig.config.mcpServers)
-                ? [
-                    "MCP configuration changed; new definitions take effect after this session unloads and is opened again.",
-                  ]
-                : []),
-            ],
-            counts: {
-              personas: runtimeConfig.personas.length,
-              prompts: runtimeConfig.prompts.length,
-              skills: runtimeConfig.skills.length,
+      const operationId = randomUUID();
+      const agentId = this.sessionId;
+      await this.admit(() =>
+        this.enqueueMutation(() => {
+          this.assertReloadIdle();
+          return this.commitEvents([
+            {
+              type: "operation.started",
+              agentId,
+              operationId,
+              timestamp: Date.now(),
+              kind: "reload",
             },
-          };
+          ]);
         }),
       );
+      let previous: McpManager;
+      let result: SessionProtocolReloadResult;
+      try {
+        const { runtime, promptBootstrap } = await this.executionEnvironment.inspectSession({
+          includeAgentContext: this.includeAgentContext,
+          modelResolver: this.getModelResolver(),
+        });
+        const {
+          config,
+          personas,
+          skills,
+          prompts,
+          bootstrap: { modelResolver },
+        } = runtime;
+        const { kind } = this.executionEnvironment.snapshot();
+        const candidate = new McpManager(kind === "local" ? config.mcpServers : {});
+        try {
+          const committed = await this.admit(() =>
+            this.enqueueConfigurationMutation(async () => {
+              this.assertReloadIdle();
+              const resolveSavedModel = savedModelResolver(modelResolver, runtime);
+              const persona = reloadSelection(
+                mainAgent(this.committedSnapshot),
+                personas,
+                resolveSavedModel,
+              );
+              const previous = this.runtime.mcp;
+              this.runtime.setRuntimeConfig(config, modelResolver.resolveModel);
+              this.runtime.updatePromptContext(
+                createRuntimePromptContext(promptBootstrap, skills),
+                candidate,
+              );
+              this.runtime.setPersona(persona);
+              this.bootstrap = {
+                persona,
+                discoveredSkills: structuredClone(skills),
+                personas: personas.map(clonePersona),
+                prompts: promptReferences(prompts),
+                modelResolver: modelResolver.resolveModel,
+                resolveSavedModel,
+                config,
+              };
+              const catalog = createContentCatalogSnapshot(this.bootstrap, kind, candidate);
+              const models = this.runtime.supervisor.prepareModelRefresh(resolveSavedModel);
+              const { revision } = await this.commitConfiguration({
+                catalog,
+                operationId,
+                unavailableWorkers: models.unavailable,
+              });
+              models.apply();
+              this.runtime.setMcp(candidate);
+              return { previous, revision };
+            }),
+          );
+          previous = committed.previous;
+          result = {
+            revision: committed.revision,
+            warnings: [...runtime.warnings],
+            counts: { personas: personas.length, prompts: prompts.length, skills: skills.length },
+          };
+        } catch (error) {
+          await candidate.close();
+          throw error;
+        }
+      } catch (error) {
+        await this.enqueueMutation(() =>
+          this.commitEvents([
+            {
+              type: "operation.finished",
+              agentId,
+              operationId,
+              timestamp: Date.now(),
+              outcome: { status: "failed", error: formatErrorDiagnostic(error) || "reload failed" },
+            },
+          ]),
+        );
+        throw error;
+      }
+      try {
+        await previous.close();
+      } catch (error) {
+        result.warnings.push(formatErrorDiagnostic(error));
+      }
+      return result;
     });
   }
 
@@ -1255,8 +1315,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   ): Promise<SessionProtocolResolvePromptResult> {
     this.assertActive();
     return await this.trackActiveWork(async () => {
-      const entry = this.bootstrap.prompts.find(
-        (p) => p.id.toLowerCase() === promptId.toLowerCase(),
+      const entry = await this.enqueueMutation(() =>
+        this.bootstrap.prompts.find((p) => p.id.toLowerCase() === promptId.toLowerCase()),
       );
       if (!entry) throw new Error(`unknown prompt '${promptId}'`);
       const file = await this.executionEnvironment
@@ -1318,6 +1378,27 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       try {
         await this.runtime.compact({ signal: controller.signal });
         return { revision: this.committedSnapshot.revision };
+      } catch (error) {
+        // The summary and the successful outcome share a write. If it failed, the start is still visible.
+        await this.enqueueMutation(async () => {
+          const operation = Object.values(mainAgent(this.committedSnapshot).operations).findLast(
+            (op) => op.status === "running" && op.kind === "manualCompaction",
+          );
+          if (operation)
+            await this.commitEvents([
+              {
+                type: "operation.finished",
+                agentId: this.sessionId,
+                operationId: operation.id,
+                timestamp: Date.now(),
+                outcome: {
+                  status: "failed",
+                  error: formatErrorDiagnostic(error) || "compaction failed",
+                },
+              },
+            ]);
+        });
+        throw error;
       } finally {
         this.maintenance = undefined;
         this.scheduleNotificationWake();
@@ -1384,30 +1465,36 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     options: Omit<SessionProtocolEphemeralCreateParams, "sessionId">,
   ): Promise<SessionProtocolEphemeralCreateResult> {
     this.assertActive();
-    this.assertSelectionAvailable();
     return await this.runActiveWork(async (signal) => {
-      const contextId = `ephemeral-${randomUUID()}`;
-      const cwd = resolve(this.runtime.promptContext.cwd, options.workingDirectory ?? ".");
+      const contextId = randomUUID();
+      const { agent, persona, config } = await this.enqueueMutation(() => {
+        this.assertSelectionAvailable();
+        return {
+          agent: mainAgent(this.committedSnapshot),
+          persona: this.runtime.persona,
+          config: this.runtime.config,
+        };
+      });
+      const cwd = resolve(agent.workingDirectory, options.workingDirectory ?? ".");
+      const environment =
+        cwd === agent.workingDirectory
+          ? agent.prompt.environment
+          : await this.resolveSubagentPrompt({
+              cwd,
+              includeAgentContext: agent.policy.includeAgentContext,
+            });
       const session = HostedEphemeralAgentSession.create({
-        promptContext:
-          cwd === this.runtime.promptContext.cwd
-            ? this.runtime.promptContext
-            : await resolveDirectoryPromptContext(
-                this.executionEnvironment,
-                cwd,
-                this.includeAgentContext,
-              ),
+        cwd,
+        prompt: { shared: agent.prompt.shared, environment },
         jobs: this.runtime.jobs,
         contextId,
-        sessionId: this.sessionId,
-        sessionStartedAt: this.createdAt,
-        persona: this.runtime.persona,
-        config: this.runtime.config,
+        persona,
+        config,
         executionEnvironment: this.executionEnvironment,
         instructions: options.instructions,
         history: this.runtime.historyQuery,
-        mcp: this.runtime.mcp,
-        reasoning: options.reasoning ?? this.runtime.agent.spec.attribution.reasoningEffort,
+        mcp: () => this.runtime.mcp,
+        reasoning: options.reasoning ?? agent.settings.reasoning ?? "none",
         recordUsage: this.recordUsage,
         emitUpdate: (threadId, update) => {
           this.emitEphemeral(
@@ -1440,7 +1527,12 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     if (!session) {
       throw new Error(`unknown ephemeral context '${options.contextId}'`);
     }
-    return await this.runActiveWork((signal) => session.submitThreadMessage(options, signal));
+    return await this.runActiveWork(async (signal) => {
+      const { submission } = await this.enqueueMutation(() => ({
+        submission: session.submitThreadMessage(options, signal),
+      }));
+      return await submission;
+    });
   }
 
   async closeEphemeralContext(contextId: string): Promise<SessionProtocolEphemeralCloseResult> {
@@ -1455,10 +1547,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
   async snapshot(): Promise<SessionProtocolSnapshot> {
     this.assertActive();
-    return await this.enqueueMutation(async () => {
-      await this.persistInitialState();
-      return structuredClone(this.committedSnapshot);
-    });
+    return await this.enqueueMutation(() => structuredClone(this.committedSnapshot));
   }
 
   transcript(id: string) {
@@ -1469,13 +1558,21 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   }
 
   async reconcileRecoveredState(): Promise<void> {
-    const restored = await this.runtime.restoreSubagents(workerRuns(this.committedSnapshot));
-    await this.commitConfiguration(restored);
+    const workers = Object.values(this.committedSnapshot.agents).filter(
+      (agent) => agent.parentId !== null,
+    );
+    const restored = await this.runtime.restoreSubagents(workers, this.bootstrap.resolveSavedModel);
+    const catalog = createContentCatalogSnapshot(
+      this.bootstrap,
+      this.executionEnvironment.snapshot().kind,
+      this.runtime.mcp,
+    );
+    await this.enqueueMutation(() => this.commitConfiguration({ restored, catalog }));
   }
 
   private async recoverAgent(id: string) {
     const agent = this.committedSnapshot.agents[id]!;
-    await this.commitChanges("tool-run", recoveryChanges(this.committedSnapshot, agent, false));
+    await this.commitEvents(recoveryEvents(agent, false));
   }
 
   async dispose(): Promise<void> {
@@ -1521,7 +1618,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     }
 
     try {
-      await this.mcp.close();
+      await this.runtime.mcp.close();
     } catch (error) {
       errors.push(error);
     }
@@ -1544,124 +1641,77 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     if (error) throw error;
   }
 
-  private async persistInitialState(): Promise<void> {
-    this.assertNotDisposed();
-    if (!this.persistedRevision) {
-      await this.store.commitSessionSnapshot(this.committedSnapshot, { expectedRevision: 0 });
-      this.persistedRevision = this.committedSnapshot.revision;
-    }
-  }
-
-  private configuration() {
-    return {
-      settings: this.settingsSnapshot(),
-      bootstrap: {
-        model: modelSnapshotFromModel(this.runtime.persona.model),
-        prompt: {
-          environmentTag: this.runtime.promptComposition.environmentTag,
-          ...(this.runtime.promptComposition.subagentSystemPrompt !== undefined
-            ? { subagentSystemPrompt: this.runtime.promptComposition.subagentSystemPrompt }
-            : {}),
-        },
-      },
-      catalog: structuredClone(this.catalog),
-    };
-  }
-
-  private async commitConfiguration(
-    restored?: Awaited<ReturnType<ChatRuntime["restoreSubagents"]>>,
-  ) {
-    const { settings, bootstrap, catalog } = this.configuration();
+  private async commitConfiguration({
+    restored,
+    catalog,
+    operationId,
+    unavailableWorkers = restored?.unavailable,
+  }: {
+    restored?: Awaited<ReturnType<ChatRuntime["restoreSubagents"]>>;
+    unavailableWorkers?: Record<string, string>;
+    catalog?: SessionProtocolContentCatalogSnapshot;
+    operationId?: string;
+  } = {}) {
     const previous = this.committedSnapshot;
-    const changes: SessionProtocolChange[] = [];
-    for (const [agentId, modelContextKey] of Object.entries(restored?.modelContextKeys ?? {})) {
-      if (previous.agents[agentId]!.agentState.modelContextKey !== modelContextKey)
-        changes.push({ type: "context.changed", agentId, modelContextKey });
+    const agent = mainAgent(previous);
+    const agentId = this.sessionId;
+    const timestamp = Date.now();
+    const events: SessionProtocolEvent[] = [];
+    const { settings, prompt, policy, model, modelContextKey } = this.runtime.agentConfig;
+    if (!restored) {
+      if (!isDeepStrictEqual(agent.settings, settings))
+        events.push({ type: "settings.changed", agentId, timestamp, settings });
+      if (!isDeepStrictEqual(agent.model, model))
+        events.push({ type: "model.changed", agentId, timestamp, model });
+      if (!isDeepStrictEqual(agent.prompt, prompt) || !isDeepStrictEqual(agent.policy, policy))
+        events.push({ type: "instructions.changed", agentId, timestamp, prompt, policy });
     }
-    if (!isDeepStrictEqual(previous.settings, settings))
-      changes.push({ type: "settings.changed", settings });
-    const modelContextKey = this.runtime.agent.modelContextKey;
-    if (
-      !isDeepStrictEqual(previous.bootstrap.model, bootstrap.model) ||
-      mainAgent(previous).agentState.modelContextKey !== modelContextKey
-    )
-      changes.push({ type: "model.selected", model: bootstrap.model, modelContextKey });
-    const unavailable = { ...(restored?.unavailable ?? previous.unavailable) };
-    if (this.bootstrap.selectionError) unavailable[this.sessionId] = this.bootstrap.selectionError;
-    else delete unavailable[this.sessionId];
-    const environment: SessionProtocolChange = {
-      type: "environment.resolved",
-      catalog,
-      unavailable,
-      prompt: bootstrap.prompt,
-      systemPrompt: this.runtime.promptComposition.baseSystemPrompt,
-    };
-    if (restored) {
-      // The first observation includes the live environment, without advancing the log.
-      this.committedSnapshot = applySessionChanges(previous, [environment]);
-    } else if (
-      !isDeepStrictEqual(previous.bootstrap.prompt, bootstrap.prompt) ||
-      !isDeepStrictEqual(previous.catalog, catalog) ||
-      !isDeepStrictEqual(mainAgent(previous).messages[0], this.systemMessage()) ||
-      !isDeepStrictEqual(previous.unavailable, unavailable)
-    )
-      changes.push(environment);
-    await this.commitChanges("configuration", changes);
+    if (catalog && !isDeepStrictEqual(previous.catalog, catalog))
+      events.push({ type: "catalog.changed", timestamp, catalog });
+    for (const [id, key] of Object.entries({
+      ...restored?.modelContextKeys,
+      [agentId]: modelContextKey,
+    })) {
+      if (nativeAgent(previous, id).modelContextKey !== key)
+        events.push({ type: "context.keyChanged", agentId: id, timestamp, modelContextKey: key });
+    }
+    const unavailable = { ...(unavailableWorkers ?? previous.unavailable) };
+    if (this.bootstrap.selectionError) unavailable[agentId] = this.bootstrap.selectionError;
+    else delete unavailable[agentId];
+    for (const id of new Set([...Object.keys(previous.unavailable), ...Object.keys(unavailable)])) {
+      if (previous.unavailable[id] !== unavailable[id])
+        events.push({
+          type: "agent.availabilityChanged",
+          agentId: id,
+          timestamp,
+          reason: unavailable[id] ?? null,
+        });
+    }
+    if (operationId)
+      events.push({
+        type: "operation.finished",
+        agentId,
+        operationId,
+        timestamp,
+        outcome: { status: "succeeded" },
+      });
+    await this.commitEvents(events);
     return { revision: this.committedSnapshot.revision };
-  }
-
-  private systemMessage(): SessionProtocolMessage {
-    return {
-      id: "system",
-      state: "committed",
-      modelVisible: true,
-      message: {
-        role: "system",
-        content: this.runtime.promptComposition.baseSystemPrompt,
-        timestamp: 0,
-      },
-    };
-  }
-
-  private nextTimelineItemBase(
-    id: string,
-    createdAt: number,
-  ): {
-    id: string;
-    sequence: number;
-    createdAt: number;
-  } {
-    return { id, createdAt, sequence: mainAgent(this.committedSnapshot).timeline.sequence + 1 };
-  }
-
-  private noticeTimelineItem(
-    id: string,
-    createdAt: number,
-    notice: SessionProtocolTimelineNotice,
-  ): SessionProtocolTimelineItem {
-    const item: SessionProtocolTimelineItem = {
-      ...this.nextTimelineItemBase(id, createdAt),
-      type: "notice",
-      notice,
-    };
-    return item;
   }
 
   private async enqueueConfigurationMutation<T>(mutation: () => Promise<T>): Promise<T> {
     return await this.enqueueMutation(async () => {
-      const { bootstrap, catalog } = this;
-      const { promptContext, autoCompactOverrideTokens } = this.runtime;
+      const { bootstrap } = this;
+      const { promptContext } = this.runtime;
       try {
         return await mutation();
       } catch (error) {
         if (error instanceof SessionBusyError || error instanceof PersonaSelectionError)
           throw error;
         this.bootstrap = bootstrap;
-        this.catalog = catalog;
         this.runtime.setRuntimeConfig(bootstrap.config, bootstrap.modelResolver);
         this.runtime.updatePromptContext(promptContext);
-        this.runtime.setPersona(bootstrap.persona);
-        this.runtime.setAutoCompactThreshold(autoCompactOverrideTokens);
+        this.runtime.restoreConfiguration(mainAgent(this.committedSnapshot));
         throw error;
       }
     });
@@ -1725,134 +1775,133 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     }
   }
 
-  async recordHistoryFailure(reason: string | undefined): Promise<void> {
+  private async recordHistoryFailure(reason: string | undefined): Promise<void> {
     if (
       !reason ||
       mainAgent(this.committedSnapshot).timeline.items.some(
-        (item) => item.id === HISTORY_UNAVAILABLE_NOTICE_ID,
+        (item) => item.type === "notice" && item.notice.kind === "historyUnavailable",
       )
-    ) {
+    )
       return;
-    }
-    const item = this.noticeTimelineItem(HISTORY_UNAVAILABLE_NOTICE_ID, Date.now(), {
-      kind: "tau.history.unavailable",
-      version: 1,
-      severity: "warn",
-      subject: { type: "session" },
-      presentation: projectSessionProtocolNoticePresentation("some history was not recorded", [
-        reason,
-        "agent work continues; later history changes can still be recorded",
-      ]),
-      data: {},
-    });
-    await this.commitChanges({ type: "notice" }, [
-      { type: "notice", agentId: this.sessionId, item },
+    await this.commitEvents([
+      {
+        type: "notice.recorded",
+        agentId: this.sessionId,
+        timestamp: Date.now(),
+        noticeId: randomUUID(),
+        kind: "historyUnavailable",
+        severity: "warn",
+        ...projectSessionProtocolNoticePresentation("some history was not recorded", [
+          reason,
+          "agent work continues; later history changes can still be recorded",
+        ]),
+      },
     ]);
   }
 
   private async recordRuntimeEvent(agentId: string, event: AgentEvent): Promise<void> {
-    const agent = this.committedSnapshot.agents[agentId]!;
+    const agent = nativeAgent(this.committedSnapshot, agentId);
+    const timestamp = Date.now();
+    const events: SessionProtocolEvent[] = [];
     switch (event.type) {
       case "assistant_start":
-        return this.commitChanges("assistant-stream", [
-          {
-            type: "assistant.started",
+        if (agent.modelContextKey !== event.modelContextKey)
+          events.push({
+            type: "context.keyChanged",
             agentId,
-            messageId: event.historyEntryId,
-            timestamp: Date.now(),
-          },
-        ]);
-      case "model_retry_started": {
-        const draft = agent.messages.findLast((entry) => entry.state === "draft");
-        if (draft)
-          await this.commitChanges("assistant-stream", [
-            { type: "assistant.retried", agentId, messageId: draft.id },
-          ]);
-        return;
-      }
+            timestamp,
+            modelContextKey: event.modelContextKey,
+          });
+        events.push({
+          type: "assistant.started",
+          agentId,
+          timestamp,
+          messageId: event.historyEntryId,
+        });
+        break;
+      case "model_retry_started":
+        if (agent.draft)
+          events.push({ type: "assistant.retried", agentId, timestamp, messageId: agent.draft.id });
+        break;
       case "assistant_text_completed":
-        return this.commitChanges("assistant-stream", [
-          {
-            type: "text.completed",
-            agentId,
-            messageId: event.historyEntryId,
-            contentIndex: event.contentIndex,
-            text: event.text,
-          },
-        ]);
+        events.push({
+          type: "assistant.textCompleted",
+          agentId,
+          timestamp,
+          messageId: event.historyEntryId,
+          contentIndex: event.contentIndex,
+          block: event.block,
+        });
+        break;
       case "assistant_partial": {
-        const draft = agent.messages.findLast(
-          (entry) => entry.id === event.historyEntryId,
-        )?.message;
-        if (draft?.role !== "assistant") throw new Error("partial without assistant draft");
-        const priorText = draft.content.find((b) => b.type === "text")?.text ?? "";
-        const priorThinking = draft.content.find((b) => b.type === "thinking")?.thinking ?? "";
+        const draft = agent.draft;
+        if (draft?.id !== event.historyEntryId) throw new Error("partial without assistant draft");
+        const priorText = draft.message.content.find((b) => b.type === "text")?.text ?? "";
+        const priorThinking =
+          draft.message.content.find((b) => b.type === "thinking")?.thinking ?? "";
         const { text, thinking } = event.snapshot;
         if (text === priorText && thinking === priorThinking) return;
-        const replace = !text.startsWith(priorText) || !thinking.startsWith(priorThinking);
-        return this.commitChanges("assistant-stream", [
-          {
-            type: "text.delta",
-            agentId,
-            messageId: event.historyEntryId,
-            text: replace ? text : text.slice(priorText.length),
-            thinking: replace ? thinking : thinking.slice(priorThinking.length),
-            ...(replace ? { replace } : {}),
-          },
-        ]);
+        events.push({
+          type: "assistant.preview",
+          agentId,
+          timestamp,
+          messageId: event.historyEntryId,
+          ...(text !== priorText ? { text: previewUpdate(priorText, text) } : {}),
+          ...(thinking !== priorThinking
+            ? { thinking: previewUpdate(priorThinking, thinking) }
+            : {}),
+        });
+        break;
       }
       case "system_message":
-        return this.commitChanges("system-message", [
-          {
-            type: "system.received",
-            agentId,
-            messageId: event.historyEntryId,
-            message: event.message,
-          },
-        ]);
+        events.push({
+          type: "system.recorded",
+          agentId,
+          timestamp: event.message.timestamp,
+          messageId: event.historyEntryId,
+          message: event.message,
+        });
+        break;
       case "user_message": {
-        const {
-          historyEntryId: messageId,
-          clientKey,
-          message: { content, timestamp },
-        } = event;
+        const { historyEntryId: messageId, message } = event;
         const accepted = agent.pendingUserMessages.messages.find((input) => input.id === messageId);
-        const notification: SessionProtocolTimelineNotice | undefined =
-          event.origin === "notification"
-            ? {
-                kind: "tau.notifications",
-                version: 1,
-                severity: "info",
-                subject: { type: "message", id: messageId },
-                data: {},
-                presentation: projectSessionProtocolNoticePresentation(
-                  event.notificationTitles.length === 1 && !event.omittedNotifications
-                    ? "notification"
-                    : "notifications",
-                  [
-                    ...event.notificationTitles,
-                    ...(event.omittedNotifications
-                      ? [`and ${event.omittedNotifications} more`]
-                      : []),
-                  ],
-                ),
-              }
-            : undefined;
-        return this.commitChanges("user-message", [
-          {
-            type: "input.consumed",
-            agentId,
-            messageId,
-            timestamp,
-            ...(clientKey ? { clientKey } : {}),
-            ...(notification ? { notification } : {}),
-            ...(accepted && isDeepStrictEqual(content, [{ type: "text", text: accepted.text }])
-              ? {}
-              : { content }),
-          },
-        ]);
+        const content = accepted?.content ?? [{ type: "text" as const, text: event.text }];
+        if (!accepted) {
+          if (agent.lifecycle !== "idle")
+            throw new Error("agent attempted to record unaccepted input");
+          events.push(
+            inputAccepted(
+              agentId,
+              { id: messageId, mode: "record", content },
+              message.timestamp,
+              event.clientKey,
+            ),
+          );
+        }
+        events.push({
+          type: "input.recorded",
+          agentId,
+          messageId,
+          timestamp: message.timestamp,
+          ...(!isDeepStrictEqual(message.content, content) ? { content: message.content } : {}),
+        });
+        break;
       }
+      case "notification_message":
+        events.push({
+          type: "notification.recorded",
+          agentId,
+          timestamp: event.message.timestamp,
+          messageId: event.historyEntryId,
+          content: event.message.content,
+          titles: event.notificationTitles,
+          omitted: event.omittedNotifications,
+        });
+        break;
       case "assistant_final": {
+        await this.commitEvents([
+          assistantCompleted(agent, event.historyEntryId, event.message, timestamp),
+        ]);
         if (agentId === this.sessionId)
           this.recordUsage({
             timestamp: event.message.timestamp,
@@ -1866,9 +1915,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
             cost: { total: getUsageCostTotal(event.message.usage) },
             agent: { type: "main" },
           });
-        return this.commitChanges("assistant-message", [
-          assistantCompleted(agent, event.historyEntryId, event.message, event.usageCheckpoint),
-        ]);
+        return;
       }
       case "tool_call_streaming": {
         const { toolCallId, toolName, contentIndex, replacesToolCallId } = event;
@@ -1878,87 +1925,78 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           toolName,
           presentation: buildToolRunPresentation({ toolName, subject: toolName }),
         };
-        const changes: SessionProtocolChange[] = [];
         if (replacesToolCallId)
-          changes.push({ type: "tool.discarded", agentId, toolCallId: replacesToolCallId });
-        changes.push({
-          type: "tool.streaming",
+          events.push({
+            type: "tool.discarded",
+            agentId,
+            timestamp,
+            toolCallId: replacesToolCallId,
+          });
+        events.push({
+          type: "tool.previewed",
           agentId,
+          timestamp,
           messageId: event.historyEntryId,
           contentIndex,
           toolName,
           activity,
-          timestamp: Date.now(),
         });
-        return this.commitChanges("tool-run", changes);
+        break;
       }
       case "tool_call_discarded":
-        return this.commitChanges("tool-run", [
-          { type: "tool.discarded", agentId, toolCallId: event.toolCallId },
-        ]);
+        events.push({ type: "tool.discarded", agentId, timestamp, toolCallId: event.toolCallId });
+        break;
       case "tool_call_admitted":
-        return this.commitChanges("tool-run", [
-          {
-            type: "tool.called",
-            agentId,
-            messageId: event.historyEntryId,
-            contentIndex: event.contentIndex,
-            call: event.toolCall,
-            timestamp: Date.now(),
-          },
-        ]);
+        events.push({
+          type: "tool.called",
+          agentId,
+          timestamp,
+          messageId: event.historyEntryId,
+          contentIndex: event.contentIndex,
+          call: event.toolCall,
+        });
+        if (event.blocked) events.push(toolCompleted(agentId, event.blocked));
+        break;
       case "tool_run_started":
-      case "tool_run_blocked":
-        return this.commitChanges("tool-run", [
-          {
-            type: event.type === "tool_run_started" ? "tool.started" : "tool.blocked",
-            agentId,
-            toolCallId: event.toolCallId,
-            timestamp: event.timestamp,
-          },
-        ]);
+        events.push({
+          type: "tool.started",
+          agentId,
+          toolCallId: event.toolCallId,
+          timestamp: event.timestamp,
+        });
+        break;
       case "tool_activity":
-        if (agent.tools[event.activity.toolCallId])
-          await this.commitChanges("tool-run", [
-            { type: "tool.activity", agentId, activity: event.activity },
-          ]);
-        return;
+        if (Object.hasOwn(agent.tools, event.activity.toolCallId))
+          events.push({ type: "tool.activity", agentId, timestamp, activity: event.activity });
+        break;
       case "tool_result_buffered":
       case "tool_result": {
-        const changes: SessionProtocolChange[] = [];
         const toolCallId = event.message.toolCallId;
         const pending = agent.pendingCalls.find((p) => p.call.id === toolCallId);
-        if (!pending?.result) changes.push(toolCompleted(agentId, event));
+        if (!pending?.result) events.push(toolCompleted(agentId, event));
         if (event.type === "tool_result")
-          changes.push({
+          events.push({
             type: "tool.recorded",
             agentId,
+            timestamp,
             messageId: event.historyEntryId,
             toolCallId,
           });
-        return this.commitChanges(
-          event.type === "tool_result" ? "tool-result" : "tool-run",
-          changes,
-        );
+        break;
       }
-      case "tool_recovery": {
-        const changes: SessionProtocolChange[] = [];
-        for (const result of event.toolResults)
-          if (!agent.pendingCalls.find((p) => p.call.id === result.toolCallId)?.result)
-            changes.push({ type: "tool.completed", agentId, result, outcome: "cancelled" });
-        changes.push({
-          type: "tools.recovered",
+      case "tool_recovery":
+        events.push({
+          type: "toolRecovery.recorded",
           agentId,
           messageId: event.historyEntryId,
           timestamp: event.message.timestamp,
+          toolCallIds: event.toolResults.map((result) => result.toolCallId),
           continueOriginalRequest: event.continueOriginalRequest,
           ...(event.errorMessage !== undefined ? { errorMessage: event.errorMessage } : {}),
         });
-        return this.commitChanges("tool-result", changes);
-      }
-      case "feedback": {
-        if (agentId !== this.sessionId) return;
-        if (event.presentation === "footer") {
+        break;
+      case "feedback":
+        if (agentId === this.sessionId) {
           this.emitEphemeral(
             createSessionProtocolEphemeralMessage({
               sessionId: this.sessionId,
@@ -1971,78 +2009,46 @@ class LocalHostedSessionHandle implements LocalHostedSession {
               },
             }),
           );
-          return;
         }
-
-        const createdAt = Date.now();
-        const item: SessionProtocolTimelineItem = {
-          ...this.nextTimelineItemBase(`ephemeral-notice-${randomUUID()}`, createdAt),
-          type: "notice",
-          notice: {
-            kind: "tau.runtime.feedback",
-            version: 1,
-            severity: event.tone === "error" ? "error" : "info",
-            subject: { type: "session" },
-            presentation: projectSessionProtocolNoticePresentation(event.title, event.content),
-            data: {},
-          },
-        };
-        await this.commitChanges("notice", [{ type: "feedback.shown", agentId }]);
-        this.emitEphemeral(
-          createSessionProtocolEphemeralMessage({
-            sessionId: this.sessionId,
-            event: { type: "timeline.item", item },
-          }),
-        );
         return;
-      }
-      case "compaction_start": {
-        const kind = event.reason === "manual" ? "manual-compaction" : "auto-compaction";
-        return this.commitChanges("maintenance", [
-          {
-            type: "operation.started",
-            agentId,
-            operation: {
-              id: `${kind}-${randomUUID()}`,
-              kind,
-              status: "running",
-              startedAt: Date.now(),
-            },
-          },
-        ]);
-      }
+      case "compaction_start":
+        events.push({
+          type: "operation.started",
+          agentId,
+          timestamp,
+          operationId: randomUUID(),
+          kind: event.reason === "manual" ? "manualCompaction" : "autoCompaction",
+        });
+        break;
       case "compaction_end": {
         const operation = Object.values(agent.operations).findLast(
           (op) => op.status === "running" && op.kind !== "reload",
         );
-        const changes: SessionProtocolChange[] = [];
+        if (!operation) throw new Error("compaction finished without a start");
         if (event.outcome === "compacted") {
           const { summary, through } = event.result;
-          if (summary.message.role !== "user") throw new Error("invalid handoff message");
-          changes.push({
+          events.push({
             type: "context.compacted",
             agentId,
-            through,
+            timestamp: summary.message.timestamp,
+            throughMessageId: through,
             messageId: summary.id,
-            summary: summary.message,
+            content: summary.message.content,
           });
         }
-        if (operation) {
-          const finishedAt = Date.now();
-          const finished: SessionProtocolOperation =
+        events.push({
+          type: "operation.finished",
+          agentId,
+          timestamp,
+          operationId: operation.id,
+          outcome:
             event.outcome === "compacted"
-              ? { ...operation, status: "succeeded", finishedAt }
+              ? { status: "succeeded" }
               : event.outcome === "failed"
-                ? { ...operation, status: "failed", error: event.errorMessage, finishedAt }
-                : { ...operation, status: "cancelled", reason: "interrupted", finishedAt };
-          changes.push({ type: "operation.finished", agentId, operation: finished });
-        }
-        return this.commitChanges(
-          event.outcome === "compacted"
-            ? { type: "compaction", kind: event.reason === "manual" ? "manual" : "auto" }
-            : "maintenance",
-          changes,
-        );
+                ? { status: "failed", error: event.errorMessage }
+                : { status: "cancelled", reason: "interrupted" },
+        });
+        break;
       }
       case "tool_run_queued":
       case "tool_run_finished":
@@ -2050,6 +2056,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       case "model_retry_scheduled":
         return;
     }
+    await this.commitEvents(events);
   }
 
   private async applySubagentEvent(event: SubagentEvent) {
@@ -2074,50 +2081,69 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       return;
     }
 
-    const changes: SessionProtocolChange[] = [];
-    const worker = this.committedSnapshot.agents[agentId]?.worker;
+    const events: SessionProtocolEvent[] = [];
+    const worker = this.committedSnapshot.agents[agentId];
+    const timestamp = Date.now();
     if (event.type === "subagent_spawned") {
-      const { id: _, parentId, availability: __, pendingInput, ...descriptor } = agent;
-      changes.push({
-        type: "agent.spawned",
+      events.push({
+        type: "agent.created",
         agentId,
-        parentId,
-        worker: descriptor,
-        modelContextKey: event.modelContextKey ?? "external",
+        parentId: agent.parentId,
+        timestamp: agent.createdAt,
+        title: agent.title,
+        config: event.config,
       });
-      for (const input of pendingInput ?? [])
-        changes.push({ type: "input.accepted", agentId, input });
+      for (const input of agent.pendingInput ?? [])
+        events.push(inputAccepted(agentId, input, agent.run.startedAt));
+      events.push({ type: "agent.started", agentId, timestamp: agent.run.startedAt });
     } else {
-      if (!worker) throw new Error(`unknown worker '${agentId}'`);
-      if (event.type === "subagent_updated" && !event.input)
-        changes.push({
-          type: "agent.usage",
+      if (!worker || worker.parentId === null) throw new Error(`unknown worker '${agentId}'`);
+      if (event.type === "subagent_session_bound") {
+        events.push({
+          type: "externalAgent.sessionBound",
           agentId,
+          timestamp,
+          externalSessionId: event.state.externalSessionId,
+        });
+      }
+      if (event.type === "subagent_usage")
+        events.push({
+          type: "externalAgent.usageReported",
+          agentId,
+          timestamp,
           usage: agent.usage,
           costTotal: agent.costTotal,
-          ...(agent.externalSessionId ? { externalSessionId: agent.externalSessionId } : {}),
         });
-      if (event.type === "subagent_run_started")
-        changes.push({ type: "agent.started", agentId, run: agent.run });
       if (
         (event.type === "subagent_run_started" || event.type === "subagent_updated") &&
         event.input
       )
-        changes.push({ type: "input.accepted", agentId, input: event.input });
+        events.push(inputAccepted(agentId, event.input, timestamp));
+      if (event.type === "subagent_run_started") {
+        // A background job can request a run while a reload is committing.
+        const reason = this.committedSnapshot.unavailable[agentId];
+        if (reason) throw new AgentRequestError("unavailable", reason);
+        events.push({ type: "agent.started", agentId, timestamp: agent.run.startedAt });
+      }
       if (event.type === "subagent_interrupt_requested") {
         if (event.cancelled.length)
-          changes.push({ type: "input.cancelled", agentId, ids: event.cancelled });
-        changes.push({ type: "agent.interruptRequested", agentId });
+          events.push({ type: "input.cancelled", agentId, timestamp, messageIds: event.cancelled });
+        if (!worker.execution?.interruptRequested)
+          events.push({ type: "agent.interruptRequested", agentId, timestamp });
       }
       if (event.type === "subagent_finished") {
-        const run = agent.run;
-        if (run.status === "succeeded" && this.committedSnapshot.agents[agentId]!.messages.length) {
-          const { response: _, ...completed } = run;
-          changes.push({ type: "agent.idle", agentId, reason: event.reason, run: completed });
-        } else changes.push({ type: "agent.idle", agentId, reason: event.reason, run });
+        if (agent.run.status === "running") throw new Error("worker finished without an outcome");
+        events.push({
+          type: "agent.idle",
+          agentId,
+          timestamp: agent.run.finishedAt,
+          reason: event.reason,
+        });
       }
     }
-    await this.commitChanges("agent-run", changes);
+    if ("recordedInput" in event && event.recordedInput)
+      events.push({ type: "input.recorded", agentId, messageId: event.recordedInput, timestamp });
+    await this.commitEvents(events);
 
     if (event.type === "subagent_spawned" || event.type === "subagent_run_started") {
       const state = {
@@ -2131,55 +2157,36 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     }
   }
 
-  private publishSubagentActivities(changes: SessionProtocolSubagentActivitiesChange[]): void {
+  private publishSubagentActivities(events: SessionProtocolSubagentActivitiesEvent[]): void {
     this.subagentActivitiesRevision += 1;
     const message = createSessionProtocolSubagentActivitiesMessage({
       sessionId: this.sessionId,
       revision: this.subagentActivitiesRevision,
-      changes,
+      events,
     });
     for (const listener of [...this.subagentActivitiesListeners]) {
       try {
-        listener(message);
+        listener(structuredClone(message));
       } catch {
         // Subagent activity observers must not be able to fail hosted session work.
       }
     }
   }
 
-  private async commitChanges(
-    cause: LocalDeltaCause,
-    changes: SessionProtocolChange[],
-  ): Promise<void> {
-    if (changes.length === 0) {
-      return;
-    }
+  private async commitEvents(events: SessionProtocolEvent[]): Promise<void> {
+    if (!events.length) return;
     this.assertNotDisposed();
+    const previous = this.committedSnapshot;
     const delta = createSessionProtocolDeltaMessage({
-      sessionId: this.committedSnapshot.sessionId,
-      fromRevision: this.committedSnapshot.revision,
-      toRevision: this.committedSnapshot.revision + 1,
-      cause: normalizeDeltaCause(cause),
-      changes,
+      sessionId: this.sessionId,
+      fromRevision: previous.revision,
+      toRevision: previous.revision + 1,
+      events,
     });
-    const next = applySessionProtocolDelta(this.committedSnapshot, delta);
-    const durable = changes.filter(
-      (event) =>
-        event.type !== "text.delta" &&
-        event.type !== "tool.activity" &&
-        event.type !== "environment.resolved",
-    );
-    if (durable.length) {
-      await this.persistInitialState();
-      // Chain writes to the last durable revision, skipping live-only previews.
-      await this.store.commitSessionSnapshot(next, {
-        expectedRevision: this.persistedRevision,
-        event: {
-          ...delta,
-          fromRevision: this.persistedRevision,
-          changes: durable,
-        },
-      });
+    const next = applySessionProtocolDelta(previous, delta);
+    const batch = durableSessionBatch(delta, this.persistedRevision);
+    if (batch) {
+      await this.store.commitSessionBatch(previous, batch);
       this.persistedRevision = next.revision;
     }
     this.committedSnapshot = next;
@@ -2189,7 +2196,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   private emitDelta(delta: SessionProtocolDeltaMessage): void {
     for (const listener of [...this.deltaListeners]) {
       try {
-        listener(delta);
+        listener(structuredClone(delta));
       } catch {
         // Observers cannot fail hosted work.
       }
@@ -2199,7 +2206,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   private emitEphemeral(message: SessionProtocolEphemeralMessage): void {
     for (const listener of [...this.ephemeralListeners]) {
       try {
-        listener(message);
+        listener(structuredClone(message));
       } catch {
         // Ephemeral observers must not be able to fail hosted session work.
       }
@@ -2208,9 +2215,11 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 }
 
 function cloneResolvedBootstrap(
-  bootstrap: LocalSessionResolvedBootstrap,
+  bootstrap: SessionBootstrap,
+  resolveSavedModel: ModelResolver,
 ): LocalSessionResolvedBootstrap {
   return {
+    resolveSavedModel,
     initialAutoCompactThresholdTokens: bootstrap.initialAutoCompactThresholdTokens,
     persona: clonePersona(bootstrap.persona),
     discoveredSkills: structuredClone(bootstrap.discoveredSkills),
@@ -2223,7 +2232,8 @@ function cloneResolvedBootstrap(
 
 function createContentCatalogSnapshot(
   bootstrap: LocalSessionResolvedBootstrap,
-  mcp: SessionProtocolContentCatalogSnapshot["mcp"],
+  kind: SessionProtocolSnapshot["executionEnvironment"]["kind"],
+  mcp: McpManager,
 ): SessionProtocolContentCatalogSnapshot {
   return {
     personas: bootstrap.personas.map(personaSnapshotFromPersona),
@@ -2236,48 +2246,84 @@ function createContentCatalogSnapshot(
       description: skill.description,
       path: skill.path,
     })),
-    mcp: structuredClone(mcp),
+    mcp:
+      kind === "local"
+        ? {
+            status: "available",
+            servers: mcp
+              .listServers()
+              .map(({ name }) => name)
+              .sort(),
+          }
+        : { status: "unavailable", reason: "remoteExecution" },
     speechVocabulary: [...bootstrap.config.speechVocabulary],
   };
 }
 
-function unavailablePersona(snapshot: SessionProtocolSnapshot): Persona {
-  const id = snapshot.settings.personaId;
-  return {
-    id,
-    label: id,
-    source: "user",
-    systemPrompt: "",
-    settings: {},
-    subagentLaunchModels: [],
-    model: snapshot.bootstrap.model as Model<Api>,
-  };
+// A saved ID alone cannot authorize a synthetic model. Current personas and launch lists can.
+function savedModelResolver(
+  resolver: LoadedModelResolver,
+  { personas, config }: Pick<SessionBootstrap, "personas" | "config">,
+): ModelResolver {
+  const explicit = new Map(personas.map(({ model }) => [`${model.provider}/${model.id}`, model]));
+  const launches = new Set([
+    ...(config.subagents?.launchModels ?? []),
+    ...personas.flatMap((p) => p.subagentLaunchModels),
+  ]);
+  for (const raw of launches) {
+    const { launchModel } = parseSubagentLaunchModel(raw, resolver);
+    if (launchModel?.kind === "native") {
+      const { model } = launchModel;
+      const key = `${model.provider}/${model.id}`;
+      if (!explicit.has(key)) explicit.set(key, model);
+    }
+  }
+  return (provider, id) =>
+    explicit.get(`${provider}/${id}`) ?? resolver.resolveConfiguredModel(provider, id);
 }
 
 function restoreSelection(
-  snapshot: SessionProtocolSnapshot,
-  personas: Persona[],
-  resolver: LoadedModelResolver,
+  agent: SessionProtocolNativeAgentConfig,
+  resolveSavedModel: ModelResolver,
 ): Pick<LocalSessionResolvedBootstrap, "persona" | "selectionError"> {
-  const { personaId, reasoning, serviceTier } = snapshot.settings;
+  const persona = personaFromConfig(agent);
+  const { provider, id } = agent.model;
+  const current = resolveSavedModel(provider, id);
+  if (!current)
+    return {
+      persona,
+      selectionError: `model '${provider}/${id}' is unavailable. select a persona to continue`,
+    };
+  if (current.headers) persona.model.headers = { ...current.headers };
+  return { persona };
+}
+
+function reloadSelection(
+  agent: SessionProtocolNativeAgentConfig,
+  personas: Persona[],
+  resolveSavedModel: ModelResolver,
+): Persona {
+  const { personaId, reasoning, serviceTier } = agent.settings;
   const selected = personas.find((persona) => persona.id.toLowerCase() === personaId.toLowerCase());
-  const model = snapshot.bootstrap.model;
-  const persona = selected ? clonePersona(selected) : unavailablePersona(snapshot);
-  let selectionError: string | undefined;
-  if (!selected) {
-    selectionError = `persona '${personaId}' is unavailable. select a persona to continue`;
-  } else if (persona.model.provider !== model.provider || persona.model.id !== model.id) {
-    // resolveModel can synthesize unknown model IDs. Only a catalog entry can restore a pin.
-    const pinned = resolver.resolveConfiguredModel(model.provider, model.id);
+  if (!selected)
+    throw new PersonaSelectionError(
+      `persona '${personaId}' is unavailable. select a persona to continue`,
+    );
+  const persona = clonePersona(selected);
+  const { provider, id } = agent.model;
+  if (persona.model.provider !== provider || persona.model.id !== id) {
+    const pinned = resolveSavedModel(provider, id);
     if (!pinned)
-      selectionError = `model '${model.provider}/${model.id}' is unavailable. select a persona to continue`;
-    persona.model = pinned ?? (model as Model<Api>);
+      throw new PersonaSelectionError(
+        `model '${provider}/${id}' is unavailable. select a persona to continue`,
+      );
+    persona.model = pinned;
   }
   if (reasoning !== undefined) persona.settings.reasoning = reasoning;
   else delete persona.settings.reasoning;
   if (serviceTier !== undefined) persona.settings.serviceTier = serviceTier;
   else delete persona.settings.serviceTier;
-  return { persona, selectionError };
+  return persona;
 }
 
 function clonePersona(persona: Persona): Persona {
@@ -2294,30 +2340,5 @@ function personaSnapshotFromPersona(persona: Persona): SessionProtocolPersonaSna
       : {}),
     subagentLaunchModels: [...persona.subagentLaunchModels],
     source: persona.source,
-  };
-}
-
-function modelSnapshotFromModel(model: Model<Api>): SessionProtocolModelSnapshot {
-  const thinkingLevelMap = model.thinkingLevelMap
-    ? Object.fromEntries(
-        Object.entries(model.thinkingLevelMap).filter((entry) => entry[1] !== undefined),
-      )
-    : undefined;
-  return {
-    id: model.id,
-    name: model.name,
-    api: model.api,
-    provider: model.provider,
-    baseUrl: model.baseUrl,
-    reasoning: model.reasoning,
-    ...(thinkingLevelMap && Object.keys(thinkingLevelMap).length > 0 ? { thinkingLevelMap } : {}),
-    input: [...model.input],
-    cost: {
-      ...model.cost,
-      ...(model.cost.tiers ? { tiers: model.cost.tiers.map((tier) => ({ ...tier })) } : {}),
-    },
-    contextWindow: model.contextWindow,
-    maxTokens: model.maxTokens,
-    ...(model.compat !== undefined ? { compat: structuredClone(model.compat) } : {}),
   };
 }

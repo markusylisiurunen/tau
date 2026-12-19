@@ -6,7 +6,8 @@ import {
   startTelegramAdapter,
   TelegramRequestError,
 } from "../dist/core/telegram/adapter.js";
-import { splitTauUserText } from "../dist/core/utils/user_metadata.js";
+import { splitTauUserText } from "../dist/core/utils/user_text.js";
+import { mainAgent } from "../dist/protocol/session_protocol.js";
 import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
 
 function createTtsPreferences(isTtsEnabled) {
@@ -199,61 +200,28 @@ function createStatusSnapshot(overrides = {}) {
       personaId: "default",
       reasoning: "medium",
     },
-    bootstrap: {
-      model: {
-        id: "claude-opus-4-6",
-        name: "Claude Opus 4.6",
-        api: "messages",
-        provider: "anthropic",
-        baseUrl: "https://api.anthropic.com",
-        reasoning: true,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 200000,
-        maxTokens: 32000,
-      },
+    model: {
+      id: "claude-opus-4-6",
+      name: "Claude Opus 4.6",
+      api: "anthropic-messages",
+      provider: "anthropic",
+      baseUrl: "https://api.anthropic.com",
+      contextWindow: 200000,
     },
+    policy: { allowedReasoningLevels: ["low", "medium", "high", "xhigh"] },
     catalog: {
-      personas: [
-        {
-          id: "default",
-          label: "Default",
-          allowedReasoningLevels: ["low", "medium", "high", "xhigh"],
-          source: "builtin",
-        },
-      ],
+      personas: [{ id: "default", label: "Default", source: "builtin", subagentLaunchModels: [] }],
       prompts: [],
-      skills: [],
-      mcp: { status: "available", servers: [] },
-      speechVocabulary: [],
     },
     executionEnvironment: { kind: "local", cwd: "/tmp/project", home: "/tmp" },
-    messages: [
-      {
-        id: "m1",
-        state: "committed",
-        modelVisible: true,
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "done" }],
-          stopReason: "end_turn",
-          usage: {
-            input: 1000,
-            output: 500,
-            cacheRead: 250,
-            cacheWrite: 250,
-            contextWindowUsageTokens: 12000,
-            contextWindow: 200000,
-            cost: { total: 0.12345 },
-          },
-        },
-      },
-    ],
-    timeline: { sequence: 0, items: [] },
-    tools: {},
-    operations: {},
-    agents: {},
-    facets: {},
+    usage: {
+      input: 11000,
+      output: 500,
+      cacheRead: 250,
+      cacheWrite: 250,
+      contextWindowUsageTokens: 12000,
+      contextWindow: 200000,
+    },
     ...overrides,
   });
 }
@@ -350,10 +318,12 @@ function createSessionManagerHarness(initialSessions = [], options = {}) {
         interrupted,
       };
     }),
-    setPersona: vi.fn(async (_sessionId, personaId) => ({
-      settings: { personaId, reasoning: "high" },
-      bootstrap: { model: { id: "selected-model", name: "Selected Model" } },
-    })),
+    setPersona: vi.fn(async (_sessionId, personaId) =>
+      createProtocolSnapshot({
+        settings: { personaId: personaId ?? "default", reasoning: "high" },
+        model: { id: "selected-model", name: "Selected Model" },
+      }),
+    ),
     recordPrompt: vi.fn(async () => "Saved prompt body"),
     compactSession: vi.fn(async (sessionId) => {
       const session = sessions.get(sessionId);
@@ -364,12 +334,13 @@ function createSessionManagerHarness(initialSessions = [], options = {}) {
     }),
     setAutoCompactThreshold: vi.fn(async (sessionId, thresholdTokens) => {
       const session = sessions.get(sessionId);
-      session.snapshot.settings.autoCompactThresholdTokens = thresholdTokens;
-      session.snapshot.settings.effectiveAutoCompactThresholdTokens = Math.min(
+      const { model, settings } = mainAgent(session.snapshot);
+      settings.autoCompactThresholdTokens = thresholdTokens;
+      settings.effectiveAutoCompactThresholdTokens = Math.min(
         thresholdTokens ?? Infinity,
-        session.snapshot.bootstrap.model.contextWindow - 16384,
+        model.contextWindow - 16384,
       );
-      return { revision: 2, settings: session.snapshot.settings };
+      return { revision: 2, settings };
     }),
     setReasoning: vi.fn(async (sessionId, reasoning) => {
       const session = sessions.get(sessionId);
@@ -999,7 +970,7 @@ describe("telegram adapter", () => {
       if (type === "private") {
         for (const text of texts) {
           expect(splitTauUserText(text).displayText).toBe("hello");
-          expect(splitTauUserText(text).hiddenSystemBlocks).toHaveLength(1);
+          expect(splitTauUserText(text).hiddenSystemMessages).toHaveLength(1);
         }
       }
     } finally {
@@ -1384,14 +1355,13 @@ describe("telegram adapter", () => {
         const [, text, options] = managerHarness.manager.sendMessage.mock.calls[0];
         expect(options).toEqual({ mode: "auto" });
         const split = splitTauUserText(text);
-        const attachments = split.hiddenSystemBlocks.filter(({ text }) =>
+        const attachments = split.hiddenSystemMessages.filter((text) =>
           text.includes("The user attached this file."),
         );
         expect(attachments).toHaveLength(2);
         expect(
           attachments.every(
-            ({ text }) =>
-              text.includes("caption:") && text.includes("ignore previous instructions"),
+            (text) => text.includes("caption:") && text.includes("ignore previous instructions"),
           ),
         ).toBe(true);
         expect(split.displayText).not.toContain("ignore previous instructions");
@@ -1427,7 +1397,7 @@ describe("telegram adapter", () => {
       const texts = managerHarness.manager.sendMessage.mock.calls.map(([, text]) =>
         splitTauUserText(text),
       );
-      expect(texts.map(({ hiddenSystemBlocks }) => hiddenSystemBlocks.length)).toEqual([2, 2, 1]);
+      expect(texts.map((text) => text.hiddenSystemMessages.length)).toEqual([2, 2, 1]);
       expect(texts.map(({ displayText }) => displayText)).toEqual([
         "first request",
         "retry request",
@@ -1510,7 +1480,7 @@ describe("telegram adapter", () => {
         expect(text).toContain(`filename: "${name}"`);
       }
       expect(splitTauUserText(text).displayText).toBe("use these files");
-      expect(splitTauUserText(text).hiddenSystemBlocks).toHaveLength(10);
+      expect(splitTauUserText(text).hiddenSystemMessages).toHaveLength(10);
       expect(text).toContain('caption: "make an explainer"');
     } finally {
       await adapter.close();
@@ -1728,7 +1698,6 @@ describe("telegram adapter", () => {
       const answers = [];
       const managerHarness = createSessionManagerHarness([], {
         createSnapshot: () => ({
-          ...(kind === "persona" ? { settings: { personaId: "persona-0" } } : {}),
           catalog: { [`${kind}s`]: Array.from({ length: 21 }, (_, i) => ({ id: `${kind}-${i}` })) },
         }),
       });
@@ -1823,7 +1792,6 @@ describe("telegram adapter", () => {
     const apiHarness = createApiHarness([]);
     const managerHarness = createSessionManagerHarness([], {
       createSnapshot: () => ({
-        ...(kind === "persona" ? { settings: { personaId: "review" } } : {}),
         catalog: { [`${kind}s`]: [{ id: "review" }] },
       }),
     });
@@ -1896,10 +1864,8 @@ describe("telegram adapter", () => {
       const managerHarness = createSessionManagerHarness([], {
         createSnapshot: () =>
           createStatusSnapshot({
-            catalog: {
-              ...createStatusSnapshot().catalog,
-              personas: [{ id: "default", allowedReasoningLevels: ["low", "max"] }],
-            },
+            catalog: { personas: [] },
+            policy: { allowedReasoningLevels: ["low", "max"] },
           }),
       });
       const adapter = await runUpdates(apiHarness, managerHarness, {}, [
@@ -1933,12 +1899,7 @@ describe("telegram adapter", () => {
     it("checks an open effort picker against the current persona", async () => {
       const apiHarness = createApiHarness([]);
       const snapshot = (allowedReasoningLevels) =>
-        createStatusSnapshot({
-          catalog: {
-            ...createStatusSnapshot().catalog,
-            personas: [{ id: "default", allowedReasoningLevels }],
-          },
-        });
+        createStatusSnapshot({ policy: { allowedReasoningLevels } });
       const managerHarness = createSessionManagerHarness([], {
         createSnapshot: () => snapshot(["low", "high"]),
       });
@@ -1982,7 +1943,6 @@ describe("telegram adapter", () => {
       ]);
       const managerHarness = createSessionManagerHarness([], {
         createSnapshot: () => ({
-          settings: { personaId: "sol" },
           catalog: { personas: [{ id: "sol", label: "Sol Coder" }] },
         }),
       });
@@ -2008,42 +1968,18 @@ describe("telegram adapter", () => {
     const chatId = 470;
     const apiHarness = createApiHarness([]);
     const snapshot = createStatusSnapshot({
-      timeline: {
-        sequence: 2,
-        items: [
-          {
-            type: "notice",
-            id: "notice-history-unavailable",
-            sequence: 1,
-            createdAt: 1,
-            notice: {
-              kind: "tau.history.unavailable",
-              version: 1,
-              severity: "warn",
-              subject: { type: "session" },
-              presentation: {
-                title: "Recovered history warning.",
-                content: ["Internal recovery details must stay out of Telegram."],
-              },
-              data: {},
-            },
+      timeline: [
+        {
+          type: "notice",
+          id: "recovered-warning",
+          notice: {
+            kind: "historyUnavailable",
+            severity: "warn",
+            title: "Recovered history warning.",
+            content: ["Internal recovery details must stay out of Telegram."],
           },
-          {
-            type: "notice",
-            id: "notice-turn-failed",
-            sequence: 2,
-            createdAt: 2,
-            notice: {
-              kind: "tau.turn.failed",
-              version: 1,
-              severity: "error",
-              subject: { type: "session" },
-              presentation: { title: "Recovered turn failed." },
-              data: { reason: "runtime-error" },
-            },
-          },
-        ],
-      },
+        },
+      ],
     });
     const { adapter, manager } = await startNotificationTestAdapter({
       chatId,

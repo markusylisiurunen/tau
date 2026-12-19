@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { mainAgent } from "../dist/protocol/session_protocol.js";
+import { currentEntries, mainAgent } from "../dist/protocol/session_protocol.js";
 import { createTauSdkClientFromTransport } from "../dist/sdk/session.js";
 import { TauSessionProtocolResponseError } from "../dist/transport/errors.js";
 import { InProcessSessionProtocolTransport } from "../dist/transport/in_process_session_transport.js";
@@ -20,14 +20,14 @@ describe("InProcessSessionProtocolTransport", () => {
     const revisions = [];
     const unsubscribe = session.subscribe((state) => revisions.push(state.revision));
 
-    await expect(session.send("hello")).resolves.toEqual({ messageId: "history-1" });
+    const { messageId } = await session.send("hello");
     await expect(session.waitForIdle()).resolves.toEqual({ status: "completed" });
 
     expect(revisions).toEqual([1, 2, 3]);
 
     const afterSend = session.state;
-    expect(mainAgent(afterSend).messages.at(-1)).toMatchObject({
-      id: "history-1",
+    expect(currentEntries(mainAgent(afterSend))[0]).toMatchObject({
+      id: messageId,
       message: { role: "user", content: [{ type: "text", text: "hello" }] },
     });
     await expect(session.retry()).resolves.toEqual({});
@@ -62,18 +62,19 @@ describe("InProcessSessionProtocolTransport", () => {
       for (let n = 0; n < 3; n++) {
         const { messageId } = await session.send(`task ${n}`);
         expect(await session.waitForIdle()).toEqual({ status: "completed" });
-        expect(mainAgent(session.state).messages.at(-1).id).toBe(messageId);
+        expect(currentEntries(mainAgent(session.state)).at(-2).id).toBe(messageId);
       }
       expect(await session.compact()).toEqual({ revision: session.state.revision });
-      expect(mainAgent(session.state).messages.at(-1).id).toBe("summary");
+      expect(currentEntries(mainAgent(session.state)).at(-1).id).toBe("summary");
+      expect(mainAgent(session.state).windows[0].entries).toHaveLength(6);
       expect(await session.reload()).toEqual({
         revision: session.state.revision,
         counts: { personas: 1, prompts: 1, skills: 0 },
         warnings: [],
       });
-      expect(mainAgent(session.state).messages[0].message.content).toBe("reloaded");
+      expect(mainAgent(session.state).prompt.shared).toBe("reloaded");
       expect(await session.setPersona("another")).toEqual({ revision: session.state.revision });
-      expect(session.state.settings.personaId).toBe("another");
+      expect(mainAgent(session.state).settings.personaId).toBe("another");
       expect(hosted.snapshot).not.toHaveBeenCalled();
     } finally {
       await client.close();
@@ -89,7 +90,7 @@ describe("InProcessSessionProtocolTransport", () => {
     await session.send("start");
     const idle = session.waitForIdle();
     const { messageId } = await session.send("run tests", { mode: "queue" });
-    const queued = { id: messageId, mode: "queue", text: "run tests" };
+    const queued = { id: messageId, mode: "queue", content: [{ type: "text", text: "run tests" }] };
     expect(mainAgent(session.state).pendingUserMessages.messages).toEqual([queued]);
     await expect(session.cancelPendingMessages()).resolves.toEqual({ cancelled: [queued] });
     expect(mainAgent(session.state).pendingUserMessages.messages).toEqual([]);
@@ -109,7 +110,7 @@ describe("InProcessSessionProtocolTransport", () => {
     });
     session.subscribe((state) => revisions.push(state.revision));
 
-    await expect(session.send("hello")).resolves.toEqual({ messageId: "history-1" });
+    await expect(session.send("hello")).resolves.toEqual({ messageId: expect.any(String) });
     await expect(session.waitForIdle()).resolves.toEqual({ status: "completed" });
 
     expect(revisions).toEqual([1, 2, 3]);

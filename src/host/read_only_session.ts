@@ -1,4 +1,4 @@
-import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
+import { applySessionBatch, type SessionProtocolSnapshot } from "../protocol/session_protocol.js";
 import { SessionRuntimeNotLoadedError, type TauHostedSession } from "./session_host.js";
 
 export type ReadOnlySession = TauHostedSession & { readonly hasActiveWork: false };
@@ -8,7 +8,17 @@ export function readOnlySession(
   reason: string,
   release: () => Promise<void>,
 ): ReadOnlySession {
-  const unavailable = Object.fromEntries(Object.keys(snapshot.agents).map((id) => [id, reason]));
+  const timestamp = Date.now();
+  const unavailable = applySessionBatch(snapshot, {
+    fromRevision: snapshot.revision,
+    toRevision: snapshot.revision + 1,
+    events: Object.keys(snapshot.agents).map((agentId) => ({
+      type: "agent.availabilityChanged",
+      agentId,
+      timestamp,
+      reason,
+    })),
+  });
   const reject = async (): Promise<never> => {
     throw new SessionRuntimeNotLoadedError(reason);
   };
@@ -23,7 +33,7 @@ export function readOnlySession(
     dispose: () => (disposal ??= release()),
     async snapshot() {
       if (disposal) throw new Error("session is shut down");
-      return structuredClone({ ...snapshot, unavailable });
+      return structuredClone(unavailable);
     },
     onDelta: subscribe,
     onEphemeral: subscribe,

@@ -1,27 +1,27 @@
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
-import { type AgentRunOptions, AgentRuntime, createAgentSpec } from "../agent/agent_runtime.js";
 import {
-  type AgentCapabilities,
-  formatCapabilitiesForPrompt,
-  workerCapabilities,
-} from "../agent/capabilities.js";
+  agentSystemPrompt,
+  modelSnapshot,
+  type SessionProtocolNativeAgentConfig,
+} from "../../protocol/session_protocol.js";
+import { type AgentRunOptions, AgentRuntime, createAgentSpec } from "../agent/agent_runtime.js";
+import { workerCapabilities } from "../agent/capabilities.js";
 import type { AgentEvent } from "../agent/events.js";
 import { NotificationInbox } from "../agent/notification_inbox.js";
 import { NativeHistoryAdapter } from "../history/agent_history_recorder.js";
 import type { HistoryRecordSink } from "../history/recorder.js";
+import { personaFromConfig } from "../runtime/agent_config.js";
 import { resolveAgentModel } from "../runtime/agent_model.js";
-import { formatModelPromptNotes } from "../runtime/model_prompt_notes.js";
+import { composeAgentInstructions } from "../runtime/session_prompt_composer.js";
 import type { Transcript } from "../session/transcript.js";
+import { renderSubagentPrefixPrompt } from "../static/index.js";
 import type { AgentJobs } from "../tools/agent_jobs.js";
 import { ToolCatalog } from "../tools/catalog.js";
 import type { ToolRunPresentation } from "../tools/presentation.js";
-import type { Persona } from "../types.js";
 import { getUsageCostTotal, getUsageTotals } from "../usage/logs.js";
 import { extractAssistantText } from "../utils/messages.js";
-import { isTauUserMessageHidden, stripTauUserMetadataFromMessage } from "../utils/user_metadata.js";
+import { isTauUserMessageHidden } from "../utils/user_text.js";
 import type { ContentBlock, TraceItem } from "./events.js";
-import { buildSubagentSystemPrompt } from "./prompt.js";
-import { formatSubagentsForPrompt } from "./registry.js";
 import type { SubagentRuntime, SubagentRuntimeOptions } from "./runtime.js";
 import { answerTraceRequest, type TraceAnswers, type TraceRequest } from "./trace.js";
 import type { NativeSubagentConfig } from "./types.js";
@@ -38,9 +38,8 @@ export function readNativeTrace<R extends TraceRequest>(
   transcript: Transcript,
   request: R,
 ): TraceAnswers[R["type"]] {
-  const items = transcript.items.flatMap(({ id, message: raw }): TraceItem[] => {
-    if (isTauUserMessageHidden(raw)) return [];
-    const message = stripTauUserMetadataFromMessage(raw);
+  const items = transcript.items.flatMap(({ id, message }): TraceItem[] => {
+    if (isTauUserMessageHidden(message)) return [];
     if (message.role === "user")
       return [
         {
@@ -97,27 +96,34 @@ export class NativeSubagentRuntime implements SubagentRuntime {
   private readonly historySink?: HistoryRecordSink;
   private readonly historyAdapter = new NativeHistoryAdapter();
   private readonly toolPresentations = new Map<string, ToolRunPresentation>();
-  private readonly blockedToolCalls = new Map<string, string>();
+  readonly agentConfig: SessionProtocolNativeAgentConfig;
+  private readonly boundModel: NativeSubagentConfig["model"];
 
   constructor(
-    private readonly config: NativeSubagentConfig,
+    config: NativeSubagentConfig,
     private readonly options: SubagentRuntimeOptions,
   ) {
-    const persona: Persona = {
-      ...options.agents.persona,
-      id: options.personaId ?? "agent",
-      label: "subagent",
-      description: "Background agent",
-      source: "project",
-      systemPrompt: options.agents.persona.systemPrompt,
-      model: config.model,
-      settings: config.settings,
-      subagentLaunchModels: options.agents.persona.subagentLaunchModels,
-    };
+    const { workingDirectory, model, settings, policy } = config;
+    const persona = personaFromConfig({
+      model,
+      settings,
+      policy,
+      prompt: "prompt" in config ? config.prompt : config.base,
+    });
+    // The executor and inherited child launches share this private copy, never the saved model.
+    this.boundModel = persona.model;
     const capabilities = workerCapabilities({
       delegation: options.delegation,
       config: options.config,
     });
+    const prompt =
+      "prompt" in config
+        ? config.prompt
+        : {
+            ...config.base,
+            identity: renderSubagentPrefixPrompt({ sessionIds: options.sessionIds }),
+            agent: composeAgentInstructions(persona, capabilities),
+          };
     const agents = capabilities.delegation.available
       ? {
           ...options.agents,
@@ -125,8 +131,10 @@ export class NativeSubagentRuntime implements SubagentRuntime {
           callerId: options.id,
           persona,
           cwd: config.workingDirectory,
-          subagentSystemPrompt: config.systemPrompt,
-          autoCompactThresholdTokens: config.autoCompactThresholdTokens,
+          parentPrompt: prompt,
+          includeAgentContext: policy.includeAgentContext,
+          autoCompactThresholdTokens: settings.autoCompactThresholdTokens,
+          defaultAutoCompactThresholdTokens: policy.defaultAutoCompactThresholdTokens,
         }
       : undefined;
     this.jobs = options.jobs.create();
@@ -135,16 +143,12 @@ export class NativeSubagentRuntime implements SubagentRuntime {
         readState: () => options.store.read(options.id),
         agentId: options.id,
         spec: createAgentSpec({
-          autoCompactThresholdTokens: config.autoCompactThresholdTokens,
+          autoCompactThresholdTokens: settings.effectiveAutoCompactThresholdTokens,
           ...resolveAgentModel(persona, options.config, {
-            includeModelNotice: true,
             deps: options.deps,
           }),
-          systemPrompt:
-            buildSubagentSystemPrompt(config.systemPrompt, { sessionIds: options.sessionIds }) +
-            (agents ? formatSubagentsForPrompt(persona) : "") +
-            formatAppendedCapabilities(capabilities) +
-            formatAppendedModelNotes(config.model),
+          systemPrompt: agentSystemPrompt(prompt),
+          modelNotice: prompt.modelNotice,
           tools: ToolCatalog.createSubagentRegistry({
             backend: options.backend,
             cwd: config.workingDirectory,
@@ -168,6 +172,15 @@ export class NativeSubagentRuntime implements SubagentRuntime {
         },
         clock: options.deps.clock,
       });
+      this.agentConfig = structuredClone({
+        runtime: "native",
+        model: modelSnapshot(model),
+        modelContextKey: this.agent.modelContextKey,
+        workingDirectory,
+        settings,
+        policy,
+        prompt,
+      });
       this.historySink = options.openHistory?.();
     } catch (error) {
       this.jobs.release();
@@ -179,21 +192,24 @@ export class NativeSubagentRuntime implements SubagentRuntime {
     return readNativeTrace(this.options.store.transcript(this.options.id), request);
   }
 
+  setModelHeaders(headers: NativeSubagentConfig["model"]["headers"]): void {
+    if (headers) this.boundModel.headers = { ...headers };
+    else delete this.boundModel.headers;
+  }
+
   get model() {
-    const { model } = this.config;
     return {
-      provider: model.provider,
-      id: model.id,
+      provider: this.boundModel.provider,
+      id: this.boundModel.id,
       reasoning: this.agent.spec.attribution.reasoningEffort,
     };
   }
 
   get contextWindow(): number {
-    return this.config.model.contextWindow;
+    return this.boundModel.contextWindow;
   }
   runTurn(options: AgentRunOptions) {
     this.toolPresentations.clear();
-    this.blockedToolCalls.clear();
     return this.agent.runTurn(options);
   }
 
@@ -238,23 +254,15 @@ export class NativeSubagentRuntime implements SubagentRuntime {
 
     if (event.type === "tool_activity") {
       this.toolPresentations.set(event.activity.toolCallId, event.activity.presentation);
-      const blockedToolName = this.blockedToolCalls.get(event.activity.toolCallId);
-      if (blockedToolName) {
-        this.blockedToolCalls.delete(event.activity.toolCallId);
-        await this.emitSettledToolActivity(blockedToolName, "blocked", event.activity.presentation);
-        this.toolPresentations.delete(event.activity.toolCallId);
-      }
       return;
     }
 
-    if (event.type === "tool_run_blocked") {
-      const presentation = this.toolPresentations.get(event.toolCallId);
-      if (!presentation) {
-        this.blockedToolCalls.set(event.toolCallId, event.toolName);
-        return;
-      }
-      this.toolPresentations.delete(event.toolCallId);
-      await this.emitSettledToolActivity(event.toolName, "blocked", presentation);
+    if (event.type === "tool_call_admitted" && event.blocked) {
+      await this.emitSettledToolActivity(
+        event.toolCall.name,
+        "blocked",
+        event.blocked.activity.presentation,
+      );
       return;
     }
 
@@ -275,9 +283,6 @@ export class NativeSubagentRuntime implements SubagentRuntime {
           type: "notice",
           severity: event.tone === "error" ? "error" : "info",
           title: event.title,
-          ...(event.presentation === "transcript" && event.content
-            ? { content: event.content }
-            : {}),
         },
       });
     }
@@ -302,14 +307,4 @@ export class NativeSubagentRuntime implements SubagentRuntime {
       },
     });
   }
-}
-
-function formatAppendedModelNotes(model: Parameters<typeof formatModelPromptNotes>[0]): string {
-  const notes = formatModelPromptNotes(model);
-  return notes ? `\n\n${notes}` : "";
-}
-
-function formatAppendedCapabilities(capabilities: AgentCapabilities): string {
-  const block = formatCapabilitiesForPrompt(capabilities);
-  return block ? `\n\n${block}` : "";
 }

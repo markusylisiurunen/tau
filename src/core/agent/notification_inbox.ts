@@ -1,6 +1,6 @@
-import { randomBytes } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { truncateForTokens } from "../utils/truncate.js";
-import { formatTauHiddenSystemBlock } from "../utils/user_metadata.js";
+import { formatTauHiddenSystemBlock } from "../utils/user_text.js";
 
 export const MAX_NOTIFICATIONS = 256;
 export const MAX_NOTIFICATION_TITLE_TOKENS = 128;
@@ -16,9 +16,6 @@ export type Notification = { id: string; title: string; body?: string; read: boo
  */
 export class NotificationInbox {
   private readonly entries = new Map<string, Notification & { delivered: boolean }>();
-  /** History from before a restart still names old IDs, so each inbox uses its own prefix. */
-  private readonly idPrefix = `n-${randomBytes(3).toString("hex")}`;
-  private nextId = 1;
   private readonly listeners = new Set<() => void>();
 
   subscribe(listener: () => void): () => void {
@@ -29,7 +26,7 @@ export class NotificationInbox {
   }
 
   add(title: string, body?: string): void {
-    const id = `${this.idPrefix}-${this.nextId++}`;
+    const id = randomUUID();
     this.entries.set(id, {
       id,
       title: truncateForTokens(title.replace(/[\r\n]+/g, " "), {

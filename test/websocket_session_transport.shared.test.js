@@ -8,7 +8,10 @@ import {
 import { mainAgent, SESSION_PROTOCOL_VERSION } from "../dist/protocol/session_protocol.js";
 import { createTauSdkClientFromTransport } from "../dist/sdk/session.js";
 import { WebSocketSessionProtocolTransport } from "../dist/transport/websocket_session_transport.js";
-import { createProtocolExecResult } from "./helpers/session_protocol_fixtures.js";
+import {
+  createProtocolConfig,
+  createProtocolExecResult,
+} from "./helpers/session_protocol_fixtures.js";
 import { createHost } from "./helpers/transport_host.js";
 
 const localCreateInput = {
@@ -17,7 +20,7 @@ const localCreateInput = {
 };
 
 async function withServer(options, run) {
-  const { host } = createHost({ sessionOptions: options?.sessionOptions });
+  const { host, sessions } = createHost({ sessionOptions: options?.sessionOptions });
   const abortController = new AbortController();
   let serverPromise;
   const listening = new Promise((resolve) => {
@@ -33,7 +36,7 @@ async function withServer(options, run) {
   const address = await listening;
 
   try {
-    return await run(`ws://${address.hostname}:${address.port}`);
+    return await run(`ws://${address.hostname}:${address.port}`, sessions);
   } finally {
     abortController.abort();
     await serverPromise;
@@ -136,7 +139,7 @@ describe("WebSocketSessionProtocolTransport", () => {
       const revisions = [];
       const unsubscribe = session.subscribe((state) => revisions.push(state.revision));
 
-      await expect(session.send("hello")).resolves.toEqual({ messageId: "history-1" });
+      await expect(session.send("hello")).resolves.toEqual({ messageId: expect.any(String) });
       await expect(session.waitForIdle()).resolves.toEqual({ status: "completed" });
       await expect(session.exec("pwd")).resolves.toEqual(
         createProtocolExecResult({ output: "/repo\n" }),
@@ -149,6 +152,53 @@ describe("WebSocketSessionProtocolTransport", () => {
     });
   });
 
+  it("shows the same native worker draft on live updates and a fresh attach", async () => {
+    await withServer(undefined, async (url, sessions) => {
+      const client = await createTauSdkClientFromTransport(
+        new WebSocketSessionProtocolTransport({ url }),
+      );
+      try {
+        const session = await client.sessions.create(localCreateInput);
+        const hosted = sessions.get(session.id);
+        const agentId = "worker";
+        const updates = [];
+        session.subscribe((_state, change) => {
+          if (change) updates.push(change);
+        });
+        hosted.publish([
+          {
+            type: "agent.created",
+            parentId: session.id,
+            agentId,
+            title: "research",
+            config: createProtocolConfig({ settings: { notifications: false } }),
+          },
+          { type: "agent.started", agentId },
+          { type: "assistant.started", agentId, messageId: "answer" },
+        ]);
+        const preview = {
+          type: "assistant.preview",
+          agentId,
+          messageId: "answer",
+          text: { append: "partial" },
+        };
+        hosted.publish([preview]);
+        const live = await hosted.snapshot();
+        await vi.waitFor(() => expect(session.state).toEqual(live));
+        expect(updates.at(-1)).toMatchObject({ type: "events", events: [preview] });
+        expect(live.agents[agentId].draft.message.content).toEqual([
+          { type: "text", text: "partial" },
+        ]);
+        await expect(session.waitForIdle()).resolves.toBeNull();
+        await session.unobserve();
+        const reattached = await client.sessions.observe(session.id);
+        expect(reattached.state).toEqual(live);
+      } finally {
+        await client.close();
+      }
+    });
+  });
+
   it("delivers pending user messages over websocket", async () => {
     await withServer({ sessionOptions: { holdWork: true } }, async (url) => {
       const transport = new WebSocketSessionProtocolTransport({ url });
@@ -157,7 +207,11 @@ describe("WebSocketSessionProtocolTransport", () => {
       await session.send("start");
       const idle = session.waitForIdle();
       const { messageId } = await session.send("run tests", { mode: "queue" });
-      const queued = { id: messageId, mode: "queue", text: "run tests" };
+      const queued = {
+        id: messageId,
+        mode: "queue",
+        content: [{ type: "text", text: "run tests" }],
+      };
       expect(mainAgent(session.state).pendingUserMessages.messages).toEqual([queued]);
       await expect(session.cancelPendingMessages()).resolves.toEqual({ cancelled: [queued] });
       expect(mainAgent(session.state).pendingUserMessages.messages).toEqual([]);

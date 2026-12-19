@@ -5,21 +5,17 @@ import { AuthStorage } from "../auth/auth_storage.js";
 import type { SessionRuntimeSettings } from "../config/index.js";
 import type { Persona } from "../types.js";
 import { CODEX_ORIGINATOR, CODEX_USER_AGENT } from "../utils/codex.js";
-import { resolveModelNotice } from "../utils/model_notices.js";
 import { ModelRuntime } from "../utils/model_stream.js";
 import { parseStreamingSettings } from "../utils/streaming_settings.js";
 import { type CoreDeps, createDefaultCoreDeps } from "./deps.js";
 import type { ModelExecutor } from "./model_executor.js";
 
-export type ResolvedAgentModel = Pick<
-  AgentSpec,
-  "model" | "modelNotice" | "attribution" | "streamOptions"
->;
+export type ResolvedAgentModel = Pick<AgentSpec, "model" | "attribution" | "streamOptions">;
 
 export function resolveAgentModel(
   persona: Persona,
   config: SessionRuntimeSettings,
-  options: { includeModelNotice: boolean; deps?: CoreDeps },
+  options: { deps?: CoreDeps },
 ): ResolvedAgentModel {
   const resolvedDeps = options.deps ?? createDefaultCoreDeps();
   const resolvedConfig = structuredClone(config);
@@ -45,12 +41,8 @@ export function resolveAgentModel(
 
     cleanupSession: cleanupSessionResources,
   };
-  const modelNotice = options.includeModelNotice
-    ? resolveModelNotice(resolvedConfig, persona.model)
-    : undefined;
   return {
     model,
-    ...(modelNotice ? { modelNotice } : {}),
     attribution: {
       personaId: persona.id,
       reasoningEffort: persona.settings.reasoning ?? "none",

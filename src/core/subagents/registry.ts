@@ -3,14 +3,14 @@ import { relayPreset } from "./relay_presets.js";
 import type {
   AntigravitySubagentConfig,
   ClaudeCodeSubagentConfig,
-  NativeSubagentConfig,
   SubagentLaunchModel,
 } from "./types.js";
 
-type NativeSubagentSettings = Omit<
-  NativeSubagentConfig,
-  "systemPrompt" | "workingDirectory" | "autoCompactThresholdTokens"
->;
+type NativeSubagentSettings = {
+  kind: "native";
+  model: Persona["model"];
+  settings: Persona["settings"];
+};
 export type SubagentEffectiveSettings =
   | NativeSubagentSettings
   | Omit<ClaudeCodeSubagentConfig, "workingDirectory">
@@ -73,8 +73,6 @@ export function formatSubagentsForPrompt(persona: Persona): string {
     launchModels.length > 0 ? launchModels.map((entry) => `\`${entry}\``).join(", ") : "none";
 
   return [
-    "",
-    "",
     "## Subagents",
     "",
     "You can start general-purpose subagents that work on independent tasks in the background. Start them only when the user or active instructions explicitly ask for delegation, because related work alone is no such request.",

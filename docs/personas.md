@@ -67,4 +67,4 @@ Inside the TUI, use `/persona:release-coder` or Ctrl+P while idle. A switch appl
 
 ## Changing a persona file
 
-Run `/reload` while idle. If the current ID still exists, Tau applies its new definition and keeps the session's reasoning and service tier. Otherwise Tau selects the first available persona. Running subagents keep the setup they started with.
+Reopening a session keeps the saved persona even if you removed the file. To apply edits, run [`/reload`](sessions.md#reload) with all agents idle. If the selected persona is missing, reload fails.

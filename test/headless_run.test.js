@@ -1,44 +1,35 @@
 import { Readable } from "node:stream";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import { runHeadlessCommand } from "../dist/core/modes/run.js";
+import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
 
 function harness(idleReason = { status: "completed" }, response = "final\nanswer") {
+  const entries = [
+    { id: "earlier", message: fauxAssistantMessage("earlier") },
+    {
+      id: "user",
+      message: { role: "user", content: [{ type: "text", text: "task" }], timestamp: 1 },
+    },
+  ];
+  const windows = [{ entries }];
+  if (response) {
+    entries.push({ id: "intermediate", message: fauxAssistantMessage("intermediate") });
+    windows.push({
+      entries: [
+        {
+          id: "handoff",
+          message: { role: "user", content: [{ type: "text", text: "summary" }], timestamp: 2 },
+        },
+        { id: "assistant", message: fauxAssistantMessage(response) },
+      ],
+    });
+  }
   const session = {
     id: "saved-session",
     send: vi.fn(async () => ({ messageId: "user" })),
     waitForIdle: vi.fn(async () => idleReason),
-    state: {
-      sessionId: "saved-session",
-      agents: {
-        "saved-session": {
-          messages: [
-            {
-              id: "earlier",
-              state: "committed",
-              message: {
-                role: "assistant",
-                content: [{ type: "text", text: "earlier" }],
-                stopReason: "stop",
-              },
-            },
-            { id: "user", state: "committed", message: { role: "user" } },
-            ...(response
-              ? [
-                  {
-                    id: "assistant",
-                    state: "committed",
-                    message: {
-                      role: "assistant",
-                      content: [{ type: "text", text: response }],
-                      stopReason: "stop",
-                    },
-                  },
-                ]
-              : []),
-          ],
-        },
-      },
-    },
+    state: createProtocolSnapshot({ sessionId: "saved-session", windows, idleReason }),
     interrupt: vi.fn(async () => ({})),
   };
   const client = {
@@ -56,7 +47,7 @@ function harness(idleReason = { status: "completed" }, response = "final\nanswer
 }
 
 describe("headless run", () => {
-  it("creates one normal session, reports its ID before submitting, and writes only the final text", async () => {
+  it("creates one normal session, reports its ID before submitting, and writes only the final text across compaction", async () => {
     const { session, client, options } = harness();
     session.send.mockImplementation(async () => {
       expect(options.stderr).toHaveBeenCalledWith(expect.stringContaining(session.id));

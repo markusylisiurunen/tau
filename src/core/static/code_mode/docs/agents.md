@@ -134,11 +134,11 @@ When your instructions list completion notifications as unavailable, `notifyOnCo
 
 `waitUntilIdle` returns once the worker has no active turn or pending input, also after a failed or interrupted turn. It does not wait for the worker's descendants or jobs, and cancelling the wait leaves the worker running.
 
-Workers keep their conversation when Tau restarts and come back idle. A run cut off by the restart ends as interrupted. Native workers keep pending input as conversation history without acting on it. If a native worker cannot run, you can still read its saved conversation with `trace`.
+Workers come back idle after a restart. A turn cut short ends as interrupted. Native workers keep pending input as conversation history without acting on it. You can still read their saved messages with `trace` even if they cannot run.
 
 ## Responses and traces
 
-`readResponse` returns the full text of the latest turn and fails unless that turn completed normally. A completed turn can still report that the worker did not accomplish its task.
+`readResponse` reads the latest reply from the worker’s conversation. It fails if the latest turn did not complete normally or the reply is unavailable. A completed turn can still report that the task failed.
 
 `trace` reads the worker's conversation: the messages it received, its replies, and its tool calls and results. It returns the newest matching entries, and `nextCursor` pages back through older ones. Small content is inline. Larger content has a `ref`: read its text with `readText`, or page through it with `readContent`, joining text blocks in order. A native worker’s trace includes earlier messages even after it compacts its context. Pending input and status are in `read`, not in the trace.
 

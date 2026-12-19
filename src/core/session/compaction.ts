@@ -1,4 +1,5 @@
 import type { HistoryEntry } from "../agent/agent_runtime.js";
+import { isModelMessage } from "./transcript.js";
 
 export const COMPACTION_CONTINUATION_GUIDANCE = `You are continuing the same session in a fresh context window. The note below is your own handoff, not a new request. Follow any newer input. Recover enough context to finish the work without repeating actions.
 
@@ -15,11 +16,7 @@ export function buildSessionCompactionPrompt(entries: readonly HistoryEntry[]): 
   let remaining = 4096;
   for (let i = entries.length - 1; i >= 0; i--) {
     const { id, message } = entries[i]!;
-    if (
-      message.role === "assistant" &&
-      (message.stopReason === "error" || message.stopReason === "aborted")
-    )
-      continue;
+    if (!isModelMessage(message)) continue;
     const ref = JSON.stringify([
       id,
       message.role,
@@ -36,11 +33,8 @@ export function buildSessionCompactionPrompt(entries: readonly HistoryEntry[]): 
 export function prepareSessionCompaction(entries: readonly HistoryEntry[]) {
   const last = entries.findLastIndex(
     ({ message }) =>
-      (message.role === "assistant" &&
-        message.stopReason !== "aborted" &&
-        message.stopReason !== "error") ||
-      message.role === "toolResult",
+      (message.role === "assistant" && isModelMessage(message)) || message.role === "toolResult",
   );
   if (last < 0) return undefined;
-  return { covered: entries.slice(0, last + 1), pending: entries.slice(last + 1) };
+  return entries.slice(0, last + 1);
 }

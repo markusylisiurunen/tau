@@ -50,11 +50,11 @@ export function createMemorySubagentStateStore(): SubagentStateStore {
     observe(event) {
       const { id } = event.state;
       if (event.type === "subagent_event") record(id, event.event);
-      if (event.type === "subagent_spawned" && event.modelContextKey) {
+      if (event.type === "subagent_spawned" && event.config.runtime === "native") {
         states.set(id, {
           agentId: id,
           revision: 0,
-          modelContextKey: event.modelContextKey,
+          modelContextKey: event.config.modelContextKey,
           historyEntries: [],
         });
         inputs.set(id, event.state.pendingInput ?? []);
@@ -71,6 +71,11 @@ export function createMemorySubagentStateStore(): SubagentStateStore {
           ),
         );
       }
+      if ("recordedInput" in event && event.recordedInput)
+        inputs.set(
+          id,
+          (inputs.get(id) ?? []).filter((input) => input.id !== event.recordedInput),
+        );
       if (event.type === "subagent_interrupt_requested")
         inputs.set(
           id,

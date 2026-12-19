@@ -609,8 +609,14 @@ export function createBashToolDefinition(
               exitCode,
             };
             return { content: outcome.content, outcome: outcome.outcome, uiEvent };
-          } catch (e) {
-            const errorMessage = e instanceof Error ? e.message : String(e);
+          } catch (error) {
+            if (
+              (signal.aborted && error === signal.reason) ||
+              (error instanceof Error && error.name === "AbortError")
+            ) {
+              throw error;
+            }
+            const errorMessage = error instanceof Error ? error.message : String(error);
             return blocked(`Could not execute command: ${errorMessage}`, "failed");
           }
         },

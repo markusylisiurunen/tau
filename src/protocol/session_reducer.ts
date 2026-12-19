@@ -1,13 +1,17 @@
-import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { buildToolRecoveryUserMessage } from "../core/agent/tool_recovery.js";
+import { isModelMessage } from "../core/session/transcript.js";
 import {
   type SessionProtocolAgent as Agent,
-  type SessionProtocolChange as Change,
-  createSessionAgent,
-  type SessionProtocolMessage as Entry,
+  type SessionProtocolBatch as Batch,
+  currentEntries,
+  type SessionProtocolEvent as Event,
   type SessionProtocolTimelineItem as Item,
+  type SessionProtocolNativeAgent as NativeAgent,
+  projectSessionProtocolNoticePresentation,
   type SessionProtocolSnapshot as Session,
   type SessionProtocolDeltaMessage,
+  type SessionProtocolHeader,
 } from "./session_protocol.js";
 
 export const TOOL_UI_FACET_VERSION = 3;
@@ -18,270 +22,362 @@ export function applySessionProtocolDelta(
 ): Session {
   if (message.sessionId !== previous.sessionId)
     throw new Error("session delta targets a different session");
-  if (message.fromRevision !== previous.revision)
-    throw new Error(
-      `session delta revision mismatch: expected ${previous.revision}, got ${message.fromRevision}`,
-    );
-  return applySessionChanges({ ...previous, revision: message.toRevision }, message.changes);
+  return applySessionBatch(previous, message);
 }
 
-export function applySessionChanges(previous: Session, changes: readonly Change[]): Session {
-  const session = { ...previous, agents: { ...previous.agents } };
-  for (const change of changes) {
-    if (change.type === "settings.changed") {
-      session.settings = change.settings;
+/** The first batch applies to the log header. Later batches apply to the last committed state. */
+export function applySessionBatch(
+  previous: SessionProtocolHeader | Session,
+  batch: Batch,
+): Session {
+  const { fromRevision, toRevision, events } = batch;
+  const expected = "revision" in previous ? previous.revision : 0;
+  if (fromRevision !== expected || toRevision <= fromRevision || !events.length)
+    throw new Error(
+      `session batch revision mismatch: expected ${expected}, got ${fromRevision} to ${toRevision}`,
+    );
+  if (!("revision" in previous)) {
+    const [initial, main] = events;
+    if (
+      toRevision !== 1 ||
+      events.length !== 2 ||
+      initial?.type !== "session.initialized" ||
+      main?.type !== "agent.created" ||
+      main.agentId !== previous.sessionId ||
+      main.parentId !== null ||
+      main.title !== undefined ||
+      main.config.runtime !== "native"
+    )
+      throw new Error("the initial batch must initialize the session and create its main agent");
+    return {
+      sessionId: previous.sessionId,
+      executionEnvironment: previous.executionEnvironment,
+      attributes: initial.attributes,
+      createdAt: initial.timestamp,
+      catalog: initial.catalog,
+      revision: toRevision,
+      agents: { [main.agentId]: createAgent(main, 0) },
+      clientKeys: {},
+      unavailable: {},
+      costTotal: 0,
+    };
+  }
+  const session = { ...previous, agents: { ...previous.agents }, revision: toRevision };
+  for (const event of events) {
+    if (event.type === "session.initialized") throw new Error("session already initialized");
+    if (event.type === "catalog.changed") {
+      session.catalog = event.catalog;
       continue;
     }
-    if (change.type === "agent.spawned") {
-      const { agentId, parentId, modelContextKey, worker } = change;
-      if (
-        Object.hasOwn(session.agents, agentId) ||
-        !Object.hasOwn(session.agents, parentId) ||
-        worker.depth !== (session.agents[parentId]!.worker?.depth ?? 0) + 1 ||
-        worker.run.status !== "running"
-      )
-        throw new Error("invalid worker identity");
-      session.agents[agentId] = {
-        ...createSessionAgent(agentId, { revision: 0, modelContextKey }, parentId),
-        worker,
-        lifecycle: "running",
-      };
+    const { agentId } = event;
+    if (event.type === "agent.created") {
+      const parent = event.parentId === null ? undefined : session.agents[event.parentId];
+      if (!event.title || parent?.runtime !== "native" || Object.hasOwn(session.agents, agentId))
+        throw new Error("invalid worker identity or parent");
+      session.agents[agentId] = createAgent(event, parent.depth + 1);
       continue;
     }
-    const id = "agentId" in change ? change.agentId : session.sessionId;
-    if (!Object.hasOwn(session.agents, id)) throw new Error(`unknown agent '${id}'`);
-    const agent = { ...session.agents[id]! };
-    session.agents[id] = agent;
-    if (change.type === "model.selected") {
-      session.bootstrap = { ...session.bootstrap, model: change.model };
-      if (agent.agentState.modelContextKey !== change.modelContextKey)
-        agent.agentState = {
-          revision: agent.agentState.revision,
-          modelContextKey: change.modelContextKey,
-        };
-    } else if (change.type === "agent.usage") {
-      if (!agent.worker) throw new Error("usage update requires a worker");
-      session.costTotal += Math.max(0, change.costTotal - agent.worker.costTotal);
-      agent.worker = {
-        ...agent.worker,
-        costTotal: change.costTotal,
-        usage: change.usage,
-        ...(change.externalSessionId ? { externalSessionId: change.externalSessionId } : {}),
-      };
-    } else if (change.type === "environment.resolved") {
-      session.bootstrap = { ...session.bootstrap, prompt: change.prompt };
-      session.unavailable = change.unavailable;
-      session.catalog = change.catalog;
-      const system: Entry = {
-        id: "system",
-        state: "committed",
-        modelVisible: true,
-        message: { role: "system", content: change.systemPrompt, timestamp: 0 },
-      };
-      agent.messages = [system, ...agent.messages.filter((entry) => entry.id !== "system")];
-    } else {
-      if ("clientKey" in change && change.clientKey) {
-        const key = change.clientKey;
-        const messageId = change.type === "input.accepted" ? change.input.id : change.messageId;
-        if (Object.hasOwn(session.clientKeys, key) && session.clientKeys[key] !== messageId)
-          throw new Error("client key already bound");
-        session.clientKeys = { ...session.clientKeys, [key]: messageId };
-      }
-      if (change.type === "assistant.completed")
-        session.costTotal += change.metadata.usage.cost.total;
-      applyAgentEvent(agent, change);
+    if (!Object.hasOwn(session.agents, agentId)) throw new Error(`unknown agent '${agentId}'`);
+    if (event.type === "agent.availabilityChanged") {
+      session.unavailable = { ...session.unavailable };
+      if (event.reason === null) delete session.unavailable[agentId];
+      else session.unavailable[agentId] = event.reason;
+      continue;
     }
+    const agent = { ...session.agents[agentId]! };
+    session.agents[agentId] = agent;
+    applyAgentEvent(session, agent, event);
+  }
+  for (const agent of Object.values(session.agents)) {
+    if (agent.lifecycle === "idle" && agent.pendingUserMessages.messages.length)
+      throw new Error("idle agent has pending input");
   }
   return session;
 }
 
+function createAgent(event: Extract<Event, { type: "agent.created" }>, depth: number): Agent {
+  const { agentId: id, parentId, title, timestamp: createdAt, config } = event;
+  const base = {
+    id,
+    parentId,
+    ...(title ? { title } : {}),
+    depth,
+    createdAt,
+    lifecycle: "idle" as const,
+    idleReason: null,
+    pendingUserMessages: { revision: 0, messages: [] },
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      contextWindowUsageTokens: 0,
+      contextWindow: config.model.contextWindow,
+    },
+    costTotal: 0,
+  };
+  if (config.runtime !== "native") return { ...base, ...config };
+  return {
+    ...base,
+    ...config,
+    windows: [{ entries: [] }],
+    pendingCalls: [],
+    timeline: { sequence: 0, items: [] },
+    tools: {},
+    operations: {},
+    facets: {},
+  };
+}
+
 type AgentEvent = Exclude<
-  Extract<Change, { agentId: string }>,
-  { type: "agent.spawned" | "agent.usage" }
+  Extract<Event, { agentId: string }>,
+  { type: "agent.created" | "agent.availabilityChanged" }
 >;
 
-function applyAgentEvent(agent: Agent, event: AgentEvent) {
+function applyAgentEvent(session: Session, agent: Agent, event: AgentEvent) {
+  const { timestamp } = event;
   const pending = agent.pendingUserMessages.messages;
   switch (event.type) {
-    case "context.changed":
-      agent.agentState = {
-        revision: agent.agentState.revision,
-        modelContextKey: event.modelContextKey,
-      };
-      return;
     case "agent.started":
-      if (
-        Boolean(agent.worker) !== Boolean(event.run) ||
-        (event.run && event.run.status !== "running")
-      )
-        throw new Error("invalid worker start");
-      if (agent.worker && event.run) agent.worker = { ...agent.worker, run: event.run };
+      if (agent.lifecycle === "running") throw new Error("agent is already running");
+      agent.execution = {
+        revision: (agent.execution?.revision ?? 0) + 1,
+        startedAt: timestamp,
+        interruptRequested: false,
+      };
       agent.lifecycle = "running";
       agent.idleReason = null;
       return;
+    case "agent.interruptRequested":
+      if (agent.lifecycle !== "running" || !agent.execution)
+        throw new Error("agent is not running");
+      agent.execution = { ...agent.execution, interruptRequested: true };
+      return;
     case "agent.idle":
-      if (pending.length) throw new Error("idle agent has pending input");
-      if (Boolean(agent.worker) !== Boolean(event.run) || event.run?.status === "running")
-        throw new Error("invalid worker completion");
-      if (agent.worker && event.run) agent.worker = { ...agent.worker, run: event.run };
+      if (agent.lifecycle !== "running" || !agent.execution)
+        throw new Error("agent is not running");
+      if (
+        pending.length ||
+        (agent.runtime === "native" && (agent.draft || agent.pendingCalls.length))
+      )
+        throw new Error("cannot settle an agent with unfinished work");
+      agent.execution = { ...agent.execution, finishedAt: timestamp };
       agent.lifecycle = "idle";
       agent.idleReason = event.reason;
       return;
-    case "agent.interruptRequested":
-      if (!agent.worker) throw new Error("interrupt request requires a worker");
-      agent.worker = { ...agent.worker, run: { ...agent.worker.run, interruptRequested: true } };
+    case "externalAgent.usageReported":
+      if (agent.runtime === "native")
+        throw new Error("native usage requires an assistant completion");
+      session.costTotal += event.costTotal - agent.costTotal;
+      agent.costTotal = event.costTotal;
+      agent.usage = event.usage;
+      return;
+    case "externalAgent.sessionBound":
+      if (agent.runtime === "native") throw new Error("expected an external agent");
+      agent.externalSessionId = event.externalSessionId;
       return;
     case "input.accepted": {
-      if (
-        pending.some((input) => input.id === event.input.id) ||
-        agent.messages.some((entry) => entry.id === event.input.id)
-      )
-        throw new Error("duplicate input id");
-      const inputs = [...pending];
-      const queue = event.input.mode === "steer" ? inputs.findIndex((m) => m.mode === "queue") : -1;
-      inputs.splice(queue < 0 ? inputs.length : queue, 0, event.input);
-      updatePending(agent, inputs);
-      agent.lifecycle = "running";
-      agent.idleReason = null;
+      const { clientKey, messageId: id, mode, content } = event;
+      if (clientKey !== undefined) {
+        if (Object.hasOwn(session.clientKeys, clientKey))
+          throw new Error("client key already bound");
+        session.clientKeys = { ...session.clientKeys, [clientKey]: id };
+      }
+      assertUnusedId(agent, id);
+      const messages = [...pending];
+      const queue = mode === "steer" ? messages.findIndex((input) => input.mode === "queue") : -1;
+      messages.splice(queue < 0 ? messages.length : queue, 0, { id, mode, content });
+      updatePending(agent, messages);
       return;
     }
-    case "input.cancelled":
+    case "input.cancelled": {
+      const ids = new Set(event.messageIds);
+      const messages = pending.filter((input) => !ids.has(input.id));
+      if (pending.length - messages.length !== event.messageIds.length)
+        throw new Error("invalid cancelled input ids");
+      updatePending(agent, messages);
+      return;
+    }
+    case "input.recorded": {
+      const input = pending.find((item) => item.id === event.messageId);
+      if (!input) throw new Error("unknown accepted input");
       updatePending(
         agent,
-        pending.filter((input) => !event.ids.includes(input.id)),
+        pending.filter((item) => item !== input),
       );
-      return;
-    case "input.consumed": {
-      const { messageId, timestamp, notification } = event;
-      const input = pending.find((input) => input.id === messageId);
-      if (input)
-        updatePending(
-          agent,
-          pending.filter((item) => item !== input),
-        );
-      if (!input && event.content === undefined) throw new Error("unknown accepted input");
-      appendMessage(agent, messageId, {
-        role: "user",
-        timestamp,
-        content: event.content ?? [{ type: "text", text: input!.text }],
-      });
-      if (notification)
-        appendItem(agent, {
-          type: "notice",
-          createdAt: timestamp,
-          id: `notification-${messageId}`,
-          notice: notification,
+      if (agent.runtime === "native") {
+        appendMessage(agent, input.id, {
+          role: "user",
+          timestamp,
+          content: event.content ?? input.content,
         });
-      else showMessage(agent, messageId, timestamp);
+        showMessage(agent, input.id, timestamp);
+      }
       return;
     }
-    case "system.received":
+  }
+  if (agent.runtime !== "native") throw new Error(`expected a native agent for '${event.type}'`);
+  switch (event.type) {
+    case "settings.changed":
+      if (agent.lifecycle !== "idle" && agent.settings.personaId !== event.settings.personaId)
+        throw new Error("persona change requires an idle agent");
+      agent.settings = event.settings;
+      return;
+    case "model.changed":
+      if (agent.lifecycle !== "idle") throw new Error("model change requires an idle agent");
+      if (agent.model.provider !== event.model.provider || agent.model.id !== event.model.id)
+        resetCheckpoint(agent);
+      agent.model = event.model;
+      agent.usage = { ...agent.usage, contextWindow: event.model.contextWindow };
+      return;
+    case "instructions.changed":
+      if (agent.lifecycle !== "idle") throw new Error("instruction change requires an idle agent");
+      agent.prompt = event.prompt;
+      agent.policy = event.policy;
+      return;
+    case "context.keyChanged":
+      if (agent.modelContextKey !== event.modelContextKey) resetCheckpoint(agent);
+      agent.modelContextKey = event.modelContextKey;
+      return;
+    case "system.recorded":
       appendMessage(agent, event.messageId, event.message);
       return;
-    case "assistant.started": {
-      const { messageId, timestamp } = event;
-      if (agent.completedBlocks) throw new Error("assistant already streaming");
-      agent.completedBlocks = {};
-      agent.messages = [
-        ...agent.messages,
-        {
-          id: messageId,
-          state: "draft",
-          modelVisible: false,
-          message: { role: "assistant", content: [], timestamp },
+    case "notification.recorded": {
+      const { messageId, content, titles, omitted } = event;
+      appendMessage(agent, messageId, { role: "user", timestamp, content });
+      appendItem(agent, {
+        type: "notice",
+        createdAt: timestamp,
+        id: `notification:${messageId}`,
+        notice: {
+          kind: "notifications",
+          severity: "info",
+          ...projectSessionProtocolNoticePresentation(
+            titles.length === 1 && !omitted ? "notification" : "notifications",
+            omitted ? [...titles, `and ${omitted} more`] : titles,
+          ),
         },
-      ];
-      showMessage(agent, messageId, timestamp);
+      });
       return;
     }
-    case "assistant.retried":
-      if (agent.pendingCalls.length) throw new Error("cannot retry after tool admission");
-      discardStreamingTools(agent, event.messageId);
-      agent.completedBlocks = {};
-      updateDraft(agent, event.messageId, []);
-      return;
-    case "text.delta": {
-      const { content } = draft(agent, event.messageId);
-      const thinking =
-        (event.replace ? "" : (content.find((b) => b.type === "thinking")?.thinking ?? "")) +
-        event.thinking;
-      const text =
-        (event.replace ? "" : (content.find((b) => b.type === "text")?.text ?? "")) + event.text;
-      updateDraft(agent, event.messageId, preview(agent, text, thinking));
-      return;
-    }
-    case "text.completed": {
-      const { content } = draft(agent, event.messageId);
-      agent.completedBlocks = {
-        ...agent.completedBlocks,
-        [event.contentIndex]: { type: "text", text: event.text },
+    case "assistant.started": {
+      const { messageId: id } = event;
+      if (agent.lifecycle !== "running" || agent.draft || agent.pendingCalls.length)
+        throw new Error("cannot begin a new assistant message");
+      assertUnusedId(agent, id);
+      agent.draft = {
+        id,
+        message: { role: "assistant", content: [], timestamp },
+        modelContextKey: agent.modelContextKey,
+        completedBlocks: {},
       };
-      const text = Object.values(agent.completedBlocks)
-        .filter((b) => b.type === "text")
-        .map((b) => b.text)
-        .join("");
-      updateDraft(
-        agent,
-        event.messageId,
-        preview(agent, text, content.find((b) => b.type === "thinking")?.thinking),
+      showMessage(agent, id, timestamp);
+      return;
+    }
+    case "assistant.retried": {
+      if (agent.pendingCalls.length) throw new Error("cannot retry after tool admission");
+      const draft = requireDraft(agent, event.messageId);
+      discardStreamingTools(agent);
+      agent.draft = { ...draft, message: { ...draft.message, content: [] }, completedBlocks: {} };
+      return;
+    }
+    case "assistant.preview": {
+      const draft = requireDraft(agent, event.messageId);
+      const { content } = draft.message;
+      const text = updatePreview(content.find((block) => block.type === "text")?.text, event.text);
+      const thinking = updatePreview(
+        content.find((block) => block.type === "thinking")?.thinking,
+        event.thinking,
       );
+      const blocks: AssistantMessage["content"] = [];
+      if (thinking) blocks.push({ type: "thinking", thinking });
+      if (text) blocks.push({ type: "text", text });
+      blocks.push(...agent.pendingCalls.map((pending) => pending.call));
+      agent.draft = { ...draft, message: { ...draft.message, content: blocks } };
+      return;
+    }
+    case "assistant.textCompleted": {
+      const draft = requireDraft(agent, event.messageId);
+      if (draft.completedBlocks[event.contentIndex]) throw new Error("duplicate completed block");
+      const completedBlocks: typeof draft.completedBlocks = {
+        ...draft.completedBlocks,
+        [event.contentIndex]: event.block,
+      };
+      const text = Object.values(completedBlocks)
+        .filter((block) => block.type === "text")
+        .map((block) => block.text)
+        .join("");
+      const thinking = draft.message.content.find((block) => block.type === "thinking");
+      const content: AssistantMessage["content"] = thinking ? [thinking] : [];
+      if (text) content.push({ type: "text", text });
+      content.push(...agent.pendingCalls.map((pending) => pending.call));
+      agent.draft = { ...draft, completedBlocks, message: { ...draft.message, content } };
       return;
     }
     case "assistant.completed": {
-      const { messageId, metadata, usageCheckpoint } = event;
+      const { messageId, metadata } = event;
+      const draft = requireDraft(agent, messageId);
       const content = event.content.map((block) => {
         if (block.type !== "reference") return block;
-        const source = agent.completedBlocks?.[block.index];
-        if (!source) throw new Error(`unknown completed block ${block.index}`);
-        return source.type === "text" && block.textSignature !== undefined
-          ? { ...source, textSignature: block.textSignature }
-          : source;
+        const source = draft.completedBlocks[block.contentIndex];
+        if (!source) throw new Error(`unknown completed block ${block.contentIndex}`);
+        return source;
       });
-      const message: AssistantMessage = { ...metadata, content };
-      if (agent.worker) {
-        const { input, output, cacheRead, cacheWrite, cost } = metadata.usage;
-        const { usage } = agent.worker;
-        agent.worker = {
-          ...agent.worker,
-          costTotal: agent.worker.costTotal + cost.total,
-          usage: {
-            input: usage.input + input,
-            output: usage.output + output,
-            cacheRead: usage.cacheRead + cacheRead,
-            cacheWrite: usage.cacheWrite + cacheWrite,
-            contextWindow: usage.contextWindow,
-            contextWindowUsageTokens: input + output + cacheRead + cacheWrite,
-          },
-        };
+      const admitted = new Set(agent.pendingCalls.map((p) => p.call.id));
+      for (const [contentIndex, block] of content.entries()) {
+        if (block.type !== "toolCall") continue;
+        const tool = calledTool(agent, block.id);
+        if (!admitted.delete(block.id) || tool.toolName !== block.name)
+          throw new Error("unadmitted final tool call");
+        if (tool.call.contentIndex !== contentIndex)
+          agent.tools = {
+            ...agent.tools,
+            [block.id]: { ...tool, call: { messageId, contentIndex } },
+          };
       }
-      replaceDraft(agent, messageId, {
-        id: messageId,
-        message,
-        state: message.stopReason === "aborted" ? "interrupted" : "committed",
-        modelVisible: true,
-      });
-      delete agent.completedBlocks;
-      agent.agentState = {
-        revision: agent.agentState.revision + 1,
-        modelContextKey: agent.agentState.modelContextKey,
-        ...(usageCheckpoint ? { usageCheckpoint } : {}),
+      if (admitted.size) throw new Error("assistant completion omitted admitted calls");
+      discardStreamingTools(agent);
+      delete agent.draft;
+      const message: AssistantMessage = { ...metadata, content };
+      appendMessage(agent, messageId, message);
+      const { input, output, cacheRead, cacheWrite, cost } = message.usage;
+      session.costTotal += cost.total;
+      agent.costTotal += cost.total;
+      const usage = agent.usage;
+      agent.usage = {
+        ...usage,
+        input: usage.input + input,
+        output: usage.output + output,
+        cacheRead: usage.cacheRead + cacheRead,
+        cacheWrite: usage.cacheWrite + cacheWrite,
       };
-      for (const [index, block] of content.entries())
-        if (block.type === "toolCall")
-          locateTool(agent, block, messageId, index, metadata.timestamp);
-      discardStreamingTools(agent, messageId);
+      if (
+        isModelMessage(message) &&
+        draft.modelContextKey === agent.modelContextKey &&
+        message.provider === agent.model.provider &&
+        message.model === agent.model.id
+      ) {
+        const tokens = input + output + cacheRead + cacheWrite;
+        agent.usageCheckpoint = {
+          historyEntryId: messageId,
+          modelContextKey: draft.modelContextKey,
+          tokens,
+        };
+        agent.usage.contextWindowUsageTokens = tokens;
+      }
       return;
     }
-    case "tool.streaming": {
-      const { messageId, contentIndex, activity, toolName, timestamp } = event;
+    case "tool.previewed": {
+      const { messageId, activity, contentIndex, toolName } = event;
+      requireDraft(agent, messageId);
       const id = activity.toolCallId;
       if (Object.hasOwn(agent.tools, id)) throw new Error(`duplicate tool '${id}'`);
       agent.tools = {
         ...agent.tools,
         [id]: {
           id,
-          toolName,
           toolCallId: id,
+          toolName,
           status: "streaming",
           origin: { messageId, contentIndex },
           facetIds: [],
@@ -292,48 +388,59 @@ function applyAgentEvent(agent: Agent, event: AgentEvent) {
       return;
     }
     case "tool.discarded":
-      discardTool(agent, event.toolCallId);
+      discardPreview(agent, event.toolCallId);
       return;
     case "tool.called": {
       const { messageId, call, contentIndex } = event;
-      const { content } = draft(agent, messageId);
-      if (agent.pendingCalls.some((p) => p.call.id === call.id))
-        throw new Error("duplicate tool call");
-      agent.completedBlocks = { ...agent.completedBlocks, [contentIndex]: call };
+      const draft = requireDraft(agent, messageId);
+      const { id } = call;
+      discardPreview(agent, id);
+      if (Object.hasOwn(agent.tools, id) || draft.completedBlocks[contentIndex])
+        throw new Error("duplicate tool call or completed block");
       agent.pendingCalls = [...agent.pendingCalls, { messageId, call, started: false }];
-      const blocks = [...content, call];
-      locateTool(agent, call, messageId, blocks.length - 1, event.timestamp);
-      updateDraft(agent, messageId, blocks);
+      agent.draft = {
+        ...draft,
+        completedBlocks: { ...draft.completedBlocks, [contentIndex]: call },
+        message: { ...draft.message, content: [...draft.message.content, call] },
+      };
+      agent.tools = {
+        ...agent.tools,
+        [id]: {
+          id,
+          toolCallId: id,
+          toolName: call.name,
+          call: { messageId, contentIndex },
+          status: "queued",
+          facetIds: [],
+        },
+      };
+      showTool(agent, id, timestamp);
       return;
     }
     case "tool.activity":
-      activityFacet(agent, event.activity);
+      if (!pendingCall(agent, event.activity.toolCallId).result)
+        activityFacet(agent, event.activity);
       return;
-    case "tool.started":
-    case "tool.blocked": {
+    case "tool.started": {
       const id = event.toolCallId;
       const tool = calledTool(agent, id);
-      if (event.type === "tool.started") {
-        const pending = pendingCall(agent, id);
-        if (pending.started || pending.result) throw new Error("tool already started");
-        updateCall(agent, { ...pending, started: true });
-        agent.tools = {
-          ...agent.tools,
-          [id]: { ...tool, status: "running", startedAt: event.timestamp },
-        };
-      } else
-        agent.tools = {
-          ...agent.tools,
-          [id]: { ...tool, status: "blocked", finishedAt: event.timestamp },
-        };
+      const pending = pendingCall(agent, id);
+      if (pending.started || pending !== agent.pendingCalls.find((call) => !call.result))
+        throw new Error("tool cannot start out of order");
+      updateCall(agent, { ...pending, started: true });
+      agent.tools = { ...agent.tools, [id]: { ...tool, status: "running", startedAt: timestamp } };
       return;
     }
     case "tool.completed": {
-      const { result, outcome } = event;
+      const { result, outcome, activity, resultDetails, cancellation } = event;
       const id = result.toolCallId;
       const tool = calledTool(agent, id);
       const pending = pendingCall(agent, id);
-      if (pending.result || result.toolName !== pending.call.name)
+      if (
+        pending.result ||
+        result.toolName !== pending.call.name ||
+        (!pending.started && outcome !== "blocked" && cancellation !== "notStarted")
+      )
         throw new Error("invalid tool result");
       updateCall(agent, { ...pending, result });
       agent.tools = {
@@ -341,13 +448,15 @@ function applyAgentEvent(agent: Agent, event: AgentEvent) {
         [id]: {
           ...tool,
           status: outcome,
-          finishedAt: result.timestamp,
-          ...(outcome === "cancelled" && result.content[0]?.type === "text"
-            ? { error: result.content[0].text }
+          finishedAt: timestamp,
+          ...(cancellation
+            ? {
+                cancellation,
+                ...(result.content[0]?.type === "text" ? { error: result.content[0].text } : {}),
+              }
             : {}),
         },
       };
-      const { activity, resultDetails } = event;
       if (activity && activity.toolCallId !== id) throw new Error("mismatched tool activity");
       if (resultDetails) {
         const block = result.content[0];
@@ -360,37 +469,39 @@ function applyAgentEvent(agent: Agent, event: AgentEvent) {
         activityFacet(agent, { ...activity, presentation: { ...activity.presentation, details } });
       } else if (activity) activityFacet(agent, activity);
       else if (tool.facetIds.length) {
-        // Recovery can close a call before its final presentation was received. Drop any live progress.
-        agent.facets = { ...agent.facets };
-        for (const key of tool.facetIds) delete agent.facets[key];
+        removeFacets(agent, tool.facetIds);
         agent.tools[id] = { ...agent.tools[id]!, facetIds: [] };
       }
       return;
     }
     case "tool.recorded": {
       const { toolCallId: id, messageId } = event;
-      const { result } = pendingCall(agent, id);
-      if (!result) throw new Error("missing tool result");
-      appendMessage(agent, messageId, result);
+      const pending = agent.pendingCalls[0];
+      if (agent.draft || pending?.call.id !== id || !pending.result)
+        throw new Error("tool result is missing or out of order");
+      appendMessage(agent, messageId, pending.result);
       agent.tools = {
         ...agent.tools,
         [id]: { ...calledTool(agent, id), resultMessageId: messageId },
       };
-      agent.pendingCalls = agent.pendingCalls.filter((p) => p.call.id !== id);
+      agent.pendingCalls = agent.pendingCalls.slice(1);
       return;
     }
-    case "tools.recovered": {
-      const { messageId, timestamp, continueOriginalRequest, errorMessage } = event;
+    case "toolRecovery.recorded": {
+      const { messageId, toolCallIds, errorMessage, continueOriginalRequest } = event;
+      if (agent.draft || toolCallIds.length !== agent.pendingCalls.length)
+        throw new Error("incomplete tool recovery");
       appendMessage(
         agent,
         messageId,
         buildToolRecoveryUserMessage({
           timestamp,
-          continueOriginalRequest,
           errorMessage,
+          continueOriginalRequest,
           toolCalls: agent.pendingCalls.map((p) => p.call),
-          toolResults: agent.pendingCalls.map((p) => {
-            if (!p.result) throw new Error("missing recovery result");
+          toolResults: agent.pendingCalls.map((p, index) => {
+            if (!p.result || p.call.id !== toolCallIds[index])
+              throw new Error("missing or out-of-order recovery result");
             return p.result;
           }),
         }),
@@ -399,49 +510,64 @@ function applyAgentEvent(agent: Agent, event: AgentEvent) {
       return;
     }
     case "context.compacted": {
-      const { through, summary, messageId } = event;
-      const end = agent.messages.findIndex((entry) => entry.id === through && entry.modelVisible);
-      if (end < 0) throw new Error("unknown handoff boundary");
-      agent.messages = agent.messages.map((entry, index) =>
-        index <= end && entry.id !== "system" && entry.modelVisible
-          ? { ...entry, modelVisible: false }
-          : entry,
-      );
-      agent.messages.splice(end + 1, 0, {
-        id: messageId,
-        state: "committed",
-        modelVisible: true,
-        message: summary,
-      });
-      agent.agentState = {
-        revision: agent.agentState.revision + 1,
-        modelContextKey: agent.agentState.modelContextKey,
+      const { messageId, content, throughMessageId } = event;
+      const entries = currentEntries(agent);
+      const end = entries.findIndex((entry) => entry.id === throughMessageId);
+      const boundary = entries[end]?.message;
+      if (
+        agent.draft ||
+        agent.pendingCalls.length ||
+        !(
+          boundary?.role === "toolResult" ||
+          (boundary?.role === "assistant" && isModelMessage(boundary))
+        )
+      )
+        throw new Error("invalid handoff boundary");
+      assertUnusedId(agent, messageId);
+      const handoff = { id: messageId, message: { role: "user" as const, content, timestamp } };
+      agent.windows = [
+        ...agent.windows.slice(0, -1),
+        { entries: entries.slice(0, end + 1) },
+        { entries: [handoff, ...entries.slice(end + 1)] },
+      ];
+      resetCheckpoint(agent);
+      showMessage(agent, messageId, timestamp);
+      return;
+    }
+    case "operation.started": {
+      const { operationId: id, kind } = event;
+      if (Object.hasOwn(agent.operations, id)) throw new Error("duplicate operation");
+      agent.operations = {
+        ...agent.operations,
+        [id]: { id, kind, status: "running", startedAt: timestamp },
       };
-      showMessage(agent, messageId, summary.timestamp);
+      appendItem(agent, {
+        type: "operation",
+        id: `operation:${id}`,
+        operationId: id,
+        createdAt: timestamp,
+      });
       return;
     }
-    case "operation.started":
     case "operation.finished": {
-      const { operation } = event;
-      if (event.type === "operation.started")
-        appendItem(agent, {
-          type: "operation",
-          id: `timeline-operation-${operation.id}`,
-          operationId: operation.id,
-          createdAt: operation.startedAt,
-        });
-      else if (agent.operations[operation.id]?.status !== "running")
-        throw new Error("unknown active operation");
-      agent.operations = { ...agent.operations, [operation.id]: operation };
+      const operation = agent.operations[event.operationId];
+      if (operation?.status !== "running") throw new Error("unknown active operation");
+      agent.operations = {
+        ...agent.operations,
+        [operation.id]: { ...operation, ...event.outcome, finishedAt: timestamp },
+      };
       return;
     }
-    case "notice":
-      if (event.item.type !== "notice") throw new Error("expected a notice");
-      appendItem(agent, event.item);
+    case "notice.recorded": {
+      const { noticeId: id, kind, severity, title, content } = event;
+      appendItem(agent, {
+        type: "notice",
+        id,
+        createdAt: timestamp,
+        notice: { kind, severity, title, ...(content ? { content } : {}) },
+      });
       return;
-    case "feedback.shown":
-      agent.timeline = { ...agent.timeline, sequence: agent.timeline.sequence + 1 };
-      return;
+    }
   }
 }
 
@@ -449,99 +575,62 @@ function updatePending(agent: Agent, messages: Agent["pendingUserMessages"]["mes
   agent.pendingUserMessages = { revision: agent.pendingUserMessages.revision + 1, messages };
 }
 
-function appendMessage(agent: Agent, id: string, message: Entry["message"]) {
-  if (agent.messages.some((m) => m.id === id)) throw new Error(`duplicate message '${id}'`);
-  agent.messages = [...agent.messages, { id, message, modelVisible: true, state: "committed" }];
-  agent.agentState = { ...agent.agentState, revision: agent.agentState.revision + 1 };
+function resetCheckpoint(agent: NativeAgent) {
+  delete agent.usageCheckpoint;
+  agent.usage = { ...agent.usage, contextWindowUsageTokens: 0 };
 }
 
-function draft(agent: Agent, id: string) {
-  const entry = agent.messages.findLast((m) => m.id === id);
-  if (entry?.state !== "draft" || entry.message.role !== "assistant")
-    throw new Error(`no draft for '${id}'`);
-  return entry.message;
+function assertUnusedId(agent: Agent, id: string) {
+  if (
+    agent.pendingUserMessages.messages.some((input) => input.id === id) ||
+    (agent.runtime === "native" &&
+      (agent.draft?.id === id ||
+        agent.windows.some((window) => window.entries.some((entry) => entry.id === id))))
+  )
+    throw new Error(`duplicate message '${id}'`);
 }
 
-function replaceDraft(agent: Agent, id: string, entry: Entry) {
-  const index = agent.messages.findLastIndex((m) => m.id === id && m.state === "draft");
-  if (index < 0) throw new Error(`no draft for '${id}'`);
-  agent.messages = agent.messages.with(index, entry);
+function appendMessage(agent: NativeAgent, id: string, message: Message) {
+  assertUnusedId(agent, id);
+  agent.windows = agent.windows.with(-1, { entries: [...currentEntries(agent), { id, message }] });
 }
 
-function preview(agent: Agent, text: string, thinking?: string) {
-  const blocks: AssistantMessage["content"] = [];
-  if (thinking) blocks.push({ type: "thinking", thinking });
-  if (text) blocks.push({ type: "text", text });
-  for (const p of agent.pendingCalls) blocks.push(p.call);
-  return blocks;
+function requireDraft(agent: NativeAgent, id: string) {
+  if (agent.draft?.id !== id) throw new Error(`no draft for '${id}'`);
+  return agent.draft;
 }
 
-function updateDraft(agent: Agent, id: string, content: AssistantMessage["content"]) {
-  const message = draft(agent, id);
-  replaceDraft(agent, id, {
-    id,
-    message: { ...message, content },
-    modelVisible: false,
-    state: "draft",
-  });
-  for (const [index, block] of content.entries())
-    if (block.type === "toolCall") locateTool(agent, block, id, index, message.timestamp);
-}
-
-function locateTool(
-  agent: Agent,
-  block: ToolCall,
-  messageId: string,
-  contentIndex: number,
-  timestamp: number,
+function updatePreview(
+  value: string | undefined,
+  update: Extract<Event, { type: "assistant.preview" }>["text"],
 ) {
-  const { id, name: toolName } = block;
-  const existing = Object.hasOwn(agent.tools, id) ? agent.tools[id] : undefined;
-  const call = { messageId, contentIndex };
-  if (existing && existing.status !== "streaming") {
-    if (existing.call.messageId !== messageId || existing.toolName !== toolName)
-      throw new Error("conflicting tool call");
-    if (existing.call.contentIndex !== contentIndex)
-      agent.tools = { ...agent.tools, [id]: { ...existing, call } };
-    return;
-  }
-  agent.tools = {
-    ...agent.tools,
-    [id]: {
-      id,
-      toolCallId: id,
-      toolName,
-      call,
-      status: "queued",
-      facetIds: existing?.facetIds ?? [],
-    },
-  };
-  if (!existing) showTool(agent, id, timestamp);
+  if (!update) return value;
+  return "append" in update ? (value ?? "") + update.append : update.replace;
 }
 
-function calledTool(agent: Agent, id: string) {
+function calledTool(agent: NativeAgent, id: string) {
   const tool = agent.tools[id];
-  if (!tool || tool.status === "streaming") throw new Error(`unknown tool '${id}'`);
+  if (!Object.hasOwn(agent.tools, id) || !tool || tool.status === "streaming")
+    throw new Error(`unknown tool '${id}'`);
   return tool;
 }
 
-function pendingCall(agent: Agent, id: string) {
+function pendingCall(agent: NativeAgent, id: string) {
   const pending = agent.pendingCalls.find((p) => p.call.id === id);
   if (!pending) throw new Error(`unknown pending call '${id}'`);
   return pending;
 }
 
-function updateCall(agent: Agent, call: Agent["pendingCalls"][number]) {
+function updateCall(agent: NativeAgent, call: NativeAgent["pendingCalls"][number]) {
   agent.pendingCalls = agent.pendingCalls.map((p) => (p.call.id === call.call.id ? call : p));
 }
 
 function activityFacet(
-  agent: Agent,
-  activity: Extract<Change, { type: "tool.activity" }>["activity"],
+  agent: NativeAgent,
+  activity: Extract<Event, { type: "tool.activity" }>["activity"],
 ) {
   const id = activity.toolCallId;
-  const tool = agent.tools[id];
-  if (!tool) throw new Error(`unknown tool '${id}'`);
+  const tool = agent.tools[id]!;
   const facetId = `tool-ui-${id}`;
   if (!tool.facetIds.includes(facetId))
     agent.tools = { ...agent.tools, [id]: { ...tool, facetIds: [...tool.facetIds, facetId] } };
@@ -557,41 +646,39 @@ function activityFacet(
   };
 }
 
-function discardStreamingTools(agent: Agent, messageId: string) {
-  for (const tool of Object.values(agent.tools))
-    if (tool.status === "streaming" && tool.origin.messageId === messageId)
-      discardTool(agent, tool.id);
+function removeFacets(agent: NativeAgent, ids: string[]) {
+  agent.facets = { ...agent.facets };
+  for (const id of ids) delete agent.facets[id];
 }
 
-function discardTool(agent: Agent, id: string) {
+function discardStreamingTools(agent: NativeAgent) {
+  for (const tool of Object.values(agent.tools))
+    if (tool.status === "streaming") discardPreview(agent, tool.id);
+}
+
+function discardPreview(agent: NativeAgent, id: string) {
   const tool = agent.tools[id];
   if (tool?.status !== "streaming") return;
   agent.tools = { ...agent.tools };
   delete agent.tools[id];
-  agent.facets = { ...agent.facets };
-  for (const key of tool.facetIds) delete agent.facets[key];
-  agent.timeline = {
-    ...agent.timeline,
-    items: agent.timeline.items.filter(
-      (item) =>
-        !(item.type === "tool" && item.toolId === id) &&
-        !(
-          item.type === "notice" &&
-          item.notice.subject.type === "tool" &&
-          item.notice.subject.id === id
-        ),
-    ),
-  };
+  removeFacets(agent, tool.facetIds);
+  // Preview order is live only. Admission inserts the durable card at the call's own position.
+  const items = agent.timeline.items
+    .filter((item) => !(item.type === "tool" && item.toolId === id))
+    .map((item, index) => (item.sequence === index + 1 ? item : { ...item, sequence: index + 1 }));
+  agent.timeline = { sequence: items.length, items };
 }
 
 type Unsequenced<T> = T extends Item ? Omit<T, "sequence"> : never;
-function appendItem(agent: Agent, item: Unsequenced<Item>) {
+function appendItem(agent: NativeAgent, item: Unsequenced<Item>) {
+  if (agent.timeline.items.some((entry) => entry.id === item.id))
+    throw new Error(`duplicate timeline item '${item.id}'`);
   const sequence = agent.timeline.sequence + 1;
   agent.timeline = { sequence, items: [...agent.timeline.items, { ...item, sequence }] };
 }
-function showMessage(agent: Agent, messageId: string, createdAt: number) {
-  appendItem(agent, { type: "message", id: `timeline-message-${messageId}`, createdAt, messageId });
+function showMessage(agent: NativeAgent, messageId: string, createdAt: number) {
+  appendItem(agent, { type: "message", id: `message:${messageId}`, messageId, createdAt });
 }
-function showTool(agent: Agent, toolId: string, createdAt: number) {
-  appendItem(agent, { type: "tool", id: `timeline-tool-${toolId}`, createdAt, toolId });
+function showTool(agent: NativeAgent, toolId: string, createdAt: number) {
+  appendItem(agent, { type: "tool", id: `tool:${toolId}`, toolId, createdAt });
 }

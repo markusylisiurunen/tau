@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import type { AssistantMessage, Context } from "@earendil-works/pi-ai";
-import { projectSystemMessage } from "../../protocol/system_message.js";
 import type { ReasoningEffort } from "../types.js";
 import type { TauStreamOptions } from "../utils/streaming_settings.js";
 import type { ModelExecutor } from "./model_executor.js";
@@ -24,9 +23,8 @@ export async function sampleModel(
   input: ModelSampleInput,
 ): Promise<AssistantMessage> {
   input.signal?.throwIfAborted();
-  const sampleSessionId = `sample-${randomUUID()}`;
+  const sampleSessionId = randomUUID();
   const context = structuredClone(input.context);
-  context.messages = context.messages.map(projectSystemMessage);
   const stream = target.model.stream(context, {
     ...target.streamOptions,
     ...(input.options.reasoning !== undefined ? { reasoning: input.options.reasoning } : {}),

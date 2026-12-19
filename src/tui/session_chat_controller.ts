@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   formatAutoCompactThreshold,
   parseAutoCompactThreshold,
@@ -50,20 +50,25 @@ import {
 } from "../core/utils/speech_to_text.js";
 import { collectSpeechToTextContext } from "../core/utils/speech_to_text_context.js";
 import { composeSpeechVocabulary } from "../core/utils/speech_to_text_keywords.js";
-import { formatTauUserText, splitTauUserText } from "../core/utils/user_metadata.js";
+import { formatTauUserText, splitTauUserText } from "../core/utils/user_text.js";
 import { APP_VERSION } from "../core/version.js";
 import { launchBuiltInDiffTool } from "../diff_tool/launcher.js";
 import type {
-  SessionProtocolAgent,
   SessionProtocolCreateParams,
+  SessionProtocolDraft,
   SessionProtocolEphemeralMessage,
   SessionProtocolMessage,
+  SessionProtocolNativeAgent,
   SessionProtocolPendingUserMessage,
   SessionProtocolSnapshot,
-  SessionProtocolTimelineItem,
   SessionProtocolToolRun,
 } from "../protocol/session_protocol.js";
-import { mainAgent, workerRuns } from "../protocol/session_protocol.js";
+import {
+  allEntries,
+  mainAgent,
+  pendingUserText,
+  workerRuns,
+} from "../protocol/session_protocol.js";
 import type {
   TauSdkClientToolContext,
   TauSdkClientToolExecutionEnvironment,
@@ -135,7 +140,7 @@ const MCP_UNAVAILABLE_EXPLANATIONS: Record<
   Extract<SessionProtocolSnapshot["catalog"]["mcp"], { status: "unavailable" }>["reason"],
   string
 > = {
-  "remote-execution":
+  remoteExecution:
     "unavailable: this session runs on a remote machine, but servers would run on the Tau host",
 };
 
@@ -162,7 +167,6 @@ export class SessionChatController {
   private readonly viewMessageIds = new Map<string, string>();
   private readonly usedViewMessageIds = new Set<string>();
   private readonly hiddenCommandKeys = new Set<string>();
-  private readonly ephemeralTimelineItems = new Map<string, SessionProtocolTimelineItem>();
   private renderSegment = 0;
   private eventUnsubscribe?: () => void;
   private ephemeralUnsubscribe?: () => void;
@@ -267,7 +271,7 @@ export class SessionChatController {
         this.snapshot = snapshot;
         if (change) this.onSessionChange(change);
         else {
-          this.renderSnapshot(snapshot);
+          this.syncRenderedHistory();
           this.hydrateRunningSnapshotState();
           this.syncProgramStatus();
         }
@@ -430,10 +434,6 @@ export class SessionChatController {
     return hiddenSystemMessages;
   }
 
-  private formatSubmittedText(text: string, hiddenSystemMessages: string[]): string {
-    return formatTauUserText({ text, hiddenSystemMessages });
-  }
-
   private async handleSubmit(
     text: string,
     hiddenSystemMessages: string[] = [],
@@ -487,7 +487,7 @@ export class SessionChatController {
           return;
         }
       }
-      const submittedText = this.formatSubmittedText(trimmed, hiddenSystemMessages);
+      const submittedText = formatTauUserText({ text: trimmed, hiddenSystemMessages });
       try {
         await this.session.send(submittedText, { mode });
       } catch (error) {
@@ -507,7 +507,7 @@ export class SessionChatController {
     }
 
     await this.startSessionWork(() =>
-      this.session.send(this.formatSubmittedText(trimmed, hiddenSystemMessages), { mode }),
+      this.session.send(formatTauUserText({ text: trimmed, hiddenSystemMessages }), { mode }),
     );
   }
 
@@ -663,7 +663,7 @@ export class SessionChatController {
     command: string,
     options: { addToContext: boolean; labelOverride: string },
   ): Promise<void> {
-    const toolCallId = `bash-user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const toolCallId = randomUUID();
     const workingDirectory = this.snapshot.executionEnvironment.cwd;
     // Alongside other work, the output is recorded in the background so this card can finish.
     // During a turn, it joins the turn at its next step.
@@ -764,12 +764,12 @@ export class SessionChatController {
     const restored = [
       ...cancelled.filter((message) => message.mode === "steer"),
       ...cancelled.filter((message) => message.mode === "queue"),
-    ].map((message) => splitTauUserText(message.text));
+    ].map((message) => splitTauUserText(pendingUserText(message)));
     const draft = splitTauUserText(this.view.getEditorText());
     const hiddenSystemMessages = [
-      ...restored.flatMap((message) => message.hiddenSystemBlocks.map((block) => block.text)),
+      ...restored.flatMap((message) => message.hiddenSystemMessages),
       ...this.editorHiddenSystemMessages,
-      ...draft.hiddenSystemBlocks.map((block) => block.text),
+      ...draft.hiddenSystemMessages,
     ];
     this.view.setEditorText(
       [...restored, draft]
@@ -1459,6 +1459,7 @@ export class SessionChatController {
       return;
     }
 
+    const { settings } = mainAgent(this.snapshot);
     const createInput: SessionProtocolCreateParams = {
       executionEnvironment: this.createExecutionEnvironmentInputFromSnapshot(),
       attributes: {
@@ -1467,10 +1468,8 @@ export class SessionChatController {
           ? { repository: this.snapshot.attributes.repository }
           : {}),
       },
-      personaId: this.snapshot.settings.personaId,
-      ...(this.snapshot.settings.reasoning !== undefined
-        ? { reasoning: this.snapshot.settings.reasoning }
-        : {}),
+      personaId: settings.personaId,
+      ...(settings.reasoning !== undefined ? { reasoning: settings.reasoning } : {}),
     };
     this.sessionReplacementInProgress = true;
     this.refreshStatus();
@@ -1486,6 +1485,7 @@ export class SessionChatController {
       this.session = nextSession;
       this.snapshot = nextSession.state;
       this.view.resetToolUiSession();
+      this.view.clearFooterNotice();
       this.startLocalUiSession();
       this.addSessionIdentityMessage();
       this.followSession();
@@ -1523,37 +1523,30 @@ export class SessionChatController {
 
   private onSdkEphemeral(message: SessionProtocolEphemeralMessage): void {
     const event = message.event;
-    switch (event.type) {
-      case "feedback.notice":
-        this.view.showFooterNotice(event.title, event.tone, event.durationMs);
-        return;
-      case "timeline.item":
-        this.ephemeralTimelineItems.set(event.item.id, event.item);
-        this.syncRenderedHistory(this.snapshot);
-        return;
-      case "ephemeral-agent.thread-update":
-        return;
+    if (event.type === "feedback.notice") {
+      this.view.showFooterNotice(event.title, event.tone, event.durationMs);
     }
   }
 
-  private onSessionChange({ previous, cause }: TauSdkSessionChange): void {
+  private onSessionChange(change: TauSdkSessionChange): void {
+    const { previous } = change;
     const before = mainAgent(previous);
     const current = mainAgent(this.snapshot);
-    const resync = cause.type === "resync";
-    const invalidatesSpeech = resync || (cause.type === "compaction" && current !== before);
+    const resync = change.type === "resync";
+    const invalidatesSpeech =
+      resync ||
+      change.events.some(
+        (event) => event.type === "context.compacted" && event.agentId === current.id,
+      );
     if (invalidatesSpeech) this.pendingAutoSpeak = undefined;
-    if (resync) {
-      this.ephemeralTimelineItems.clear();
-      this.syncRenderedHistory(this.snapshot);
-    } else if (current !== before) {
-      this.syncChangedItems(before, current);
+    if (resync) this.view.clearFooterNotice();
+    if (resync || current !== before) {
+      this.syncRenderedHistory(resync ? undefined : before);
       this.updateStreamingStateFromSnapshot(this.snapshot);
     }
     if (
       resync ||
-      Object.values(this.snapshot.agents).some(
-        (agent) => agent.parentId !== null && previous.agents[agent.id]?.worker !== agent.worker,
-      )
+      change.events.some((event) => "agentId" in event && event.agentId !== current.id)
     ) {
       this.syncSubagentUi();
     }
@@ -1562,9 +1555,7 @@ export class SessionChatController {
       if (before.lifecycle !== "running" && current.lifecycle === "running") {
         this.pendingAutoSpeak = undefined;
         this.speakTask?.abortController.abort();
-        this.lastAutoSpeakMessageId = current.messages.findLast(
-          (entry) => isAssistantMessage(entry.message) && entry.state === "committed",
-        )?.id;
+        this.lastAutoSpeakMessageId = lastAssistantEntry(current)?.id;
       }
       if (
         before.lifecycle === "running" &&
@@ -1576,145 +1567,93 @@ export class SessionChatController {
     }
   }
 
-  private syncChangedItems(before: SessionProtocolAgent, current: SessionProtocolAgent): void {
+  private syncRenderedHistory(previous?: SessionProtocolNativeAgent): void {
+    const agent = mainAgent(this.snapshot);
     if (
-      before.timeline.items !== current.timeline.items &&
-      before.timeline.items.some((item, index) => item.id !== current.timeline.items[index]?.id)
+      previous &&
+      agent.timeline.items === previous.timeline.items &&
+      agent.windows === previous.windows
     ) {
-      // A discarded streaming tool also removes its timeline items.
-      this.syncRenderedHistory(this.snapshot);
-      return;
-    }
-    const messages = new Map<string, SessionProtocolMessage>();
-    if (current.messages !== before.messages) {
-      for (const [index, message] of current.messages.entries()) {
-        const previous = before.messages[index];
-        if (
-          message.message !== previous?.message ||
-          message.state !== previous.state ||
-          message.id !== previous.id
-        ) {
-          messages.set(message.id, message);
-        }
+      if (agent.draft && agent.draft !== previous.draft) {
+        this.view.updateAssistantMessage(
+          this.getViewMessageId(agent.draft.id),
+          draftModel(agent.draft),
+        );
       }
-    }
-    const tools = new Set<string>();
-    if (before.tools !== current.tools) {
-      for (const tool of Object.values(current.tools)) {
-        if (tool !== before.tools[tool.id]) tools.add(tool.id);
-      }
-    }
-    if (before.facets !== current.facets) {
-      for (const facet of Object.values(current.facets)) {
-        if (facet !== before.facets[facet.id] && facet.subject.type === "tool")
-          tools.add(facet.subject.id);
-      }
-    }
-    if (before.timeline.items !== current.timeline.items || tools.size) {
-      for (const [index, item] of current.timeline.items.entries()) {
-        const appended = index >= before.timeline.items.length;
-        if (item.type === "message" && appended) {
-          const message =
-            messages.get(item.messageId) ??
-            current.messages.find((entry) => entry.id === item.messageId);
-          if (message) this.syncProtocolMessage(message);
-          messages.delete(item.messageId);
-        } else if (item.type === "tool" && (appended || tools.has(item.toolId))) {
-          const tool = current.tools[item.toolId];
-          if (tool)
-            this.upsertRenderedMessage(item.id, {
+      if (agent.tools !== previous.tools || agent.facets !== previous.facets) {
+        for (const item of agent.timeline.items) {
+          if (item.type !== "tool") continue;
+          const tool = agent.tools[item.toolId]!;
+          if (toolChanged(previous, agent, tool)) {
+            this.view.updateMessage(this.getViewMessageId(item.id), {
               type: "tool",
               tool: buildToolUiModel(this.snapshot, tool),
             });
-        } else if (item.type === "notice" && appended) {
-          this.upsertRenderedMessage(item.id, {
-            type: "transcript_notice",
-            title: item.notice.presentation.title,
-            ...(item.notice.presentation.content
-              ? { content: item.notice.presentation.content }
-              : {}),
-            tone: item.notice.severity === "error" ? "error" : "default",
-          });
+          }
         }
       }
-    }
-    for (const message of messages.values()) this.syncProtocolMessage(message);
-  }
-
-  private syncProtocolMessage(message: SessionProtocolMessage): void {
-    if (this.isLocalCommandOutput(message.id) || !this.isMessageProjected(message.id)) {
-      this.removeProtocolMessage(message.id);
       return;
     }
 
-    const model = this.buildProtocolMessageModel(message);
-    if (model) {
-      this.upsertRenderedMessage(message.id, model);
-    } else {
-      this.removeRenderedProtocolItems([message.id]);
-    }
-
-    const outcomeNotice = getMessageOutcomeNotice(message);
-    const outcomeNoticeId = `presentation:failure:${message.id}`;
-    const interruptionNoticeId = `presentation:interruption:${message.id}`;
-    if (outcomeNotice) {
-      this.upsertRenderedMessage(outcomeNotice.id, {
-        type: "transcript_notice",
-        title: outcomeNotice.title,
-        ...(outcomeNotice.content ? { content: outcomeNotice.content } : {}),
-        tone: outcomeNotice.severity === "error" ? "error" : "default",
-      });
-    }
-    if (outcomeNotice?.id !== outcomeNoticeId) {
-      this.removeRenderedProtocolItems([outcomeNoticeId]);
-    }
-    if (outcomeNotice?.id !== interruptionNoticeId) {
-      this.removeRenderedProtocolItems([interruptionNoticeId]);
-    }
-  }
-
-  private removeProtocolMessage(messageId: string): void {
-    this.removeRenderedProtocolItems([
-      messageId,
-      `presentation:failure:${messageId}`,
-      `presentation:interruption:${messageId}`,
-    ]);
-  }
-
-  private upsertRenderedMessage(protocolId: string, model: ChatMessageModel): void {
-    const viewMessageId = this.getViewMessageId(protocolId);
-    if (this.renderedMessageIds.includes(viewMessageId)) {
-      if (model.type === "assistant" || model.type === "assistant_partial") {
-        this.view.updateAssistantMessage(viewMessageId, model);
-      } else {
-        this.view.updateMessage(viewMessageId, model);
+    const entries = new Map(allEntries(agent).map((entry) => [entry.id, entry]));
+    let index = 0;
+    const render = (id: string, build: () => ChatMessageModel | undefined, changed = false) => {
+      const viewId = this.getViewMessageId(id);
+      const existing = this.renderedMessageIds[index] === viewId;
+      if (existing && previous && !changed) {
+        index++;
+        return;
       }
-      return;
+      const model = build();
+      if (!model) return;
+      // A discarded preview or a newly inserted outcome can shift the remaining rows.
+      if (!existing) {
+        if (index < this.renderedMessageIds.length)
+          this.view.removeMessages(this.renderedMessageIds.splice(index));
+        this.renderedMessageIds.push(this.view.addMessage(model, viewId));
+      } else if (model.type === "assistant" || model.type === "assistant_partial") {
+        this.view.updateAssistantMessage(viewId, model);
+      } else {
+        this.view.updateMessage(viewId, model);
+      }
+      index++;
+    };
+    for (const item of agent.timeline.items) {
+      if (item.type === "message") {
+        const { draft } = agent;
+        if (draft?.id === item.messageId) {
+          // Even an empty draft holds its position ahead of any streaming tools.
+          render(item.messageId, () => draftModel(draft), draft !== previous?.draft);
+          continue;
+        }
+        if (this.isLocalCommandOutput(item.messageId)) continue;
+        const entry = entries.get(item.messageId)!;
+        const message = entry.message;
+        if (message.role === "toolResult" && agent.tools[message.toolCallId]) continue;
+        render(entry.id, () => buildHistoryMessageModel(message), previous?.draft?.id === entry.id);
+        if (message.role === "assistant") {
+          const notice = getMessageOutcomeNotice(message);
+          if (notice) render(`presentation:outcome:${entry.id}`, () => notice);
+        }
+      } else if (item.type === "tool") {
+        const tool = agent.tools[item.toolId]!;
+        render(
+          item.id,
+          () => ({ type: "tool", tool: buildToolUiModel(this.snapshot, tool) }),
+          !previous || toolChanged(previous, agent, tool),
+        );
+      } else if (item.type === "notice") {
+        const { title, content, severity } = item.notice;
+        render(item.id, () => ({
+          type: "transcript_notice",
+          title,
+          ...(content ? { content } : {}),
+          tone: severity === "error" ? "error" : "default",
+        }));
+      }
     }
-    this.renderedMessageIds.push(this.view.addMessage(model, viewMessageId));
-  }
-
-  private removeRenderedProtocolItems(protocolIds: string[]): void {
-    this.removeRenderedMessages(
-      protocolIds.flatMap((id) => {
-        const viewMessageId = this.viewMessageIds.get(id);
-        return viewMessageId ? [viewMessageId] : [];
-      }),
-    );
-  }
-
-  private removeRenderedMessages(ids: string[]): void {
-    const idsToRemove = ids.filter((id) => this.renderedMessageIds.includes(id));
-    if (idsToRemove.length === 0) {
-      return;
-    }
-    const idSet = new Set(idsToRemove);
-    this.renderedMessageIds.splice(
-      0,
-      this.renderedMessageIds.length,
-      ...this.renderedMessageIds.filter((id) => !idSet.has(id)),
-    );
-    this.view.removeMessages(idsToRemove);
+    if (index < this.renderedMessageIds.length)
+      this.view.removeMessages(this.renderedMessageIds.splice(index));
   }
 
   private getViewMessageId(protocolId: string): string {
@@ -1734,31 +1673,6 @@ export class SessionChatController {
     return viewId;
   }
 
-  private renderSnapshot(snapshot: SessionProtocolSnapshot): void {
-    for (const item of getRenderableTimelineItems(snapshot, this.ephemeralTimelineItems.values())) {
-      const viewMessageId = this.getViewMessageId(item.id);
-      if (item.type === "notice") {
-        this.renderedMessageIds.push(
-          this.view.addMessage(
-            {
-              type: "transcript_notice",
-              title: item.title,
-              ...(item.content ? { content: item.content } : {}),
-              tone: item.severity === "error" ? "error" : "default",
-            },
-            viewMessageId,
-          ),
-        );
-      } else if (item.type === "tool") {
-        this.renderedMessageIds.push(
-          this.view.addMessage({ type: "tool", tool: item.model }, viewMessageId),
-        );
-      } else {
-        this.renderProtocolMessage(item.message, viewMessageId);
-      }
-    }
-  }
-
   private hydrateRunningSnapshotState(): void {
     if (mainAgent(this.snapshot).lifecycle !== "running") {
       return;
@@ -1767,99 +1681,6 @@ export class SessionChatController {
     this.isStreaming = true;
     this.startTurnTimer();
     this.view.startWorkingIcon();
-  }
-
-  private renderProtocolMessage(message: SessionProtocolMessage, viewMessageId: string): void {
-    const model = this.buildProtocolMessageModel(message);
-    if (!model) {
-      return;
-    }
-
-    this.renderedMessageIds.push(this.view.addMessage(model, viewMessageId));
-  }
-
-  private syncRenderedHistory(snapshot: SessionProtocolSnapshot): void {
-    const items = getRenderableTimelineItems(snapshot, this.ephemeralTimelineItems.values());
-    const snapshotIds = new Set(items.map((item) => this.getViewMessageId(item.id)));
-    const staleIds = this.renderedMessageIds.filter((id) => !snapshotIds.has(id));
-    if (staleIds.length > 0) {
-      this.view.removeMessages(staleIds);
-    }
-
-    const renderedIds = new Set(this.renderedMessageIds);
-    this.renderedMessageIds.splice(
-      0,
-      this.renderedMessageIds.length,
-      ...this.renderedMessageIds.filter((id) => snapshotIds.has(id)),
-    );
-
-    for (const item of items) {
-      const viewMessageId = this.getViewMessageId(item.id);
-      if (item.type === "message" && this.isLocalCommandOutput(item.id)) {
-        if (!renderedIds.has(viewMessageId)) {
-          this.renderedMessageIds.push(viewMessageId);
-        }
-        continue;
-      }
-
-      const model =
-        item.type === "notice"
-          ? {
-              type: "transcript_notice" as const,
-              title: item.title,
-              ...(item.content ? { content: item.content } : {}),
-              tone: item.severity === "error" ? ("error" as const) : ("default" as const),
-            }
-          : item.type === "tool"
-            ? ({ type: "tool" as const, tool: item.model } as const)
-            : this.buildProtocolMessageModel(item.message);
-      if (!model) {
-        continue;
-      }
-
-      if (renderedIds.has(viewMessageId)) {
-        if (model.type === "assistant") {
-          this.view.updateAssistantMessage(viewMessageId, model);
-        } else {
-          this.view.updateMessage(viewMessageId, model);
-        }
-      } else {
-        this.renderedMessageIds.push(this.view.addMessage(model, viewMessageId));
-      }
-    }
-
-    this.updateStreamingStateFromSnapshot(snapshot);
-  }
-
-  private buildProtocolMessageModel(message: SessionProtocolMessage): ChatMessageModel | undefined {
-    if (message.message.role === "system") {
-      return undefined;
-    }
-
-    if (message.message.role === "assistant" && !isAssistantMessage(message.message)) {
-      const partial = assistantPartialFromProtocolMessage(message);
-      if (!partial.text && !partial.thinking) {
-        return undefined;
-      }
-      return {
-        type: "assistant_partial",
-        text: partial.text,
-        thinking: partial.thinking,
-      };
-    }
-
-    if (
-      message.message.role === "toolResult" &&
-      mainAgent(this.snapshot).tools[(message.message as ToolResultMessage).toolCallId]
-    ) {
-      return undefined;
-    }
-
-    if (isCoreMessage(message.message)) {
-      return buildHistoryMessageModel(message.message);
-    }
-
-    return undefined;
   }
 
   private setProgramStatus(state: typeof this.programStatus): void {
@@ -1880,16 +1701,15 @@ export class SessionChatController {
       this.setProgramStatus("working");
       return;
     }
-    if (previous && this.programStatus !== "working") return;
+    if (
+      previous &&
+      this.programStatus !== "working" &&
+      mainAgent(previous).execution?.revision === agent.execution?.revision
+    )
+      return;
     const reason = agent.idleReason;
     if (reason?.status === "failed" || reason?.status === "blocked") {
-      const last = agent.messages.findLast((entry) => entry.message.role === "assistant");
-      if (
-        reason.status === "blocked" ||
-        !last ||
-        !isAssistantMessage(last.message) ||
-        last.message.stopReason !== "error"
-      ) {
+      if (reason.status === "blocked" || this.getLastAssistantMessage()?.stopReason !== "error") {
         this.view.addTranscriptNotice("failed to run assistant", "error", [reason.message]);
       }
       this.setProgramStatus("error");
@@ -1904,10 +1724,6 @@ export class SessionChatController {
       return;
     }
     this.finishObservedSessionTurn();
-  }
-
-  private isMessageProjected(messageId: string): boolean {
-    return isMessageInTimeline(this.snapshot, messageId);
   }
 
   private syncSubagentUi(): void {
@@ -1990,7 +1806,6 @@ export class SessionChatController {
   private startLocalUiSession(): void {
     this.renderSegment += 1;
     this.viewMessageIds.clear();
-    this.ephemeralTimelineItems.clear();
     this.hiddenCommandKeys.clear();
     this.renderedMessageIds.splice(0);
     this.view.addMessage({ type: "session_divider", label: "new session" });
@@ -2016,9 +1831,8 @@ export class SessionChatController {
       return;
     }
 
-    const currentIndex = personas.findIndex(
-      (persona) => persona.id.toLowerCase() === this.snapshot.settings.personaId.toLowerCase(),
-    );
+    const current = mainAgent(this.snapshot).settings.personaId.toLowerCase();
+    const currentIndex = personas.findIndex((persona) => persona.id.toLowerCase() === current);
     const next = personas[(currentIndex + 1 + personas.length) % personas.length]!;
     await this.setPersona(next.id);
   }
@@ -2030,7 +1844,7 @@ export class SessionChatController {
         await this.session.setAutoCompactThreshold(threshold);
       }
       this.view.addTranscriptNotice("auto-compact", "default", [
-        formatAutoCompactThreshold(this.snapshot.settings),
+        formatAutoCompactThreshold(mainAgent(this.snapshot).settings),
         ...(threshold !== undefined
           ? ["the agent checks this threshold before the next model call."]
           : []),
@@ -2043,8 +1857,8 @@ export class SessionChatController {
   }
 
   private async cycleReasoningLevel(): Promise<void> {
-    const allowed = this.getAllowedReasoningLevels(this.getCurrentPersonaSnapshot());
-    const current = (this.snapshot.settings.reasoning ?? allowed[0]!) as ReasoningEffort;
+    const allowed = this.getAllowedReasoningLevels();
+    const current = mainAgent(this.snapshot).settings.reasoning ?? allowed[0]!;
     const index = allowed.indexOf(current);
     const next = allowed[(index + 1) % allowed.length] ?? allowed[0]!;
 
@@ -2057,23 +1871,11 @@ export class SessionChatController {
     }
   }
 
-  private getAllowedReasoningLevels(
-    persona: SessionProtocolSnapshot["catalog"]["personas"][number] | undefined,
-  ): ReasoningEffort[] {
-    if (!this.snapshot.bootstrap.model.reasoning) {
-      return ["none"];
-    }
-
-    const raw = persona?.allowedReasoningLevels;
-    if (!raw || raw.length === 0) {
-      return REASONING_LEVELS;
-    }
-
-    const normalized = raw.filter((level): level is ReasoningEffort =>
-      REASONING_LEVELS.includes(level as ReasoningEffort),
-    );
-    const unique = [...new Set(normalized)];
-    return unique.length ? unique : REASONING_LEVELS;
+  private getAllowedReasoningLevels(): ReasoningEffort[] {
+    const { model, policy } = mainAgent(this.snapshot);
+    if (!model.reasoning) return ["none"];
+    const levels = policy.allowedReasoningLevels;
+    return levels?.length ? [...new Set(levels)] : REASONING_LEVELS;
   }
 
   private async setPersona(rawId: string): Promise<void> {
@@ -2103,7 +1905,7 @@ export class SessionChatController {
       await this.session.setPersona(persona.id);
       this.refreshStatus();
       this.view.showFooterNotice(
-        `switched to ${persona.label} (${this.snapshot.bootstrap.model.id})`,
+        `switched to ${persona.label} (${mainAgent(this.snapshot).model.id})`,
         "default",
       );
     } catch (error) {
@@ -2140,8 +1942,11 @@ export class SessionChatController {
   }
 
   private async reloadContent(): Promise<void> {
-    if (this.isSessionOperationActive()) {
-      this.view.showFooterNotice("cannot reload while a session turn is running", "default");
+    if (
+      this.isSessionOperationActive() ||
+      Object.values(this.snapshot.agents).some((agent) => agent.lifecycle === "running")
+    ) {
+      this.view.showFooterNotice("wait for all agents to become idle before reloading", "default");
       return;
     }
 
@@ -2190,9 +1995,7 @@ export class SessionChatController {
     }
     const next = enabled ?? !this.autoSpeak;
     if (next && !this.autoSpeak) {
-      this.lastAutoSpeakMessageId = mainAgent(this.snapshot).messages.findLast((entry) =>
-        isAssistantMessage(entry.message),
-      )?.id;
+      this.lastAutoSpeakMessageId = lastAssistantEntry(mainAgent(this.snapshot))?.id;
     }
     this.autoSpeak = next;
     if (!this.autoSpeak) {
@@ -2205,11 +2008,8 @@ export class SessionChatController {
 
   private queueAutoSpeak(): void {
     if (!this.autoSpeak) return;
-    const entry = mainAgent(this.snapshot).messages.findLast((entry) =>
-      isAssistantMessage(entry.message),
-    );
-    if (!entry || entry.id === this.lastAutoSpeakMessageId || !isAssistantMessage(entry.message))
-      return;
+    const entry = lastAssistantEntry(mainAgent(this.snapshot));
+    if (!entry || entry.id === this.lastAutoSpeakMessageId) return;
     this.lastAutoSpeakMessageId = entry.id;
     if (entry.message.stopReason === "stop" || entry.message.stopReason === "length") {
       this.pendingAutoSpeak = entry.message;
@@ -2327,6 +2127,7 @@ export class SessionChatController {
   private refreshStatus(): void {
     this.drainAutoSpeak();
     const activityLabel = this.getActivityLabel();
+    const { policy, settings } = mainAgent(this.snapshot);
     this.view.updateStatus({
       footer: activityLabel
         ? { type: "activity", label: activityLabel }
@@ -2341,13 +2142,9 @@ export class SessionChatController {
         ...(this.listenRecording
           ? { mode: "recording", recordingStyle: this.listenRecording.cleanupStyle }
           : { mode: this.getInputMode() }),
-        personaName: this.getCurrentPersonaSnapshot()?.label ?? this.snapshot.settings.personaId,
-        reasoningLabel: this.snapshot.settings.reasoning ?? "none",
-        reasoning:
-          this.snapshot.settings.reasoning === undefined ||
-          this.snapshot.settings.reasoning === "none"
-            ? undefined
-            : this.snapshot.settings.reasoning,
+        personaName: policy.personaLabel,
+        reasoningLabel: settings.reasoning ?? "none",
+        reasoning: settings.reasoning === "none" ? undefined : settings.reasoning,
       },
     });
   }
@@ -2369,37 +2166,32 @@ export class SessionChatController {
   }
 
   private hasRunningCompactionOperation(snapshot: SessionProtocolSnapshot): boolean {
-    return mainAgent(snapshot).timeline.items.some((item) => {
-      if (item.type !== "operation") {
-        return false;
-      }
-      const operation = mainAgent(snapshot).operations[item.operationId];
-      return (
-        operation?.status === "running" &&
-        (operation.kind === "auto-compaction" || operation.kind === "manual-compaction")
-      );
-    });
+    return Object.values(mainAgent(snapshot).operations).some(
+      (operation) =>
+        operation.status === "running" &&
+        (operation.kind === "autoCompaction" || operation.kind === "manualCompaction"),
+    );
   }
 
   private getContextUsageString(): string {
-    const current = mainAgent(this.snapshot).messages.findLast(
-      (entry) => entry.modelVisible && isAssistantMessage(entry.message),
-    );
-    const last = current && isAssistantMessage(current.message) ? current.message : undefined;
-    const windowTokens = last
-      ? this.getContextWindowForLastTurn(last)
-      : this.getBootstrapContextWindow();
-    const { input, read, write, output } = this.getSessionUsageTotals();
+    const { model, usage, settings } = mainAgent(this.snapshot);
+    const {
+      input,
+      cacheRead: read,
+      cacheWrite: write,
+      output,
+      contextWindowUsageTokens,
+      contextWindow: windowTokens,
+    } = usage;
     const stats = `↑${formatFooterTokenCount(input)} ↓${formatFooterTokenCount(output)} r${formatFooterTokenCount(read)} w${formatFooterTokenCount(write)}`;
-    const contextWindowUsageTokens = getAssistantContextWindowUsage(last);
     const percent = windowTokens > 0 ? (contextWindowUsageTokens / windowTokens) * 100 : 0;
     const percentStr = `${formatAdaptiveNumber(percent, 1, 3)}%`;
     const threshold =
-      this.snapshot.settings.autoCompactThresholdTokens === null &&
-      this.snapshot.settings.effectiveAutoCompactThresholdTokens >=
-        getEffectiveAutoCompactThresholdTokens(this.snapshot.bootstrap.model.contextWindow, null)
+      settings.autoCompactThresholdTokens === null &&
+      settings.effectiveAutoCompactThresholdTokens >=
+        getEffectiveAutoCompactThresholdTokens(model.contextWindow, null)
         ? ""
-        : ` (${formatTokenWindow(this.snapshot.settings.effectiveAutoCompactThresholdTokens)})`;
+        : ` (${formatTokenWindow(settings.effectiveAutoCompactThresholdTokens)})`;
     return `${stats} · ${percentStr}/${formatTokenWindow(windowTokens)}${threshold}`;
   }
 
@@ -2437,48 +2229,7 @@ export class SessionChatController {
   }
 
   private getLastAssistantMessage(): AssistantMessage | undefined {
-    for (let index = mainAgent(this.snapshot).messages.length - 1; index >= 0; index -= 1) {
-      const message = mainAgent(this.snapshot).messages[index]?.message;
-      if (isAssistantMessage(message)) {
-        return message;
-      }
-    }
-    return undefined;
-  }
-
-  private getSessionUsageTotals(): {
-    input: number;
-    read: number;
-    write: number;
-    output: number;
-  } {
-    let input = 0;
-    let read = 0;
-    let write = 0;
-    let output = 0;
-    for (const entry of mainAgent(this.snapshot).messages) {
-      if (!isAssistantMessage(entry.message)) {
-        continue;
-      }
-      input += entry.message.usage?.input ?? 0;
-      read += entry.message.usage?.cacheRead ?? 0;
-      write += entry.message.usage?.cacheWrite ?? 0;
-      output += entry.message.usage?.output ?? 0;
-    }
-    return { input, read, write, output };
-  }
-
-  private getContextWindowForLastTurn(message: AssistantMessage): number {
-    const usage = message.usage as AssistantMessage["usage"] & {
-      contextWindow?: unknown;
-    };
-    return typeof usage.contextWindow === "number" && Number.isFinite(usage.contextWindow)
-      ? usage.contextWindow
-      : this.getBootstrapContextWindow();
-  }
-
-  private getBootstrapContextWindow(): number {
-    return this.snapshot.bootstrap.model.contextWindow ?? 0;
+    return lastAssistantEntry(mainAgent(this.snapshot))?.message;
   }
 
   private getFooterCwdLabel(): string {
@@ -2494,14 +2245,11 @@ export class SessionChatController {
   }
 
   private getContextFilePaths(): string[] {
-    const systemPrompt = mainAgent(this.snapshot).messages.find(
-      (entry) => entry.modelVisible && entry.message.role === "system",
-    )?.message.content;
-    if (typeof systemPrompt !== "string") {
-      return [];
-    }
-
-    return [...new Set(listProjectInstructionFiles(systemPrompt).filter(Boolean))];
+    return [
+      ...new Set(
+        listProjectInstructionFiles(mainAgent(this.snapshot).prompt.environment).filter(Boolean),
+      ),
+    ];
   }
 
   private async exportLastAssistantResponse(): Promise<void> {
@@ -2516,13 +2264,12 @@ export class SessionChatController {
       ]);
       return;
     }
-    const entry = mainAgent(this.snapshot).messages.findLast(
-      (entry) =>
-        entry.state === "committed" &&
-        isAssistantMessage(entry.message) &&
-        (entry.message.stopReason === "stop" || entry.message.stopReason === "length"),
+    const entry = allEntries(mainAgent(this.snapshot)).findLast(
+      ({ message }) =>
+        message.role === "assistant" &&
+        (message.stopReason === "stop" || message.stopReason === "length"),
     );
-    if (!entry || !isAssistantMessage(entry.message)) {
+    if (entry?.message.role !== "assistant") {
       this.view.showFooterNotice("no completed response to export", "default");
       return;
     }
@@ -2663,7 +2410,7 @@ export class SessionChatController {
     });
     const bridge = new DiffReviewBridge({
       snapshot,
-      contextWindow: sessionSnapshot.bootstrap.model.contextWindow,
+      contextWindow: mainAgent(sessionSnapshot).model.contextWindow,
       submitThreadMessage: (options) =>
         session.submitEphemeralThread({
           contextId: ephemeral.contextId,
@@ -2716,7 +2463,7 @@ export class SessionChatController {
     review: DiffReviewReturnedReview,
     session: TauSdkSession,
   ): Promise<void> {
-    const clientKey = `diff-review-${randomUUID()}`;
+    const clientKey = randomUUID();
     try {
       await session.send(formatDiffReviewUserMessage(review), { mode: "record", clientKey });
     } catch (error) {
@@ -2773,14 +2520,6 @@ export class SessionChatController {
   private isSingleLineInput(text: string): boolean {
     return !/[\r\n]/.test(text);
   }
-
-  private getCurrentPersonaSnapshot():
-    | SessionProtocolSnapshot["catalog"]["personas"][number]
-    | undefined {
-    return this.snapshot.catalog.personas.find(
-      (persona) => persona.id.toLowerCase() === this.snapshot.settings.personaId.toLowerCase(),
-    );
-  }
 }
 
 function formatSessionError(error: unknown): string {
@@ -2798,149 +2537,48 @@ function formatSessionError(error: unknown): string {
   return cause && cause !== message ? `${message}: ${cause}` : message;
 }
 
-type RenderableTimelineItem =
-  | { type: "message"; id: string; message: SessionProtocolMessage }
-  | { type: "tool"; id: string; model: ToolUiModel }
-  | {
-      type: "notice";
-      id: string;
-      severity: "info" | "warn" | "error";
-      title: string;
-      content?: string[];
-    };
-
-function getRenderableTimelineItems(
-  snapshot: SessionProtocolSnapshot,
-  ephemeralItems: Iterable<SessionProtocolTimelineItem>,
-): RenderableTimelineItem[] {
-  const messagesById = new Map(
-    mainAgent(snapshot).messages.map((message) => [message.id, message]),
+function lastAssistantEntry(agent: SessionProtocolNativeAgent) {
+  return allEntries(agent).findLast(
+    (entry): entry is SessionProtocolMessage & { message: AssistantMessage } =>
+      entry.message.role === "assistant",
   );
-  const items = [...mainAgent(snapshot).timeline.items, ...ephemeralItems].sort(
-    (left, right) => left.sequence - right.sequence,
-  );
-
-  return items.flatMap((item): RenderableTimelineItem[] => {
-    if (item.type === "notice") {
-      return [
-        {
-          type: "notice",
-          id: item.id,
-          severity: item.notice.severity,
-          title: item.notice.presentation.title,
-          ...(item.notice.presentation.content
-            ? { content: item.notice.presentation.content }
-            : {}),
-        },
-      ];
-    }
-    if (item.type === "message") {
-      const message = messagesById.get(item.messageId);
-      if (!message) {
-        return [];
-      }
-      const outcomeNotice = getMessageOutcomeNotice(message);
-      return [
-        { type: "message", id: message.id, message },
-        ...(outcomeNotice ? [outcomeNotice] : []),
-      ];
-    }
-    if (item.type === "tool") {
-      const tool = mainAgent(snapshot).tools[item.toolId];
-      return tool ? [{ type: "tool", id: item.id, model: buildToolUiModel(snapshot, tool) }] : [];
-    }
-    return [];
-  });
 }
 
-function getMessageOutcomeNotice(
-  message: SessionProtocolMessage,
-): Extract<RenderableTimelineItem, { type: "notice" }> | undefined {
-  if (!isAssistantMessage(message.message)) {
-    return undefined;
-  }
-  if (message.message.stopReason === "error") {
-    const afterToolExecution = message.message.content.some(
-      (content) => content.type === "toolCall",
-    );
+function getMessageOutcomeNotice(message: AssistantMessage): ChatMessageModel | undefined {
+  if (message.stopReason === "error") {
     return {
-      type: "notice",
-      id: `presentation:failure:${message.id}`,
-      severity: "error",
-      title: afterToolExecution
+      type: "transcript_notice",
+      tone: "error",
+      title: message.content.some((content) => content.type === "toolCall")
         ? "model request failed after tool execution"
         : "model request failed",
-      content: [message.message.errorMessage ?? "the model provider returned an unknown error"],
+      content: [message.errorMessage ?? "the model provider returned an unknown error"],
     };
   }
-  if (message.state === "interrupted") {
-    return {
-      type: "notice",
-      id: `presentation:interruption:${message.id}`,
-      severity: "info",
-      title: "assistant turn interrupted",
-    };
+  if (message.stopReason === "aborted") {
+    return { type: "transcript_notice", tone: "default", title: "assistant turn interrupted" };
   }
   return undefined;
 }
 
-function isMessageInTimeline(snapshot: SessionProtocolSnapshot, messageId: string): boolean {
-  return mainAgent(snapshot).timeline.items.some(
-    (item) => item.type === "message" && item.messageId === messageId,
-  );
-}
-
-function assistantPartialFromProtocolMessage(message: SessionProtocolMessage): {
-  text: string;
-  thinking: string;
-} {
-  if (message.message.role !== "assistant") {
-    return { text: "", thinking: "" };
-  }
-
+function draftModel(draft: SessionProtocolDraft) {
   let text = "";
   const thinking: string[] = [];
-  for (const content of message.message.content) {
-    if (content.type === "text") {
-      text += content.text;
-    }
-    if (content.type === "thinking") {
-      thinking.push(content.thinking);
-    }
+  for (const content of draft.message.content) {
+    if (content.type === "text") text += content.text;
+    if (content.type === "thinking") thinking.push(content.thinking);
   }
-  return { text, thinking: thinking.join("\n\n") };
+  return { type: "assistant_partial" as const, text, thinking: thinking.join("\n\n") };
 }
 
-function isAssistantMessage(
-  message: SessionProtocolMessage["message"] | undefined,
-): message is AssistantMessage {
+function toolChanged(
+  previous: SessionProtocolNativeAgent,
+  current: SessionProtocolNativeAgent,
+  tool: SessionProtocolToolRun,
+): boolean {
   return (
-    message?.role === "assistant" &&
-    "usage" in message &&
-    "api" in message &&
-    typeof message.stopReason === "string"
-  );
-}
-
-function getAssistantContextWindowUsage(message: AssistantMessage | undefined): number {
-  if (!message?.usage) {
-    return 0;
-  }
-  const usage = message.usage as AssistantMessage["usage"] & {
-    contextWindowUsageTokens?: unknown;
-  };
-  if (
-    typeof usage.contextWindowUsageTokens === "number" &&
-    Number.isFinite(usage.contextWindowUsageTokens)
-  ) {
-    return usage.contextWindowUsageTokens;
-  }
-
-  return (
-    (message.usage.input ?? 0) +
-    (message.usage.cacheRead ?? 0) +
-    (message.usage.cacheWrite ?? 0) +
-    (message.usage.output ?? 0)
+    previous.tools[tool.id] !== tool ||
+    tool.facetIds.some((id) => previous.facets[id] !== current.facets[id])
   );
 }
 
@@ -2964,21 +2602,6 @@ function formatContextFileReloadSummary(count: number): string[] {
   return [`${count} context file${count === 1 ? "" : "s"}`];
 }
 
-function isCoreMessage(
-  message: SessionProtocolMessage["message"],
-): message is Exclude<Message, { role: "system" }> {
-  switch (message.role) {
-    case "user":
-      return typeof message.content === "string" || Array.isArray(message.content);
-    case "assistant":
-      return isAssistantMessage(message);
-    case "toolResult":
-      return true;
-    default:
-      return false;
-  }
-}
-
 const RECOVERED_TOOL_ACTION_LABELS = {
   preparing: "preparing",
   queued: "queued",
@@ -2993,12 +2616,15 @@ function buildToolUiModel(
   snapshot: SessionProtocolSnapshot,
   tool: SessionProtocolToolRun,
 ): ToolUiModel {
-  const facet = Object.values(mainAgent(snapshot).facets).find(
-    (candidate) =>
-      candidate.kind === "tau.tool-ui-events" &&
-      candidate.subject.type === "tool" &&
-      candidate.subject.id === tool.id,
-  );
+  const { facets } = mainAgent(snapshot);
+  const facet = tool.facetIds
+    .map((id) => facets[id])
+    .find(
+      (candidate) =>
+        candidate?.kind === "tau.tool-ui-events" &&
+        candidate.subject.type === "tool" &&
+        candidate.subject.id === tool.id,
+    );
   return {
     toolCallId: tool.toolCallId,
     status: tool.status,
@@ -3009,7 +2635,7 @@ function buildToolUiModel(
 function getToolPresentation(
   snapshot: SessionProtocolSnapshot,
   tool: SessionProtocolToolRun,
-  facet: SessionProtocolAgent["facets"][string] | undefined,
+  facet: SessionProtocolNativeAgent["facets"][string] | undefined,
 ) {
   if (facet?.kind !== "tau.tool-ui-events" || facet.version !== TOOL_UI_FACET_VERSION) {
     return buildRecoveredToolPresentation(snapshot, tool);
@@ -3051,13 +2677,10 @@ function getRecoveredToolResult(
     return undefined;
   }
 
-  const resultEntry = tool.resultMessageId
-    ? mainAgent(snapshot).messages.find((entry) => entry.id === tool.resultMessageId)
-    : mainAgent(snapshot).messages.find(
-        (entry) =>
-          entry.message.role === "toolResult" && entry.message.toolCallId === tool.toolCallId,
-      );
-  const resultMessage = resultEntry?.message;
+  const agent = mainAgent(snapshot);
+  const resultMessage = tool.resultMessageId
+    ? allEntries(agent).find((entry) => entry.id === tool.resultMessageId)?.message
+    : agent.pendingCalls.find((pending) => pending.call.id === tool.toolCallId)?.result;
   if (resultMessage?.role === "toolResult" && resultMessage.toolCallId === tool.toolCallId) {
     const text = resultMessage.content
       .filter((block): block is { type: "text"; text: string } => block.type === "text")
@@ -3069,5 +2692,5 @@ function getRecoveredToolResult(
     }
   }
 
-  return tool.error?.trim() || tool.summary?.trim() || undefined;
+  return tool.error?.trim() || undefined;
 }

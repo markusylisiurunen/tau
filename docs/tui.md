@@ -33,7 +33,7 @@ Pressing Enter twice on an empty editor retries from the current history. Pressi
 | `/diff [git diff args]` | Review changes in the browser. |
 | `/compact` | Start a fresh context window while no turn is running. |
 | `/auto-compact [tokens\|default]` | Show or set the automatic-compaction threshold. |
-| `/reload` | Reload configuration and content from the execution environment. |
+| `/reload` | [Refresh instructions and shared resources](sessions.md#reload) with all agents idle. |
 | `/persona:<id>`, `/prompt:<id>`, `/theme:<id>` | Switch persona, fill the editor from a prompt, or switch theme for this run. |
 | `/copy-text`, `/copy-code` | Copy from the last response. |
 | `/export-response` | Send the last response to your Markdown service. |

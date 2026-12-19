@@ -1,29 +1,29 @@
-import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
-import type { IntermediateSystemMessage } from "../../protocol/system_message.js";
-import { stripTauUserMetadataFromMessage } from "../utils/user_metadata.js";
+import type { AssistantMessage, SystemMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { HistoryTextEntry } from "./types.js";
 
 export function systemHistoryEntry(
   historyEntryId: string,
-  message: IntermediateSystemMessage,
+  message: SystemMessage,
 ): HistoryTextEntry {
   return {
     id: historyEntryId,
     sourceIds: [historyEntryId],
     type: "system",
     timestamp: message.timestamp,
-    content: message.content,
+    content:
+      typeof message.content === "string"
+        ? message.content
+        : message.content.map((block) => block.text).join("\n"),
   };
 }
 
 export function userHistoryEntry(historyEntryId: string, message: UserMessage): HistoryTextEntry {
-  const stripped = stripTauUserMetadataFromMessage(message) as UserMessage;
   return {
     id: historyEntryId,
     sourceIds: [historyEntryId],
     type: "user",
     timestamp: message.timestamp,
-    content: structuredClone(stripped.content),
+    content: structuredClone(message.content),
   };
 }
 

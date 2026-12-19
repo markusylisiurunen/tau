@@ -23,10 +23,12 @@ import { createModelsPackage } from "../code_mode/models.js";
 import { createNotificationsPackage } from "../code_mode/notifications.js";
 import type { CodeModePackage } from "../code_mode/package.js";
 import { createPdfPackage } from "../code_mode/pdf.js";
+import { createTranscriptPackage } from "../code_mode/transcript.js";
 import { createWebPackage } from "../code_mode/web.js";
 import type { SessionRuntimeSettings } from "../config/index.js";
 import type { HistoryQuery } from "../history/types.js";
 import type { McpManager } from "../mcp/manager.js";
+import type { Transcript } from "../session/transcript.js";
 import { formatZodError } from "../utils/zod.js";
 import type { BashJobRegistry } from "./bash_jobs.js";
 import type { CodeJobRegistry } from "./code_jobs.js";
@@ -97,7 +99,8 @@ export function createCodeToolDefinition(options: {
   bashJobs: BashJobRegistry;
   codeJobs: CodeJobRegistry;
   history: HistoryQuery;
-  mcp: McpManager;
+  transcript: () => Transcript;
+  mcp: () => McpManager;
   notifications: NotificationInbox;
   capabilities: AgentCapabilities;
   agents?: AgentsPackageOptions;
@@ -110,6 +113,7 @@ export function createCodeToolDefinition(options: {
     createWebPackage(options.backend, options.config, capabilities.web),
     createModelsPackage(options.backend, options.config, capabilities.models),
     createHistoryPackage(options.history),
+    createTranscriptPackage(options.transcript),
     createMcpPackage(options.mcp),
   ];
   const inbox = capabilities.completionNotifications.available ? options.notifications : undefined;
@@ -125,27 +129,23 @@ export function createCodeToolDefinition(options: {
       notifications,
       { name: "@tau/agents", description: agentsPackageDescription },
     ],
-    packagesFor: (origin, jobId) => [
+    packagesFor: (jobId) => [
       ...packages,
       jobId && inbox ? createNotificationsPackage(inbox, jobId) : notifications,
       agents
-        ? createAgentsPackage(agents, capabilities, origin)
+        ? createAgentsPackage(agents, capabilities)
         : createUnavailableAgentsPackage(capabilities.delegation),
     ],
   });
 }
 
-/**
- * The `code` tool over a fixed set of packages. `packagesFor` receives the assistant message
- * that launches a program, because `@tau/agents` records it as the origin of new workers.
- */
 export function createCodeTool(options: {
   backend: ToolExecutionBackend;
   cwd: string;
   codeJobs: CodeJobRegistry;
   summaries: ReadonlyArray<{ name: string; description: string }>;
   inbox?: NotificationInbox;
-  packagesFor(origin: string, jobId?: string): CodeModePackage[];
+  packagesFor(jobId?: string): CodeModePackage[];
 }): AgentTool {
   const schema: Tool = {
     name: TOOL_NAME_CODE,
@@ -263,7 +263,7 @@ export function createCodeTool(options: {
         context.signal.throwIfAborted();
         const createRun = (jobId?: string): CodeProgramRun => ({
           program,
-          packages: options.packagesFor(context.assistantMessageId, jobId),
+          packages: options.packagesFor(jobId),
           input: args.input,
         });
         if (timeoutMs === undefined) {

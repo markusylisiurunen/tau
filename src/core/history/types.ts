@@ -82,12 +82,6 @@ export type HistoryReplicationOperation =
       sessionId: string;
       type: "append";
       entries: HistoryEntry[];
-    }
-  | {
-      id: string;
-      sessionId: string;
-      type: "truncate";
-      afterEntryId: string | null;
     };
 
 export interface HistoryQuery {

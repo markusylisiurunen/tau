@@ -3,15 +3,19 @@ import type {
   SessionProtocolClientToolCallMessage,
   SessionProtocolClientToolCancelMessage,
   SessionProtocolCreateParams,
+  SessionProtocolDeltaMessage,
   SessionProtocolInitializeParams,
   SessionProtocolPersonaOverrides,
   SessionProtocolReasoningEffort,
   SessionProtocolResultByMethod,
   SessionProtocolSampleParams,
+  SessionProtocolSnapshot,
+  SessionProtocolSubagentActivitiesMessage,
 } from "../protocol/session_protocol.js";
 import {
+  applySessionProtocolDelta,
   applySessionProtocolSubagentActivitiesMessage,
-  SESSION_PROTOCOL_VERSION,
+  mainAgent,
   validateSessionProtocolParams,
 } from "../protocol/session_protocol.js";
 import {
@@ -19,20 +23,22 @@ import {
   TauSessionClientError,
   TauTransportError,
 } from "../transport/index.js";
+import { notifyListeners } from "../transport/session_protocol_transport_helpers.js";
 import type {
   TauSdkClient,
   TauSdkClientTool,
   TauSdkClientToolContext,
   TauSdkClientToolDescribeContext,
   TauSdkClientToolExecutionEnvironment,
-  TauSdkDeltaListener,
   TauSdkEphemeralListener,
   TauSdkInitializeParams,
-  TauSdkPendingUserMessagesListener,
   TauSdkSession,
+  TauSdkSessionChange,
   TauSdkSessionClient,
   TauSdkSessionExecOptions,
-  TauSdkSessionUserMessageOptions,
+  TauSdkSessionIdleReason,
+  TauSdkSessionListener,
+  TauSdkSessionSendOptions,
   TauSdkSubagentActivitiesListener,
   TauSdkSubagentActivitiesState,
   TauSdkTransportClientOptions,
@@ -73,66 +79,25 @@ class TauSdkClientImpl implements TauSdkClient {
   private readonly unsubscribeClientTool: () => void;
   private readonly unsubscribeTransportFailure: () => void;
   private closePromise?: Promise<void>;
+  readonly closed = new AbortController();
+  readonly closeError = new TauTransportError("tau sdk client was closed");
 
   constructor(
-    private readonly transport: SessionProtocolTransport,
+    readonly transport: SessionProtocolTransport,
     private readonly clientTools: TauSdkClientTool[],
   ) {
     this.sessions = new TauSdkSessionClientImpl(this);
     this.unsubscribeClientTool = this.transport.onClientTool((message) =>
       this.handleClientTool(message),
     );
-    this.unsubscribeTransportFailure = this.transport.onFailure(() => this.abortClientTools());
+    this.unsubscribeTransportFailure = this.transport.onFailure((error) => {
+      this.closed.abort(error);
+      this.abortClientTools();
+    });
   }
 
   get ready() {
     return this.transport.ready;
-  }
-
-  subscribe(listener: TauSdkDeltaListener): () => void {
-    return this.transport.onDelta(listener);
-  }
-
-  subscribeEphemeral(listener: TauSdkEphemeralListener): () => void {
-    return this.transport.onEphemeral(listener);
-  }
-
-  subscribePendingUserMessages(listener: TauSdkPendingUserMessagesListener): () => void {
-    return this.transport.onPendingUserMessages(listener);
-  }
-
-  subscribeSubagentActivities(listener: TauSdkSubagentActivitiesListener): () => void {
-    return this.transport.onSubagentActivities(listener);
-  }
-
-  createObservedSession(sessionId: string): TauSdkSessionImpl {
-    return new TauSdkSessionImpl(this, sessionId);
-  }
-
-  createSession(
-    input: SessionProtocolCreateParams,
-  ): Promise<SessionProtocolResultByMethod["session.create"]> {
-    return this.transport.request("session.create", input);
-  }
-
-  setRetention(sessionId: string, durationMs: number | null) {
-    return this.transport.request("session.setRetention", { sessionId, durationMs });
-  }
-
-  collectSession(sessionId: string) {
-    return this.transport.request("session.collect", { sessionId });
-  }
-
-  listSessions(): Promise<SessionProtocolResultByMethod["session.list"]> {
-    return this.transport.request("session.list", {});
-  }
-
-  observeSession(sessionId: string): Promise<SessionProtocolResultByMethod["session.observe"]> {
-    return this.transport.request("session.observe", { sessionId });
-  }
-
-  unobserveSession(sessionId: string): Promise<SessionProtocolResultByMethod["session.unobserve"]> {
-    return this.transport.request("session.unobserve", { sessionId });
   }
 
   close(): Promise<void> {
@@ -141,6 +106,7 @@ class TauSdkClientImpl implements TauSdkClient {
   }
 
   private async closeClient(): Promise<void> {
+    this.closed.abort(this.closeError);
     this.unsubscribeClientTool();
     this.unsubscribeTransportFailure();
     const executions = [...this.clientToolExecutions.values()];
@@ -279,59 +245,6 @@ class TauSdkClientImpl implements TauSdkClient {
     );
   }
 
-  sendSubmit(
-    sessionId: string,
-    text: string,
-    options: TauSdkSessionUserMessageOptions,
-  ): Promise<SessionProtocolResultByMethod["session.submit"]> {
-    return this.transport.request("session.submit", {
-      sessionId,
-      text,
-      ...(options.historyEntryId === undefined ? {} : { historyEntryId: options.historyEntryId }),
-    });
-  }
-
-  sendQueue(
-    sessionId: string,
-    text: string,
-    options: TauSdkSessionUserMessageOptions,
-  ): Promise<SessionProtocolResultByMethod["session.queue"]> {
-    return this.transport.request("session.queue", {
-      sessionId,
-      text,
-      ...(options.historyEntryId === undefined ? {} : { historyEntryId: options.historyEntryId }),
-    });
-  }
-
-  sendSteer(
-    sessionId: string,
-    text: string,
-  ): Promise<SessionProtocolResultByMethod["session.steer"]> {
-    return this.transport.request("session.steer", { sessionId, text });
-  }
-
-  sendCancelPendingMessages(
-    sessionId: string,
-  ): Promise<SessionProtocolResultByMethod["session.cancelPendingMessages"]> {
-    return this.transport.request("session.cancelPendingMessages", { sessionId });
-  }
-
-  sendRecord(
-    sessionId: string,
-    text: string,
-    options: TauSdkSessionUserMessageOptions,
-  ): Promise<SessionProtocolResultByMethod["session.record"]> {
-    return this.transport.request("session.record", {
-      sessionId,
-      text,
-      ...(options.historyEntryId === undefined ? {} : { historyEntryId: options.historyEntryId }),
-    });
-  }
-
-  sendRetry(sessionId: string): Promise<SessionProtocolResultByMethod["session.retry"]> {
-    return this.transport.request("session.retry", { sessionId });
-  }
-
   sendExec(
     sessionId: string,
     execId: string,
@@ -407,160 +320,6 @@ class TauSdkClientImpl implements TauSdkClient {
       }
     });
   }
-
-  sendSample(
-    sessionId: string,
-    input: Omit<SessionProtocolSampleParams, "sessionId">,
-  ): Promise<SessionProtocolResultByMethod["session.sample"]> {
-    return this.transport.request("session.sample", { sessionId, ...input });
-  }
-
-  sendInterrupt(sessionId: string): Promise<SessionProtocolResultByMethod["session.interrupt"]> {
-    return this.transport.request("session.interrupt", { sessionId });
-  }
-
-  sendSnapshot(sessionId: string): Promise<SessionProtocolResultByMethod["session.snapshot"]> {
-    return this.transport.request("session.snapshot", { sessionId });
-  }
-
-  sendSetAutoCompactThreshold(
-    sessionId: string,
-    thresholdTokens: number | null,
-  ): Promise<SessionProtocolResultByMethod["session.setAutoCompactThreshold"]> {
-    return this.transport.request("session.setAutoCompactThreshold", {
-      sessionId,
-      thresholdTokens,
-    });
-  }
-
-  sendSetReasoning(
-    sessionId: string,
-    reasoning: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max",
-  ): Promise<SessionProtocolResultByMethod["session.setReasoning"]> {
-    return this.transport.request("session.setReasoning", {
-      sessionId,
-      reasoning,
-    });
-  }
-
-  sendSetPersona(
-    sessionId: string,
-    personaId: string | null,
-    overrides?: SessionProtocolPersonaOverrides,
-  ): Promise<SessionProtocolResultByMethod["session.setPersona"]> {
-    return this.transport.request("session.setPersona", {
-      sessionId,
-      personaId,
-      ...overrides,
-    });
-  }
-
-  sendResolvePrompt(
-    sessionId: string,
-    promptId: string,
-  ): Promise<SessionProtocolResultByMethod["session.resolvePrompt"]> {
-    return this.transport.request("session.resolvePrompt", {
-      sessionId,
-      promptId,
-    });
-  }
-
-  sendAutocompletePaths(
-    sessionId: string,
-    options: { query: string; limit: number },
-  ): Promise<SessionProtocolResultByMethod["session.autocompletePaths"]> {
-    return this.transport.request("session.autocompletePaths", {
-      sessionId,
-      query: options.query,
-      limit: options.limit,
-    });
-  }
-
-  sendReload(sessionId: string): Promise<SessionProtocolResultByMethod["session.reload"]> {
-    return this.transport.request("session.reload", { sessionId });
-  }
-
-  sendCompact(
-    sessionId: string,
-    mode: "summary-only" | "summary-and-last",
-    options: { guidance?: string },
-  ): Promise<SessionProtocolResultByMethod["session.compact"]> {
-    return this.transport.request("session.compact", {
-      sessionId,
-      mode,
-      ...(options.guidance !== undefined ? { guidance: options.guidance } : {}),
-    });
-  }
-
-  sendRewind(
-    sessionId: string,
-    historyEntryId: string,
-  ): Promise<SessionProtocolResultByMethod["session.rewind"]> {
-    return this.transport.request("session.rewind", {
-      sessionId,
-      historyEntryId,
-    });
-  }
-
-  sendInterruptSubagent(
-    sessionId: string,
-    subagentId: string,
-  ): Promise<SessionProtocolResultByMethod["session.interruptSubagent"]> {
-    return this.transport.request("session.interruptSubagent", {
-      sessionId,
-      subagentId,
-    });
-  }
-
-  sendEphemeralCreate(
-    sessionId: string,
-    options: {
-      workingDirectory?: string;
-      instructions: string;
-      reasoning?: SessionProtocolReasoningEffort;
-    },
-  ): Promise<SessionProtocolResultByMethod["session.ephemeral.create"]> {
-    return this.transport.request("session.ephemeral.create", {
-      sessionId,
-      ...(options.workingDirectory !== undefined
-        ? { workingDirectory: options.workingDirectory }
-        : {}),
-      instructions: options.instructions,
-      ...(options.reasoning !== undefined ? { reasoning: options.reasoning } : {}),
-    });
-  }
-
-  sendEphemeralSubmit(
-    sessionId: string,
-    options: {
-      contextId: string;
-      threadId: string;
-      forkFromThreadId?: string;
-      message: string;
-      reasoning?: SessionProtocolReasoningEffort;
-    },
-  ): Promise<SessionProtocolResultByMethod["session.ephemeral.submit"]> {
-    return this.transport.request("session.ephemeral.submit", {
-      sessionId,
-      contextId: options.contextId,
-      threadId: options.threadId,
-      ...(options.forkFromThreadId !== undefined
-        ? { forkFromThreadId: options.forkFromThreadId }
-        : {}),
-      message: options.message,
-      ...(options.reasoning !== undefined ? { reasoning: options.reasoning } : {}),
-    });
-  }
-
-  sendEphemeralClose(
-    sessionId: string,
-    contextId: string,
-  ): Promise<SessionProtocolResultByMethod["session.ephemeral.close"]> {
-    return this.transport.request("session.ephemeral.close", {
-      sessionId,
-      contextId,
-    });
-  }
 }
 
 export function resolveTauSdkInitializeParams(
@@ -584,471 +343,383 @@ export function resolveTauSdkInitializeParams(
 }
 
 class TauSdkSessionClientImpl implements TauSdkSessionClient {
+  // The host has one observation per connection and session, even for concurrent callers.
+  private readonly observations = new Map<string, Promise<TauSdkSession>>();
+
   constructor(private readonly client: TauSdkClientImpl) {}
 
   async create(input: SessionProtocolCreateParams): Promise<TauSdkSession> {
-    const { sessionId } = await this.client.createSession(input);
+    const { sessionId } = await this.client.transport.request("session.create", input);
     return this.observe(sessionId);
   }
 
   setRetention(sessionId: string, durationMs: number | null) {
-    return this.client.setRetention(sessionId, durationMs);
+    return this.client.transport.request("session.setRetention", { sessionId, durationMs });
   }
 
   collect(sessionId: string) {
-    return this.client.collectSession(sessionId);
+    return this.client.transport.request("session.collect", { sessionId });
   }
 
   async list() {
-    const result = await this.client.listSessions();
+    const result = await this.client.transport.request("session.list", {});
     return result.sessions;
   }
 
-  async observe(sessionId: string): Promise<TauSdkSession> {
-    const session = this.client.createObservedSession(sessionId);
-    try {
-      const initialState = await this.client.observeSession(sessionId);
-      session.assertSessionId(initialState.snapshot.sessionId);
-      session.setInitialSnapshot(initialState.snapshot);
-      session.setInitialPendingUserMessages(initialState.pendingUserMessages);
-      session.setInitialSubagentActivities(initialState.subagentActivities);
-      session.discardBufferedDeltasThrough(initialState.snapshot.revision);
-      return session;
-    } catch (error) {
-      session.disposeLocal();
-      throw error;
-    }
+  observe(sessionId: string): Promise<TauSdkSession> {
+    if (this.client.closed.signal.aborted) return Promise.reject(this.client.closed.signal.reason);
+    const existing = this.observations.get(sessionId);
+    if (existing) return existing;
+    const session = new TauSdkSessionImpl(this.client, sessionId, () =>
+      this.observations.delete(sessionId),
+    );
+    const observation = session.observe();
+    this.observations.set(sessionId, observation);
+    return observation;
   }
 }
 
 class TauSdkSessionImpl implements TauSdkSession {
-  private isUnobserved = false;
-  private readonly deltaListeners = new Set<TauSdkDeltaListener>();
+  private readonly listeners = new Set<TauSdkSessionListener>();
+  private readonly errorListeners = new Set<(error: Error) => void>();
   private readonly ephemeralListeners = new Set<TauSdkEphemeralListener>();
-  private readonly pendingUserMessagesListeners = new Set<TauSdkPendingUserMessagesListener>();
-  private readonly subagentActivitiesListeners = new Set<TauSdkSubagentActivitiesListener>();
-  private readonly bufferedDeltas: Parameters<TauSdkDeltaListener>[0][] = [];
-  private readonly bufferedSubagentActivities: Parameters<TauSdkSubagentActivitiesListener>[0][] =
-    [];
-  private readonly unsubscribeClientDeltas: () => void;
-  private readonly unsubscribeClientEphemeral: () => void;
-  private readonly unsubscribeClientPendingUserMessages: () => void;
-  private readonly unsubscribeClientSubagentActivities: () => void;
-  private initialSnapshot?: SessionProtocolResultByMethod["session.snapshot"];
-  private pendingUserMessagesValue?: Parameters<TauSdkPendingUserMessagesListener>[0]["state"];
-  private subagentActivitiesValue?: TauSdkSubagentActivitiesState;
+  private readonly activityListeners = new Set<TauSdkSubagentActivitiesListener>();
+  private readonly stopped = new AbortController();
+  private current!: SessionProtocolSnapshot;
+  private activities!: TauSdkSubagentActivitiesState;
+  private pending?: SessionProtocolDeltaMessage[];
+  private synchronizing?: Promise<void>;
 
   constructor(
     private readonly client: TauSdkClientImpl,
-    private sessionId: string,
-  ) {
-    this.unsubscribeClientDeltas = this.client.subscribe((delta) => this.handleDelta(delta));
-    this.unsubscribeClientEphemeral = this.client.subscribeEphemeral((message) =>
-      this.handleEphemeral(message),
+    readonly id: string,
+    private readonly forget: () => void,
+  ) {}
+
+  async observe(): Promise<TauSdkSession> {
+    const { transport, closed } = this.client;
+    const initialActivities: SessionProtocolSubagentActivitiesMessage[] = [];
+    // The host may flush updates before the observe promise resumes.
+    this.pending = [];
+    const stopDeltas = transport.onDelta((delta) => {
+      if (delta.sessionId === this.id) this.handleDelta(delta);
+    });
+    const stopActivities = transport.onSubagentActivities((message) => {
+      if (message.sessionId !== this.id) return;
+      if (!this.activities) initialActivities.push(message);
+      else this.updateActivities(message);
+    });
+    const stopEphemeral = transport.onEphemeral((message) => {
+      if (message.sessionId === this.id) notifyListeners(this.ephemeralListeners, message);
+    });
+    const onClose = () =>
+      this.dispose(closed.signal.reason, closed.signal.reason !== this.client.closeError);
+    closed.signal.addEventListener("abort", onClose, { once: true });
+    this.stopped.signal.addEventListener(
+      "abort",
+      () => {
+        stopDeltas();
+        stopActivities();
+        stopEphemeral();
+        closed.signal.removeEventListener("abort", onClose);
+        this.forget();
+      },
+      { once: true },
     );
-    this.unsubscribeClientPendingUserMessages = this.client.subscribePendingUserMessages(
-      (message) => this.handlePendingUserMessages(message),
-    );
-    this.unsubscribeClientSubagentActivities = this.client.subscribeSubagentActivities((message) =>
-      this.handleSubagentActivities(message),
-    );
-  }
-
-  get id(): string {
-    return this.sessionId;
-  }
-
-  pendingUserMessages(): Parameters<TauSdkPendingUserMessagesListener>[0]["state"] {
-    this.assertActive();
-    if (!this.pendingUserMessagesValue) {
-      throw new TauSessionClientError("tau sdk pending user messages are not initialized");
+    try {
+      const { snapshot, subagentActivities } = await transport.request("session.observe", {
+        sessionId: this.id,
+      });
+      this.assertSnapshot(snapshot);
+      this.stopped.signal.throwIfAborted();
+      this.current = snapshot;
+      this.activities = subagentActivities;
+      for (const message of initialActivities.splice(0)) this.updateActivities(message);
+      const pending = this.pending;
+      this.pending = undefined;
+      for (const delta of pending) this.handleDelta(delta);
+      if (this.synchronizing) await this.synchronizing;
+      this.stopped.signal.throwIfAborted();
+      return this;
+    } catch (error) {
+      this.dispose(error);
+      throw error;
     }
-    return structuredClone(this.pendingUserMessagesValue);
   }
 
-  subagentActivities(): TauSdkSubagentActivitiesState {
-    this.assertActive();
-    if (!this.subagentActivitiesValue) {
-      throw new TauSessionClientError("tau sdk subagent activities are not initialized");
-    }
-    return structuredClone(this.subagentActivitiesValue);
+  get state(): SessionProtocolSnapshot {
+    this.stopped.signal.throwIfAborted();
+    return this.current;
   }
 
-  onDelta(listener: TauSdkDeltaListener): () => void {
-    this.assertActive();
-    this.deltaListeners.add(listener);
-    for (const delta of this.bufferedDeltas.splice(0)) {
-      try {
-        listener(delta);
-      } catch {
-        // SDK delta listeners must not break session event delivery.
-      }
-    }
+  get subagentActivities(): TauSdkSubagentActivitiesState {
+    this.stopped.signal.throwIfAborted();
+    return this.activities;
+  }
+
+  subscribe(listener: TauSdkSessionListener, onError?: (error: Error) => void): () => void {
+    this.stopped.signal.throwIfAborted();
+    this.listeners.add(listener);
+    if (onError) this.errorListeners.add(onError);
+    notifyListeners([listener], this.current, null);
     return () => {
-      this.deltaListeners.delete(listener);
+      this.listeners.delete(listener);
+      if (onError) this.errorListeners.delete(onError);
     };
   }
 
   onEphemeral(listener: TauSdkEphemeralListener): () => void {
-    this.assertActive();
+    this.stopped.signal.throwIfAborted();
     this.ephemeralListeners.add(listener);
-    return () => {
-      this.ephemeralListeners.delete(listener);
-    };
-  }
-
-  onPendingUserMessages(listener: TauSdkPendingUserMessagesListener): () => void {
-    this.assertActive();
-    this.pendingUserMessagesListeners.add(listener);
-    if (this.pendingUserMessagesValue) {
-      try {
-        listener({
-          version: SESSION_PROTOCOL_VERSION,
-          type: "session.pendingUserMessages",
-          sessionId: this.sessionId,
-          state: structuredClone(this.pendingUserMessagesValue),
-        });
-      } catch {
-        // SDK pending-message listeners must not break session event delivery.
-      }
-    }
-    return () => {
-      this.pendingUserMessagesListeners.delete(listener);
-    };
+    return () => this.ephemeralListeners.delete(listener);
   }
 
   onSubagentActivities(listener: TauSdkSubagentActivitiesListener): () => void {
-    this.assertActive();
-    this.subagentActivitiesListeners.add(listener);
-    if (this.subagentActivitiesValue) {
-      try {
-        listener({
-          version: SESSION_PROTOCOL_VERSION,
-          type: "session.subagentActivities",
-          sessionId: this.sessionId,
-          revision: this.subagentActivitiesValue.revision,
-          changes: Object.entries(this.subagentActivitiesValue.agents).map(([agentId, state]) => ({
-            type: "agent.set",
-            agentId,
-            state: structuredClone(state),
-          })),
-        });
-      } catch {
-        // SDK subagent-activity listeners must not break session event delivery.
-      }
-    }
-    return () => {
-      this.subagentActivitiesListeners.delete(listener);
-    };
+    this.stopped.signal.throwIfAborted();
+    this.activityListeners.add(listener);
+    notifyListeners([listener], this.activities);
+    return () => this.activityListeners.delete(listener);
   }
 
-  submit(
-    text: string,
-    options: TauSdkSessionUserMessageOptions = {},
-  ): Promise<SessionProtocolResultByMethod["session.submit"]> {
-    return this.client.sendSubmit(this.activeSessionId(), text, options);
+  private updateActivities(message: SessionProtocolSubagentActivitiesMessage): void {
+    if (message.revision <= this.activities.revision) return;
+    this.activities = applySessionProtocolSubagentActivitiesMessage(this.activities, message);
+    notifyListeners(this.activityListeners, this.activities);
   }
 
-  async record(
-    text: string,
-    options: TauSdkSessionUserMessageOptions = {},
-  ): Promise<SessionProtocolResultByMethod["session.record"]> {
-    return await this.client.sendRecord(this.activeSessionId(), text, options);
-  }
-
-  queue(
-    text: string,
-    options: TauSdkSessionUserMessageOptions = {},
-  ): Promise<SessionProtocolResultByMethod["session.queue"]> {
-    return this.client.sendQueue(this.activeSessionId(), text, options);
-  }
-
-  steer(text: string): Promise<SessionProtocolResultByMethod["session.steer"]> {
-    return this.client.sendSteer(this.activeSessionId(), text);
-  }
-
-  cancelPendingMessages(): Promise<SessionProtocolResultByMethod["session.cancelPendingMessages"]> {
-    return this.client.sendCancelPendingMessages(this.activeSessionId());
-  }
-
-  async retry(): Promise<SessionProtocolResultByMethod["session.retry"]> {
-    return await this.client.sendRetry(this.activeSessionId());
-  }
-
-  async exec(
-    command: string,
-    options: TauSdkSessionExecOptions = {},
-  ): Promise<SessionProtocolResultByMethod["session.exec"]> {
-    return await this.client.executeInSession(this.activeSessionId(), command, options);
-  }
-
-  async sample(
-    input: Omit<SessionProtocolSampleParams, "sessionId">,
-  ): Promise<SessionProtocolResultByMethod["session.sample"]> {
-    return await this.client.sendSample(this.activeSessionId(), input);
-  }
-
-  async interrupt(): Promise<SessionProtocolResultByMethod["session.interrupt"]> {
-    return await this.client.sendInterrupt(this.activeSessionId());
-  }
-
-  async snapshot(): Promise<SessionProtocolResultByMethod["session.snapshot"]> {
-    this.assertActive();
-    const initialSnapshot = this.initialSnapshot;
-    if (initialSnapshot) {
-      this.initialSnapshot = undefined;
-      if (this.bufferedDeltas.every((delta) => delta.toRevision <= initialSnapshot.revision)) {
-        this.discardBufferedDeltasThrough(initialSnapshot.revision);
-        return initialSnapshot;
-      }
-    }
-
-    const snapshot = await this.client.sendSnapshot(this.sessionId);
-    this.discardBufferedDeltasThrough(snapshot.revision);
-    return snapshot;
-  }
-
-  async setAutoCompactThreshold(
-    thresholdTokens: number | null,
-  ): Promise<SessionProtocolResultByMethod["session.setAutoCompactThreshold"]> {
-    const snapshot = await this.client.sendSetAutoCompactThreshold(
-      this.activeSessionId(),
-      thresholdTokens,
-    );
-    this.discardBufferedDeltasThrough(snapshot.revision);
-    return snapshot;
-  }
-
-  async setReasoning(
-    reasoning: SessionProtocolReasoningEffort,
-  ): Promise<SessionProtocolResultByMethod["session.setReasoning"]> {
-    const snapshot = await this.client.sendSetReasoning(this.activeSessionId(), reasoning);
-    this.discardBufferedDeltasThrough(snapshot.revision);
-    return snapshot;
-  }
-
-  async setPersona(
-    personaId: string | null,
-    overrides?: SessionProtocolPersonaOverrides,
-  ): Promise<SessionProtocolResultByMethod["session.setPersona"]> {
-    const snapshot = await this.client.sendSetPersona(this.activeSessionId(), personaId, overrides);
-    this.discardBufferedDeltasThrough(snapshot.revision);
-    return snapshot;
-  }
-
-  async resolvePrompt(
-    promptId: string,
-  ): Promise<SessionProtocolResultByMethod["session.resolvePrompt"]> {
-    return await this.client.sendResolvePrompt(this.activeSessionId(), promptId);
-  }
-
-  async autocompletePaths(options: {
-    query: string;
-    limit: number;
-  }): Promise<SessionProtocolResultByMethod["session.autocompletePaths"]> {
-    return await this.client.sendAutocompletePaths(this.activeSessionId(), options);
-  }
-
-  async reload(): Promise<SessionProtocolResultByMethod["session.reload"]> {
-    const result = await this.client.sendReload(this.activeSessionId());
-    this.discardBufferedDeltasThrough(result.snapshot.revision);
-    return result;
-  }
-
-  async compact(
-    mode: "summary-only" | "summary-and-last",
-    options: { guidance?: string } = {},
-  ): Promise<SessionProtocolResultByMethod["session.compact"]> {
-    const result = await this.client.sendCompact(this.activeSessionId(), mode, options);
-    this.discardBufferedDeltasThrough(result.snapshot.revision);
-    return result;
-  }
-
-  async rewindToHistoryEntryId(
-    historyEntryId: string,
-  ): Promise<SessionProtocolResultByMethod["session.rewind"]> {
-    const result = await this.client.sendRewind(this.activeSessionId(), historyEntryId);
-    this.discardBufferedDeltasThrough(result.snapshot.revision);
-    return result;
-  }
-
-  async interruptSubagent(
-    subagentId: string,
-  ): Promise<SessionProtocolResultByMethod["session.interruptSubagent"]> {
-    return await this.client.sendInterruptSubagent(this.activeSessionId(), subagentId);
-  }
-
-  async createEphemeralContext(options: {
-    workingDirectory?: string;
-    instructions: string;
-    reasoning?: SessionProtocolReasoningEffort;
-  }): Promise<SessionProtocolResultByMethod["session.ephemeral.create"]> {
-    return await this.client.sendEphemeralCreate(this.activeSessionId(), options);
-  }
-
-  async submitEphemeralThread(options: {
-    contextId: string;
-    threadId: string;
-    forkFromThreadId?: string;
-    message: string;
-    reasoning?: SessionProtocolReasoningEffort;
-  }): Promise<SessionProtocolResultByMethod["session.ephemeral.submit"]> {
-    return await this.client.sendEphemeralSubmit(this.activeSessionId(), options);
-  }
-
-  async closeEphemeralContext(
-    contextId: string,
-  ): Promise<SessionProtocolResultByMethod["session.ephemeral.close"]> {
-    return await this.client.sendEphemeralClose(this.activeSessionId(), contextId);
-  }
-
-  async unobserve(): Promise<SessionProtocolResultByMethod["session.unobserve"]> {
-    const result = await this.client.unobserveSession(this.activeSessionId());
-    this.disposeLocal();
-    return result;
-  }
-
-  private handleDelta(delta: Parameters<TauSdkDeltaListener>[0]): void {
-    if (this.isUnobserved || delta.sessionId !== this.sessionId) {
-      return;
-    }
-
-    if (this.initialSnapshot && delta.toRevision > this.initialSnapshot.revision) {
-      this.initialSnapshot = undefined;
-    }
-
-    if (this.deltaListeners.size === 0) {
-      this.bufferedDeltas.push(delta);
-      return;
-    }
-
-    for (const listener of [...this.deltaListeners]) {
-      try {
-        listener(delta);
-      } catch {
-        // SDK delta listeners must not break session event delivery.
-      }
-    }
-  }
-
-  private handleEphemeral(message: Parameters<TauSdkEphemeralListener>[0]): void {
-    if (this.isUnobserved || message.sessionId !== this.sessionId) {
-      return;
-    }
-
-    for (const listener of [...this.ephemeralListeners]) {
-      try {
-        listener(message);
-      } catch {
-        // SDK ephemeral listeners must not break event delivery.
-      }
-    }
-  }
-
-  private handlePendingUserMessages(
-    message: Parameters<TauSdkPendingUserMessagesListener>[0],
-  ): void {
-    if (
-      this.isUnobserved ||
-      message.sessionId !== this.sessionId ||
-      (this.pendingUserMessagesValue &&
-        message.state.revision <= this.pendingUserMessagesValue.revision)
-    ) {
-      return;
-    }
-
-    this.pendingUserMessagesValue = structuredClone(message.state);
-    for (const listener of [...this.pendingUserMessagesListeners]) {
-      try {
-        listener(message);
-      } catch {
-        // SDK pending-message listeners must not break event delivery.
-      }
-    }
-  }
-
-  private handleSubagentActivities(message: Parameters<TauSdkSubagentActivitiesListener>[0]): void {
-    if (this.isUnobserved || message.sessionId !== this.sessionId) {
-      return;
-    }
-    if (!this.subagentActivitiesValue) {
-      this.bufferedSubagentActivities.push(structuredClone(message));
-      return;
-    }
-    if (message.revision <= this.subagentActivitiesValue.revision) {
-      return;
-    }
-
-    this.subagentActivitiesValue = applySessionProtocolSubagentActivitiesMessage(
-      this.subagentActivitiesValue,
-      message,
-    );
-    for (const listener of [...this.subagentActivitiesListeners]) {
-      try {
-        listener(message);
-      } catch {
-        // SDK subagent-activity listeners must not break session event delivery.
-      }
-    }
-  }
-
-  assertSessionId(sessionId: string): void {
-    if (sessionId !== this.sessionId) {
+  private assertSnapshot(snapshot: SessionProtocolSnapshot): void {
+    if (snapshot.sessionId !== this.id) {
       throw new TauSessionClientError(
-        `observed session id '${sessionId}' did not match requested session id '${this.sessionId}'`,
+        `observed session id '${snapshot.sessionId}' did not match requested session id '${this.id}'`,
       );
     }
   }
 
-  setInitialSnapshot(snapshot: SessionProtocolResultByMethod["session.snapshot"]): void {
-    this.initialSnapshot = snapshot;
+  private publish(state: SessionProtocolSnapshot, change: TauSdkSessionChange): void {
+    this.current = state;
+    notifyListeners(this.listeners, state, change);
   }
 
-  setInitialPendingUserMessages(
-    state: Parameters<TauSdkPendingUserMessagesListener>[0]["state"],
-  ): void {
-    if (!this.pendingUserMessagesValue || state.revision > this.pendingUserMessagesValue.revision) {
-      this.pendingUserMessagesValue = structuredClone(state);
-    }
-  }
-
-  setInitialSubagentActivities(state: TauSdkSubagentActivitiesState): void {
-    this.subagentActivitiesValue = structuredClone(state);
-    for (const message of this.bufferedSubagentActivities.splice(0)) {
-      this.handleSubagentActivities(message);
-    }
-  }
-
-  discardBufferedDeltasThrough(revision: number): void {
-    const retained = this.bufferedDeltas.filter((delta) => delta.toRevision > revision);
-    this.bufferedDeltas.splice(0, this.bufferedDeltas.length, ...retained);
-  }
-
-  disposeLocal(): void {
-    if (this.isUnobserved) {
+  private handleDelta(delta: SessionProtocolDeltaMessage): void {
+    if (this.pending) {
+      this.pending.push(delta);
       return;
     }
-    this.isUnobserved = true;
-    this.unsubscribeClientDeltas();
-    this.unsubscribeClientEphemeral();
-    this.unsubscribeClientPendingUserMessages();
-    this.unsubscribeClientSubagentActivities();
-    this.deltaListeners.clear();
-    this.ephemeralListeners.clear();
-    this.pendingUserMessagesListeners.clear();
-    this.subagentActivitiesListeners.clear();
-    this.bufferedDeltas.splice(0);
-    this.bufferedSubagentActivities.splice(0);
-  }
-
-  private activeSessionId(): string {
-    this.assertActive();
-    return this.sessionId;
-  }
-
-  private assertActive(): void {
-    if (this.isUnobserved) {
-      throw new TauSessionClientError("tau sdk session is unobserved");
+    if (delta.toRevision <= this.current.revision) return;
+    try {
+      this.publish(applySessionProtocolDelta(this.current, delta), {
+        type: "events",
+        previous: this.current,
+        events: delta.events,
+      });
+    } catch {
+      this.pending = [];
+      this.synchronizing = this.resynchronize(delta.toRevision).catch((error) =>
+        this.dispose(error, true),
+      );
     }
+  }
+
+  private async resynchronize(minimumRevision: number): Promise<void> {
+    // Only keep events racing the snapshot request. Listeners see one consistent replacement.
+    while (true) {
+      let state = await this.client.transport.request("session.snapshot", { sessionId: this.id });
+      this.stopped.signal.throwIfAborted();
+      this.assertSnapshot(state);
+      if (state.revision < minimumRevision)
+        throw new TauSessionClientError("session snapshot is behind the observed revision");
+      const pending = this.pending!.splice(0);
+      for (const delta of pending) {
+        if (delta.toRevision <= state.revision) continue;
+        try {
+          state = applySessionProtocolDelta(state, delta);
+        } catch {
+          minimumRevision = pending.reduce(
+            (latest, event) => Math.max(latest, event.toRevision),
+            delta.toRevision,
+          );
+          break;
+        }
+      }
+      if (state.revision < minimumRevision) continue;
+      this.pending = undefined;
+      this.synchronizing = undefined;
+      this.publish(state, { type: "resync", previous: this.current });
+      return;
+    }
+  }
+
+  async waitForIdle(): Promise<TauSdkSessionIdleReason | null> {
+    const { signal } = this.stopped;
+    signal.throwIfAborted();
+    const idle = Promise.withResolvers<TauSdkSessionIdleReason | null>();
+    const onAbort = () => idle.reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    const unsubscribe = this.subscribe((state) => {
+      const agent = mainAgent(state);
+      if (!this.pending && agent.lifecycle === "idle") idle.resolve(agent.idleReason);
+    });
+    try {
+      return await idle.promise;
+    } finally {
+      unsubscribe();
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private async command<T>(result: Promise<T>): Promise<T> {
+    const response = await result;
+    if (this.synchronizing) await this.synchronizing;
+    this.stopped.signal.throwIfAborted();
+    return response;
+  }
+
+  private get sessionId(): string {
+    this.stopped.signal.throwIfAborted();
+    return this.id;
+  }
+
+  async send(text: string, { mode = "steer", clientKey }: TauSdkSessionSendOptions = {}) {
+    return this.command(
+      this.client.transport.request("session.send", {
+        sessionId: this.sessionId,
+        text,
+        mode,
+        ...(clientKey === undefined ? {} : { clientKey }),
+      }),
+    );
+  }
+
+  async cancelPendingMessages() {
+    return this.command(
+      this.client.transport.request("session.cancelPendingMessages", { sessionId: this.sessionId }),
+    );
+  }
+
+  async retry() {
+    return this.command(
+      this.client.transport.request("session.retry", { sessionId: this.sessionId }),
+    );
+  }
+
+  async exec(command: string, options: TauSdkSessionExecOptions = {}) {
+    return this.client.executeInSession(this.sessionId, command, options);
+  }
+
+  async sample(input: Omit<SessionProtocolSampleParams, "sessionId">) {
+    return this.client.transport.request("session.sample", { ...input, sessionId: this.sessionId });
+  }
+
+  async interrupt() {
+    return this.command(
+      this.client.transport.request("session.interrupt", { sessionId: this.sessionId }),
+    );
+  }
+
+  async setAutoCompactThreshold(thresholdTokens: number | null) {
+    return this.command(
+      this.client.transport.request("session.setAutoCompactThreshold", {
+        sessionId: this.sessionId,
+        thresholdTokens,
+      }),
+    );
+  }
+
+  async setReasoning(reasoning: SessionProtocolReasoningEffort) {
+    return this.command(
+      this.client.transport.request("session.setReasoning", {
+        sessionId: this.sessionId,
+        reasoning,
+      }),
+    );
+  }
+
+  async setPersona(personaId: string | null, overrides?: SessionProtocolPersonaOverrides) {
+    return this.command(
+      this.client.transport.request("session.setPersona", {
+        ...overrides,
+        sessionId: this.sessionId,
+        personaId,
+      }),
+    );
+  }
+
+  async resolvePrompt(promptId: string) {
+    return this.client.transport.request("session.resolvePrompt", {
+      sessionId: this.sessionId,
+      promptId,
+    });
+  }
+
+  async autocompletePaths(options: { query: string; limit: number }) {
+    return this.client.transport.request("session.autocompletePaths", {
+      ...options,
+      sessionId: this.sessionId,
+    });
+  }
+
+  async reload() {
+    return this.command(
+      this.client.transport.request("session.reload", { sessionId: this.sessionId }),
+    );
+  }
+
+  async compact() {
+    return this.command(
+      this.client.transport.request("session.compact", { sessionId: this.sessionId }),
+    );
+  }
+
+  async interruptSubagent(subagentId: string) {
+    return this.command(
+      this.client.transport.request("session.interruptSubagent", {
+        sessionId: this.sessionId,
+        subagentId,
+      }),
+    );
+  }
+
+  async createEphemeralContext(options: Parameters<TauSdkSession["createEphemeralContext"]>[0]) {
+    return this.client.transport.request("session.ephemeral.create", {
+      ...options,
+      sessionId: this.sessionId,
+    });
+  }
+
+  async submitEphemeralThread(options: Parameters<TauSdkSession["submitEphemeralThread"]>[0]) {
+    return this.client.transport.request("session.ephemeral.submit", {
+      ...options,
+      sessionId: this.sessionId,
+    });
+  }
+
+  async closeEphemeralContext(contextId: string) {
+    return this.client.transport.request("session.ephemeral.close", {
+      sessionId: this.sessionId,
+      contextId,
+    });
+  }
+
+  async unobserve() {
+    const result = await this.client.transport.request("session.unobserve", {
+      sessionId: this.sessionId,
+    });
+    this.dispose(new TauSessionClientError("tau sdk session is unobserved"));
+    return result;
+  }
+
+  private dispose(reason: unknown, failed = false): void {
+    if (this.stopped.signal.aborted) return;
+    this.stopped.abort(reason);
+    if (failed)
+      notifyListeners(
+        this.errorListeners,
+        reason instanceof Error ? reason : new TauSessionClientError(String(reason)),
+      );
+    this.listeners.clear();
+    this.errorListeners.clear();
+    this.ephemeralListeners.clear();
+    this.activityListeners.clear();
+    this.pending = undefined;
   }
 }

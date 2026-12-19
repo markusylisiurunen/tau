@@ -140,16 +140,13 @@ export function renderChatMessage(
       };
     }
     case "user": {
-      const component = new UserMessageComponent(theme, {
-        text: model.text,
-        kind: model.kind,
-      });
+      const component = new UserMessageComponent(theme, model);
       return {
         component,
         isAssistant: false,
         update: (nextModel) => {
           if (nextModel.type !== "user") return false;
-          component.update({ text: nextModel.text, kind: nextModel.kind });
+          component.update(nextModel);
           return true;
         },
       };

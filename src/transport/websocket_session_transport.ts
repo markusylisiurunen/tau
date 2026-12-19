@@ -12,15 +12,9 @@ import {
   PendingSessionProtocolRequests,
 } from "./pending_session_protocol_requests.js";
 import {
-  createDeferred,
   handleSessionProtocolTransportParseFailure,
   handleSessionProtocolTransportResponse,
-  notifySessionProtocolClientToolListeners,
-  notifySessionProtocolDeltaListeners,
-  notifySessionProtocolEphemeralListeners,
-  notifySessionProtocolFailureListeners,
-  notifySessionProtocolPendingUserMessagesListeners,
-  notifySessionProtocolSubagentActivitiesListeners,
+  notifyListeners,
   waitForPromiseOrTimeout,
   withTimeout,
 } from "./session_protocol_transport_helpers.js";
@@ -29,7 +23,6 @@ import type {
   SessionProtocolDeltaListener,
   SessionProtocolEphemeralListener,
   SessionProtocolFailureListener,
-  SessionProtocolPendingUserMessagesListener,
   SessionProtocolSubagentActivitiesListener,
   SessionProtocolTransport,
 } from "./session_transport.js";
@@ -61,16 +54,14 @@ export class WebSocketSessionProtocolTransport implements SessionProtocolTranspo
   private readonly webSocketFactory?: (url: string) => WebSocketLike;
   private readonly deltaListeners = new Set<SessionProtocolDeltaListener>();
   private readonly ephemeralListeners = new Set<SessionProtocolEphemeralListener>();
-  private readonly pendingUserMessagesListeners =
-    new Set<SessionProtocolPendingUserMessagesListener>();
   private readonly subagentActivitiesListeners =
     new Set<SessionProtocolSubagentActivitiesListener>();
   private readonly clientToolListeners = new Set<SessionProtocolClientToolListener>();
   private readonly failureListeners = new Set<SessionProtocolFailureListener>();
   private readonly pendingRequests = new PendingSessionProtocolRequests();
-  private readonly readyDeferred = createDeferred<SessionProtocolReadyMessage>();
-  private readonly openDeferred = createDeferred<void>();
-  private readonly closeDeferred = createDeferred<void>();
+  private readonly readyDeferred = Promise.withResolvers<SessionProtocolReadyMessage>();
+  private readonly openDeferred = Promise.withResolvers<void>();
+  private readonly closeDeferred = Promise.withResolvers<void>();
 
   private socket?: WebSocketLike;
   private readyValue?: SessionProtocolReadyMessage;
@@ -207,13 +198,6 @@ export class WebSocketSessionProtocolTransport implements SessionProtocolTranspo
     };
   }
 
-  onPendingUserMessages(listener: SessionProtocolPendingUserMessagesListener): () => void {
-    this.pendingUserMessagesListeners.add(listener);
-    return () => {
-      this.pendingUserMessagesListeners.delete(listener);
-    };
-  }
-
   onSubagentActivities(listener: SessionProtocolSubagentActivitiesListener): () => void {
     this.subagentActivitiesListeners.add(listener);
     return () => {
@@ -247,10 +231,8 @@ export class WebSocketSessionProtocolTransport implements SessionProtocolTranspo
     this.rejectReadyIfPending(closeError);
     this.deltaListeners.clear();
     this.ephemeralListeners.clear();
-    this.pendingUserMessagesListeners.clear();
     this.subagentActivitiesListeners.clear();
     this.clientToolListeners.clear();
-    this.failureListeners.clear();
 
     this.closePromise = (async () => {
       const socket = this.socket;
@@ -265,6 +247,8 @@ export class WebSocketSessionProtocolTransport implements SessionProtocolTranspo
       }
     })();
 
+    if (!this.fatalError) notifyListeners(this.failureListeners, closeError);
+    this.failureListeners.clear();
     return this.closePromise;
   }
 
@@ -320,34 +304,17 @@ export class WebSocketSessionProtocolTransport implements SessionProtocolTranspo
     }
 
     if (message.type === "session.delta") {
-      notifySessionProtocolDeltaListeners(this.deltaListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.deltaListeners, message);
       return;
     }
 
     if (message.type === "session.ephemeral") {
-      notifySessionProtocolEphemeralListeners(this.ephemeralListeners, message, {
-        ignoreListenerErrors: true,
-      });
-      return;
-    }
-
-    if (message.type === "session.pendingUserMessages") {
-      notifySessionProtocolPendingUserMessagesListeners(
-        this.pendingUserMessagesListeners,
-        message,
-        {
-          ignoreListenerErrors: true,
-        },
-      );
+      notifyListeners(this.ephemeralListeners, message);
       return;
     }
 
     if (message.type === "session.subagentActivities") {
-      notifySessionProtocolSubagentActivitiesListeners(this.subagentActivitiesListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.subagentActivitiesListeners, message);
       return;
     }
 
@@ -355,9 +322,7 @@ export class WebSocketSessionProtocolTransport implements SessionProtocolTranspo
       message.type === "session.clientTool.call" ||
       message.type === "session.clientTool.cancel"
     ) {
-      notifySessionProtocolClientToolListeners(this.clientToolListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.clientToolListeners, message);
       return;
     }
 
@@ -372,7 +337,7 @@ export class WebSocketSessionProtocolTransport implements SessionProtocolTranspo
     }
 
     this.fatalError = error;
-    notifySessionProtocolFailureListeners(this.failureListeners, error);
+    notifyListeners(this.failureListeners, error);
     this.pendingRequests.rejectAll(error);
     this.rejectReadyIfPending(error);
   }

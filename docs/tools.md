@@ -1,8 +1,8 @@
 # Tools
 
-Every agent has the same tools: `bash`, `write`, `edit`, `view_image`, the [`code` tool](code-mode.md) with all `@tau/*` packages, the Bash and code job tools, `wait_for_agents`, and `tau_docs`, which reads this manual. The main agent also gets the tools of attached [clients](client-tools.md), such as the TUI's `diff_review` and `prefill_input`.
+Every native agent has the same built-in tools: `bash`, `write`, `edit`, `view_image`, the [`code` tool](code-mode.md) with all `@tau/*` packages, the Bash and code job tools, `wait_for_agents`, and `tau_docs`, which reads this manual. The main agent also gets the tools of attached [clients](client-tools.md), such as the TUI's `diff_review` and `prefill_input`.
 
-Some capabilities can be unavailable to an agent, and its instructions say which:
+Some capabilities depend on the session or credentials:
 
 - Starting subagents, for subagents at the depth limit and for side contexts such as diff review. See [subagents](subagents.md).
 - Completion notifications, for subagents and for sessions created with `notifications: false`.
@@ -58,4 +58,4 @@ Each agent can have 64 job records, and each job keeps the last 24 MiB of output
 
 ## Checking what a session has
 
-`tau --debug --persona <id>` prints the tool schemas of a new local session. A turn keeps the tools it started with, so persona changes, reloads, and clients attaching apply from the next turn.
+`tau --debug --persona <id>` prints the tool schemas of a new local session. Each model call keeps the tools it started with. Later calls use the tools currently available.

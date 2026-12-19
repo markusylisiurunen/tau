@@ -19,29 +19,48 @@ export {
   TAU_CODE_MODE_MAX_OUTPUT_TOKENS,
 } from "../code_mode/runtime.js";
 export type {
-  SessionProtocolDelta,
+  SessionProtocolAgent,
+  SessionProtocolAgentConfig,
+  SessionProtocolAgentRun,
+  SessionProtocolBatch,
+  SessionProtocolDeltaMessage,
+  SessionProtocolDraft,
+  SessionProtocolEvent,
+  SessionProtocolExternalAgent,
+  SessionProtocolExternalAgentConfig,
   SessionProtocolFeedbackEvent,
   SessionProtocolFeedbackTone,
+  SessionProtocolIdleReason,
+  SessionProtocolMessage,
+  SessionProtocolNativeAgent,
+  SessionProtocolNativeAgentConfig,
   SessionProtocolPendingUserMessage,
-  SessionProtocolPendingUserMessagesMessage,
   SessionProtocolPendingUserMessagesState,
+  SessionProtocolSettingsSnapshot,
   SessionProtocolSnapshot,
   SessionProtocolSubagentActivitiesAgentState,
-  SessionProtocolSubagentActivitiesChange,
+  SessionProtocolSubagentActivitiesEvent,
   SessionProtocolSubagentActivitiesMessage,
   SessionProtocolSubagentActivitiesState,
   SessionProtocolSubagentActivity,
-  SessionProtocolTurnRecord,
+  SessionProtocolTimelineItem,
+  SessionProtocolTimelineNotice,
+  SessionProtocolWindow,
 } from "../protocol/index.js";
 export {
-  applySessionProtocolDelta,
-  applySessionProtocolSubagentActivitiesMessage,
-} from "../protocol/index.js";
+  agentSystemPrompt,
+  allEntries,
+  currentEntries,
+  mainAgent,
+  nativeAgent,
+  pendingUserText,
+  SESSION_PROTOCOL_VERSION,
+  workerRuns,
+} from "../protocol/session_protocol.js";
 export type {
   SessionProtocolDeltaListener,
   SessionProtocolEphemeralListener,
   SessionProtocolFailureListener,
-  SessionProtocolPendingUserMessagesListener,
   SessionProtocolSubagentActivitiesListener,
   SessionProtocolTransport,
   TauSessionProtocolError,
@@ -91,8 +110,6 @@ export type {
   TauSdkClientToolExecutionEnvironment,
   TauSdkClientToolResult,
   TauSdkCreateSessionInput,
-  TauSdkDelta,
-  TauSdkDeltaListener,
   TauSdkEphemeral,
   TauSdkEphemeralCloseResult,
   TauSdkEphemeralCreateResult,
@@ -100,8 +117,6 @@ export type {
   TauSdkEphemeralSubmitResult,
   TauSdkHostDiagnostic,
   TauSdkInitializeParams,
-  TauSdkPendingUserMessagesListener,
-  TauSdkPendingUserMessagesMessage,
   TauSdkPendingUserMessagesState,
   TauSdkReadyMessage,
   TauSdkReasoningEffort,
@@ -109,53 +124,30 @@ export type {
   TauSdkResolvePromptResult,
   TauSdkSession,
   TauSdkSessionCancelPendingMessagesResult,
+  TauSdkSessionChange,
   TauSdkSessionClient,
   TauSdkSessionCompactResult,
   TauSdkSessionExecOptions,
   TauSdkSessionExecResult,
+  TauSdkSessionIdleReason,
   TauSdkSessionInterruptResult,
   TauSdkSessionInterruptSubagentResult,
+  TauSdkSessionListener,
   TauSdkSessionProtocolMethod,
-  TauSdkSessionQueueResult,
-  TauSdkSessionRecordResult,
   TauSdkSessionReloadResult,
   TauSdkSessionRetryResult,
-  TauSdkSessionRewindResult,
   TauSdkSessionSampleInput,
   TauSdkSessionSampleResult,
+  TauSdkSessionSendOptions,
+  TauSdkSessionSendResult,
   TauSdkSessionSetAutoCompactThresholdResult,
   TauSdkSessionSetPersonaResult,
   TauSdkSessionSetReasoningResult,
-  TauSdkSessionSnapshotResult,
-  TauSdkSessionSteerResult,
-  TauSdkSessionSubmitResult,
   TauSdkSessionSummary,
-  TauSdkSessionTurnOutcome,
-  TauSdkSessionTurnRecord,
   TauSdkSessionUnobserveResult,
-  TauSdkSessionUserMessageOptions,
   TauSdkSubagentActivitiesListener,
-  TauSdkSubagentActivitiesMessage,
   TauSdkSubagentActivitiesState,
   TauSdkTransportClientOptions,
   TauSdkWebSocketClientOptions,
 } from "./types.js";
-export type { TauSdkUserTextProjection } from "./user_text.js";
-export { getTauUserDisplayText, getTauUserModelText, projectTauUserText } from "./user_text.js";
-
-export function getTauSdkSessionTurnRecord(
-  snapshot: import("../protocol/index.js").SessionProtocolSnapshot,
-  userHistoryEntryId: string,
-): import("./types.js").TauSdkSessionTurnRecord | undefined {
-  return Object.hasOwn(snapshot.turns, userHistoryEntryId)
-    ? snapshot.turns[userHistoryEntryId]
-    : undefined;
-}
-
-export function getTauSdkSessionTurnOutcome(
-  snapshot: import("../protocol/index.js").SessionProtocolSnapshot,
-  userHistoryEntryId: string,
-): import("./types.js").TauSdkSessionTurnOutcome | undefined {
-  const record = getTauSdkSessionTurnRecord(snapshot, userHistoryEntryId);
-  return record?.state === "settled" ? record.outcome : undefined;
-}
+export { getTauUserDisplayText } from "./user_text.js";

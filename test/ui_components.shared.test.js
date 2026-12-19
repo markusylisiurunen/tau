@@ -124,9 +124,9 @@ test("SubagentPanelComponent cycles running workers branch by branch", () => {
   const childA1 = createSubagentState("a1", "child a1", "a", 2);
   const childB1 = createSubagentState("b1", "child b1", "b", 2);
   const childA2 = createSubagentState("a2", "child a2", "a", 2);
-  panel.reconcile(
-    [parentA, parentB, childA1, childB1, childA2].map((state) => ({ state, activities: [] })),
-  );
+  const states = [parentA, parentB, childA1, childB1, childA2];
+  const refresh = () => panel.reconcile(states.map((state) => ({ state, activities: [] })));
+  refresh();
 
   expect(panel.getSelectedId()).toBe("a");
   const order = Array.from({ length: 5 }, () => panel.cycleSelection(1));
@@ -134,21 +134,26 @@ test("SubagentPanelComponent cycles running workers branch by branch", () => {
 
   // A child launched later joins its branch instead of the end of the cycle.
   const childA3 = createSubagentState("a3", "child a3", "a", 2);
-  panel.handleEvent({ type: "subagent_spawned", state: childA3 });
+  states.push(childA3);
+  refresh();
   expect(panel.cycleSelection(1)).toBe("a1");
   panel.cycleSelection(1);
   expect(panel.cycleSelection(1)).toBe("a3");
   expect(panel.cycleSelection(1)).toBe("b");
 
   // An idle parent stays out of the cycle, but its running children keep their position.
-  panel.handleEvent({
-    type: "subagent_finished",
-    state: {
-      ...parentA,
-      availability: "idle",
-      run: { revision: 1, status: "succeeded", startedAt: 1, finishedAt: 2, response: "done" },
+  states[0] = {
+    ...parentA,
+    availability: "idle",
+    run: {
+      revision: 1,
+      status: "succeeded",
+      startedAt: 1,
+      finishedAt: 2,
+      interruptRequested: false,
     },
-  });
+  };
+  refresh();
   expect(panel.getSelectedId()).toBe("b");
   expect(panel.cycleSelection(-1)).toBe("a3");
   expect(panel.cycleSelection(1)).toBe("b");
@@ -162,10 +167,18 @@ test("PendingMessagesComponent hides leading instructions in queued and steering
     {
       id: "steer",
       mode: "steer",
-      text: "<system>A</system>\n<system>B</system>\nchange direction",
+      content: [{ type: "text", text: "<system>A</system>\n<system>B</system>\nchange direction" }],
     },
-    { id: "queue", mode: "queue", text: "<system>A</system>\nrun tests\nsecond line" },
-    { id: "literal", mode: "queue", text: "show <system>literal</system> text" },
+    {
+      id: "queue",
+      mode: "queue",
+      content: [{ type: "text", text: "<system>A</system>\nrun tests\nsecond line" }],
+    },
+    {
+      id: "literal",
+      mode: "queue",
+      content: [{ type: "text", text: "show <system>literal</system> text" }],
+    },
   ]);
   const lines = renderLines(component, 80).map((line) => stripAnsi(line));
   expect(lines.slice(1)).toEqual([

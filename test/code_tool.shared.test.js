@@ -21,7 +21,6 @@ function context(overrides = {}) {
   return {
     agentId: "agent",
     turnId: "turn",
-    assistantMessageId: "assistant",
     signal: new AbortController().signal,
     emitActivity: vi.fn(async () => {}),
     ...overrides,

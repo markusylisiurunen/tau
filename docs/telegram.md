@@ -149,18 +149,18 @@ A repository can include an executable `.tau/scripts/provision` with a shebang. 
 | `/use_<projectId>` | Select the project for future `/new` sessions. |
 | `/status` | Show session state, project, model, reasoning, context use, and cost. |
 | `/persona [key]` | Apply a persona or preset while idle, keeping the conversation. |
-| `/effort [level]` | Set reasoning for future turns, also during a turn. |
+| `/effort [level]` | Set reasoning from the next model call, even while Tau is working. |
 | `/prompt [id]` | Add a saved prompt to the conversation without starting a turn. |
 | `/auto_compact [tokens\|default]` | Show or set the compaction threshold. |
-| `/compact` | Compact while idle. |
-| `/interrupt` | Interrupt the running turn. |
+| `/compact` | Compact the session while no turn is running. |
+| `/interrupt` | Interrupt the main agent and cancel pending input. |
 | `/tts_on`, `/tts_off` | Turn voice replies on or off. |
 
 `/persona`, `/effort`, and `/prompt` show buttons when sent alone. With a value they apply it directly, as in `/persona astra`, `/effort low`, or `/prompt release-summary`. A persona value is the preset key when the bot has `presets`, and otherwise the persona ID, never the button label. Values are case-sensitive.
 
 In groups, commands must mention the bot, as in `/status@tau_engineering_bot`.
 
-A message sent while Tau is working steers the running turn. Telegram has no way to queue a separate turn, so wait or use `/interrupt` before starting something unrelated. Users do not see tool activity, and only the agent's text is sent. Tau tells the agent this at the start of each turn.
+While Tau is working, it reads new messages before its next model call. To start something unrelated, wait or use `/interrupt`. Users do not see tool activity, and only the agent's text is sent. Tau tells the agent this at the start of each turn.
 
 ## Files and voice
 

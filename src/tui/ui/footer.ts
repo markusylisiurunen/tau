@@ -133,12 +133,16 @@ export class FooterComponent implements Component {
     this.notice = { text, tone };
     this.syncAnimation();
     this.ui.requestRender();
-    this.noticeTimeoutId = setTimeout(() => {
-      this.notice = null;
-      this.noticeTimeoutId = null;
-      this.syncAnimation();
-      this.ui.requestRender();
-    }, durationMs);
+    this.noticeTimeoutId = setTimeout(() => this.clearNotice(), durationMs);
+  }
+
+  clearNotice(): void {
+    if (!this.notice) return;
+    if (this.noticeTimeoutId) clearTimeout(this.noticeTimeoutId);
+    this.notice = null;
+    this.noticeTimeoutId = null;
+    this.syncAnimation();
+    this.ui.requestRender();
   }
 
   invalidate(): void {}

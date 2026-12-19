@@ -15,18 +15,13 @@ import {
 } from "./pending_session_protocol_requests.js";
 import {
   handleSessionProtocolTransportResponse,
-  notifySessionProtocolClientToolListeners,
-  notifySessionProtocolDeltaListeners,
-  notifySessionProtocolEphemeralListeners,
-  notifySessionProtocolPendingUserMessagesListeners,
-  notifySessionProtocolSubagentActivitiesListeners,
+  notifyListeners,
 } from "./session_protocol_transport_helpers.js";
 import type {
   SessionProtocolClientToolListener,
   SessionProtocolDeltaListener,
   SessionProtocolEphemeralListener,
   SessionProtocolFailureListener,
-  SessionProtocolPendingUserMessagesListener,
   SessionProtocolSubagentActivitiesListener,
   SessionProtocolTransport,
 } from "./session_transport.js";
@@ -41,10 +36,9 @@ export class InProcessSessionProtocolTransport implements SessionProtocolTranspo
   private readonly closeMode: "detach" | "shutdown-host";
   private readonly deltaListeners = new Set<SessionProtocolDeltaListener>();
   private readonly ephemeralListeners = new Set<SessionProtocolEphemeralListener>();
-  private readonly pendingUserMessagesListeners =
-    new Set<SessionProtocolPendingUserMessagesListener>();
   private readonly subagentActivitiesListeners =
     new Set<SessionProtocolSubagentActivitiesListener>();
+  private readonly failureListeners = new Set<SessionProtocolFailureListener>();
   private readonly clientToolListeners = new Set<SessionProtocolClientToolListener>();
   private readonly pendingRequests = new PendingSessionProtocolRequests();
 
@@ -130,13 +124,6 @@ export class InProcessSessionProtocolTransport implements SessionProtocolTranspo
     };
   }
 
-  onPendingUserMessages(listener: SessionProtocolPendingUserMessagesListener): () => void {
-    this.pendingUserMessagesListeners.add(listener);
-    return () => {
-      this.pendingUserMessagesListeners.delete(listener);
-    };
-  }
-
   onSubagentActivities(listener: SessionProtocolSubagentActivitiesListener): () => void {
     this.subagentActivitiesListeners.add(listener);
     return () => {
@@ -151,8 +138,9 @@ export class InProcessSessionProtocolTransport implements SessionProtocolTranspo
     };
   }
 
-  onFailure(_listener: SessionProtocolFailureListener): () => void {
-    return () => undefined;
+  onFailure(listener: SessionProtocolFailureListener): () => void {
+    this.failureListeners.add(listener);
+    return () => this.failureListeners.delete(listener);
   }
 
   async close(): Promise<void> {
@@ -162,10 +150,11 @@ export class InProcessSessionProtocolTransport implements SessionProtocolTranspo
 
     this.isClosed = true;
     const closeError = new TauTransportError("tau in-process transport was closed");
+    notifyListeners(this.failureListeners, closeError);
+    this.failureListeners.clear();
     this.pendingRequests.rejectAll(closeError);
     this.deltaListeners.clear();
     this.ephemeralListeners.clear();
-    this.pendingUserMessagesListeners.clear();
     this.subagentActivitiesListeners.clear();
     this.clientToolListeners.clear();
     await this.handler.close(this.closeMode);
@@ -178,34 +167,17 @@ export class InProcessSessionProtocolTransport implements SessionProtocolTranspo
     }
 
     if (message.type === "session.delta") {
-      notifySessionProtocolDeltaListeners(this.deltaListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.deltaListeners, message);
       return;
     }
 
     if (message.type === "session.ephemeral") {
-      notifySessionProtocolEphemeralListeners(this.ephemeralListeners, message, {
-        ignoreListenerErrors: true,
-      });
-      return;
-    }
-
-    if (message.type === "session.pendingUserMessages") {
-      notifySessionProtocolPendingUserMessagesListeners(
-        this.pendingUserMessagesListeners,
-        message,
-        {
-          ignoreListenerErrors: true,
-        },
-      );
+      notifyListeners(this.ephemeralListeners, message);
       return;
     }
 
     if (message.type === "session.subagentActivities") {
-      notifySessionProtocolSubagentActivitiesListeners(this.subagentActivitiesListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.subagentActivitiesListeners, message);
       return;
     }
 
@@ -213,9 +185,7 @@ export class InProcessSessionProtocolTransport implements SessionProtocolTranspo
       message.type === "session.clientTool.call" ||
       message.type === "session.clientTool.cancel"
     ) {
-      notifySessionProtocolClientToolListeners(this.clientToolListeners, message, {
-        ignoreListenerErrors: true,
-      });
+      notifyListeners(this.clientToolListeners, message);
       return;
     }
 

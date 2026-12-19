@@ -59,45 +59,26 @@ async function createSession(recordUsage = vi.fn(), config = {}, reasoning = "me
   const executionEnvironment = {
     snapshot: () => ({ kind: "local", cwd: "/repo", home: "/home/user" }),
     getToolExecutionBackend: () => backend,
-    resolveRuntimeContext: async ({ cwd, includeAgentContext }) => ({
-      promptBootstrap: {
-        promptContext: {
-          cwd,
-          home: "/home/user",
-          repoRoot: "/repo",
-          platform: "linux",
-          includeAgentContext,
-        },
-        agentsFiles: [],
-        warnings: [],
-      },
-    }),
   };
   const emitUpdate = vi.fn();
   const jobs = new AgentJobRegistry();
+  const mcp = new McpManager();
   return {
     jobs,
     backend,
     emitUpdate,
     recordUsage,
     session: await HostedEphemeralAgentSession.create({
-      promptContext: {
-        cwd: "/repo",
-        home: "/home/user",
-        platform: "linux",
-        includeAgentContext: false,
-      },
+      cwd: "/repo",
+      prompt: { shared: "captured persona", environment: "captured instructions" },
       jobs,
       contextId: "ephemeral-1",
-      sessionId: "session-1",
-      sessionStartedAt: 0,
       persona: personas[0],
       config,
-      includeAgentContext: false,
       executionEnvironment,
       instructions: "review the diff",
       history: {},
-      mcp: new McpManager(),
+      mcp: () => mcp,
       reasoning,
       emitUpdate,
       recordUsage,
@@ -106,14 +87,11 @@ async function createSession(recordUsage = vi.fn(), config = {}, reasoning = "me
 }
 
 describe("HostedEphemeralAgentSession", () => {
-  it("preserves native instructions and metadata when forking without sending metadata to the model", async () => {
+  it("preserves captured instructions and native system messages when forking", async () => {
     const { session } = await createSession();
     try {
       const source = await session.getOrCreateThread("source");
-      await source.runtime.commitSystemMessage("fork instruction", {
-        type: "instruction",
-        version: 1,
-      });
+      await source.runtime.commitSystemMessage("fork instruction");
       const fork = await session.getOrCreateThread("fork", "source");
       expect(fork.runtime.rawHistory).toEqual(source.runtime.rawHistory);
       const stream = vi.fn(() => createStream(createAssistant("done")));
@@ -123,13 +101,12 @@ describe("HostedEphemeralAgentSession", () => {
         threadId: "fork",
         message: "continue",
       });
-      const message = stream.mock.calls[0][0].messages.find((entry) => entry.role === "system");
-      expect(message.content).toBe("fork instruction");
-      expect(message).not.toHaveProperty("metadata");
-      expect(fork.runtime.rawHistory.find((entry) => entry.role === "system").metadata).toEqual({
-        type: "instruction",
-        version: 1,
-      });
+      const { systemPrompt, messages } = stream.mock.calls[0][0];
+      expect(systemPrompt).toContain("captured persona");
+      expect(systemPrompt).toContain("captured instructions");
+      expect(systemPrompt).toContain("review the diff");
+      expect(messages[0]).toEqual(source.runtime.rawHistory[0]);
+      expect(messages[0]).toMatchObject({ role: "system", content: "fork instruction" });
     } finally {
       await session.dispose();
     }
@@ -202,6 +179,28 @@ describe("HostedEphemeralAgentSession", () => {
     ]);
   });
 
+  it("forks the full transcript while keeping later messages on their own branches", async () => {
+    const { session } = await createSession();
+    try {
+      const source = await session.getOrCreateThread("source");
+      source.runtime.spec.model.stream = () => createStream(createAssistant("answer"));
+      await source.submitMessage("before compaction");
+      const first = source.runtime.rawHistoryEntriesSnapshot[0];
+      await source.runtime.compact();
+      const fork = await session.getOrCreateThread("fork", "source");
+      await source.submitMessage("source only");
+      await fork.submitMessage("fork only");
+      const sourceInput = source.runtime.rawHistoryEntriesSnapshot.at(-2).id;
+      const forkInput = fork.runtime.rawHistoryEntriesSnapshot.at(-2).id;
+      expect(fork.runtime.rawHistoryEntriesSnapshot.some(({ id }) => id === first.id)).toBe(false);
+      expect(fork.transcript.items[fork.transcript.positions.get(first.id)]).toMatchObject(first);
+      expect(fork.transcript.positions.has(sourceInput)).toBe(false);
+      expect(source.transcript.positions.has(forkInput)).toBe(false);
+    } finally {
+      session.dispose();
+    }
+  });
+
   it("rejects a partial provider failure", async () => {
     const { session } = await createSession();
     const thread = await session.getOrCreateThread("source");
@@ -252,7 +251,6 @@ it("gives each ephemeral thread and fork its own jobs", async () => {
       {
         agentId: thread.runtime.agentIdValue,
         turnId: "turn",
-        assistantMessageId: "message",
         signal: new AbortController().signal,
         emitActivity: async () => {},
       },

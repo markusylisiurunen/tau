@@ -1,30 +1,33 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { Api, AssistantMessage, Message, Model, ToolCall } from "@earendil-works/pi-ai";
-import type { AgentStateRecovery, AgentSubturnResult } from "../core/agent/agent_runtime.js";
-import type { AgentEvent, AgentTurnFailure } from "../core/agent/events.js";
+
+import type { AgentEvent } from "../core/agent/events.js";
+import { AgentScheduler, formatErrorDiagnostic } from "../core/agent/scheduler.js";
 import { parsePrompt } from "../core/config/content_loader.js";
-import type { SessionConfig } from "../core/config/index.js";
 import type { SessionRuntimeConfigResult } from "../core/config/runtime.js";
 import { AgentHistoryRecorder } from "../core/history/agent_history_recorder.js";
 import type { HistoryManager } from "../core/history/history_manager.js";
 import { HistoryRecorder } from "../core/history/recorder.js";
 import type { HistoryRemoteTarget } from "../core/history/types.js";
 import { McpManager } from "../core/mcp/manager.js";
-import type { LoadedModelResolver } from "../core/models/catalog.js";
-import { resolvePersonaSelection } from "../core/persona_selection.js";
-import { ChatRuntime, type ChatRuntimeEnvironment } from "../core/runtime/chat_runtime.js";
+import type { LoadedModelResolver, ModelResolver } from "../core/models/catalog.js";
+import { PersonaSelectionError, resolvePersonaSelection } from "../core/persona_selection.js";
+import { captureSettings } from "../core/runtime/agent_config.js";
+import {
+  ChatRuntime,
+  type ChatRuntimeEnvironment,
+  personaFromConfig,
+} from "../core/runtime/chat_runtime.js";
 import type { CoreDeps } from "../core/runtime/deps.js";
 import { createRuntimePromptContext } from "../core/runtime/runtime_bootstrap.js";
-import {
-  type AutoCompactDefaults,
-  getEffectiveAutoCompactThresholdTokens,
-} from "../core/session/auto_compaction_threshold.js";
-import type { SubagentEvent } from "../core/subagents/types.js";
+import type { AutoCompactDefaults } from "../core/session/auto_compaction_threshold.js";
+import { AgentRequestError } from "../core/subagents/errors.js";
+import { parseSubagentLaunchModel } from "../core/subagents/launch_model.js";
+import type { ResolveSubagentPrompt, SubagentEvent } from "../core/subagents/types.js";
 import type { ToolActivity } from "../core/tools/activity.js";
 import { MAX_COMMAND_CAPTURE_BYTES } from "../core/tools/execution_backend.js";
-import { buildToolRunPresentation, TOOL_UI_FACET_VERSION } from "../core/tools/presentation.js";
+import { buildToolRunPresentation } from "../core/tools/presentation.js";
 import type { Persona, ReasoningEffort } from "../core/types.js";
 import {
   appendUsageLogEntry,
@@ -39,84 +42,82 @@ import {
 import type {
   ExecutionEnvironment,
   ExecutionEnvironmentResolver,
-  ExecutionRuntimeContext,
 } from "../execution/execution_environment.js";
 import type {
-  SessionProtocolAgentRun,
   SessionProtocolAutocompletePathsParams,
   SessionProtocolAutocompletePathsResult,
-  SessionProtocolChange,
+  SessionProtocolCancelPendingMessagesResult,
   SessionProtocolClientToolPresentation,
   SessionProtocolClientToolResult,
-  SessionProtocolCompactParams,
   SessionProtocolCompactResult,
   SessionProtocolContentCatalogSnapshot,
   SessionProtocolCreateParams,
-  SessionProtocolDeltaCause,
   SessionProtocolDeltaMessage,
-  SessionProtocolDraftAssistantMessage,
   SessionProtocolEphemeralCloseResult,
   SessionProtocolEphemeralCreateParams,
   SessionProtocolEphemeralCreateResult,
   SessionProtocolEphemeralMessage,
   SessionProtocolEphemeralSubmitParams,
   SessionProtocolEphemeralSubmitResult,
+  SessionProtocolEvent,
   SessionProtocolExecParams,
   SessionProtocolExecResult,
-  SessionProtocolFacet,
+  SessionProtocolIdleReason,
+  SessionProtocolInterruptResult,
   SessionProtocolInterruptSubagentResult,
-  SessionProtocolMessage,
-  SessionProtocolModelSnapshot,
-  SessionProtocolOperation,
+  SessionProtocolNativeAgentConfig,
+  SessionProtocolPendingUserMessage,
   SessionProtocolPersonaOverrides,
   SessionProtocolPersonaSnapshot,
-  SessionProtocolRecordParams,
-  SessionProtocolRecordResult,
   SessionProtocolReloadResult,
   SessionProtocolResolvePromptParams,
   SessionProtocolResolvePromptResult,
-  SessionProtocolRewindResult,
+  SessionProtocolResultByMethod,
   SessionProtocolSampleParams,
   SessionProtocolSampleResult,
+  SessionProtocolSendParams,
+  SessionProtocolSendResult,
   SessionProtocolSessionSummary,
   SessionProtocolSettingsUpdateResult,
   SessionProtocolSnapshot,
-  SessionProtocolSubagentActivitiesChange,
+  SessionProtocolSubagentActivitiesEvent,
   SessionProtocolSubagentActivitiesMessage,
   SessionProtocolSubagentActivitiesState,
-  SessionProtocolTimelineItem,
-  SessionProtocolTimelineNotice,
-  SessionProtocolToolRun,
-  SessionProtocolTurnOutcome,
-  SessionProtocolTurnRecord,
-  SessionProtocolUserMessageTurnResult,
 } from "../protocol/session_protocol.js";
 import {
+  applySessionBatch,
   applySessionProtocolDelta,
+  createInitialSessionBatch,
   createSessionProtocolDeltaMessage,
   createSessionProtocolEphemeralMessage,
   createSessionProtocolSubagentActivitiesMessage,
+  durableSessionBatch,
+  mainAgent,
+  nativeAgent,
   parseAutoCompactThresholdTokens,
   parseSessionAttributes,
+  pendingUserText,
   projectSessionProtocolNoticePresentation,
   projectSessionProtocolSubagentActivity,
   SESSION_PROTOCOL_MAX_RETENTION_MS,
   SESSION_PROTOCOL_MAX_SUBAGENT_ACTIVITIES,
 } from "../protocol/session_protocol.js";
-import {
-  type IntermediateSystemMessage,
-  isIntermediateSystemMessage,
-} from "../protocol/system_message.js";
-import { LEGACY_SESSION_MODEL_CONTEXT_KEY } from "../store/session_snapshot_migrations.js";
 import type { SessionStore } from "../store/session_store.js";
 import { ClientToolBroker } from "./client_tool_broker.js";
-import {
-  createExecutionEnvironmentSubagentPromptResolver,
-  resolveDirectoryPromptContext,
-} from "./execution_runtime.js";
+import { createExecutionEnvironmentSubagentPromptResolver } from "./execution_runtime.js";
 import { HostedEphemeralAgentSession } from "./hosted_ephemeral_agent_session.js";
+import { type ReadOnlySession, readOnlySession } from "./read_only_session.js";
 import { promptReferences, type SessionBootstrap } from "./session_bootstrap.js";
 import {
+  assistantCompleted,
+  readAgent,
+  recoverSession,
+  recoveryEvents,
+  sessionTranscript,
+  toolCompleted,
+} from "./session_conversation.js";
+import {
+  SessionBusyError,
   SessionExecBusyError,
   SessionRetryUnavailableError,
   SessionRuntimeNotLoadedError,
@@ -125,15 +126,17 @@ import {
 } from "./session_host.js";
 
 const PATH_AUTOCOMPLETE_CACHE_TTL_MS = 5_000;
-const HISTORY_UNAVAILABLE_NOTICE_ID = "notice-history-unavailable";
 
-export type LocalSessionResolvedBootstrap = SessionBootstrap;
+export type LocalSessionResolvedBootstrap = SessionBootstrap & {
+  selectionError?: string;
+  resolveSavedModel: ModelResolver;
+};
 
 export type LocalSessionBootstrapResolver = (args: {
   cwd: string;
   runtime: SessionRuntimeConfigResult;
-  recovering: boolean;
-}) => LocalSessionResolvedBootstrap;
+  recoveredPersona?: Persona;
+}) => SessionBootstrap;
 
 export type LocalSessionHostSessionOptions = {
   autoCompactDefaults?: AutoCompactDefaults;
@@ -144,14 +147,8 @@ export type LocalSessionHostSessionOptions = {
   recordUsage?: UsageRecorder;
   deps?: CoreDeps;
 } & (
-  | {
-      defaultBootstrap: LocalSessionResolvedBootstrap;
-      resolveSessionBootstrap?: LocalSessionBootstrapResolver;
-    }
-  | {
-      defaultBootstrap?: LocalSessionResolvedBootstrap;
-      resolveSessionBootstrap: LocalSessionBootstrapResolver;
-    }
+  | { defaultBootstrap: SessionBootstrap; resolveSessionBootstrap?: never }
+  | { defaultBootstrap?: never; resolveSessionBootstrap: LocalSessionBootstrapResolver }
 );
 
 export type LocalSessionHostOptions = LocalSessionHostSessionOptions & {
@@ -163,27 +160,26 @@ export type LocalSessionHostOptions = LocalSessionHostSessionOptions & {
 
 export type LocalHostedSession = TauHostedSession & {
   runtime: ChatRuntime;
-  session: ChatRuntime;
 };
 
+type SessionHandle = LocalHostedSessionHandle | ReadOnlySession;
+
+type SessionSource =
+  | { input: SessionProtocolCreateParams; snapshot?: never }
+  | { input?: never; snapshot: SessionProtocolSnapshot };
+
 export class LocalSessionHost implements TauSessionHost {
-  private readonly sessions = new Set<LocalHostedSessionHandle>();
-  private readonly sessionReferences = new Map<LocalHostedSessionHandle, number>();
-  private readonly sessionEvictions = new Map<LocalHostedSessionHandle, Promise<void>>();
+  private readonly sessions = new Map<string, SessionHandle>();
+  private readonly sessionReferences = new Map<SessionHandle, number>();
+  private readonly sessionEvictions = new Map<string, Promise<void>>();
   private readonly disposalFailures = new Map<string, unknown>();
   private readonly retention = new Map<
-    LocalHostedSessionHandle,
+    SessionHandle,
     { until: number; timer: ReturnType<typeof setTimeout> }
   >();
-  private readonly sessionRecoveryPromises = new Map<
-    string,
-    Promise<LocalHostedSessionHandle | undefined>
-  >();
+  private readonly openingSessions = new Map<string, Promise<SessionHandle | undefined>>();
   private readonly store: SessionStore;
-  private readonly sessionLeases = new Map<
-    string,
-    { release: () => Promise<void>; references: number; settlement?: Promise<void> }
-  >();
+  private readonly leaseReleases = new Map<string, Promise<void>>();
   private readonly history: HistoryManager;
   private readonly historyRemote?: HistoryRemoteTarget;
   private readonly onShutdown?: () => Promise<void>;
@@ -238,13 +234,9 @@ export class LocalSessionHost implements TauSessionHost {
     let lease: SessionLease | undefined;
     try {
       lease = await this.acquireSessionLease(sessionId);
-      hostedSession = await this.createLocalSessionHandle(
-        sessionId,
-        lease,
-        executionEnvironment,
-        undefined,
+      hostedSession = await this.createLocalSessionHandle(sessionId, lease, executionEnvironment, {
         input,
-      );
+      });
     } catch (error) {
       await lease?.release();
       if (!this.sessionsHasExecutionEnvironment(executionEnvironment)) {
@@ -255,52 +247,42 @@ export class LocalSessionHost implements TauSessionHost {
 
     if (this.shuttingDown) {
       await hostedSession.dispose();
-      this.sessions.delete(hostedSession);
       throw new Error("local session host is shut down");
     }
 
+    this.sessions.set(sessionId, hostedSession);
     return this.retainSession(hostedSession);
   }
 
-  private async createRecoveredSession(
+  private async restoreRuntime(
     snapshot: SessionProtocolSnapshot,
-    executionEnvironment: ExecutionEnvironment,
     lease: SessionLease,
-  ): Promise<LocalHostedSessionHandle> {
-    let hostedSession: LocalHostedSessionHandle | undefined;
+  ): Promise<SessionHandle | undefined> {
+    const { sessionId } = snapshot;
+    let environment: ExecutionEnvironment | undefined;
     try {
-      const recovered = normalizeRecoveredSnapshot(snapshot);
-      hostedSession = await this.createLocalSessionHandle(
-        snapshot.sessionId,
-        lease,
-        executionEnvironment,
-        recovered.snapshot,
-        undefined,
-        recovered.changed,
+      environment = await this.sessionOptions.executionEnvironmentResolver.restore(
+        snapshot.executionEnvironment,
       );
-      const agentRecovery = hostedSession.runtime.restoreState({
-        agentId: recovered.snapshot.sessionId,
-        revision: recovered.snapshot.agentState.revision,
-        modelContextKey: recovered.snapshot.agentState.modelContextKey,
-        historyEntries: recovered.snapshot.messages.flatMap((entry) =>
-          entry.modelVisible && isCoreMessage(entry.message)
-            ? [{ id: entry.id, message: entry.message }]
-            : [],
-        ),
-        ...(recovered.snapshot.agentState.usageCheckpoint
-          ? { usageCheckpoint: { ...recovered.snapshot.agentState.usageCheckpoint } }
-          : {}),
-      });
-      await hostedSession.reconcileRecoveredState(agentRecovery);
-      return hostedSession;
-    } catch (error) {
-      if (hostedSession) {
-        await hostedSession.dispose();
-      } else {
-        await this.disposeRecoveredEnvironment(snapshot.sessionId, executionEnvironment);
+      if (!this.shuttingDown) {
+        return await this.createLocalSessionHandle(sessionId, lease, environment, { snapshot });
       }
-      throw error;
+    } catch (error) {
+      if (environment) await this.disposeRecoveredEnvironment(sessionId, environment);
+      const reason = `failed to start session runtime: ${formatErrorDiagnostic(error)}`;
+      const session = readOnlySession(snapshot, reason, async () => {
+        this.removeSession(session);
+        try {
+          await lease.release();
+        } catch (error) {
+          this.disposalFailures.set(sessionId, error);
+          throw error;
+        }
+      });
+      return session;
     }
+    await this.disposeRecoveredEnvironment(sessionId, environment);
+    return undefined;
   }
 
   private async disposeRecoveredEnvironment(
@@ -319,112 +301,65 @@ export class LocalSessionHost implements TauSessionHost {
     sessionId: string,
     lease: SessionLease,
     executionEnvironment: ExecutionEnvironment,
-    committedSnapshot?: SessionProtocolSnapshot,
-    createParams?: SessionProtocolCreateParams,
-    forceNextSnapshotRevision = false,
+    { input, snapshot }: SessionSource,
   ): Promise<LocalHostedSessionHandle> {
-    const runtimeContext = await executionEnvironment.inspectSession({
-      includeAgentContext: this.sessionOptions.includeAgentContext,
+    const {
+      machine,
+      runtime: config,
+      promptBootstrap,
+    } = await executionEnvironment.inspectSession({
+      includeAgentContext: !snapshot && this.sessionOptions.includeAgentContext,
       modelResolver: this.sessionOptions.getModelResolver(),
     });
-    const cwd = executionEnvironment.snapshot().cwd;
-    if (createParams) {
-      createParams = {
-        ...createParams,
-        attributes: parseSessionAttributes({
-          ...createParams.attributes,
-          machine: runtimeContext.machine,
-          cwd,
-        }),
-      };
-    }
-    const resolver = this.sessionOptions.resolveSessionBootstrap;
-    const bootstrap = resolver
-      ? cloneResolvedBootstrap(
-          resolver({
-            cwd,
-            runtime: runtimeContext.runtime,
-            recovering: committedSnapshot !== undefined,
-          }),
-        )
-      : this.defaultSessionBootstrap();
-    if (committedSnapshot) {
-      this.applySnapshotSettingsToBootstrap(bootstrap, committedSnapshot);
-    } else if (createParams) {
-      this.applyCreateParamsToBootstrap(bootstrap, createParams);
-    }
-    const mcp = new McpManager(
-      executionEnvironment.snapshot().kind === "local" ? bootstrap.config.mcpServers : {},
+    const { cwd, kind } = executionEnvironment.snapshot();
+    const attributes = snapshot
+      ? snapshot.attributes
+      : parseSessionAttributes({ ...input.attributes, machine, cwd });
+    const createdAt = snapshot?.createdAt ?? this.sessionOptions.environment.now();
+    const { defaultBootstrap, resolveSessionBootstrap } = this.sessionOptions;
+    const restored = snapshot && mainAgent(snapshot);
+    const resolveSavedModel = savedModelResolver(
+      config.bootstrap.modelResolver,
+      defaultBootstrap ?? config,
     );
-    const mcpState: SessionProtocolContentCatalogSnapshot["mcp"] =
-      executionEnvironment.snapshot().kind === "local"
-        ? {
-            status: "available",
-            servers: mcp
-              .listServers()
-              .map(({ name }) => name)
-              .sort(),
-          }
-        : { status: "unavailable", reason: "remote-execution" };
-    const catalog = createContentCatalogSnapshot(bootstrap, mcpState);
-    return this.createLocalSessionHandleFromRuntimeContext(
-      sessionId,
-      lease,
-      executionEnvironment,
-      runtimeContext,
-      bootstrap,
-      catalog,
-      mcp,
-      committedSnapshot,
-      createParams,
-      forceNextSnapshotRevision,
+    const selection = restored && restoreSelection(restored, resolveSavedModel);
+    const bootstrap = cloneResolvedBootstrap(
+      defaultBootstrap ??
+        resolveSessionBootstrap({ cwd, runtime: config, recoveredPersona: selection?.persona }),
+      resolveSavedModel,
     );
-  }
+    if (selection) Object.assign(bootstrap, selection);
+    if (input) this.applyCreateParamsToBootstrap(bootstrap, input);
 
-  private async createLocalSessionHandleFromRuntimeContext(
-    sessionId: string,
-    lease: SessionLease,
-    executionEnvironment: ExecutionEnvironment,
-    runtimeContext: ExecutionRuntimeContext,
-    bootstrap: LocalSessionResolvedBootstrap,
-    catalog: SessionProtocolContentCatalogSnapshot,
-    mcp: McpManager,
-    committedSnapshot?: SessionProtocolSnapshot,
-    createParams?: SessionProtocolCreateParams,
-    forceNextSnapshotRevision = false,
-  ): Promise<LocalHostedSessionHandle> {
+    const mcp = new McpManager(kind === "local" ? bootstrap.config.mcpServers : {});
     let hostedSession: LocalHostedSessionHandle;
-    const createdAt = committedSnapshot?.createdAt ?? this.sessionOptions.environment.now();
-    const attributes = committedSnapshot?.attributes ?? createParams?.attributes;
-    if (!attributes) {
-      throw new Error("session attributes are required");
-    }
     const resolveSubagentPrompt = createExecutionEnvironmentSubagentPromptResolver({
       sessionId,
       executionEnvironment,
-      includeAgentContext: this.sessionOptions.includeAgentContext,
       sessionStartedAt: createdAt,
-      mcpServers: mcp.listServers(),
+      mcpServers: () => runtime.mcp.listServers(),
     });
-    const runtime = ChatRuntime.create({
+    const runtime: ChatRuntime = ChatRuntime.create({
+      restored,
       sessionId,
       createdAt,
       persona: bootstrap.persona,
       autoCompactDefaults: this.sessionOptions.autoCompactDefaults,
-      notifications:
-        committedSnapshot?.settings.notifications ?? createParams?.notifications ?? true,
+      notifications: restored?.settings.notifications ?? input?.notifications ?? true,
       backend: executionEnvironment.getToolExecutionBackend(),
       clientTools: () => this.clientToolBroker.getToolDefinitions(sessionId),
       modelResolver: bootstrap.modelResolver,
       resolveSubagentPrompt,
-      promptContext: createRuntimePromptContext(
-        runtimeContext.promptBootstrap,
-        bootstrap.discoveredSkills,
-      ),
+      promptContext: createRuntimePromptContext(promptBootstrap, bootstrap.discoveredSkills),
       eventSink: async (event) => await hostedSession.enqueueRuntimeEvent(event),
       subagentEventSink: async (event) => await hostedSession.recordSubagentEvent(event),
       history: this.history.query(this.historyRemote),
-      subagentStates: this.store.subagentStates(sessionId),
+      subagentStates: {
+        transcript: (id) => hostedSession.transcript(id),
+        read: (id) => hostedSession?.readAgent(id),
+        pending: (id) => hostedSession.pendingInputs(id),
+        recover: (id) => hostedSession.recoverExecution(id),
+      },
       openSubagentHistory: (child) => {
         const recorder = new HistoryRecorder(
           this.history.openSession(
@@ -448,89 +383,64 @@ export class LocalSessionHost implements TauSessionHost {
       deps: this.sessionOptions.deps,
     });
 
-    runtime.setAutoCompactThreshold(
-      committedSnapshot
-        ? committedSnapshot.settings.autoCompactThresholdTokens
-        : createParams?.autoCompactThresholdTokens !== undefined
-          ? createParams.autoCompactThresholdTokens
-          : (bootstrap.initialAutoCompactThresholdTokens ?? null),
-    );
-
-    const historyWriter = this.history.openSession(
-      { sessionId, attributes, createdAt },
-      this.historyRemote,
-    );
-    hostedSession = new LocalHostedSessionHandle(
-      runtime,
-      catalog,
-      mcp,
-      bootstrap,
-      this.sessionOptions.getModelResolver,
-      this.sessionOptions.includeAgentContext,
-      executionEnvironment,
-      this.store,
-      new AgentHistoryRecorder(historyWriter),
-      attributes,
-      createdAt,
-      committedSnapshot,
-      forceNextSnapshotRevision,
-      this.sessionOptions.recordUsage ?? appendUsageLogEntry,
-      lease,
-      (session, error) => {
-        if (error) this.disposalFailures.set(session.sessionId, error);
-        this.sessions.delete(session);
-        this.sessionReferences.delete(session);
-      },
-    );
-    this.sessions.add(hostedSession);
-    return hostedSession;
+    try {
+      let initial: SessionProtocolSnapshot;
+      if (snapshot) initial = snapshot;
+      else {
+        runtime.setAutoCompactThreshold(
+          input.autoCompactThresholdTokens !== undefined
+            ? input.autoCompactThresholdTokens
+            : (bootstrap.initialAutoCompactThresholdTokens ?? null),
+        );
+        const header = { sessionId, executionEnvironment: executionEnvironment.snapshot() };
+        const batch = createInitialSessionBatch({
+          sessionId,
+          attributes,
+          timestamp: createdAt,
+          catalog: createContentCatalogSnapshot(bootstrap, kind, mcp),
+          config: runtime.agentConfig,
+        });
+        initial = applySessionBatch(header, batch);
+        await this.store.commitSessionBatch(header, batch);
+      }
+      const historyWriter = this.history.openSession(
+        { sessionId, attributes, createdAt },
+        this.historyRemote,
+      );
+      hostedSession = new LocalHostedSessionHandle(
+        runtime,
+        bootstrap,
+        this.sessionOptions.getModelResolver,
+        this.sessionOptions.includeAgentContext,
+        executionEnvironment,
+        this.store,
+        new AgentHistoryRecorder(historyWriter),
+        resolveSubagentPrompt,
+        initial,
+        this.sessionOptions.recordUsage ?? appendUsageLogEntry,
+        lease,
+        (session, error) => this.removeSession(session, error),
+      );
+      return hostedSession;
+    } catch (error) {
+      runtime.dispose();
+      await Promise.all([runtime.jobs.dispose(), mcp.close()]);
+      throw error;
+    }
   }
 
   private async acquireSessionLease(sessionId: string): Promise<SessionLease> {
-    let lease = this.sessionLeases.get(sessionId);
-    if (lease?.settlement) {
-      await lease.settlement;
-      lease = undefined;
-    }
-    if (lease) {
-      lease.references += 1;
-    } else {
-      lease = { release: await this.store.acquireSession(sessionId), references: 1 };
-      this.sessionLeases.set(sessionId, lease);
-    }
-    const owned = lease;
-    let released = false;
+    await this.leaseReleases.get(sessionId);
+    const release = await this.store.acquireSession(sessionId);
     return {
       release: async () => {
-        if (released) return;
-        released = true;
-        if (--owned.references > 0) return;
-        owned.settlement = (async () => {
-          await this.history.settleSession(sessionId);
-          await owned.release();
-          this.sessionLeases.delete(sessionId);
-        })();
-        await owned.settlement;
+        // A failed history write must keep the lease and block a second writer.
+        const settlement = this.history.settleSession(sessionId).then(release);
+        this.leaseReleases.set(sessionId, settlement);
+        await settlement;
+        this.leaseReleases.delete(sessionId);
       },
     };
-  }
-
-  private applySnapshotSettingsToBootstrap(
-    bootstrap: LocalSessionResolvedBootstrap,
-    snapshot: SessionProtocolSnapshot,
-  ): LocalSessionResolvedBootstrap {
-    const requested = snapshot.settings.personaId.toLowerCase();
-    const persona =
-      bootstrap.personas.find((candidate) => candidate.id.toLowerCase() === requested) ??
-      bootstrap.persona;
-    bootstrap.persona = clonePersona(persona);
-    if (snapshot.settings.reasoning !== undefined) {
-      bootstrap.persona.settings.reasoning = snapshot.settings.reasoning;
-    }
-    if (snapshot.settings.serviceTier !== undefined) {
-      bootstrap.persona.settings.serviceTier = snapshot.settings.serviceTier;
-    }
-    return bootstrap;
   }
 
   private applyCreateParamsToBootstrap(
@@ -553,110 +463,64 @@ export class LocalSessionHost implements TauSessionHost {
     }
   }
 
-  private defaultSessionBootstrap(): LocalSessionResolvedBootstrap {
-    const bootstrap = this.sessionOptions.defaultBootstrap;
-    if (!bootstrap) {
-      throw new Error("local session host has no default session bootstrap");
-    }
-    return cloneResolvedBootstrap(bootstrap);
-  }
-
-  async observeSession(sessionId: string): Promise<LocalHostedSession | undefined> {
+  async observeSession(sessionId: string): Promise<TauHostedSession | undefined> {
     this.assertHostActive();
-    const liveSession = this.findLiveSession(sessionId);
+    const liveSession = this.sessions.get(sessionId);
     if (liveSession) {
       return this.retainSession(liveSession);
     }
 
-    const existingRecovery = this.sessionRecoveryPromises.get(sessionId);
-    if (existingRecovery) {
-      const recovered = await existingRecovery;
-      return recovered ? this.retainSession(recovered) : undefined;
-    }
-
-    const recovery = this.recoverSession(sessionId);
-    this.sessionRecoveryPromises.set(sessionId, recovery);
+    const opening = this.openingSessions.get(sessionId) ?? this.openSession(sessionId);
+    this.openingSessions.set(sessionId, opening);
     try {
-      const recovered = await recovery;
-      return recovered ? this.retainSession(recovered) : undefined;
+      const session = await opening;
+      return session ? this.retainSession(session) : undefined;
     } finally {
-      if (this.sessionRecoveryPromises.get(sessionId) === recovery) {
-        this.sessionRecoveryPromises.delete(sessionId);
-      }
+      this.openingSessions.delete(sessionId);
     }
   }
 
-  private async recoverSession(sessionId: string): Promise<LocalHostedSessionHandle | undefined> {
-    await Promise.all(
-      [...this.sessionEvictions]
-        .filter(([session]) => session.sessionId === sessionId)
-        .map(([, eviction]) => eviction),
-    );
-    await this.refreshStore();
-    if (this.shuttingDown) {
-      return undefined;
-    }
-
-    const liveSession = this.findLiveSession(sessionId);
-    if (liveSession) {
-      return liveSession;
-    }
+  private async openSession(sessionId: string): Promise<SessionHandle | undefined> {
+    await this.sessionEvictions.get(sessionId);
+    if (this.shuttingDown) return undefined;
 
     const lease = await this.acquireSessionLease(sessionId);
+    let session: SessionHandle | undefined;
     try {
-      const snapshot = await this.store.loadSession(sessionId);
-      if (!snapshot || !this.canRestoreSnapshot(snapshot)) {
-        await lease.release();
-        return undefined;
-      }
+      const stored = await this.store.loadSession(sessionId);
+      if (!stored) return undefined;
+      const snapshot = await recoverSession(this.store, stored);
+      if (this.shuttingDown) return undefined;
 
-      const executionEnvironment = await this.sessionOptions.executionEnvironmentResolver.restore(
-        snapshot.executionEnvironment,
-      );
-
-      if (this.shuttingDown) {
-        await this.disposeRecoveredEnvironment(sessionId, executionEnvironment);
-        await lease.release();
-        return undefined;
-      }
-
-      const restoredLiveSession = this.findLiveSession(sessionId);
-      if (restoredLiveSession) {
-        await this.disposeRecoveredEnvironment(sessionId, executionEnvironment);
-        await lease.release();
-        return restoredLiveSession;
-      }
-
-      return await this.createRecoveredSession(snapshot, executionEnvironment, lease);
-    } catch (error) {
-      await lease.release();
-      throw error;
+      session = await this.restoreRuntime(snapshot, lease);
+      if (!session) return undefined;
+      if (session instanceof LocalHostedSessionHandle) await session.reconcileRecoveredState();
+      if (this.shuttingDown) return undefined;
+      this.sessions.set(sessionId, session);
+      return session;
+    } finally {
+      if (!session) await lease.release();
+      else if (!this.sessions.has(sessionId)) await session.dispose();
     }
   }
 
-  private canRestoreSnapshot(snapshot: SessionProtocolSnapshot): boolean {
-    return this.sessionOptions.executionEnvironmentResolver.canRestore(
-      snapshot.executionEnvironment,
-    );
+  private removeSession(session: SessionHandle, error?: unknown): void {
+    if (error) this.disposalFailures.set(session.sessionId, error);
+    this.sessions.delete(session.sessionId);
+    this.sessionReferences.delete(session);
+    const retention = this.retention.get(session);
+    if (retention) clearTimeout(retention.timer);
+    this.retention.delete(session);
   }
 
-  private findLiveSession(sessionId: string): LocalHostedSessionHandle | undefined {
-    for (const session of this.sessions) {
-      if (session.sessionId === sessionId) {
-        return session;
-      }
-    }
-    return undefined;
-  }
-
-  private retainSession(session: LocalHostedSessionHandle): LocalHostedSessionHandle {
+  private retainSession<T extends SessionHandle>(session: T): T {
     this.sessionReferences.set(session, (this.sessionReferences.get(session) ?? 0) + 1);
     return session;
   }
 
   releaseSession(session: TauHostedSession): void {
-    const hostedSession = [...this.sessions].find((candidate) => candidate === session);
-    if (!hostedSession) return;
+    const hostedSession = this.sessions.get(session.sessionId);
+    if (hostedSession !== session) return;
 
     const references = this.sessionReferences.get(hostedSession);
     if (references === undefined) return;
@@ -679,8 +543,8 @@ export class LocalSessionHost implements TauSessionHost {
     ) {
       throw new Error("invalid retention duration");
     }
-    const session = this.findLiveSession(sessionId);
-    if (!session) {
+    const session = this.sessions.get(sessionId);
+    if (!(session instanceof LocalHostedSessionHandle)) {
       if (durationMs === null) return { retainedUntil: null };
       throw new SessionRuntimeNotLoadedError("session runtime is not loaded");
     }
@@ -703,76 +567,70 @@ export class LocalSessionHost implements TauSessionHost {
 
   async collectSession(sessionId: string): Promise<{ disposed: boolean }> {
     this.assertHostActive();
-    if (this.sessionRecoveryPromises.has(sessionId)) return { disposed: false };
-    const session = this.findLiveSession(sessionId);
+    if (this.openingSessions.has(sessionId)) return { disposed: false };
+    const session = this.sessions.get(sessionId);
     if (session) {
       if (this.isHeld(session) || session.hasActiveWork) return { disposed: false };
       this.scheduleEviction(session);
     }
-    while (true) {
-      const evictions = [...this.sessionEvictions]
-        .filter(([candidate]) => candidate.sessionId === sessionId)
-        .map(([, promise]) => promise);
-      if (evictions.length === 0) break;
-      await Promise.all(evictions);
-    }
+    while (this.sessionEvictions.has(sessionId)) await this.sessionEvictions.get(sessionId);
     if (this.disposalFailures.has(sessionId)) throw this.disposalFailures.get(sessionId);
     return {
-      disposed: !this.findLiveSession(sessionId) && !this.sessionRecoveryPromises.has(sessionId),
+      disposed: !this.sessions.has(sessionId) && !this.openingSessions.has(sessionId),
     };
   }
 
-  private isHeld(session: LocalHostedSessionHandle): boolean {
+  private isHeld(session: SessionHandle): boolean {
     return (
       (this.sessionReferences.get(session) ?? 0) > 0 ||
       (this.retention.get(session)?.until ?? 0) > Date.now()
     );
   }
 
-  private scheduleEviction(session: LocalHostedSessionHandle): void {
-    if (this.sessionEvictions.has(session) || this.isHeld(session) || this.shuttingDown) return;
+  private scheduleEviction(session: SessionHandle): void {
+    const { sessionId } = session;
+    if (this.sessionEvictions.has(sessionId) || this.isHeld(session) || this.shuttingDown) return;
     const eviction = this.evictReleasedSession(session);
-    this.sessionEvictions.set(session, eviction);
+    this.sessionEvictions.set(sessionId, eviction);
     void eviction.then(
       () => {
-        this.sessionEvictions.delete(session);
-        if (this.sessions.has(session) && !session.isDisposed) this.scheduleEviction(session);
+        this.sessionEvictions.delete(sessionId);
+        if (this.sessions.get(sessionId) === session && !session.isDisposed) {
+          this.scheduleEviction(session);
+        }
       },
-      () => this.sessionEvictions.delete(session),
+      () => this.sessionEvictions.delete(sessionId),
     );
   }
 
-  private async evictReleasedSession(session: LocalHostedSessionHandle): Promise<void> {
-    while (true) {
-      await session.runtime.jobs.waitForIdle();
-      await session.runtime.supervisor.waitForIdle();
-      await session.waitForActiveWork().catch(() => undefined);
-      if (this.shuttingDown || session.isDisposed || this.isHeld(session)) return;
-      if (session.hasActiveWork) continue;
+  private async evictReleasedSession(session: SessionHandle): Promise<void> {
+    if (session instanceof LocalHostedSessionHandle) {
+      do {
+        await session.runtime.jobs.waitForIdle();
+        await session.runtime.supervisor.waitForIdle();
+        await session.waitForActiveWork().catch(() => undefined);
+        if (this.shuttingDown || session.isDisposed || this.isHeld(session)) return;
+        if (session.hasActiveWork) continue;
 
-      await session.snapshot();
-      if (this.shuttingDown || session.isDisposed || this.isHeld(session)) return;
-      if (!session.hasActiveWork) break;
+        await session.snapshot();
+        if (this.shuttingDown || session.isDisposed || this.isHeld(session)) return;
+      } while (session.hasActiveWork);
     }
 
-    this.sessions.delete(session);
-    this.sessionReferences.delete(session);
-    const retention = this.retention.get(session);
-    if (retention) clearTimeout(retention.timer);
-    this.retention.delete(session);
+    this.removeSession(session);
     await session.dispose();
   }
 
   async listSessions(): Promise<SessionProtocolSessionSummary[]> {
     this.assertHostActive();
-    await this.refreshStore();
-    const snapshots = await this.store.listSessionSnapshots();
-    return snapshots
-      .filter((snapshot) => this.canRestoreSnapshot(snapshot))
-      .map((snapshot) => ({
-        sessionId: snapshot.sessionId,
-        lifecycle: this.findLiveSession(snapshot.sessionId) ? snapshot.lifecycle : "idle",
-      }));
+    for (const session of this.sessions.values()) {
+      if (session instanceof LocalHostedSessionHandle) await session.snapshot();
+    }
+    const snapshots = await this.store.listSessionHeaders();
+    return snapshots.map(({ sessionId, lifecycle }) => ({
+      sessionId,
+      lifecycle: this.sessions.has(sessionId) ? lifecycle : "idle",
+    }));
   }
 
   async shutdown(): Promise<void> {
@@ -797,19 +655,19 @@ export class LocalSessionHost implements TauSessionHost {
           })
       : undefined;
 
-    const recoveryResults = await Promise.allSettled(this.sessionRecoveryPromises.values());
+    const recoveryResults = await Promise.allSettled(this.openingSessions.values());
     for (const result of recoveryResults) {
       if (result.status === "rejected") {
         errors.push(result.reason);
       }
     }
 
-    for (const session of this.sessions) {
+    for (const session of this.sessions.values()) {
       session.interruptActiveWork();
     }
 
     const settlementResults = await Promise.allSettled(
-      [...this.sessions].map((session) => session.waitForActiveWork()),
+      [...this.sessions.values()].map((session) => session.waitForActiveWork()),
     );
     for (const result of settlementResults) {
       if (result.status === "rejected") {
@@ -817,9 +675,9 @@ export class LocalSessionHost implements TauSessionHost {
       }
     }
 
-    for (const session of this.sessions) {
+    for (const session of this.sessions.values()) {
       try {
-        await session.snapshot();
+        if (session instanceof LocalHostedSessionHandle) await session.snapshot();
       } catch (error) {
         errors.push(error);
       }
@@ -859,12 +717,6 @@ export class LocalSessionHost implements TauSessionHost {
     }
   }
 
-  private async refreshStore(): Promise<void> {
-    for (const session of this.sessions) {
-      await session.snapshot();
-    }
-  }
-
   private assertHostActive(): void {
     if (this.shuttingDown) {
       throw new Error("local session host is shut down");
@@ -872,8 +724,11 @@ export class LocalSessionHost implements TauSessionHost {
   }
 
   private sessionsHasExecutionEnvironment(executionEnvironment: ExecutionEnvironment): boolean {
-    for (const session of this.sessions) {
-      if (session.hasExecutionEnvironment(executionEnvironment)) {
+    for (const session of this.sessions.values()) {
+      if (
+        session instanceof LocalHostedSessionHandle &&
+        session.hasExecutionEnvironment(executionEnvironment)
+      ) {
         return true;
       }
     }
@@ -881,45 +736,32 @@ export class LocalSessionHost implements TauSessionHost {
   }
 }
 
-type HostedSteeringAssociation = { userHistoryEntryId: string };
-type HostedSteeringResult = HostedSteeringAssociation & {
-  turn: SessionProtocolTurnOutcome;
-  response: string;
-};
-
 type SessionLease = { release(): Promise<void> };
 
-type ActiveLogicalTurn = {
-  response: string;
-  cancellationRequested: boolean;
-};
+function previewUpdate(previous: string, next: string) {
+  return next.startsWith(previous) ? { append: next.slice(previous.length) } : { replace: next };
+}
 
-type SessionProtocolSimpleDeltaCause = Exclude<
-  SessionProtocolDeltaCause,
-  { type: "compaction" | "rewind" | "resync" }
->["type"];
-
-type LocalDeltaCause = SessionProtocolSimpleDeltaCause | SessionProtocolDeltaCause;
-type TurnFailureNotice = AgentTurnFailure | { reason: "runtime-error"; message: string };
-
-function normalizeDeltaCause(cause: LocalDeltaCause): SessionProtocolDeltaCause {
-  return typeof cause === "string" ? { type: cause } : cause;
+function inputAccepted(
+  agentId: string,
+  input: SessionProtocolPendingUserMessage,
+  timestamp: number,
+  clientKey?: string,
+): SessionProtocolEvent {
+  return {
+    type: "input.accepted",
+    agentId,
+    timestamp,
+    messageId: input.id,
+    mode: input.mode,
+    content: input.content,
+    ...(clientKey !== undefined ? { clientKey } : {}),
+  };
 }
 
 class LocalHostedSessionHandle implements LocalHostedSession {
-  readonly session: ChatRuntime;
   private committedSnapshot: SessionProtocolSnapshot;
-  private persistedSnapshot?: SessionProtocolSnapshot;
-  private draftAssistantMessage?: SessionProtocolMessage;
-  private readonly messageStates = new Map<string, SessionProtocolMessage["state"]>();
-  private timeline: SessionProtocolSnapshot["timeline"] = { epoch: 1, sequence: 0, items: [] };
-  private readonly turns = new Map<string, SessionProtocolTurnRecord>();
-  private readonly pendingAcceptedTurnHistoryEntryIds = new Set<string>();
-  private readonly tools = new Map<string, SessionProtocolToolRun>();
-  private readonly operations = new Map<string, SessionProtocolOperation>();
-  private readonly agents = new Map<string, SessionProtocolAgentRun>();
-  private readonly agentCostTotals = new Map<string, number>();
-  private readonly facets = new Map<string, SessionProtocolFacet>();
+  private persistedRevision: number;
   private readonly deltaListeners = new Set<(delta: SessionProtocolDeltaMessage) => void>();
   private readonly ephemeralListeners = new Set<
     (message: SessionProtocolEphemeralMessage) => void
@@ -942,38 +784,64 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   private readonly activeWorkAbortControllers = new Set<AbortController>();
   private readonly activeWorkPromises = new Set<Promise<unknown>>();
   private readonly activeExecAbortControllers = new Map<string, AbortController>();
-  private readonly turnIdleListeners = new Set<() => void>();
   private readonly unsubscribeNotifications: () => void;
-  /** Work that must finish before the agent starts a turn on its own. */
-  private turnAdmissionHolds = 0;
-  /** Set after an interruption or a failed turn, and cleared by the next client turn. */
   private notificationWakePaused = false;
   private notificationWakeScheduled = false;
-  private activeTurnPromise?: Promise<unknown>;
-  private activeLogicalTurn?: ActiveLogicalTurn;
-  private readonly cancelledAcceptedTurns = new Set<string>();
+  private readonly scheduler = new AgentScheduler({
+    pending: () => this.pendingInputs(this.sessionId),
+    accept: async (input, clientKey) => {
+      await this.enqueueMutation(() => {
+        const agentId = this.sessionId;
+        const timestamp = Date.now();
+        const events = [inputAccepted(agentId, input, timestamp, clientKey)];
+        if (!this.isRunning) events.push({ type: "agent.started", agentId, timestamp });
+        return this.commitEvents(events);
+      });
+      this.notificationWakePaused = false;
+    },
+    cancel: async (messageIds, interrupt) => {
+      await this.enqueueMutation(() => {
+        const agentId = this.sessionId;
+        const timestamp = Date.now();
+        const events: SessionProtocolEvent[] = [];
+        if (messageIds.length)
+          events.push({ type: "input.cancelled", agentId, timestamp, messageIds });
+        if (interrupt && !mainAgent(this.committedSnapshot).execution?.interruptRequested)
+          events.push({ type: "agent.interruptRequested", agentId, timestamp });
+        return this.commitEvents(events);
+      });
+    },
+    runTurn: (options) => this.runtime.runTurn(options),
+    interrupt: () => {
+      this.notificationWakePaused = true;
+      this.runtime.interruptTurn();
+    },
+    record: async (input, clientKey) => {
+      await this.runtime.commitUserText(pendingUserText(input), {
+        historyEntryId: input.id,
+        clientKey,
+      });
+    },
+    recover: () => this.recoverExecution(this.sessionId),
+    idle: (reason) => this.setIdle(reason),
+    failure: (error) => this.invalidateProjection(error),
+  });
+  private maintenance?: AbortController;
   private disposePromise?: Promise<void>;
   private disposing = false;
-  private costTotal = 0;
-  private readonly boundMcpServers: SessionConfig["mcpServers"];
-  private forceNextSnapshotRevision: boolean;
   private projectionFailure?: Error;
   private disposed = false;
 
   constructor(
     readonly runtime: ChatRuntime,
-    private catalog: SessionProtocolContentCatalogSnapshot,
-    private readonly mcp: McpManager,
     private bootstrap: LocalSessionResolvedBootstrap,
     private readonly getModelResolver: () => LoadedModelResolver,
     private readonly includeAgentContext: boolean,
     private readonly executionEnvironment: ExecutionEnvironment,
     private readonly store: SessionStore,
     private readonly historyRecorder: AgentHistoryRecorder,
-    private readonly attributes: Record<string, string>,
-    private readonly createdAt: number,
-    committedSnapshot: SessionProtocolSnapshot | undefined,
-    forceNextSnapshotRevision: boolean,
+    private readonly resolveSubagentPrompt: ResolveSubagentPrompt,
+    committedSnapshot: SessionProtocolSnapshot,
     private readonly recordUsage: UsageRecorder,
     private readonly lease: SessionLease,
     private readonly removeFromHost: (
@@ -981,27 +849,19 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       error?: AggregateError,
     ) => void,
   ) {
-    this.session = runtime;
+    const reason = mainAgent(committedSnapshot).idleReason;
+    this.notificationWakePaused = !!reason && reason.status !== "completed";
     this.unsubscribeNotifications =
       runtime.notifications?.subscribe(() => {
         this.scheduleNotificationWake();
       }) ?? (() => {});
-    this.boundMcpServers = structuredClone(
-      catalog.mcp.status === "available" ? bootstrap.config.mcpServers : {},
-    );
-    this.persistedSnapshot = committedSnapshot
-      ? cloneSessionProtocolSnapshot(committedSnapshot)
-      : undefined;
-    this.forceNextSnapshotRevision = forceNextSnapshotRevision;
-    this.restoreProtocolState(committedSnapshot);
-    this.committedSnapshot = committedSnapshot
-      ? cloneSessionProtocolSnapshot(committedSnapshot)
-      : { ...this.buildSnapshotDraft(), revision: 1 };
+    this.persistedRevision = committedSnapshot.revision;
+    this.committedSnapshot = committedSnapshot;
   }
 
   get hasActiveWork(): boolean {
     return (
-      Boolean(this.activeTurnPromise) ||
+      this.isRunning ||
       this.activeWorkPromises.size > 0 ||
       this.runtime.isTurnRunning ||
       this.runtime.jobs.hasRunning ||
@@ -1009,43 +869,19 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     );
   }
 
-  get isTurnRunning(): boolean {
-    return Boolean(this.activeLogicalTurn) || this.runtime.isTurnRunning;
+  private get isRunning(): boolean {
+    return this.committedSnapshot.agents[this.sessionId]!.lifecycle === "running";
   }
 
-  onTurnIdle(handler: () => void): () => void {
-    this.turnIdleListeners.add(handler);
-    return () => {
-      this.turnIdleListeners.delete(handler);
-    };
+  private assertIdle(): void {
+    this.assertActive();
+    if (this.isRunning || this.runtime.isTurnRunning || this.maintenance)
+      throw new SessionBusyError("session is busy");
   }
 
-  private turnBecameIdle(): void {
-    if (this.isTurnRunning) return;
-    for (const listener of this.turnIdleListeners) {
-      try {
-        listener();
-      } catch {
-        /* Observers cannot fail session work. */
-      }
-    }
-    this.scheduleNotificationWake();
-  }
-
-  holdTurnAdmission(): () => void {
-    this.turnAdmissionHolds += 1;
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      this.turnAdmissionHolds -= 1;
-      this.scheduleNotificationWake();
-    };
-  }
-
-  async waitForActiveTurn(): Promise<void> {
-    await this.activeTurnPromise?.catch(() => undefined);
-    await this.mutationQueue;
+  private assertSelectionAvailable(): void {
+    if (this.bootstrap.selectionError)
+      throw new PersonaSelectionError(this.bootstrap.selectionError);
   }
 
   private canWakeForNotifications(): boolean {
@@ -1053,87 +889,47 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       !this.disposing &&
       !this.disposed &&
       !this.notificationWakePaused &&
-      this.turnAdmissionHolds === 0 &&
-      !this.isTurnRunning &&
-      !this.hasUnsettledTurn &&
+      !this.maintenance &&
+      !this.isRunning &&
+      !this.bootstrap.selectionError &&
       this.runtime.notifications?.hasUndelivered() === true
     );
   }
 
-  private get hasUnsettledTurn(): boolean {
-    return (
-      this.pendingAcceptedTurnHistoryEntryIds.size > 0 ||
-      [...this.turns.values()].some((turn) => turn.state === "running")
-    );
-  }
-
-  /** Deferred by one macrotask so that client work released at the same time is admitted first. */
+  // Give client input released at the same time priority over an automatic wake.
   private scheduleNotificationWake(): void {
     if (this.notificationWakeScheduled || !this.canWakeForNotifications()) return;
     this.notificationWakeScheduled = true;
     void this.trackActiveWork(async () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
-      this.notificationWakeScheduled = false;
-      if (this.canWakeForNotifications()) await this.runNotificationTurn();
-    });
-  }
-
-  private async runNotificationTurn(): Promise<void> {
-    const id = this.createTurnHistoryEntryId();
-    this.pendingAcceptedTurnHistoryEntryIds.add(id);
-    try {
-      await this.runLogicalTurn((logicalTurn) =>
-        this.runAndSettleTurn(logicalTurn, id, { notificationTurn: true }),
-      );
-    } catch (error) {
-      this.notificationWakePaused = true;
-      await this.recoverFailedNotificationTurn(id, error);
-    } finally {
-      this.pendingAcceptedTurnHistoryEntryIds.delete(id);
-      // A notification that arrived while this turn was being admitted could not wake it.
-      this.scheduleNotificationWake();
-    }
-  }
-
-  /** No client waits for an automatic turn, so its failure must end up in the snapshot. */
-  private async recoverFailedNotificationTurn(id: string, error: unknown): Promise<void> {
-    if (this.turns.has(id)) {
-      // Its receipt could not be settled even as failed.
-      this.invalidateProjection(error);
-      return;
-    }
-    try {
-      await this.enqueueMutation(async () => {
-        const item = this.appendNoticeTimelineItem(
-          `automatic-turn-failed-${randomUUID()}`,
-          Date.now(),
-          {
-            kind: "tau.turn.failed",
-            version: 1,
-            severity: "error",
-            subject: { type: "session" },
-            presentation: projectSessionProtocolNoticePresentation(
-              "failed to start automatic turn",
-              [formatErrorDiagnostic(error)],
-            ),
-            data: { reason: "runtime-error" },
-          },
-        );
-        await this.emitPatch("notice", [{ type: "timeline.append", item: structuredClone(item) }]);
+      await this.admit(async () => {
+        this.notificationWakeScheduled = false;
+        if (!this.canWakeForNotifications()) return;
+        try {
+          await this.start("notification");
+        } catch (error) {
+          this.notificationWakePaused = true;
+          this.emitEphemeral(
+            createSessionProtocolEphemeralMessage({
+              sessionId: this.sessionId,
+              event: {
+                type: "feedback.notice",
+                presentation: "footer",
+                tone: "error",
+                durationMs: 5000,
+                title: projectSessionProtocolNoticePresentation(
+                  `failed to start notification: ${formatErrorDiagnostic(error)}`,
+                ).title,
+              },
+            }),
+          );
+        }
       });
-    } catch (recoveryError) {
-      this.invalidateProjection(
-        new AggregateError([error, recoveryError], "automatic turn failed"),
-      );
-    }
-  }
-
-  get canAcceptSteering(): boolean {
-    return this.runtime.isTurnRunning;
+    }).catch((error) => this.invalidateProjection(error));
   }
 
   get sessionId(): string {
-    return this.session.sessionId;
+    return this.runtime.sessionId;
   }
 
   get isDisposed(): boolean {
@@ -1174,248 +970,99 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     };
   }
 
-  async record(
-    options: Omit<SessionProtocolRecordParams, "sessionId">,
-  ): Promise<SessionProtocolRecordResult> {
+  pendingInputs(id: string): readonly SessionProtocolPendingUserMessage[] {
+    return this.committedSnapshot.agents[id]?.pendingUserMessages.messages ?? [];
+  }
+
+  recoverExecution(id: string): Promise<void> {
+    return this.enqueueMutation(() => this.recoverAgent(id));
+  }
+
+  private admit<T>(operation: () => Promise<T>): Promise<T> {
+    return this.scheduler.admit(operation);
+  }
+
+  async send({
+    text,
+    mode,
+    clientKey,
+  }: Omit<SessionProtocolSendParams, "sessionId">): Promise<SessionProtocolSendResult> {
     this.assertActive();
-    const historyEntryId =
-      options.historyEntryId === undefined
-        ? undefined
-        : normalizeExplicitHistoryEntryId(options.historyEntryId);
-    if (
-      historyEntryId !== undefined &&
-      (this.turns.has(historyEntryId) ||
-        this.pendingAcceptedTurnHistoryEntryIds.has(historyEntryId))
-    ) {
-      throw new Error(`history entry id '${historyEntryId}' belongs to an accepted turn`);
-    }
-    const recordOptions = historyEntryId === undefined ? undefined : { historyEntryId };
-    // During a turn, the text joins it and the turn owns any failure.
-    const userHistoryEntryId = this.runtime.isTurnRunning
-      ? await this.session.record(options.text, recordOptions)
-      : await this.runAgentStateMutation(() => this.session.record(options.text, recordOptions));
-    return {
-      snapshot: await this.snapshot(),
-      userHistoryEntryId,
-    };
-  }
-
-  async acceptTurn(
-    options: Omit<SessionProtocolRecordParams, "sessionId">,
-  ): Promise<SessionProtocolRecordResult> {
-    this.assertActive();
-    const userHistoryEntryId = this.createTurnHistoryEntryId(options.historyEntryId);
-    this.notificationWakePaused = false;
-    this.pendingAcceptedTurnHistoryEntryIds.add(userHistoryEntryId);
-    try {
-      await this.session.commitUserText(options.text, { historyEntryId: userHistoryEntryId });
-      return { snapshot: await this.snapshot(), userHistoryEntryId };
-    } catch (error) {
-      this.pendingAcceptedTurnHistoryEntryIds.delete(userHistoryEntryId);
-      this.cancelledAcceptedTurns.delete(userHistoryEntryId);
-      throw error;
-    }
-  }
-
-  private createTurnHistoryEntryId(preferredId?: string): string {
-    if (preferredId !== undefined) {
-      const normalizedId = normalizeExplicitHistoryEntryId(preferredId);
-      if (
-        this.turns.has(normalizedId) ||
-        this.pendingAcceptedTurnHistoryEntryIds.has(normalizedId) ||
-        this.session.rawHistoryEntries.some((entry) => entry.id === normalizedId)
-      ) {
-        throw new Error(`turn '${normalizedId}' was already accepted`);
-      }
-      return normalizedId;
-    }
-
-    let id = `history-${randomUUID()}`;
-    const historyEntryIds = new Set(this.session.rawHistoryEntries.map((entry) => entry.id));
-    while (
-      this.turns.has(id) ||
-      this.pendingAcceptedTurnHistoryEntryIds.has(id) ||
-      historyEntryIds.has(id)
-    ) {
-      id = `history-${randomUUID()}`;
-    }
-    return id;
-  }
-
-  async runAcceptedTurn(userHistoryEntryId: string): Promise<SessionProtocolUserMessageTurnResult> {
-    const acceptedTurn = this.turns.get(userHistoryEntryId);
-    if (!acceptedTurn) throw new Error(`turn '${userHistoryEntryId}' was not accepted`);
-    if (acceptedTurn.state === "settled") {
-      throw new Error(`turn '${userHistoryEntryId}' was already settled`);
-    }
-    this.pendingAcceptedTurnHistoryEntryIds.delete(userHistoryEntryId);
-    const cancelled = this.cancelledAcceptedTurns.delete(userHistoryEntryId);
-    return await this.runLogicalTurn(async (logicalTurn) => {
-      logicalTurn.cancellationRequested = cancelled;
-      const turn = await this.runAndSettleTurn(logicalTurn, userHistoryEntryId, {
-        notificationTurn: false,
-      });
-      return { userHistoryEntryId, turn, response: logicalTurn.response };
-    });
-  }
-
-  private async runAndSettleTurn(
-    logicalTurn: ActiveLogicalTurn,
-    userHistoryEntryId: string,
-    { notificationTurn }: { notificationTurn: boolean },
-  ): Promise<SessionProtocolTurnOutcome> {
-    const outcome = notificationTurn
-      ? await this.runTurnNow(logicalTurn, { notificationHistoryEntryId: userHistoryEntryId })
-      : await this.runTurnNow(logicalTurn, { rootHistoryEntryId: userHistoryEntryId });
-    try {
-      await this.settleTurn(userHistoryEntryId, outcome);
-      return outcome;
-    } catch (error) {
-      // A receipt left running would block every later automatic turn.
-      this.notificationWakePaused = true;
-      const failed = await this.cleanupFailedTurn(userHistoryEntryId, error);
-      await this.settleTurn(userHistoryEntryId, failed);
-      return failed;
-    }
-  }
-
-  async runTurn(): Promise<SessionProtocolTurnOutcome> {
-    this.notificationWakePaused = false;
-    return await this.runLogicalTurn((logicalTurn) => this.runTurnNow(logicalTurn));
-  }
-
-  private async settleTurn(
-    userHistoryEntryId: string,
-    outcome: SessionProtocolTurnOutcome,
-  ): Promise<void> {
-    await this.enqueueMutation(async () => {
-      const existing = this.turns.get(userHistoryEntryId);
-      if (!existing) {
-        throw new Error(`turn '${userHistoryEntryId}' was not accepted`);
-      }
-      if (existing.state === "settled") {
-        if (isDeepStrictEqual(existing.outcome, outcome)) return;
-        throw new Error(`turn '${userHistoryEntryId}' was already settled`);
-      }
-      const turn: SessionProtocolTurnRecord = { userHistoryEntryId, state: "settled", outcome };
-      this.turns.set(userHistoryEntryId, turn);
-      const delta = await this.commitSnapshotPatch("assistant-message", [
-        { type: "turn.set", turn },
-      ]);
-      this.emitDelta(delta);
-    });
-  }
-
-  async retryTurn(): Promise<SessionProtocolTurnOutcome> {
-    const userMessage = this.session.rawHistoryEntries.findLast(
-      (entry) => entry.message.role === "user",
+    return await this.trackActiveWork(() =>
+      this.admit(async () => {
+        this.assertActive();
+        const { clientKeys } = this.committedSnapshot;
+        if (clientKey !== undefined && Object.hasOwn(clientKeys, clientKey)) {
+          return { messageId: clientKeys[clientKey]! };
+        }
+        if (this.maintenance) throw new SessionBusyError("session is compacting");
+        if (this.scheduler.stopping) throw new SessionBusyError("session is stopping");
+        if (mode !== "record") this.assertSelectionAvailable();
+        return { messageId: await this.scheduler.send(text, mode, clientKey) };
+      }),
     );
-    if (!userMessage) {
-      throw new SessionRetryUnavailableError("no user turn is available to retry");
-    }
-    return await this.runTurn();
   }
 
-  private async runLogicalTurn<T>(
-    execute: (logicalTurn: ActiveLogicalTurn) => Promise<T>,
-  ): Promise<T> {
+  async retry(): Promise<void> {
     this.assertActive();
-    if (this.activeLogicalTurn) {
-      throw new Error("session turn is already active");
-    }
-    const logicalTurn: ActiveLogicalTurn = {
-      cancellationRequested: false,
-      response: "",
-    };
-    this.activeLogicalTurn = logicalTurn;
-    const run = execute(logicalTurn);
-    this.activeTurnPromise = run;
-    try {
-      return await run;
-    } finally {
-      if (this.activeTurnPromise === run) {
-        this.activeTurnPromise = undefined;
-        this.activeLogicalTurn = undefined;
-        await this.enqueueSnapshotResetIfChanged("assistant-message");
-        this.turnBecameIdle();
-      }
-    }
+    await this.trackActiveWork(() =>
+      this.admit(async () => {
+        this.assertIdle();
+        this.assertSelectionAvailable();
+        if (!this.runtime.rawHistoryEntries.some((entry) => entry.message.role === "user")) {
+          throw new SessionRetryUnavailableError("no user message is available to retry");
+        }
+        await this.start("retry");
+      }),
+    );
   }
 
-  /**
-   * Runs a turn rooted at an existing user message, or at the notification message the runtime
-   * commits under `notificationHistoryEntryId` once the turn has started.
-   */
-  private async runTurnNow(
-    logicalTurn: ActiveLogicalTurn,
-    root: { rootHistoryEntryId?: string; notificationHistoryEntryId?: string } = {},
-  ): Promise<SessionProtocolTurnOutcome> {
-    const { notificationHistoryEntryId } = root;
-    const rootHistoryEntryId =
-      notificationHistoryEntryId ?? this.findTurnRootUserMessage(root.rootHistoryEntryId).id;
-    if (logicalTurn.cancellationRequested) return abortedTurnOutcome();
-    try {
-      const result = await this.runtime.runTurn({ notificationHistoryEntryId });
-      if (result.terminalResult.aborted && this.draftAssistantMessage) {
-        await this.interruptDraftAssistantMessage();
-      }
-      await this.enqueueSnapshotResetIfChanged("assistant-message");
-      if (logicalTurn.cancellationRequested) return abortedTurnOutcome();
-      const { terminalResult } = result;
-      if (
-        turnOutcomeFromResult(terminalResult, terminalResult.finalMessage).status !== "completed"
-      ) {
-        this.notificationWakePaused = true;
-      }
-      return turnOutcomeFromResult(result, result.finalMessage);
-    } catch (error) {
-      this.notificationWakePaused = true;
-      // An automatic turn that failed before its message was saved has no turn to fail.
-      if (notificationHistoryEntryId && !this.turns.has(notificationHistoryEntryId)) throw error;
-      return await this.cleanupFailedTurn(rootHistoryEntryId, error);
-    }
+  private async start(source: "notification" | "retry"): Promise<void> {
+    await this.enqueueMutation(() =>
+      this.commitEvents([
+        { type: "agent.started", agentId: this.sessionId, timestamp: Date.now() },
+      ]),
+    );
+    this.notificationWakePaused = false;
+    this.scheduler.start(source);
   }
 
-  private findTurnRootUserMessage(historyEntryId: string | undefined) {
-    const rootUserMessage = historyEntryId
-      ? this.session.rawHistoryEntries.find(
-          (entry) => entry.id === historyEntryId && entry.message.role === "user",
-        )
-      : this.session.rawHistoryEntries.findLast((entry) => entry.message.role === "user");
-    if (!rootUserMessage) {
-      throw new Error("cannot run a turn without a user message");
-    }
-    return rootUserMessage;
+  private async setIdle(reason: SessionProtocolIdleReason): Promise<void> {
+    this.notificationWakePaused = reason.status !== "completed";
+    await this.enqueueMutation(() =>
+      this.commitEvents([
+        { type: "agent.idle", agentId: this.sessionId, reason, timestamp: Date.now() },
+      ]),
+    );
+    this.scheduleNotificationWake();
   }
 
-  interruptTurn(): boolean {
+  async cancelPendingMessages(): Promise<SessionProtocolCancelPendingMessagesResult> {
     this.assertActive();
-    for (const id of this.pendingAcceptedTurnHistoryEntryIds) this.cancelledAcceptedTurns.add(id);
-    const logicalTurn = this.activeLogicalTurn;
-    if (logicalTurn) {
-      logicalTurn.cancellationRequested = true;
+    return await this.admit(async () => ({ cancelled: await this.scheduler.cancel(false) }));
+  }
+
+  async interrupt(): Promise<SessionProtocolInterruptResult> {
+    this.assertActive();
+    return await this.admit(async () => {
+      if (this.maintenance) return { interrupted: this.stopMain(), cancelled: [] };
+      const interrupted = this.isRunning;
+      return { interrupted, cancelled: await this.scheduler.cancel(true) };
+    });
+  }
+
+  private stopMain(): boolean {
+    if (this.maintenance) {
+      this.maintenance.abort();
+      return true;
     }
-    const interrupted =
-      this.runtime.interruptTurn() ||
-      Boolean(logicalTurn) ||
-      this.pendingAcceptedTurnHistoryEntryIds.size > 0;
-    if (interrupted) this.notificationWakePaused = true;
-    return interrupted;
+    return this.scheduler.stop();
   }
 
   interruptActiveWork(): boolean {
-    for (const id of this.pendingAcceptedTurnHistoryEntryIds) this.cancelledAcceptedTurns.add(id);
-    const logicalTurn = this.activeLogicalTurn;
-    if (logicalTurn) {
-      logicalTurn.cancellationRequested = true;
-    }
-    const interruptedTurn =
-      this.runtime.interruptTurn() ||
-      Boolean(logicalTurn) ||
-      this.pendingAcceptedTurnHistoryEntryIds.size > 0;
-    // Only stopping the main agent pauses automatic turns, not cancelling side work.
-    if (interruptedTurn) this.notificationWakePaused = true;
-    let interrupted = interruptedTurn;
+    let interrupted = this.stopMain();
+    // A shutdown can race with the write that admits the first input.
+    if (!interrupted) void this.admit(async () => this.stopMain());
     for (const abortController of this.activeWorkAbortControllers) {
       if (!abortController.signal.aborted) {
         abortController.abort();
@@ -1426,69 +1073,12 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   }
 
   async waitForActiveWork(): Promise<void> {
-    await Promise.allSettled([
-      ...(this.activeTurnPromise ? [this.activeTurnPromise] : []),
-      ...this.activeWorkPromises,
-    ]);
+    do {
+      await Promise.allSettled([...this.activeWorkPromises]);
+      await this.scheduler.waitForIdle();
+    } while (this.activeWorkPromises.size);
     await this.mutationQueue;
-  }
-
-  requestTurnBoundaryStop(): boolean {
-    this.assertActive();
-    return this.runtime.requestTurnBoundaryStop();
-  }
-
-  cancelTurnBoundaryStop(): boolean {
-    this.assertActive();
-    return this.runtime.cancelTurnBoundaryStop();
-  }
-
-  steer(text: string): {
-    id: string;
-    applied: Promise<HostedSteeringAssociation>;
-    result: Promise<HostedSteeringResult>;
-  } {
-    this.assertActive();
-    if (this.runtime.isTurnRunning) {
-      const submission = this.runtime.steer(text);
-      return {
-        id: submission.id,
-        applied: submission.applied.then((association) => ({
-          userHistoryEntryId: association.historyEntryId,
-        })),
-        result: submission.result.then(
-          async (association) => {
-            const turn = turnOutcomeFromResult(association.result, association.result.finalMessage);
-            await this.settleTurn(association.historyEntryId, turn);
-            return {
-              userHistoryEntryId: association.historyEntryId,
-              turn,
-              response:
-                association.result.finalMessage?.content
-                  .filter((block) => block.type === "text")
-                  .map((block) => block.text)
-                  .join("") ?? "",
-            };
-          },
-          async (error) => {
-            const association = await submission.applied;
-            await this.settleTurn(association.historyEntryId, {
-              status: "failed",
-              stopReason: "error",
-              errorMessage: formatErrorDiagnostic(error),
-            });
-            throw error;
-          },
-        ),
-      };
-    }
-
-    throw new Error("cannot steer without an active turn");
-  }
-
-  cancelSteering(): ReturnType<ChatRuntime["cancelSteering"]> {
-    this.assertActive();
-    return this.runtime.cancelSteering();
+    this.assertProjectionValid();
   }
 
   async exec(
@@ -1531,152 +1121,192 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     },
   ): Promise<SessionProtocolSampleResult> {
     this.assertActive();
-    return await this.runActiveWork(
-      async (signal) => ({
-        message: await this.session.sample({ ...options, signal }),
-      }),
-      options.signal,
-    );
+    return await this.runActiveWork(async (signal) => {
+      const { sample } = await this.enqueueMutation(() => {
+        this.assertSelectionAvailable();
+        return { sample: this.runtime.sample({ ...options, signal }) };
+      });
+      return { message: await sample };
+    }, options.signal);
   }
 
   async setAutoCompactThreshold(
     thresholdTokens: number | null,
   ): Promise<SessionProtocolSettingsUpdateResult> {
     parseAutoCompactThresholdTokens(thresholdTokens);
-    this.assertActive();
-    return await this.enqueueConfigurationMutation(async () => {
-      const fromRevision = this.committedSnapshot.revision;
-      this.runtime.setAutoCompactThreshold(thresholdTokens);
-      const snapshot = await this.commitSnapshot();
-      if (snapshot.revision !== fromRevision) {
-        this.emitDelta(
-          createSessionProtocolDeltaMessage({
-            sessionId: snapshot.sessionId,
-            fromRevision,
-            toRevision: snapshot.revision,
-            cause: { type: "configuration" },
-            delta: {
-              type: "snapshot.patch",
-              changes: [{ type: "settings.set", settings: snapshot.settings }],
-            },
-          }),
-        );
-      }
-      return { revision: snapshot.revision, settings: snapshot.settings };
-    });
+    return await this.updateSettings({ thresholdTokens });
   }
 
   async setReasoning(reasoning: ReasoningEffort): Promise<SessionProtocolSettingsUpdateResult> {
+    return await this.updateSettings({ reasoning });
+  }
+
+  private async updateSettings(
+    update: { reasoning: ReasoningEffort } | { thresholdTokens: number | null },
+  ): Promise<SessionProtocolSettingsUpdateResult> {
     this.assertActive();
-    return await this.enqueueConfigurationMutation(async () => {
-      const fromRevision = this.committedSnapshot.revision;
-      this.runtime.setReasoning(reasoning);
-      this.bootstrap.persona.settings.reasoning = reasoning;
-      const snapshot = await this.commitSnapshot();
-      if (snapshot.revision !== fromRevision) {
-        this.emitDelta(
-          createSessionProtocolDeltaMessage({
-            sessionId: snapshot.sessionId,
-            fromRevision,
-            toRevision: snapshot.revision,
-            cause: { type: "configuration" },
-            delta: {
-              type: "snapshot.patch",
-              changes: [{ type: "settings.set", settings: snapshot.settings }],
-            },
-          }),
-        );
+    return await this.enqueueMutation(async () => {
+      const agent = mainAgent(this.committedSnapshot);
+      const settings =
+        "reasoning" in update
+          ? { ...agent.settings, reasoning: update.reasoning }
+          : captureSettings(
+              this.runtime.persona,
+              agent.policy,
+              update.thresholdTokens,
+              agent.settings.notifications,
+            );
+      if (!isDeepStrictEqual(settings, agent.settings)) {
+        // An active turn can bind the next model call while persistence is pending.
+        await this.commitEvents([
+          { type: "settings.changed", agentId: agent.id, timestamp: Date.now(), settings },
+        ]);
+        if ("reasoning" in update) this.runtime.setReasoning(update.reasoning);
+        else this.runtime.setAutoCompactThreshold(update.thresholdTokens);
       }
-      return { revision: snapshot.revision, settings: snapshot.settings };
+      return { revision: this.committedSnapshot.revision, settings: structuredClone(settings) };
     });
   }
 
   async setPersona(
     personaId: string | null,
     overrides?: SessionProtocolPersonaOverrides,
-  ): Promise<SessionProtocolSnapshot> {
+  ): Promise<SessionProtocolResultByMethod["session.setPersona"]> {
     this.assertActive();
-    return await this.enqueueMutation(async () => {
-      const selectedPersona = resolvePersonaSelection(
-        this.bootstrap.personas,
-        this.bootstrap.config.defaultPersona,
-        personaId,
-        overrides,
-      );
-      try {
+    return await this.admit(() =>
+      this.enqueueConfigurationMutation(async () => {
+        this.assertIdle();
+        const selectedPersona = resolvePersonaSelection(
+          this.bootstrap.personas,
+          this.bootstrap.config.defaultPersona,
+          personaId,
+          overrides,
+        );
         this.runtime.setPersona(selectedPersona);
         this.runtime.setAutoCompactThreshold(overrides?.autoCompactThresholdTokens ?? null);
-        this.bootstrap = { ...this.bootstrap, persona: clonePersona(selectedPersona) };
-        const snapshot = await this.commitSnapshot();
-        this.emitSnapshotReset("configuration", snapshot);
-        return snapshot;
-      } catch (error) {
-        this.invalidateProjection(error);
-        throw error;
-      }
-    });
+        this.bootstrap = {
+          ...this.bootstrap,
+          persona: clonePersona(selectedPersona),
+          selectionError: undefined,
+        };
+        return await this.commitConfiguration();
+      }),
+    );
+  }
+
+  private assertReloadIdle(): void {
+    this.assertIdle();
+    if (
+      this.runtime.supervisor.getActiveCount() ||
+      Object.values(this.committedSnapshot.agents).some((agent) => agent.lifecycle !== "idle") ||
+      [...this.ephemeralAgentSessions.values()].some((session) => session.running)
+    )
+      throw new SessionBusyError("all agents must be idle to reload");
   }
 
   async reload(): Promise<SessionProtocolReloadResult> {
     this.assertActive();
     return await this.trackActiveWork(async () => {
-      const runtimeContext = await this.executionEnvironment.inspectSession({
-        includeAgentContext: this.includeAgentContext,
-        modelResolver: this.getModelResolver(),
-      });
-      const runtimeConfig = runtimeContext.runtime;
-      if (runtimeConfig.personas.length === 0) {
-        throw new Error("reload failed: no personas available");
-      }
-
-      const personas = runtimeConfig.personas.map(clonePersona);
-      return await this.enqueueConfigurationMutation(async () => {
-        const currentPersonaId = this.runtime.persona.id.toLowerCase();
-        const nextPersona = clonePersona(
-          personas.find((persona) => persona.id.toLowerCase() === currentPersonaId) ?? personas[0]!,
-        );
-        if (nextPersona.id.toLowerCase() === currentPersonaId) {
-          nextPersona.settings = structuredClone(this.runtime.persona.settings);
+      const operationId = randomUUID();
+      const agentId = this.sessionId;
+      await this.admit(() =>
+        this.enqueueMutation(() => {
+          this.assertReloadIdle();
+          return this.commitEvents([
+            {
+              type: "operation.started",
+              agentId,
+              operationId,
+              timestamp: Date.now(),
+              kind: "reload",
+            },
+          ]);
+        }),
+      );
+      let previous: McpManager;
+      let result: SessionProtocolReloadResult;
+      try {
+        const { runtime, promptBootstrap } = await this.executionEnvironment.inspectSession({
+          includeAgentContext: this.includeAgentContext,
+          modelResolver: this.getModelResolver(),
+        });
+        const {
+          config,
+          personas,
+          skills,
+          prompts,
+          bootstrap: { modelResolver },
+        } = runtime;
+        const { kind } = this.executionEnvironment.snapshot();
+        const candidate = new McpManager(kind === "local" ? config.mcpServers : {});
+        try {
+          const committed = await this.admit(() =>
+            this.enqueueConfigurationMutation(async () => {
+              this.assertReloadIdle();
+              const resolveSavedModel = savedModelResolver(modelResolver, runtime);
+              const persona = reloadSelection(
+                mainAgent(this.committedSnapshot),
+                personas,
+                resolveSavedModel,
+              );
+              const previous = this.runtime.mcp;
+              this.runtime.setRuntimeConfig(config, modelResolver.resolveModel);
+              this.runtime.updatePromptContext(
+                createRuntimePromptContext(promptBootstrap, skills),
+                candidate,
+              );
+              this.runtime.setPersona(persona);
+              this.bootstrap = {
+                persona,
+                discoveredSkills: structuredClone(skills),
+                personas: personas.map(clonePersona),
+                prompts: promptReferences(prompts),
+                modelResolver: modelResolver.resolveModel,
+                resolveSavedModel,
+                config,
+              };
+              const catalog = createContentCatalogSnapshot(this.bootstrap, kind, candidate);
+              const models = this.runtime.supervisor.prepareModelRefresh(resolveSavedModel);
+              const { revision } = await this.commitConfiguration({
+                catalog,
+                operationId,
+                unavailableWorkers: models.unavailable,
+              });
+              models.apply();
+              this.runtime.setMcp(candidate);
+              return { previous, revision };
+            }),
+          );
+          previous = committed.previous;
+          result = {
+            revision: committed.revision,
+            warnings: [...runtime.warnings],
+            counts: { personas: personas.length, prompts: prompts.length, skills: skills.length },
+          };
+        } catch (error) {
+          await candidate.close();
+          throw error;
         }
-        this.runtime.setRuntimeConfig(
-          runtimeConfig.config,
-          runtimeConfig.bootstrap.modelResolver.resolveModel,
+      } catch (error) {
+        await this.enqueueMutation(() =>
+          this.commitEvents([
+            {
+              type: "operation.finished",
+              agentId,
+              operationId,
+              timestamp: Date.now(),
+              outcome: { status: "failed", error: formatErrorDiagnostic(error) || "reload failed" },
+            },
+          ]),
         );
-        this.runtime.updatePromptContext(
-          createRuntimePromptContext(runtimeContext.promptBootstrap, runtimeConfig.skills),
-        );
-        this.runtime.setPersona(nextPersona);
-        this.bootstrap = {
-          persona: clonePersona(nextPersona),
-          discoveredSkills: structuredClone(runtimeConfig.skills),
-          personas: personas.map(clonePersona),
-          prompts: promptReferences(runtimeConfig.prompts),
-          modelResolver: runtimeConfig.bootstrap.modelResolver.resolveModel,
-          config: runtimeConfig.config,
-        };
-
-        this.catalog = createContentCatalogSnapshot(this.bootstrap, this.catalog.mcp);
-
-        const snapshot = await this.commitSnapshot();
-        this.emitSnapshotReset("configuration", snapshot);
-        return {
-          snapshot,
-          warnings: [
-            ...runtimeConfig.warnings,
-            ...(this.catalog.mcp.status === "available" &&
-            !isDeepStrictEqual(this.boundMcpServers, runtimeConfig.config.mcpServers)
-              ? [
-                  "MCP configuration changed; new definitions take effect after this session unloads and is opened again.",
-                ]
-              : []),
-          ],
-          counts: {
-            personas: runtimeConfig.personas.length,
-            prompts: runtimeConfig.prompts.length,
-            skills: runtimeConfig.skills.length,
-          },
-        };
-      });
+        throw error;
+      }
+      try {
+        await previous.close();
+      } catch (error) {
+        result.warnings.push(formatErrorDiagnostic(error));
+      }
+      return result;
     });
   }
 
@@ -1685,8 +1315,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   ): Promise<SessionProtocolResolvePromptResult> {
     this.assertActive();
     return await this.trackActiveWork(async () => {
-      const entry = this.bootstrap.prompts.find(
-        (p) => p.id.toLowerCase() === promptId.toLowerCase(),
+      const entry = await this.enqueueMutation(() =>
+        this.bootstrap.prompts.find((p) => p.id.toLowerCase() === promptId.toLowerCase()),
       );
       if (!entry) throw new Error(`unknown prompt '${promptId}'`);
       const file = await this.executionEnvironment
@@ -1736,29 +1366,44 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     return await this.pathAutocompleteLoad;
   }
 
-  async compact(
-    options: Omit<SessionProtocolCompactParams, "sessionId">,
-  ): Promise<SessionProtocolCompactResult> {
-    return await this.runAgentStateMutation(() =>
-      this.runMaintenance(async (signal) => {
-        const result = await this.session.compact({
-          mode: options.mode === "summary-only" ? "only-summary" : "with-last-assistant",
-          ...(options.guidance !== undefined ? { guidance: options.guidance } : {}),
-          signal,
-        });
-
-        return {
-          snapshot: await this.snapshot(),
-          compactionMessage: result.compactionMessage,
-          includedLastAssistant: result.includedLastAssistant,
-        };
-      }),
-    );
-  }
-
-  private async runMaintenance<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  async compact(): Promise<SessionProtocolCompactResult> {
     this.assertActive();
-    return await this.runActiveWork(operation);
+    return await this.trackActiveWork(async () => {
+      const controller = await this.admit(async () => {
+        this.assertIdle();
+        this.assertSelectionAvailable();
+        this.maintenance = new AbortController();
+        return this.maintenance;
+      });
+      try {
+        await this.runtime.compact({ signal: controller.signal });
+        return { revision: this.committedSnapshot.revision };
+      } catch (error) {
+        // The summary and the successful outcome share a write. If it failed, the start is still visible.
+        await this.enqueueMutation(async () => {
+          const operation = Object.values(mainAgent(this.committedSnapshot).operations).findLast(
+            (op) => op.status === "running" && op.kind === "manualCompaction",
+          );
+          if (operation)
+            await this.commitEvents([
+              {
+                type: "operation.finished",
+                agentId: this.sessionId,
+                operationId: operation.id,
+                timestamp: Date.now(),
+                outcome: {
+                  status: "failed",
+                  error: formatErrorDiagnostic(error) || "compaction failed",
+                },
+              },
+            ]);
+        });
+        throw error;
+      } finally {
+        this.maintenance = undefined;
+        this.scheduleNotificationWake();
+      }
+    });
   }
 
   private async runExec<T>(
@@ -1811,31 +1456,9 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     }
   }
 
-  async rewindToHistoryEntryId(historyEntryId: string): Promise<SessionProtocolRewindResult> {
-    this.assertActive();
-    if (
-      !this.timeline.items.some(
-        (item) => item.type === "message" && item.messageId === historyEntryId,
-      )
-    ) {
-      throw new Error("rewind failed");
-    }
-    return await this.runAgentStateMutation(async () => {
-      const result = await this.session.rewindToHistoryEntryId(historyEntryId);
-      if (!result) {
-        throw new Error("rewind failed");
-      }
-
-      return {
-        snapshot: await this.snapshot(),
-        ...result,
-      };
-    });
-  }
-
   async interruptSubagent(subagentId: string): Promise<SessionProtocolInterruptSubagentResult> {
     this.assertActive();
-    return { found: await this.session.interruptSubagent(subagentId) };
+    return { found: await this.runtime.interruptSubagent(subagentId) };
   }
 
   async createEphemeralContext(
@@ -1843,33 +1466,40 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   ): Promise<SessionProtocolEphemeralCreateResult> {
     this.assertActive();
     return await this.runActiveWork(async (signal) => {
-      const contextId = `ephemeral-${randomUUID()}`;
-      const cwd = resolve(this.runtime.promptContext.cwd, options.workingDirectory ?? ".");
+      const contextId = randomUUID();
+      const { agent, persona, config } = await this.enqueueMutation(() => {
+        this.assertSelectionAvailable();
+        return {
+          agent: mainAgent(this.committedSnapshot),
+          persona: this.runtime.persona,
+          config: this.runtime.config,
+        };
+      });
+      const cwd = resolve(agent.workingDirectory, options.workingDirectory ?? ".");
+      const environment =
+        cwd === agent.workingDirectory
+          ? agent.prompt.environment
+          : await this.resolveSubagentPrompt({
+              cwd,
+              includeAgentContext: agent.policy.includeAgentContext,
+            });
       const session = HostedEphemeralAgentSession.create({
-        promptContext:
-          cwd === this.runtime.promptContext.cwd
-            ? this.runtime.promptContext
-            : await resolveDirectoryPromptContext(
-                this.executionEnvironment,
-                cwd,
-                this.includeAgentContext,
-              ),
+        cwd,
+        prompt: { shared: agent.prompt.shared, environment },
         jobs: this.runtime.jobs,
         contextId,
-        sessionId: this.sessionId,
-        sessionStartedAt: this.createdAt,
-        persona: this.runtime.persona,
-        config: this.runtime.config,
+        persona,
+        config,
         executionEnvironment: this.executionEnvironment,
         instructions: options.instructions,
         history: this.runtime.historyQuery,
-        mcp: this.runtime.mcp,
-        reasoning: options.reasoning ?? this.runtime.agent.spec.attribution.reasoningEffort,
+        mcp: () => this.runtime.mcp,
+        reasoning: options.reasoning ?? agent.settings.reasoning ?? "none",
         recordUsage: this.recordUsage,
         emitUpdate: (threadId, update) => {
           this.emitEphemeral(
             createSessionProtocolEphemeralMessage({
-              sessionId: this.session.sessionId,
+              sessionId: this.runtime.sessionId,
               event: {
                 type: "ephemeral-agent.thread-update",
                 contextId,
@@ -1897,7 +1527,12 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     if (!session) {
       throw new Error(`unknown ephemeral context '${options.contextId}'`);
     }
-    return await this.runActiveWork((signal) => session.submitThreadMessage(options, signal));
+    return await this.runActiveWork(async (signal) => {
+      const { submission } = await this.enqueueMutation(() => ({
+        submission: session.submitThreadMessage(options, signal),
+      }));
+      return await submission;
+    });
   }
 
   async closeEphemeralContext(contextId: string): Promise<SessionProtocolEphemeralCloseResult> {
@@ -1912,56 +1547,32 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
   async snapshot(): Promise<SessionProtocolSnapshot> {
     this.assertActive();
-    return await this.enqueueMutation(() => this.commitProjectedSnapshot());
+    return await this.enqueueMutation(() => structuredClone(this.committedSnapshot));
   }
 
-  async reconcileRecoveredState(recovery: AgentStateRecovery): Promise<void> {
-    this.assertActive();
-    const restored = await this.runtime.restoreSubagents([...this.agents.values()]);
-    await this.enqueueMutation(async () => {
-      for (const agent of restored) this.agents.set(agent.id, agent);
-      // A subagent whose conversation cannot be found or rebuilt cannot continue, so the
-      // snapshot commit below removes it.
-      for (const id of this.agents.keys()) {
-        if (this.session.hasSubagent(id)) continue;
-        this.appendNoticeTimelineItem(`subagent-unavailable-${id}`, Date.now(), {
-          kind: "tau.subagent.unavailable",
-          version: 1,
-          severity: "warn",
-          subject: { type: "session" },
-          presentation: projectSessionProtocolNoticePresentation("subagent could not be reopened", [
-            id,
-          ]),
-          data: { id },
-        });
-      }
-      const recoveredTools: Array<{
-        tool: Exclude<SessionProtocolToolRun, { status: "streaming" }>;
-        result: AgentStateRecovery["recoveredToolResults"][number];
-      }> = [];
-      for (const recovered of recovery.recoveredToolResults) {
-        const tool = this.tools.get(recovered.message.toolCallId);
-        if (!tool || tool.status === "streaming") {
-          continue;
-        }
-        const nextTool: Exclude<SessionProtocolToolRun, { status: "streaming" }> =
-          tool.status === "queued" || tool.status === "running"
-            ? {
-                ...tool,
-                status: "cancelled",
-                finishedAt: recovered.message.timestamp,
-                resultMessageId: recovered.historyEntryId,
-                error: "Tool completion status is unknown after session recovery.",
-              }
-            : { ...tool, resultMessageId: recovered.historyEntryId };
-        this.tools.set(tool.id, nextTool);
-        recoveredTools.push({ tool: nextTool, result: recovered });
-      }
-      await this.commitSnapshot({ removeMissingAgents: true });
-      for (const { tool, result } of recoveredTools) {
-        await this.appendToolHistory(tool, result.historyEntryId, result.message);
-      }
-    });
+  transcript(id: string) {
+    return sessionTranscript(this.committedSnapshot, id);
+  }
+  readAgent(id: string) {
+    return readAgent(this.committedSnapshot, id);
+  }
+
+  async reconcileRecoveredState(): Promise<void> {
+    const workers = Object.values(this.committedSnapshot.agents).filter(
+      (agent) => agent.parentId !== null,
+    );
+    const restored = await this.runtime.restoreSubagents(workers, this.bootstrap.resolveSavedModel);
+    const catalog = createContentCatalogSnapshot(
+      this.bootstrap,
+      this.executionEnvironment.snapshot().kind,
+      this.runtime.mcp,
+    );
+    await this.enqueueMutation(() => this.commitConfiguration({ restored, catalog }));
+  }
+
+  private async recoverAgent(id: string) {
+    const agent = this.committedSnapshot.agents[id]!;
+    await this.commitEvents(recoveryEvents(agent, false));
   }
 
   async dispose(): Promise<void> {
@@ -2001,13 +1612,13 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     }
     this.ephemeralAgentSessions.clear();
     try {
-      this.session.dispose();
+      this.runtime.dispose();
     } catch (error) {
       errors.push(error);
     }
 
     try {
-      await this.mcp.close();
+      await this.runtime.mcp.close();
     } catch (error) {
       errors.push(error);
     }
@@ -2030,386 +1641,87 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     if (error) throw error;
   }
 
-  private async commitSnapshot(
-    options: { removeMissingAgents?: boolean } = {},
-  ): Promise<SessionProtocolSnapshot> {
-    this.assertNotDisposed();
-    this.reconcileProjections(options);
-    const draft = this.buildSnapshotDraft();
-
-    const snapshot: SessionProtocolSnapshot = {
-      ...draft,
-      revision: this.nextSnapshotRevision(draft),
-    };
-    if (this.persistedSnapshot && isDeepStrictEqual(this.persistedSnapshot, snapshot)) {
-      if (options.removeMissingAgents) {
-        this.removeMissingSubagentActivities();
-      }
-      return cloneSessionProtocolSnapshot(this.committedSnapshot);
+  private async commitConfiguration({
+    restored,
+    catalog,
+    operationId,
+    unavailableWorkers = restored?.unavailable,
+  }: {
+    restored?: Awaited<ReturnType<ChatRuntime["restoreSubagents"]>>;
+    unavailableWorkers?: Record<string, string>;
+    catalog?: SessionProtocolContentCatalogSnapshot;
+    operationId?: string;
+  } = {}) {
+    const previous = this.committedSnapshot;
+    const agent = mainAgent(previous);
+    const agentId = this.sessionId;
+    const timestamp = Date.now();
+    const events: SessionProtocolEvent[] = [];
+    const { settings, prompt, policy, model, modelContextKey } = this.runtime.agentConfig;
+    if (!restored) {
+      if (!isDeepStrictEqual(agent.settings, settings))
+        events.push({ type: "settings.changed", agentId, timestamp, settings });
+      if (!isDeepStrictEqual(agent.model, model))
+        events.push({ type: "model.changed", agentId, timestamp, model });
+      if (!isDeepStrictEqual(agent.prompt, prompt) || !isDeepStrictEqual(agent.policy, policy))
+        events.push({ type: "instructions.changed", agentId, timestamp, prompt, policy });
     }
-
-    await this.store.commitSessionSnapshot(snapshot, {
-      expectedRevision: this.persistedSnapshot?.revision ?? 0,
-    });
-    this.persistedSnapshot = cloneSessionProtocolSnapshot(snapshot);
-    this.committedSnapshot = cloneSessionProtocolSnapshot(snapshot);
-    if (options.removeMissingAgents) {
-      this.removeMissingSubagentActivities();
+    if (catalog && !isDeepStrictEqual(previous.catalog, catalog))
+      events.push({ type: "catalog.changed", timestamp, catalog });
+    for (const [id, key] of Object.entries({
+      ...restored?.modelContextKeys,
+      [agentId]: modelContextKey,
+    })) {
+      if (nativeAgent(previous, id).modelContextKey !== key)
+        events.push({ type: "context.keyChanged", agentId: id, timestamp, modelContextKey: key });
     }
-    return cloneSessionProtocolSnapshot(snapshot);
-  }
-
-  private async commitProjectedSnapshot(): Promise<SessionProtocolSnapshot> {
-    this.assertNotDisposed();
-    const snapshot = cloneSessionProtocolSnapshot(this.committedSnapshot);
-    if (this.persistedSnapshot && isDeepStrictEqual(this.persistedSnapshot, snapshot)) {
-      return snapshot;
+    const unavailable = { ...(unavailableWorkers ?? previous.unavailable) };
+    if (this.bootstrap.selectionError) unavailable[agentId] = this.bootstrap.selectionError;
+    else delete unavailable[agentId];
+    for (const id of new Set([...Object.keys(previous.unavailable), ...Object.keys(unavailable)])) {
+      if (previous.unavailable[id] !== unavailable[id])
+        events.push({
+          type: "agent.availabilityChanged",
+          agentId: id,
+          timestamp,
+          reason: unavailable[id] ?? null,
+        });
     }
-
-    await this.store.commitSessionSnapshot(snapshot, {
-      expectedRevision: this.persistedSnapshot?.revision ?? 0,
-    });
-    this.persistedSnapshot = cloneSessionProtocolSnapshot(snapshot);
-    return snapshot;
-  }
-
-  private async commitSnapshotPatch(
-    cause: LocalDeltaCause,
-    changes: SessionProtocolChange[],
-  ): Promise<SessionProtocolDeltaMessage> {
-    this.assertNotDisposed();
-    const current = this.committedSnapshot;
-    const delta = createSessionProtocolDeltaMessage({
-      sessionId: current.sessionId,
-      fromRevision: current.revision,
-      toRevision: current.revision + 1,
-      cause: normalizeDeltaCause(cause),
-      delta: { type: "snapshot.patch", changes },
-    });
-    const snapshot = applySessionProtocolDelta(current, delta);
-    await this.store.commitSessionSnapshot(snapshot, {
-      expectedRevision: this.persistedSnapshot?.revision ?? 0,
-    });
-    this.persistedSnapshot = cloneSessionProtocolSnapshot(snapshot);
-    this.committedSnapshot = cloneSessionProtocolSnapshot(snapshot);
-    return delta;
-  }
-
-  private reconcileProjections(options: { removeMissingAgents?: boolean } = {}): void {
-    const messageIds = new Set(this.session.rawHistoryEntries.map((entry) => entry.id));
-    messageIds.add("system");
-    if (this.draftAssistantMessage) {
-      messageIds.add(this.draftAssistantMessage.id);
-    }
-
-    for (const [id, tool] of this.tools) {
-      const messageId = tool.status === "streaming" ? tool.origin.messageId : tool.call.messageId;
-      if (
-        !messageIds.has(messageId) ||
-        (tool.status !== "streaming" &&
-          tool.resultMessageId !== undefined &&
-          !messageIds.has(tool.resultMessageId))
-      ) {
-        this.tools.delete(id);
-      }
-    }
-    if (options.removeMissingAgents) {
-      for (const id of this.agents.keys()) {
-        if (!this.session.hasSubagent(id)) {
-          this.agents.delete(id);
-          this.agentCostTotals.delete(id);
-        }
-      }
-    }
-
-    for (const id of this.operations.keys()) {
-      const hasTimelineItem = this.timeline.items.some(
-        (item) => item.type === "operation" && item.operationId === id,
-      );
-      if (!hasTimelineItem) {
-        this.operations.delete(id);
-      }
-    }
-
-    this.timeline.items = this.timeline.items.filter((item) => {
-      switch (item.type) {
-        case "message":
-          return messageIds.has(item.messageId);
-        case "tool":
-          return this.tools.has(item.toolId);
-        case "notice":
-          return (
-            item.notice.subject.type === "session" ||
-            (item.notice.subject.type === "message" && messageIds.has(item.notice.subject.id)) ||
-            (item.notice.subject.type === "tool" && this.tools.has(item.notice.subject.id)) ||
-            (item.notice.subject.type === "agent" && this.agents.has(item.notice.subject.id)) ||
-            (item.notice.subject.type === "operation" &&
-              this.operations.has(item.notice.subject.id))
-          );
-        case "operation":
-          return this.operations.has(item.operationId);
-      }
-      return false;
-    });
-
-    for (const [id, facet] of this.facets) {
-      const subjectExists =
-        facet.subject.type === "session" ||
-        (facet.subject.type === "message" && messageIds.has(facet.subject.id)) ||
-        (facet.subject.type === "tool" && this.tools.has(facet.subject.id)) ||
-        (facet.subject.type === "agent" && this.agents.has(facet.subject.id)) ||
-        (facet.subject.type === "operation" && this.operations.has(facet.subject.id));
-      if (!subjectExists) {
-        this.facets.delete(id);
-      }
-    }
-  }
-
-  private buildSnapshotDraft(): Omit<SessionProtocolSnapshot, "revision"> {
-    const messages = this.buildProtocolMessages();
-    const agentState = this.session.snapshot();
-    return {
-      sessionId: this.session.sessionId,
-      attributes: structuredClone(this.attributes),
-      createdAt: this.createdAt,
-      agentState: {
-        revision: agentState.revision,
-        modelContextKey: agentState.modelContextKey,
-        ...(agentState.usageCheckpoint
-          ? { usageCheckpoint: { ...agentState.usageCheckpoint } }
-          : {}),
-      },
-      lifecycle: this.activeLogicalTurn || this.runtime.isTurnRunning ? "running" : "idle",
-      costTotal: this.costTotal,
-      settings: {
-        autoCompactThresholdTokens: this.runtime.autoCompactOverrideTokens,
-        effectiveAutoCompactThresholdTokens: getEffectiveAutoCompactThresholdTokens(
-          this.runtime.agent.spec.model.model.contextWindow,
-          this.runtime.agent.spec.autoCompactThresholdTokens,
-        ),
-        personaId: this.runtime.persona.id,
-        ...(this.runtime.persona.settings.reasoning !== undefined
-          ? { reasoning: this.runtime.persona.settings.reasoning }
-          : {}),
-        ...(this.runtime.persona.settings.serviceTier !== undefined
-          ? { serviceTier: this.runtime.persona.settings.serviceTier }
-          : {}),
-        notifications: this.runtime.notifications !== undefined,
-      },
-      bootstrap: {
-        model: modelSnapshotFromModel(this.runtime.persona.model),
-        prompt: {
-          environmentTag: this.runtime.promptComposition.environmentTag,
-          ...(this.runtime.promptComposition.subagentSystemPrompt !== undefined
-            ? { subagentSystemPrompt: this.runtime.promptComposition.subagentSystemPrompt }
-            : {}),
-        },
-      },
-      catalog: structuredClone(this.catalog),
-      executionEnvironment: this.executionEnvironment.snapshot(),
-      messages,
-      turns: Object.fromEntries(this.turns),
-      timeline: structuredClone(this.timeline),
-      tools: Object.fromEntries(this.tools),
-      operations: Object.fromEntries(this.operations),
-      agents: Object.fromEntries(this.agents),
-      facets: Object.fromEntries(this.facets),
-    };
-  }
-
-  private buildProtocolMessages(): SessionProtocolMessage[] {
-    const systemMessage: SessionProtocolMessage = {
-      id: "system",
-      state: "committed",
-      modelVisible: true,
-      message: {
-        role: "system",
-        content: this.runtime.promptComposition.baseSystemPrompt,
-        timestamp: 0,
-      },
-    };
-    const historyMessages = this.session.rawHistoryEntries.map((entry): SessionProtocolMessage => {
-      if (!isCoreMessage(entry.message)) {
-        throw new Error("agent history contains an invalid message");
-      }
-      return {
-        id: entry.id,
-        state: this.messageStates.get(entry.id) ?? "committed",
-        modelVisible: true,
-        message: entry.message,
-      };
-    });
-    return [
-      systemMessage,
-      ...historyMessages,
-      ...(this.draftAssistantMessage ? [structuredClone(this.draftAssistantMessage)] : []),
-    ];
-  }
-
-  private nextTimelineItemBase(
-    id: string,
-    createdAt: number,
-  ): {
-    id: string;
-    sequence: number;
-    createdAt: number;
-  } {
-    this.timeline.sequence += 1;
-    return { id, sequence: this.timeline.sequence, createdAt };
-  }
-
-  private appendMessageTimelineItem(
-    messageId: string,
-    createdAt: number,
-  ): SessionProtocolTimelineItem {
-    const item: SessionProtocolTimelineItem = {
-      ...this.nextTimelineItemBase(`timeline-message-${messageId}`, createdAt),
-      type: "message",
-      messageId,
-    };
-    this.timeline.items.push(item);
-    return item;
-  }
-
-  private appendToolTimelineItem(toolId: string, createdAt: number): SessionProtocolTimelineItem {
-    const item: SessionProtocolTimelineItem = {
-      ...this.nextTimelineItemBase(`timeline-tool-${toolId}`, createdAt),
-      type: "tool",
-      toolId,
-    };
-    this.timeline.items.push(item);
-    return item;
-  }
-
-  private appendNoticeTimelineItem(
-    id: string,
-    createdAt: number,
-    notice: SessionProtocolTimelineNotice,
-  ): SessionProtocolTimelineItem {
-    const item: SessionProtocolTimelineItem = {
-      ...this.nextTimelineItemBase(id, createdAt),
-      type: "notice",
-      notice,
-    };
-    this.timeline.items.push(item);
-    return item;
-  }
-
-  private appendTurnFailureTimelineItem(
-    historyEntryId: string,
-    failure: TurnFailureNotice,
-  ): SessionProtocolTimelineItem {
-    const blocked = failure.reason === "auto-compaction-failed";
-    return this.appendNoticeTimelineItem(
-      `turn-${blocked ? "blocked" : "failed"}-${randomUUID()}`,
-      Date.now(),
-      {
-        kind: blocked ? "tau.turn.blocked" : "tau.turn.failed",
-        version: 1,
-        severity: "error",
-        subject: { type: "message", id: historyEntryId },
-        presentation: projectSessionProtocolNoticePresentation(
-          blocked ? "turn blocked" : "turn failed",
-          [failure.message],
-        ),
-        data: { reason: failure.reason },
-      },
-    );
-  }
-
-  private appendOperationTimelineItem(
-    operation: SessionProtocolOperation,
-  ): SessionProtocolTimelineItem {
-    const item: SessionProtocolTimelineItem = {
-      ...this.nextTimelineItemBase(`timeline-operation-${operation.id}`, operation.startedAt),
-      type: "operation",
-      operationId: operation.id,
-    };
-    this.operations.set(operation.id, operation);
-    this.timeline.items.push(item);
-    return item;
-  }
-
-  private removeTimelineItem(id: string): void {
-    this.timeline.items = this.timeline.items.filter((item) => item.id !== id);
-  }
-
-  private restoreProtocolState(snapshot: SessionProtocolSnapshot | undefined): void {
-    if (!snapshot) {
-      return;
-    }
-    this.timeline = structuredClone(snapshot.timeline);
-    this.turns.clear();
-    for (const [id, turn] of Object.entries(snapshot.turns)) {
-      this.turns.set(id, structuredClone(turn));
-    }
-    this.tools.clear();
-    for (const [id, tool] of Object.entries(snapshot.tools)) {
-      this.tools.set(id, structuredClone(tool));
-    }
-    this.operations.clear();
-    for (const [id, operation] of Object.entries(snapshot.operations)) {
-      this.operations.set(id, structuredClone(operation));
-    }
-    this.agents.clear();
-    this.agentCostTotals.clear();
-    for (const [id, agent] of Object.entries(snapshot.agents)) {
-      this.agents.set(id, structuredClone(agent));
-      this.agentCostTotals.set(id, agent.costTotal);
-    }
-    this.costTotal = snapshot.costTotal;
-    this.facets.clear();
-    for (const [id, facet] of Object.entries(snapshot.facets)) {
-      this.facets.set(id, structuredClone(facet));
-    }
-    const historyEntryIds = new Set(this.session.rawHistoryEntries.map((entry) => entry.id));
-    this.draftAssistantMessage = snapshot.messages.find(
-      (message) => message.state === "draft" && !historyEntryIds.has(message.id),
-    );
-    this.messageStates.clear();
-    for (const message of snapshot.messages) {
-      if (message.state !== "committed" && message.state !== "draft") {
-        this.messageStates.set(message.id, message.state);
-      }
-    }
+    if (operationId)
+      events.push({
+        type: "operation.finished",
+        agentId,
+        operationId,
+        timestamp,
+        outcome: { status: "succeeded" },
+      });
+    await this.commitEvents(events);
+    return { revision: this.committedSnapshot.revision };
   }
 
   private async enqueueConfigurationMutation<T>(mutation: () => Promise<T>): Promise<T> {
-    try {
-      return await this.enqueueMutation(mutation);
-    } catch (error) {
-      this.invalidateProjection(error);
-      throw error;
-    }
-  }
-
-  private async runAgentStateMutation<T>(mutation: () => Promise<T>): Promise<T> {
-    const release = this.holdTurnAdmission();
-    const runtimeState = this.runtime.snapshot();
-    try {
-      return await mutation();
-    } catch (error) {
-      if (!isDeepStrictEqual(this.runtime.snapshot(), runtimeState)) {
-        this.invalidateProjection(error);
+    return await this.enqueueMutation(async () => {
+      const { bootstrap } = this;
+      const { promptContext } = this.runtime;
+      try {
+        return await mutation();
+      } catch (error) {
+        if (error instanceof SessionBusyError || error instanceof PersonaSelectionError)
+          throw error;
+        this.bootstrap = bootstrap;
+        this.runtime.setRuntimeConfig(bootstrap.config, bootstrap.modelResolver);
+        this.runtime.updatePromptContext(promptContext);
+        this.runtime.restoreConfiguration(mainAgent(this.committedSnapshot));
+        throw error;
       }
-      throw error;
-    } finally {
-      release();
-    }
+    });
   }
 
   private enqueueMutation<T>(mutation: () => Promise<T> | T): Promise<T> {
-    const result = this.mutationQueue
-      .catch(() => undefined)
-      .then(async () => {
-        this.assertProjectionValid();
-        try {
-          return await mutation();
-        } catch (error) {
-          this.restoreProtocolState(this.committedSnapshot);
-          throw error;
-        }
-      });
+    const result = this.mutationQueue.then(() => {
+      this.assertProjectionValid();
+      return mutation();
+    });
     this.mutationQueue = result.then(
       () => undefined,
       () => undefined,
@@ -2443,41 +1755,15 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     this.assertProjectionValid();
   }
 
-  private nextSnapshotRevision(
-    next: Omit<SessionProtocolSnapshot, "revision">,
-  ): SessionProtocolSnapshot["revision"] {
-    if (this.forceNextSnapshotRevision) {
-      this.forceNextSnapshotRevision = false;
-      return this.committedSnapshot.revision + 1;
-    }
-
-    const { revision, ...current } = this.committedSnapshot;
-    return JSON.stringify(current) === JSON.stringify(next) ? revision : revision + 1;
-  }
-
   async recordSubagentEvent(event: SubagentEvent): Promise<void> {
     await this.enqueueMutation(() => this.applySubagentEvent(event));
   }
 
   async enqueueRuntimeEvent(event: AgentEvent): Promise<void> {
     await this.enqueueMutation(async () => {
-      await this.recordRuntimeEvent(event);
+      await this.recordRuntimeEvent(this.sessionId, event);
       await this.recordHistoryFailure(this.historyRecorder.record(event));
     });
-  }
-
-  private removeToolRun(tool: SessionProtocolToolRun, changes: SessionProtocolChange[]): void {
-    this.tools.delete(tool.id);
-    const timelineItemId = `timeline-tool-${tool.id}`;
-    this.removeTimelineItem(timelineItemId);
-    for (const facetId of tool.facetIds) {
-      this.facets.delete(facetId);
-      changes.push({ type: "facet.remove", id: facetId });
-    }
-    changes.push(
-      { type: "tool.remove", id: tool.id },
-      { type: "timeline.remove", id: timelineItemId },
-    );
   }
 
   async recordSubagentHistoryFailure(reason: string): Promise<void> {
@@ -2489,452 +1775,228 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     }
   }
 
-  async recordHistoryFailure(reason: string | undefined): Promise<void> {
-    if (!reason || this.timeline.items.some((item) => item.id === HISTORY_UNAVAILABLE_NOTICE_ID)) {
+  private async recordHistoryFailure(reason: string | undefined): Promise<void> {
+    if (
+      !reason ||
+      mainAgent(this.committedSnapshot).timeline.items.some(
+        (item) => item.type === "notice" && item.notice.kind === "historyUnavailable",
+      )
+    )
       return;
-    }
-    const item = this.appendNoticeTimelineItem(HISTORY_UNAVAILABLE_NOTICE_ID, Date.now(), {
-      kind: "tau.history.unavailable",
-      version: 1,
-      severity: "warn",
-      subject: { type: "session" },
-      presentation: projectSessionProtocolNoticePresentation("some history was not recorded", [
-        reason,
-        "agent work continues; later history changes can still be recorded",
-      ]),
-      data: {},
-    });
-    await this.emitPatch({ type: "notice" }, [
-      { type: "timeline.append", item: structuredClone(item) },
+    await this.commitEvents([
+      {
+        type: "notice.recorded",
+        agentId: this.sessionId,
+        timestamp: Date.now(),
+        noticeId: randomUUID(),
+        kind: "historyUnavailable",
+        severity: "warn",
+        ...projectSessionProtocolNoticePresentation("some history was not recorded", [
+          reason,
+          "agent work continues; later history changes can still be recorded",
+        ]),
+      },
     ]);
   }
 
-  private async appendToolHistory(
-    tool: Exclude<SessionProtocolToolRun, { status: "streaming" }>,
-    resultHistoryEntryId: string,
-    result: Extract<AgentEvent, { type: "tool_result" }>["message"],
-  ): Promise<void> {
-    const callMessage = this.committedSnapshot.messages.find(
-      (message) => message.id === tool.call.messageId,
-    );
-    const call =
-      callMessage?.message.role === "assistant"
-        ? callMessage.message.content[tool.call.contentIndex]
-        : undefined;
-    if (call?.type !== "toolCall" || call.id !== tool.toolCallId) {
-      throw new Error(`missing transcript tool call '${tool.toolCallId}'`);
-    }
-    if (tool.status === "queued" || tool.status === "running") {
-      throw new Error(`transcript tool call '${tool.toolCallId}' is not terminal`);
-    }
-    await this.recordHistoryFailure(
-      this.historyRecorder.recordTool({
-        callHistoryEntryId: tool.call.messageId,
-        resultHistoryEntryId,
-        call,
-        result,
-        outcome: tool.status,
-      }),
-    );
-  }
-
-  private agentStateChange(): SessionProtocolChange {
-    const state = this.session.snapshot();
-    return {
-      type: "agent-state.set",
-      agentState: {
-        revision: state.revision,
-        modelContextKey: state.modelContextKey,
-        ...(state.usageCheckpoint ? { usageCheckpoint: { ...state.usageCheckpoint } } : {}),
-      },
-    };
-  }
-
-  private async recordRuntimeEvent(event: AgentEvent): Promise<void> {
+  private async recordRuntimeEvent(agentId: string, event: AgentEvent): Promise<void> {
+    const agent = nativeAgent(this.committedSnapshot, agentId);
+    const timestamp = Date.now();
+    const events: SessionProtocolEvent[] = [];
     switch (event.type) {
-      case "assistant_start": {
-        this.draftAssistantMessage = {
-          id: event.historyEntryId,
-          state: "draft",
-          modelVisible: false,
-          message: { role: "assistant", content: [], timestamp: Date.now() },
-        };
-        const timelineItem = this.appendMessageTimelineItem(
-          this.draftAssistantMessage.id,
-          this.draftAssistantMessage.message.timestamp,
-        );
-        await this.emitPatch(
-          "assistant-stream",
-          [
-            {
-              type: "message.append",
-              message: structuredClone(this.draftAssistantMessage),
-            },
-            { type: "timeline.append", item: structuredClone(timelineItem) },
-            { type: "lifecycle.set", lifecycle: "running" },
-          ],
-          { persist: false },
-        );
+      case "assistant_start":
+        if (agent.modelContextKey !== event.modelContextKey)
+          events.push({
+            type: "context.keyChanged",
+            agentId,
+            timestamp,
+            modelContextKey: event.modelContextKey,
+          });
+        events.push({
+          type: "assistant.started",
+          agentId,
+          timestamp,
+          messageId: event.historyEntryId,
+        });
+        break;
+      case "model_retry_started":
+        if (agent.draft)
+          events.push({ type: "assistant.retried", agentId, timestamp, messageId: agent.draft.id });
+        break;
+      case "assistant_text_completed":
+        events.push({
+          type: "assistant.textCompleted",
+          agentId,
+          timestamp,
+          messageId: event.historyEntryId,
+          contentIndex: event.contentIndex,
+          block: event.block,
+        });
+        break;
+      case "assistant_partial": {
+        const draft = agent.draft;
+        if (draft?.id !== event.historyEntryId) throw new Error("partial without assistant draft");
+        const priorText = draft.message.content.find((b) => b.type === "text")?.text ?? "";
+        const priorThinking =
+          draft.message.content.find((b) => b.type === "thinking")?.thinking ?? "";
+        const { text, thinking } = event.snapshot;
+        if (text === priorText && thinking === priorThinking) return;
+        events.push({
+          type: "assistant.preview",
+          agentId,
+          timestamp,
+          messageId: event.historyEntryId,
+          ...(text !== priorText ? { text: previewUpdate(priorText, text) } : {}),
+          ...(thinking !== priorThinking
+            ? { thinking: previewUpdate(priorThinking, thinking) }
+            : {}),
+        });
+        break;
+      }
+      case "system_message":
+        events.push({
+          type: "system.recorded",
+          agentId,
+          timestamp: event.message.timestamp,
+          messageId: event.historyEntryId,
+          message: event.message,
+        });
+        break;
+      case "user_message": {
+        const { historyEntryId: messageId, message } = event;
+        const accepted = agent.pendingUserMessages.messages.find((input) => input.id === messageId);
+        const content = accepted?.content ?? [{ type: "text" as const, text: event.text }];
+        if (!accepted) {
+          if (agent.lifecycle !== "idle")
+            throw new Error("agent attempted to record unaccepted input");
+          events.push(
+            inputAccepted(
+              agentId,
+              { id: messageId, mode: "record", content },
+              message.timestamp,
+              event.clientKey,
+            ),
+          );
+        }
+        events.push({
+          type: "input.recorded",
+          agentId,
+          messageId,
+          timestamp: message.timestamp,
+          ...(!isDeepStrictEqual(message.content, content) ? { content: message.content } : {}),
+        });
+        break;
+      }
+      case "notification_message":
+        events.push({
+          type: "notification.recorded",
+          agentId,
+          timestamp: event.message.timestamp,
+          messageId: event.historyEntryId,
+          content: event.message.content,
+          titles: event.notificationTitles,
+          omitted: event.omittedNotifications,
+        });
+        break;
+      case "assistant_final": {
+        await this.commitEvents([
+          assistantCompleted(agent, event.historyEntryId, event.message, timestamp),
+        ]);
+        if (agentId === this.sessionId)
+          this.recordUsage({
+            timestamp: event.message.timestamp,
+            sessionId: this.sessionId,
+            personaId: event.personaId,
+            provider: event.message.provider,
+            model: event.message.model,
+            api: event.message.api,
+            reasoningEffort: event.reasoningEffort,
+            usage: getUsageTotals(event.message.usage),
+            cost: { total: getUsageCostTotal(event.message.usage) },
+            agent: { type: "main" },
+          });
         return;
       }
       case "tool_call_streaming": {
-        const changes: SessionProtocolChange[] = [];
-        if (event.replacesToolCallId) {
-          const replaced = this.tools.get(event.replacesToolCallId);
-          if (
-            replaced?.status === "streaming" &&
-            replaced.origin.messageId === event.historyEntryId &&
-            replaced.origin.contentIndex === event.contentIndex
-          ) {
-            this.removeToolRun(replaced, changes);
-          }
-        }
-
-        if (this.tools.has(event.toolCallId)) {
-          throw new Error(`duplicate protocol tool run '${event.toolCallId}'`);
-        }
-        const facetId = `tool-ui-${event.toolCallId}`;
-        const uiEvent: ToolActivity = {
+        const { toolCallId, toolName, contentIndex, replacesToolCallId } = event;
+        const activity: ToolActivity = {
           type: "tool_call_streaming",
-          toolCallId: event.toolCallId,
-          toolName: event.toolName,
-          presentation: buildToolRunPresentation({
-            toolName: event.toolName,
-            subject: event.toolName,
-          }),
+          toolCallId,
+          toolName,
+          presentation: buildToolRunPresentation({ toolName, subject: toolName }),
         };
-        const facet: SessionProtocolFacet = {
-          id: facetId,
-          subject: { type: "tool", id: event.toolCallId },
-          kind: "tau.tool-ui-events",
-          version: TOOL_UI_FACET_VERSION,
-          data: { events: [uiEvent] },
-        };
-        const tool: SessionProtocolToolRun = {
-          id: event.toolCallId,
-          toolCallId: event.toolCallId,
-          toolName: event.toolName,
-          status: "streaming",
-          origin: {
-            messageId: event.historyEntryId,
-            contentIndex: event.contentIndex,
-          },
-          facetIds: [facetId],
-        };
-        this.tools.set(tool.id, tool);
-        this.facets.set(facet.id, facet);
-        const timelineItem = this.appendToolTimelineItem(tool.id, Date.now());
-        changes.push(
-          { type: "tool.set", tool: structuredClone(tool) },
-          { type: "facet.set", facet: structuredClone(facet) },
-          { type: "timeline.append", item: structuredClone(timelineItem) },
-        );
-        await this.emitPatch("tool-run", changes, { persist: false });
-        return;
-      }
-      case "tool_call_discarded": {
-        const tool = this.tools.get(event.toolCallId);
-        if (
-          tool?.status !== "streaming" ||
-          tool.origin.messageId !== event.historyEntryId ||
-          tool.origin.contentIndex !== event.contentIndex
-        ) {
-          return;
-        }
-        const changes: SessionProtocolChange[] = [];
-        this.removeToolRun(tool, changes);
-        await this.emitPatch("tool-run", changes, { persist: false });
-        return;
-      }
-      case "assistant_partial": {
-        const previousDraft = this.draftAssistantMessage;
-        const message: SessionProtocolDraftAssistantMessage = {
-          role: "assistant",
-          content: [
-            ...(event.snapshot.hasAnyThinking
-              ? [
-                  {
-                    type: "thinking" as const,
-                    thinking: event.snapshot.thinking,
-                  },
-                ]
-              : []),
-            ...(event.snapshot.hasTextStarted
-              ? [{ type: "text" as const, text: event.snapshot.text }]
-              : []),
-            ...event.snapshot.toolCalls,
-          ],
-          timestamp: Date.now(),
-        };
-        const nextDraft: SessionProtocolMessage = {
-          id: event.historyEntryId,
-          state: "draft",
-          modelVisible: false,
-          message,
-        };
-        const changes = this.buildAssistantPartialChanges(previousDraft, nextDraft);
-        const toolChanges = this.syncToolRunsFromAssistantMessage(event.historyEntryId, message);
-        if (changes.length === 0 && toolChanges.length === 0) {
-          return;
-        }
-        this.draftAssistantMessage = nextDraft;
-        await this.emitPatch("assistant-stream", [...changes, ...toolChanges], {
-          persist: false,
+        if (replacesToolCallId)
+          events.push({
+            type: "tool.discarded",
+            agentId,
+            timestamp,
+            toolCallId: replacesToolCallId,
+          });
+        events.push({
+          type: "tool.previewed",
+          agentId,
+          timestamp,
+          messageId: event.historyEntryId,
+          contentIndex,
+          toolName,
+          activity,
         });
-        return;
+        break;
       }
-      case "system_message": {
-        await this.emitPatch(
-          "system-message",
-          [
-            this.agentStateChange(),
-            {
-              type: "message.append",
-              message: {
-                id: event.historyEntryId,
-                state: "committed",
-                modelVisible: true,
-                message: event.message,
-              },
-            },
-          ],
-          { persist: true },
-        );
-        return;
-      }
-      case "user_message": {
-        const acceptsTurn =
-          this.pendingAcceptedTurnHistoryEntryIds.has(event.historyEntryId) ||
-          event.origin === "steering";
-        const turn: SessionProtocolTurnRecord | undefined = acceptsTurn
-          ? { userHistoryEntryId: event.historyEntryId, state: "running" }
-          : undefined;
-        if (turn) {
-          if (this.turns.has(event.historyEntryId)) {
-            throw new Error(`turn '${event.historyEntryId}' was already accepted`);
-          }
-          this.turns.set(event.historyEntryId, turn);
-        }
-        const timelineItem =
-          event.origin === "notification"
-            ? this.appendNoticeTimelineItem(
-                `notification-${event.historyEntryId}`,
-                event.message.timestamp,
-                {
-                  kind: "tau.notifications",
-                  version: 1,
-                  severity: "info",
-                  subject: { type: "message", id: event.historyEntryId },
-                  presentation: projectSessionProtocolNoticePresentation(
-                    event.notificationTitles.length === 1 && event.omittedNotifications === 0
-                      ? "notification"
-                      : "notifications",
-                    [
-                      ...event.notificationTitles,
-                      ...(event.omittedNotifications > 0
-                        ? [`and ${event.omittedNotifications} more`]
-                        : []),
-                    ],
-                  ),
-                  data: {},
-                },
-              )
-            : this.appendMessageTimelineItem(event.historyEntryId, event.message.timestamp);
-        await this.emitPatch(
-          "user-message",
-          [
-            this.agentStateChange(),
-            ...(turn ? [{ type: "turn.set" as const, turn }] : []),
-            {
-              type: "message.append",
-              message: {
-                id: event.historyEntryId,
-                state: "committed",
-                modelVisible: true,
-                message: event.message,
-              },
-            },
-            { type: "timeline.append", item: structuredClone(timelineItem) },
-          ],
-          { persist: true },
-        );
-        return;
-      }
-      case "history_rewound": {
-        const rewindItem = this.timeline.items.find(
-          (item) => item.type === "message" && item.messageId === event.historyEntryId,
-        );
-        if (!rewindItem) {
-          throw new Error(`missing timeline item for rewind message '${event.historyEntryId}'`);
-        }
-        const cutoffSequence = rewindItem.sequence - 1;
-        this.timeline.items = this.timeline.items.filter((item) => item.sequence <= cutoffSequence);
-        const snapshot = await this.commitSnapshot({ removeMissingAgents: true });
-        this.emitSnapshotReset(
-          { type: "rewind", epoch: this.timeline.epoch, cutoffSequence },
-          snapshot,
-        );
-        return;
-      }
-      case "assistant_final": {
-        if (this.activeLogicalTurn) {
-          this.activeLogicalTurn.response = event.message.content
-            .filter((block) => block.type === "text")
-            .map((block) => block.text)
-            .join("");
-        }
-        this.draftAssistantMessage = undefined;
-        const messageState = event.message.stopReason === "aborted" ? "interrupted" : "committed";
-        if (messageState === "committed") {
-          this.messageStates.delete(event.historyEntryId);
-        } else {
-          this.messageStates.set(event.historyEntryId, messageState);
-        }
-        const lifecycle: SessionProtocolSnapshot["lifecycle"] = this.runtime.isTurnRunning
-          ? "running"
-          : "idle";
-        const toolChanges = this.syncToolRunsFromAssistantMessage(
-          event.historyEntryId,
-          event.message,
-        );
-        const usage = getUsageTotals(event.message.usage);
-        const cost = getUsageCostTotal(event.message.usage);
-        this.costTotal += cost;
-        this.recordUsage({
-          timestamp: event.message.timestamp,
-          sessionId: this.sessionId,
-          personaId: event.personaId,
-          provider: event.message.provider,
-          model: event.message.model,
-          api: event.message.api,
-          reasoningEffort: event.reasoningEffort,
-          usage,
-          cost: { total: cost },
-          agent: { type: "main" },
+      case "tool_call_discarded":
+        events.push({ type: "tool.discarded", agentId, timestamp, toolCallId: event.toolCallId });
+        break;
+      case "tool_call_admitted":
+        events.push({
+          type: "tool.called",
+          agentId,
+          timestamp,
+          messageId: event.historyEntryId,
+          contentIndex: event.contentIndex,
+          call: event.toolCall,
         });
-        await this.emitPatch("assistant-message", [
-          this.agentStateChange(),
-          { type: "cost.set", costTotal: this.costTotal },
-          {
-            type: "message.replace",
-            message: {
-              id: event.historyEntryId,
-              state: messageState,
-              modelVisible: true,
-              message: event.message,
-            },
-          },
-          ...(this.committedSnapshot.lifecycle !== lifecycle
-            ? [{ type: "lifecycle.set" as const, lifecycle }]
-            : []),
-          ...toolChanges,
-        ]);
-        return;
-      }
-      case "tool_run_queued":
-      case "tool_run_blocked":
+        if (event.blocked) events.push(toolCompleted(agentId, event.blocked));
+        break;
       case "tool_run_started":
-      case "tool_run_finished": {
-        const existing = this.tools.get(event.toolCallId);
-        if (!existing || existing.status === "streaming") {
-          throw new Error(`missing completed protocol tool run for '${event.toolCallId}'`);
-        }
-        const nextTool: SessionProtocolToolRun = {
-          ...existing,
-          status:
-            event.type === "tool_run_queued"
-              ? "queued"
-              : event.type === "tool_run_blocked"
-                ? "blocked"
-                : event.type === "tool_run_started"
-                  ? "running"
-                  : event.outcome,
-          ...(event.type === "tool_run_started" || event.type === "tool_run_finished"
-            ? { startedAt: existing.startedAt ?? event.timestamp }
-            : {}),
-          ...(event.type === "tool_run_blocked" || event.type === "tool_run_finished"
-            ? { finishedAt: event.timestamp }
-            : {}),
-        };
-        this.tools.set(nextTool.id, nextTool);
-        await this.emitPatch("tool-run", [{ type: "tool.set", tool: structuredClone(nextTool) }]);
-        return;
-      }
+        events.push({
+          type: "tool.started",
+          agentId,
+          toolCallId: event.toolCallId,
+          timestamp: event.timestamp,
+        });
+        break;
+      case "tool_activity":
+        if (Object.hasOwn(agent.tools, event.activity.toolCallId))
+          events.push({ type: "tool.activity", agentId, timestamp, activity: event.activity });
+        break;
+      case "tool_result_buffered":
       case "tool_result": {
-        const existing = this.tools.get(event.message.toolCallId);
-        if (existing?.status === "streaming") {
-          throw new Error(`tool result arrived before '${event.message.toolCallId}' completed`);
-        }
-        if (existing) {
-          if (existing.status === "queued" || existing.status === "running") {
-            throw new Error(`tool result arrived before '${event.message.toolCallId}' finished`);
-          }
-          const nextTool: SessionProtocolToolRun = {
-            ...existing,
-            resultMessageId: event.historyEntryId,
-          };
-          this.tools.set(nextTool.id, nextTool);
-          await this.emitPatch("tool-result", [
-            this.agentStateChange(),
-            {
-              type: "message.append",
-              message: {
-                id: event.historyEntryId,
-                state: "committed",
-                modelVisible: true,
-                message: event.message,
-              },
-            },
-            { type: "tool.set", tool: structuredClone(nextTool) },
-          ]);
-          return;
-        }
-        await this.emitPatch("tool-result", [
-          this.agentStateChange(),
-          {
-            type: "message.append",
-            message: {
-              id: event.historyEntryId,
-              state: "committed",
-              modelVisible: true,
-              message: event.message,
-            },
-          },
-        ]);
-        return;
+        const toolCallId = event.message.toolCallId;
+        const pending = agent.pendingCalls.find((p) => p.call.id === toolCallId);
+        if (!pending?.result) events.push(toolCompleted(agentId, event));
+        if (event.type === "tool_result")
+          events.push({
+            type: "tool.recorded",
+            agentId,
+            timestamp,
+            messageId: event.historyEntryId,
+            toolCallId,
+          });
+        break;
       }
-      case "tool_recovery": {
-        const changes: SessionProtocolChange[] = [
-          this.agentStateChange(),
-          {
-            type: "message.append",
-            message: {
-              id: event.historyEntryId,
-              state: "committed",
-              modelVisible: true,
-              message: event.message,
-            },
-          },
-        ];
-        for (const toolResult of event.toolResults) {
-          const existing = this.tools.get(toolResult.toolCallId);
-          if (!existing || existing.status === "streaming") {
-            throw new Error(`missing completed protocol tool run for '${toolResult.toolCallId}'`);
-          }
-          if (existing.status === "queued" || existing.status === "running") {
-            throw new Error(`tool recovery arrived before '${toolResult.toolCallId}' finished`);
-          }
-          const nextTool: SessionProtocolToolRun = {
-            ...existing,
-          };
-          this.tools.set(nextTool.id, nextTool);
-          changes.push({ type: "tool.set", tool: structuredClone(nextTool) });
-        }
-        await this.emitPatch({ type: "resync" }, changes);
-        return;
-      }
-      case "feedback": {
-        if (event.presentation === "footer") {
+      case "tool_recovery":
+        events.push({
+          type: "toolRecovery.recorded",
+          agentId,
+          messageId: event.historyEntryId,
+          timestamp: event.message.timestamp,
+          toolCallIds: event.toolResults.map((result) => result.toolCallId),
+          continueOriginalRequest: event.continueOriginalRequest,
+          ...(event.errorMessage !== undefined ? { errorMessage: event.errorMessage } : {}),
+        });
+        break;
+      case "feedback":
+        if (agentId === this.sessionId) {
           this.emitEphemeral(
             createSessionProtocolEphemeralMessage({
               sessionId: this.sessionId,
@@ -2947,188 +2009,60 @@ class LocalHostedSessionHandle implements LocalHostedSession {
               },
             }),
           );
-          return;
         }
-
-        const createdAt = Date.now();
-        const item: SessionProtocolTimelineItem = {
-          ...this.nextTimelineItemBase(`ephemeral-notice-${randomUUID()}`, createdAt),
-          type: "notice",
-          notice: {
-            kind: "tau.runtime.feedback",
-            version: 1,
-            severity: event.tone === "error" ? "error" : "info",
-            subject: { type: "session" },
-            presentation: projectSessionProtocolNoticePresentation(event.title, event.content),
-            data: {},
-          },
-        };
-        await this.emitPatch("notice", [
-          {
-            type: "timeline.advance",
-            epoch: this.timeline.epoch,
-            sequence: item.sequence,
-          },
-        ]);
-        this.emitEphemeral(
-          createSessionProtocolEphemeralMessage({
-            sessionId: this.sessionId,
-            event: { type: "timeline.item", epoch: this.timeline.epoch, item },
-          }),
-        );
         return;
-      }
-      case "compaction_start": {
-        const kind = event.reason === "manual" ? "manual-compaction" : "auto-compaction";
-        const operation: SessionProtocolOperation = {
-          id: `${kind}-${randomUUID()}`,
-          kind,
-          status: "running",
-          startedAt: Date.now(),
-        };
-        const item = this.appendOperationTimelineItem(operation);
-        await this.emitPatch("maintenance", [
-          { type: "operation.set", operation: structuredClone(operation) },
-          { type: "timeline.append", item: structuredClone(item) },
-        ]);
-        return;
-      }
+      case "compaction_start":
+        events.push({
+          type: "operation.started",
+          agentId,
+          timestamp,
+          operationId: randomUUID(),
+          kind: event.reason === "manual" ? "manualCompaction" : "autoCompaction",
+        });
+        break;
       case "compaction_end": {
-        const operation = [...this.operations.values()].findLast(
-          (candidate) =>
-            (candidate.kind === "auto-compaction" || candidate.kind === "manual-compaction") &&
-            candidate.status === "running",
+        const operation = Object.values(agent.operations).findLast(
+          (op) => op.status === "running" && op.kind !== "reload",
         );
-        if (operation) {
-          const finishedAt = Date.now();
-          const finishedOperation: SessionProtocolOperation =
+        if (!operation) throw new Error("compaction finished without a start");
+        if (event.outcome === "compacted") {
+          const { summary, through } = event.result;
+          events.push({
+            type: "context.compacted",
+            agentId,
+            timestamp: summary.message.timestamp,
+            throughMessageId: through,
+            messageId: summary.id,
+            content: summary.message.content,
+          });
+        }
+        events.push({
+          type: "operation.finished",
+          agentId,
+          timestamp,
+          operationId: operation.id,
+          outcome:
             event.outcome === "compacted"
-              ? { ...operation, status: "succeeded", finishedAt }
+              ? { status: "succeeded" }
               : event.outcome === "failed"
-                ? {
-                    ...operation,
-                    status: "failed",
-                    finishedAt,
-                    error: event.errorMessage,
-                  }
-                : event.outcome === "skipped"
-                  ? {
-                      ...operation,
-                      status: "skipped",
-                      finishedAt,
-                      reason: "no-eligible-history",
-                    }
-                  : {
-                      ...operation,
-                      status: "cancelled",
-                      finishedAt,
-                      reason: "interrupted",
-                    };
-          this.operations.set(operation.id, finishedOperation);
-          await this.emitPatch("maintenance", [
-            { type: "operation.set", operation: structuredClone(finishedOperation) },
-          ]);
-        }
-
-        if (event.outcome !== "compacted") {
-          return;
-        }
-
-        const previousEpoch = this.timeline.epoch;
-        this.timeline = { epoch: previousEpoch + 1, sequence: 0, items: [] };
-        this.tools.clear();
-        this.operations.clear();
-        this.facets.clear();
-        this.draftAssistantMessage = undefined;
-        const summary = this.session.rawHistoryEntries.find(
-          (entry) => entry.id === event.result.summaryHistoryEntryId,
-        );
-        if (!summary) {
-          throw new Error(
-            `missing compaction summary '${event.result.summaryHistoryEntryId}' in runtime history`,
-          );
-        }
-        this.appendMessageTimelineItem(summary.id, summary.message.timestamp);
-        const snapshot = await this.commitSnapshot({ removeMissingAgents: true });
-        this.emitSnapshotReset(
-          {
-            type: "compaction",
-            previousEpoch,
-            epoch: this.timeline.epoch,
-            kind: event.reason === "manual" ? "manual" : "auto",
-            cutType: event.result.cutType,
-            retainedMessageCount: event.result.retainedMessageCount,
-          },
-          snapshot,
-        );
-        return;
+                ? { status: "failed", error: event.errorMessage }
+                : { status: "cancelled", reason: "interrupted" },
+        });
+        break;
       }
-      case "tool_activity":
-        await this.recordToolUiEvent(event.activity);
-        return;
-      case "turn_finished": {
-        if (!event.failure) {
-          return;
-        }
-        const item = this.appendTurnFailureTimelineItem(event.historyEntryId, event.failure);
-        await this.emitPatch("notice", [{ type: "timeline.append", item: structuredClone(item) }]);
-        return;
-      }
-      case "turn_started":
-      case "tool_call_admitted":
+      case "tool_run_queued":
+      case "tool_run_finished":
+      case "run_finished":
       case "model_retry_scheduled":
-      case "model_retry_started":
-      case "usage_checkpoint":
         return;
     }
+    await this.commitEvents(events);
   }
 
-  private async recordToolUiEvent(event: ToolActivity): Promise<void> {
-    const toolCallId = event.toolCallId;
-    const existingTool = this.tools.get(toolCallId);
-    if (!existingTool) {
-      return;
-    }
-
-    const facetId = `tool-ui-${toolCallId}`;
-    const existing = this.facets.get(facetId);
-    const events =
-      existing?.version === TOOL_UI_FACET_VERSION && Array.isArray(existing.data.events)
-        ? existing.data.events
-        : [];
-    const facet: SessionProtocolFacet = {
-      id: facetId,
-      subject: { type: "tool", id: toolCallId },
-      kind: "tau.tool-ui-events",
-      version: TOOL_UI_FACET_VERSION,
-      data: { events: [...events, structuredClone(event)] },
-    };
-    this.facets.set(facet.id, facet);
-
-    const tool: SessionProtocolToolRun = {
-      ...existingTool,
-      facetIds: existingTool.facetIds.includes(facetId)
-        ? existingTool.facetIds
-        : [...existingTool.facetIds, facetId],
-    };
-    this.tools.set(tool.id, tool);
-
-    await this.emitPatch(
-      "tool-run",
-      [
-        { type: "tool.set", tool },
-        { type: "facet.set", facet: structuredClone(facet) },
-      ],
-      { persist: false },
-    );
-  }
-
-  private async applySubagentEvent(event: SubagentEvent): Promise<void> {
-    const agent = agentRunFromSubagentEvent(event);
-    if (!this.session.hasSubagent(agent.id)) {
-      return;
-    }
-
+  private async applySubagentEvent(event: SubagentEvent) {
+    const agent = event.state;
+    const agentId = agent.id;
+    if (event.type === "subagent_event") return this.recordRuntimeEvent(agentId, event.event);
     if (event.type === "subagent_activity") {
       const current = this.subagentActivitiesByAgent.get(agent.id);
       if (!current || current.runRevision !== agent.run.revision) {
@@ -3147,14 +2081,69 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       return;
     }
 
-    const previousCost = this.agentCostTotals.get(agent.id) ?? 0;
-    this.costTotal += Math.max(0, agent.costTotal - previousCost);
-    this.agentCostTotals.set(agent.id, agent.costTotal);
-    this.agents.set(agent.id, agent);
-    await this.emitPatch("agent-run", [
-      { type: "cost.set", costTotal: this.costTotal },
-      { type: "agent.set", agent: structuredClone(agent) },
-    ]);
+    const events: SessionProtocolEvent[] = [];
+    const worker = this.committedSnapshot.agents[agentId];
+    const timestamp = Date.now();
+    if (event.type === "subagent_spawned") {
+      events.push({
+        type: "agent.created",
+        agentId,
+        parentId: agent.parentId,
+        timestamp: agent.createdAt,
+        title: agent.title,
+        config: event.config,
+      });
+      for (const input of agent.pendingInput ?? [])
+        events.push(inputAccepted(agentId, input, agent.run.startedAt));
+      events.push({ type: "agent.started", agentId, timestamp: agent.run.startedAt });
+    } else {
+      if (!worker || worker.parentId === null) throw new Error(`unknown worker '${agentId}'`);
+      if (event.type === "subagent_session_bound") {
+        events.push({
+          type: "externalAgent.sessionBound",
+          agentId,
+          timestamp,
+          externalSessionId: event.state.externalSessionId,
+        });
+      }
+      if (event.type === "subagent_usage")
+        events.push({
+          type: "externalAgent.usageReported",
+          agentId,
+          timestamp,
+          usage: agent.usage,
+          costTotal: agent.costTotal,
+        });
+      if (
+        (event.type === "subagent_run_started" || event.type === "subagent_updated") &&
+        event.input
+      )
+        events.push(inputAccepted(agentId, event.input, timestamp));
+      if (event.type === "subagent_run_started") {
+        // A background job can request a run while a reload is committing.
+        const reason = this.committedSnapshot.unavailable[agentId];
+        if (reason) throw new AgentRequestError("unavailable", reason);
+        events.push({ type: "agent.started", agentId, timestamp: agent.run.startedAt });
+      }
+      if (event.type === "subagent_interrupt_requested") {
+        if (event.cancelled.length)
+          events.push({ type: "input.cancelled", agentId, timestamp, messageIds: event.cancelled });
+        if (!worker.execution?.interruptRequested)
+          events.push({ type: "agent.interruptRequested", agentId, timestamp });
+      }
+      if (event.type === "subagent_finished") {
+        if (agent.run.status === "running") throw new Error("worker finished without an outcome");
+        events.push({
+          type: "agent.idle",
+          agentId,
+          timestamp: agent.run.finishedAt,
+          reason: event.reason,
+        });
+      }
+    }
+    if ("recordedInput" in event && event.recordedInput)
+      events.push({ type: "input.recorded", agentId, messageId: event.recordedInput, timestamp });
+    await this.commitEvents(events);
 
     if (event.type === "subagent_spawned" || event.type === "subagent_run_started") {
       const state = {
@@ -3168,119 +2157,48 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     }
   }
 
-  private removeMissingSubagentActivities(): void {
-    const changes: SessionProtocolSubagentActivitiesChange[] = [];
-    for (const id of this.subagentActivitiesByAgent.keys()) {
-      if (!this.session.hasSubagent(id)) {
-        this.subagentActivitiesByAgent.delete(id);
-        changes.push({ type: "agent.remove", agentId: id });
-      }
-    }
-    if (changes.length > 0) {
-      this.publishSubagentActivities(changes);
-    }
-  }
-
-  private publishSubagentActivities(changes: SessionProtocolSubagentActivitiesChange[]): void {
+  private publishSubagentActivities(events: SessionProtocolSubagentActivitiesEvent[]): void {
     this.subagentActivitiesRevision += 1;
     const message = createSessionProtocolSubagentActivitiesMessage({
       sessionId: this.sessionId,
       revision: this.subagentActivitiesRevision,
-      changes,
+      events,
     });
     for (const listener of [...this.subagentActivitiesListeners]) {
       try {
-        listener(message);
+        listener(structuredClone(message));
       } catch {
         // Subagent activity observers must not be able to fail hosted session work.
       }
     }
   }
 
-  private buildAssistantPartialChanges(
-    previousDraft: SessionProtocolMessage | undefined,
-    nextDraft: SessionProtocolMessage,
-  ): SessionProtocolChange[] {
-    if (!previousDraft) {
-      const timelineItem = this.appendMessageTimelineItem(
-        nextDraft.id,
-        nextDraft.message.timestamp,
-      );
-      return [
-        {
-          type: "message.append",
-          message: structuredClone(nextDraft),
-        },
-        { type: "timeline.append", item: structuredClone(timelineItem) },
-      ];
-    }
-
-    const appendChange = buildAssistantContentAppendChange(previousDraft, nextDraft);
-    if (appendChange) {
-      return [appendChange];
-    }
-
-    if (assistantDraftContentEquals(previousDraft, nextDraft)) {
-      return [];
-    }
-
-    return [{ type: "message.replace", message: structuredClone(nextDraft) }];
-  }
-
-  private async emitPatch(
-    cause: LocalDeltaCause,
-    changes: SessionProtocolChange[],
-    options: { persist?: boolean } = {},
-  ): Promise<void> {
-    if (changes.length === 0) {
-      return;
-    }
-    if (options.persist !== false) {
-      this.emitDelta(await this.commitSnapshotPatch(cause, changes));
-      return;
-    }
-
+  private async commitEvents(events: SessionProtocolEvent[]): Promise<void> {
+    if (!events.length) return;
+    this.assertNotDisposed();
+    const previous = this.committedSnapshot;
     const delta = createSessionProtocolDeltaMessage({
-      sessionId: this.committedSnapshot.sessionId,
-      fromRevision: this.committedSnapshot.revision,
-      toRevision: this.committedSnapshot.revision + 1,
-      cause: normalizeDeltaCause(cause),
-      delta: { type: "snapshot.patch", changes },
+      sessionId: this.sessionId,
+      fromRevision: previous.revision,
+      toRevision: previous.revision + 1,
+      events,
     });
-    this.committedSnapshot = applySessionProtocolDelta(this.committedSnapshot, delta);
-    this.emitDelta(delta);
-  }
-
-  private emitSnapshotReset(cause: LocalDeltaCause, snapshot: SessionProtocolSnapshot): void {
-    this.emitDelta(
-      createSessionProtocolDeltaMessage({
-        sessionId: snapshot.sessionId,
-        fromRevision: null,
-        toRevision: snapshot.revision,
-        cause: normalizeDeltaCause(cause),
-        delta: { type: "snapshot.reset", snapshot },
-      }),
-    );
-  }
-
-  private async enqueueSnapshotResetIfChanged(cause: LocalDeltaCause): Promise<void> {
-    await this.enqueueMutation(() => this.emitSnapshotResetIfChanged(cause));
-  }
-
-  private async emitSnapshotResetIfChanged(cause: LocalDeltaCause): Promise<void> {
-    const previousRevision = this.committedSnapshot.revision;
-    const snapshot = await this.commitSnapshot();
-    if (snapshot.revision !== previousRevision) {
-      this.emitSnapshotReset(cause, snapshot);
+    const next = applySessionProtocolDelta(previous, delta);
+    const batch = durableSessionBatch(delta, this.persistedRevision);
+    if (batch) {
+      await this.store.commitSessionBatch(previous, batch);
+      this.persistedRevision = next.revision;
     }
+    this.committedSnapshot = next;
+    this.emitDelta(delta);
   }
 
   private emitDelta(delta: SessionProtocolDeltaMessage): void {
     for (const listener of [...this.deltaListeners]) {
       try {
-        listener(delta);
+        listener(structuredClone(delta));
       } catch {
-        // Delta observers must not be able to fail the hosted session turn.
+        // Observers cannot fail hosted work.
       }
     }
   }
@@ -3288,420 +2206,20 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   private emitEphemeral(message: SessionProtocolEphemeralMessage): void {
     for (const listener of [...this.ephemeralListeners]) {
       try {
-        listener(message);
+        listener(structuredClone(message));
       } catch {
         // Ephemeral observers must not be able to fail hosted session work.
       }
     }
   }
-
-  private syncToolRunsFromAssistantMessage(
-    messageId: string,
-    message: Pick<AssistantMessage, "content">,
-  ): SessionProtocolChange[] {
-    const changes: SessionProtocolChange[] = [];
-    const toolCalls = message.content
-      .map((content, index) => ({ content, index }))
-      .filter(
-        (item): item is { content: ToolCall; index: number } => item.content.type === "toolCall",
-      );
-    for (const { content, index } of toolCalls) {
-      const existing = this.tools.get(content.id);
-      const call = { messageId, contentIndex: index };
-      if (
-        existing &&
-        existing.status !== "streaming" &&
-        existing.toolName === content.name &&
-        existing.call.messageId === call.messageId &&
-        existing.call.contentIndex === call.contentIndex
-      ) {
-        continue;
-      }
-
-      const nextTool: SessionProtocolToolRun =
-        existing && existing.status !== "streaming"
-          ? { ...existing, toolName: content.name, call }
-          : {
-              id: content.id,
-              toolCallId: content.id,
-              toolName: content.name,
-              status: "queued",
-              call,
-              facetIds: existing?.facetIds ?? [],
-            };
-      this.tools.set(content.id, nextTool);
-      changes.push({ type: "tool.set", tool: structuredClone(nextTool) });
-      if (!existing) {
-        const timelineItem = this.appendToolTimelineItem(content.id, Date.now());
-        changes.push({ type: "timeline.append", item: structuredClone(timelineItem) });
-      }
-    }
-
-    return changes;
-  }
-
-  private async interruptDraftAssistantMessage(): Promise<void> {
-    const draft = this.draftAssistantMessage;
-    if (draft?.message.role !== "assistant") {
-      return;
-    }
-
-    const interruptedMessage = createInterruptedAssistantMessage(draft, this.runtime.persona.model);
-    await this.runAgentStateMutation(() =>
-      this.session.commitInterruptedAssistant(interruptedMessage, draft.id),
-    );
-  }
-
-  private async cleanupFailedTurn(
-    rootHistoryEntryId: string,
-    error: unknown,
-  ): Promise<SessionProtocolTurnOutcome> {
-    if (this.draftAssistantMessage) {
-      await this.interruptDraftAssistantMessage().catch(() => undefined);
-    }
-
-    const diagnostic = formatErrorDiagnostic(error);
-    await this.enqueueMutation(async () => {
-      this.appendTurnFailureTimelineItem(rootHistoryEntryId, {
-        reason: "runtime-error",
-        message: diagnostic,
-      });
-      const timestamp = Date.now();
-      for (const [id, tool] of this.tools) {
-        if (tool.status !== "queued" && tool.status !== "running") {
-          continue;
-        }
-        this.tools.set(id, {
-          ...tool,
-          status: "cancelled",
-          finishedAt: timestamp,
-          error: `Turn failed before tool completion: ${diagnostic}`,
-        });
-      }
-      await this.emitSnapshotResetIfChanged("assistant-message");
-    });
-    return { status: "failed", stopReason: "error", errorMessage: diagnostic };
-  }
-}
-
-function normalizeExplicitHistoryEntryId(historyEntryId: string): string {
-  const normalizedId = historyEntryId.trim();
-  if (!normalizedId) {
-    throw new Error("history entry id must not be empty");
-  }
-  return normalizedId;
-}
-
-function formatErrorDiagnostic(error: unknown): string {
-  const messages: string[] = [];
-  const seen = new Set<unknown>();
-  let current = error;
-  while (current !== undefined && !seen.has(current)) {
-    seen.add(current);
-    messages.push(current instanceof Error ? current.message : String(current));
-    current = current instanceof Error ? current.cause : undefined;
-  }
-  return messages.filter((message, index) => message && message !== messages[index - 1]).join(": ");
-}
-
-function abortedTurnOutcome(): SessionProtocolTurnOutcome {
-  return { status: "aborted", stopReason: "aborted" };
-}
-
-function turnOutcomeFromResult(
-  result: AgentSubturnResult,
-  assistantMessage: AssistantMessage | undefined,
-): SessionProtocolTurnOutcome {
-  if (result.blocked) {
-    return { status: "blocked", ...result.blocked };
-  }
-  if (result.limitReached) {
-    return { status: "failed", stopReason: "error", errorMessage: result.limitReached.message };
-  }
-  if (result.aborted || assistantMessage?.stopReason === "aborted") {
-    return { status: "aborted", stopReason: "aborted" };
-  }
-  if (!assistantMessage) {
-    throw new Error("session turn completed without an assistant message");
-  }
-  if (assistantMessage.stopReason === "error") {
-    return {
-      status: "failed",
-      stopReason: "error",
-      ...(assistantMessage.errorMessage !== undefined
-        ? { errorMessage: assistantMessage.errorMessage }
-        : {}),
-    };
-  }
-  if (assistantMessage.stopReason === "pending") {
-    throw new Error("session turn completed with a pending assistant message");
-  }
-  if (assistantMessage.stopReason === "deferred") {
-    throw new Error("session turn completed with a deferred assistant message");
-  }
-  return { status: "completed", stopReason: assistantMessage.stopReason };
-}
-
-function cloneSessionProtocolSnapshot(snapshot: SessionProtocolSnapshot): SessionProtocolSnapshot {
-  return structuredClone(snapshot);
-}
-
-function buildAssistantContentAppendChange(
-  previousDraft: SessionProtocolMessage,
-  nextDraft: SessionProtocolMessage,
-): SessionProtocolChange | undefined {
-  if (
-    previousDraft.id !== nextDraft.id ||
-    previousDraft.message.role !== "assistant" ||
-    nextDraft.message.role !== "assistant"
-  ) {
-    return undefined;
-  }
-
-  const previousContent = previousDraft.message.content;
-  const nextContent = nextDraft.message.content;
-  const previousStaticContent = previousContent.filter(
-    (content) => content.type !== "text" && content.type !== "thinking",
-  );
-  const nextStaticContent = nextContent.filter(
-    (content) => content.type !== "text" && content.type !== "thinking",
-  );
-  if (JSON.stringify(previousStaticContent) !== JSON.stringify(nextStaticContent)) {
-    return undefined;
-  }
-  if (
-    previousStaticContent.length > 0 &&
-    (previousContent.length !== nextContent.length ||
-      previousContent.some((content, index) => content.type !== nextContent[index]!.type))
-  ) {
-    return undefined;
-  }
-
-  const previousText = getAssistantDraftBlockText(previousDraft, "text");
-  const nextText = getAssistantDraftBlockText(nextDraft, "text");
-  const previousThinking = getAssistantDraftBlockText(previousDraft, "thinking");
-  const nextThinking = getAssistantDraftBlockText(nextDraft, "thinking");
-  if (!nextText.startsWith(previousText) || !nextThinking.startsWith(previousThinking)) {
-    return undefined;
-  }
-
-  const text = nextText.slice(previousText.length);
-  const thinking = nextThinking.slice(previousThinking.length);
-  if (!text && !thinking) {
-    return undefined;
-  }
-
-  return {
-    type: "message.content.append",
-    messageId: nextDraft.id,
-    ...(text ? { text } : {}),
-    ...(thinking ? { thinking } : {}),
-    timestamp: nextDraft.message.timestamp,
-  };
-}
-
-function assistantDraftContentEquals(
-  previousDraft: SessionProtocolMessage,
-  nextDraft: SessionProtocolMessage,
-): boolean {
-  return (
-    previousDraft.id === nextDraft.id &&
-    previousDraft.message.role === "assistant" &&
-    nextDraft.message.role === "assistant" &&
-    JSON.stringify(previousDraft.message.content) === JSON.stringify(nextDraft.message.content)
-  );
-}
-
-function getAssistantDraftBlockText(
-  message: SessionProtocolMessage,
-  type: "text" | "thinking",
-): string {
-  if (message.message.role !== "assistant") {
-    return "";
-  }
-  if (type === "text") {
-    return message.message.content.find((item) => item.type === "text")?.text ?? "";
-  }
-  return message.message.content.find((item) => item.type === "thinking")?.thinking ?? "";
-}
-
-function normalizeRecoveredSnapshot(snapshot: SessionProtocolSnapshot): {
-  snapshot: SessionProtocolSnapshot;
-  changed: boolean;
-  legacyAgentState: boolean;
-} {
-  const recovered = cloneSessionProtocolSnapshot(snapshot);
-  const legacyAgentState =
-    recovered.agentState.modelContextKey === LEGACY_SESSION_MODEL_CONTEXT_KEY;
-  let changed = recovered.lifecycle !== "idle" || legacyAgentState;
-  recovered.lifecycle = "idle";
-  for (const [id, turn] of Object.entries(recovered.turns)) {
-    if (turn.state === "running") {
-      changed = true;
-      recovered.turns[id] = {
-        userHistoryEntryId: id,
-        state: "settled",
-        outcome: abortedTurnOutcome(),
-      };
-    }
-  }
-  const recoveredAt = Date.now();
-  for (const [id, operation] of Object.entries(recovered.operations)) {
-    if (operation.status !== "running") {
-      continue;
-    }
-    changed = true;
-    recovered.operations[id] = {
-      ...operation,
-      status: "cancelled",
-      finishedAt: recoveredAt,
-      reason: "session-recovered",
-    };
-  }
-  const streamingToolIds = new Set(
-    Object.values(recovered.tools)
-      .filter((tool) => tool.status === "streaming")
-      .map((tool) => tool.id),
-  );
-  if (streamingToolIds.size > 0) {
-    changed = true;
-    recovered.tools = Object.fromEntries(
-      Object.entries(recovered.tools).filter(([id]) => !streamingToolIds.has(id)),
-    );
-    recovered.facets = Object.fromEntries(
-      Object.entries(recovered.facets).filter(
-        ([, facet]) => facet.subject.type !== "tool" || !streamingToolIds.has(facet.subject.id),
-      ),
-    );
-    recovered.timeline.items = recovered.timeline.items.filter(
-      (item) =>
-        !(item.type === "tool" && streamingToolIds.has(item.toolId)) &&
-        !(
-          item.type === "notice" &&
-          item.notice.subject.type === "tool" &&
-          streamingToolIds.has(item.notice.subject.id)
-        ),
-    );
-  }
-  let recoveredAgentHistory = false;
-  recovered.messages = recovered.messages.map((message) => {
-    if (message.state !== "draft" || message.message.role !== "assistant") {
-      return message;
-    }
-    changed = true;
-    recoveredAgentHistory = true;
-    return {
-      id: message.id,
-      state: "interrupted",
-      modelVisible: true,
-      message: createInterruptedAssistantMessageFromModelSnapshot(
-        message,
-        recovered.bootstrap.model,
-      ),
-    };
-  });
-  if (recoveredAgentHistory) {
-    recovered.agentState = {
-      revision: recovered.agentState.revision + 1,
-      modelContextKey: recovered.agentState.modelContextKey,
-      ...(recovered.agentState.usageCheckpoint
-        ? { usageCheckpoint: { ...recovered.agentState.usageCheckpoint } }
-        : {}),
-    };
-  }
-  return { snapshot: recovered, changed, legacyAgentState };
-}
-
-function isCoreMessage(
-  message: SessionProtocolMessage["message"] | Message,
-): message is Exclude<Message, { role: "system" }> | IntermediateSystemMessage {
-  switch (message.role) {
-    case "system":
-      return isIntermediateSystemMessage(message);
-    case "user":
-      return typeof message.content === "string" || Array.isArray(message.content);
-    case "assistant":
-      return (
-        Array.isArray(message.content) &&
-        "api" in message &&
-        typeof message.provider === "string" &&
-        typeof message.model === "string" &&
-        "usage" in message &&
-        typeof message.stopReason === "string"
-      );
-    case "toolResult":
-      return (
-        typeof message.toolCallId === "string" &&
-        typeof message.toolName === "string" &&
-        typeof message.isError === "boolean" &&
-        Array.isArray(message.content)
-      );
-    default:
-      return false;
-  }
-}
-
-function createInterruptedAssistantMessage(
-  draft: SessionProtocolMessage,
-  model: Model<Api>,
-): AssistantMessage {
-  if (draft.message.role !== "assistant") {
-    throw new Error(`cannot interrupt non-assistant message '${draft.id}'`);
-  }
-  const timestamp = draft.message.timestamp;
-  return {
-    role: "assistant",
-    content: structuredClone(draft.message.content),
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    usage: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 0,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-    stopReason: "aborted",
-    timestamp,
-  };
-}
-
-function createInterruptedAssistantMessageFromModelSnapshot(
-  draft: SessionProtocolMessage,
-  model: SessionProtocolModelSnapshot,
-): AssistantMessage {
-  if (draft.message.role !== "assistant") {
-    throw new Error(`cannot interrupt non-assistant message '${draft.id}'`);
-  }
-  return {
-    role: "assistant",
-    content: structuredClone(draft.message.content),
-    api: model.api as AssistantMessage["api"],
-    provider: model.provider,
-    model: model.id,
-    usage: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 0,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-    stopReason: "aborted",
-    timestamp: draft.message.timestamp,
-  };
-}
-
-function agentRunFromSubagentEvent(event: SubagentEvent): SessionProtocolAgentRun {
-  return structuredClone(event.state);
 }
 
 function cloneResolvedBootstrap(
-  bootstrap: LocalSessionResolvedBootstrap,
+  bootstrap: SessionBootstrap,
+  resolveSavedModel: ModelResolver,
 ): LocalSessionResolvedBootstrap {
   return {
+    resolveSavedModel,
     initialAutoCompactThresholdTokens: bootstrap.initialAutoCompactThresholdTokens,
     persona: clonePersona(bootstrap.persona),
     discoveredSkills: structuredClone(bootstrap.discoveredSkills),
@@ -3714,7 +2232,8 @@ function cloneResolvedBootstrap(
 
 function createContentCatalogSnapshot(
   bootstrap: LocalSessionResolvedBootstrap,
-  mcp: SessionProtocolContentCatalogSnapshot["mcp"],
+  kind: SessionProtocolSnapshot["executionEnvironment"]["kind"],
+  mcp: McpManager,
 ): SessionProtocolContentCatalogSnapshot {
   return {
     personas: bootstrap.personas.map(personaSnapshotFromPersona),
@@ -3727,9 +2246,84 @@ function createContentCatalogSnapshot(
       description: skill.description,
       path: skill.path,
     })),
-    mcp: structuredClone(mcp),
+    mcp:
+      kind === "local"
+        ? {
+            status: "available",
+            servers: mcp
+              .listServers()
+              .map(({ name }) => name)
+              .sort(),
+          }
+        : { status: "unavailable", reason: "remoteExecution" },
     speechVocabulary: [...bootstrap.config.speechVocabulary],
   };
+}
+
+// A saved ID alone cannot authorize a synthetic model. Current personas and launch lists can.
+function savedModelResolver(
+  resolver: LoadedModelResolver,
+  { personas, config }: Pick<SessionBootstrap, "personas" | "config">,
+): ModelResolver {
+  const explicit = new Map(personas.map(({ model }) => [`${model.provider}/${model.id}`, model]));
+  const launches = new Set([
+    ...(config.subagents?.launchModels ?? []),
+    ...personas.flatMap((p) => p.subagentLaunchModels),
+  ]);
+  for (const raw of launches) {
+    const { launchModel } = parseSubagentLaunchModel(raw, resolver);
+    if (launchModel?.kind === "native") {
+      const { model } = launchModel;
+      const key = `${model.provider}/${model.id}`;
+      if (!explicit.has(key)) explicit.set(key, model);
+    }
+  }
+  return (provider, id) =>
+    explicit.get(`${provider}/${id}`) ?? resolver.resolveConfiguredModel(provider, id);
+}
+
+function restoreSelection(
+  agent: SessionProtocolNativeAgentConfig,
+  resolveSavedModel: ModelResolver,
+): Pick<LocalSessionResolvedBootstrap, "persona" | "selectionError"> {
+  const persona = personaFromConfig(agent);
+  const { provider, id } = agent.model;
+  const current = resolveSavedModel(provider, id);
+  if (!current)
+    return {
+      persona,
+      selectionError: `model '${provider}/${id}' is unavailable. select a persona to continue`,
+    };
+  if (current.headers) persona.model.headers = { ...current.headers };
+  return { persona };
+}
+
+function reloadSelection(
+  agent: SessionProtocolNativeAgentConfig,
+  personas: Persona[],
+  resolveSavedModel: ModelResolver,
+): Persona {
+  const { personaId, reasoning, serviceTier } = agent.settings;
+  const selected = personas.find((persona) => persona.id.toLowerCase() === personaId.toLowerCase());
+  if (!selected)
+    throw new PersonaSelectionError(
+      `persona '${personaId}' is unavailable. select a persona to continue`,
+    );
+  const persona = clonePersona(selected);
+  const { provider, id } = agent.model;
+  if (persona.model.provider !== provider || persona.model.id !== id) {
+    const pinned = resolveSavedModel(provider, id);
+    if (!pinned)
+      throw new PersonaSelectionError(
+        `model '${provider}/${id}' is unavailable. select a persona to continue`,
+      );
+    persona.model = pinned;
+  }
+  if (reasoning !== undefined) persona.settings.reasoning = reasoning;
+  else delete persona.settings.reasoning;
+  if (serviceTier !== undefined) persona.settings.serviceTier = serviceTier;
+  else delete persona.settings.serviceTier;
+  return persona;
 }
 
 function clonePersona(persona: Persona): Persona {
@@ -3746,30 +2340,5 @@ function personaSnapshotFromPersona(persona: Persona): SessionProtocolPersonaSna
       : {}),
     subagentLaunchModels: [...persona.subagentLaunchModels],
     source: persona.source,
-  };
-}
-
-function modelSnapshotFromModel(model: Model<Api>): SessionProtocolModelSnapshot {
-  const thinkingLevelMap = model.thinkingLevelMap
-    ? Object.fromEntries(
-        Object.entries(model.thinkingLevelMap).filter((entry) => entry[1] !== undefined),
-      )
-    : undefined;
-  return {
-    id: model.id,
-    name: model.name,
-    api: model.api,
-    provider: model.provider,
-    baseUrl: model.baseUrl,
-    reasoning: model.reasoning,
-    ...(thinkingLevelMap && Object.keys(thinkingLevelMap).length > 0 ? { thinkingLevelMap } : {}),
-    input: [...model.input],
-    cost: {
-      ...model.cost,
-      ...(model.cost.tiers ? { tiers: model.cost.tiers.map((tier) => ({ ...tier })) } : {}),
-    },
-    contextWindow: model.contextWindow,
-    maxTokens: model.maxTokens,
-    ...(model.compat !== undefined ? { compat: structuredClone(model.compat) } : {}),
   };
 }

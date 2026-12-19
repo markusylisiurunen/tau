@@ -93,8 +93,6 @@ describe("ChatContainerComponent", () => {
     assertFreshRender();
     container.removeMessages(["m0", "m3"]);
     assertFreshRender();
-    container.removeMessagesFrom("m4");
-    assertFreshRender();
     container.replaceMessage("m1", { type: "transcript_text", text: "replacement" });
     assertFreshRender();
     container.clear();

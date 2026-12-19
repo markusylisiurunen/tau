@@ -37,4 +37,4 @@ Every command runs in a fresh non-interactive login Bash with no terminal. Test 
 
 ## A session is missing or will not recover
 
-The host lists only sessions it can reconnect. Check that you run the same OS user and Tau version or newer, and that the directory, Sprite, and host configuration still exist. Keep the session file and the error message, and never edit session files. See [sessions](sessions.md).
+Check that you’re using the same host and OS account. The host lists only [supported session formats](sessions.md#what-survives). If you can read the conversation but not continue, check the directory, Sprite and model. Keep the error message and never edit session files.

@@ -19,15 +19,19 @@ try {
     executionEnvironment: { kind: "local", cwd: process.cwd() },
     attributes: { source: "my-app" },
   });
-  const result = await session.submit("Summarize the current changes.");
-  const snapshot = await session.snapshot();
-  console.log(result.turn.status, snapshot.revision);
+  const { messageId } = await session.send("Summarize the current changes.");
+  const reason = await session.waitForIdle();
+  console.log(messageId, reason?.status);
 } finally {
   await client.close();
 }
 ```
 
-`cwd` must be an absolute path in the execution environment, which can also be `{ kind: "fly-sprite", spriteName, cwd }`. A successful call does not mean the turn succeeded, so check `result.turn.status`, which is `completed`, `failed`, `aborted`, or `blocked`.
+`cwd` must be an absolute path in the execution environment, which can also be `{ kind: "fly-sprite", spriteName, cwd }`.
+
+`send` returns when Tau has saved the input. `waitForIdle()` reports why the main agent stopped, not the outcome of an individual message. It returns `null` before the first run. Otherwise `reason.status` is `completed`, `interrupted`, `failed` or `blocked`. Failures and blocks include a `message`.
+
+Workers can still be running when `waitForIdle()` resolves. [`reload()`](sessions.md#reload) requires all agents to be idle.
 
 ## Choose a client
 
@@ -41,15 +45,15 @@ The in-process client accepts `persona`, `reasoning`, `noAgentContextFiles`, `re
 
 ## Use a session
 
-`client.sessions` has `create`, `list`, `observe`, `setRetention`, and `collect`. A session object has these groups of methods:
+`client.sessions` has `create`, `list`, `observe`, `setRetention`, and `collect`. Use the session object to control an observed session:
 
-| Purpose | Methods |
+| Purpose | Members |
 | --- | --- |
-| Send input | `submit`, `queue`, `steer`, `record`, `retry`, `cancelPendingMessages` |
+| Send input | `send`, `retry`, `cancelPendingMessages` |
 | Stop work | `interrupt`, `interruptSubagent` |
-| Read state | `snapshot`, `pendingUserMessages`, `subagentActivities` |
+| Read state | `state`, `subscribe`, `waitForIdle`, `subagentActivities` |
 | Change settings | `setPersona`, `setReasoning`, `setAutoCompactThreshold`, `reload` |
-| Manage context | `compact`, `rewindToHistoryEntryId` |
+| Manage context | `compact` |
 | Use the environment | `exec`, `autocompletePaths`, `resolvePrompt` |
 | Call a model | `sample`, `createEphemeralContext`, `submitEphemeralThread`, `closeEphemeralContext` |
 | Finish | `unobserve` |
@@ -60,19 +64,38 @@ The in-process client accepts `persona`, `reasoning`, `noAgentContextFiles`, `re
 const result = await session.exec("git status --short", { timeoutMs: 10_000 });
 ```
 
-`sample` runs a standalone model call with the session's model and only the context you pass, and it never changes the session. Ephemeral contexts run separate agent threads that are not saved, for side tasks such as answering a question about a diff.
+`sample` runs a standalone call with the main agent's model and only the context you pass, and it never changes the session. Ephemeral contexts run separate agent threads that are not saved, for side tasks such as answering a question about a diff.
 
-`submit`, `queue`, and `record` accept a `historyEntryId`. `getTauSdkSessionTurnRecord(snapshot, id)` tells you whether an accepted turn is unknown, running, or finished, which helps after a reconnect.
+`session.send(text)` steers the agent before its next model call. Use `{ mode: "queue" }` to wait until the agent would otherwise stop. Both start work when idle. `{ mode: "record" }` adds text without starting work.
+
+To retry after a disconnect, pass the same `clientKey` in the same session, for example `session.send(text, { clientKey: "workflow-123" })`. Tau returns the original `messageId` without repeating the work, even after a restart.
 
 ## Follow live state
 
+`session.state` is local. The SDK keeps it up to date and repairs gaps. Treat it as read-only. `subscribe` calls you immediately with the current state and then on each change:
+
 ```ts
-const stop = session.onDelta((delta) => render(delta));
+import { mainAgent } from "@markusylisiurunen/tau/sdk";
+
+const session = await client.sessions.observe(id);
+const stop = session.subscribe((state, change) => {
+  const main = mainAgent(state);
+  console.log(main.lifecycle, main.settings, change?.type);
+});
 ```
 
-Apply deltas to your snapshot with `applySessionProtocolDelta`, and fetch `session.snapshot()` if a revision is missing. `onPendingUserMessages` and `onSubagentActivities` send their current state right away and then each change. `onEphemeral` carries live notices that are not guaranteed to arrive. The [session protocol](session-protocol.md) explains these channels.
+`change` is `null` at subscription. Later calls include `previous` and a `type`:
 
-Before showing user text from a snapshot, use `getTauUserDisplayText`, which removes Tau metadata and hidden `<system>` blocks.
+- `"events"`: `change.events` is the ordered batch that produced `state`.
+- `"resync"`: the SDK replaced the snapshot after a gap. Rebuild your view from `state` because events may be missing.
+
+Pass a second callback to `subscribe` to handle a lost connection or failed resync. `state.unavailable[agentId]` explains why an agent cannot run.
+
+Calling `stop()` removes just that listener. Observing the same ID twice on one client returns the same session, so `unobserve()` ends both observations.
+
+`onSubagentActivities` sends the current activity state and each update. `onEphemeral` carries temporary feedback and thread updates that can be missed.
+
+For [display](session-protocol.md#session-state), use `getTauUserDisplayText` to hide leading `<system>` blocks in user text.
 
 ## Provide client tools
 

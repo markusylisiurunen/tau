@@ -210,7 +210,6 @@ export class SessionChatApp {
         resolveSession(options.client, options.sessionSelection),
         options.terminalColors,
       ]);
-      const snapshot = await session.snapshot();
       const view = new TuiChatView({
         showThinking: false,
         terminalColors,
@@ -221,7 +220,6 @@ export class SessionChatApp {
       const controller = new SessionChatController({
         view,
         session,
-        snapshot,
         createSession: (input) => options.client.sessions.create(input),
         targetLabel: options.targetLabel,
         configuredClientToolNames: options.configuredClientToolNames,

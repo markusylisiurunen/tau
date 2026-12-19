@@ -38,10 +38,6 @@ export class ThreadedHistoryStore implements HistoryStore {
     return this.request("append", args);
   }
 
-  truncateFromSources(...args: Parameters<LocalHistoryStore["truncateFromSources"]>) {
-    return this.request("truncateFromSources", args);
-  }
-
   search(...args: Parameters<LocalHistoryStore["search"]>) {
     return this.request("search", args);
   }

@@ -45,7 +45,6 @@ export type ToolCallDescription = {
 export type ToolExecutionContext = {
   agentId: string;
   turnId: string;
-  assistantMessageId: string;
   signal: AbortSignal;
   emitActivity: (activity: ToolActivity) => Promise<void>;
 };

@@ -44,15 +44,17 @@ function fixture(overrides = {}) {
     jobs: {},
     config: {},
     autoCompactThresholdTokens: 120000,
+    defaultAutoCompactThresholdTokens: null,
     history: {},
     cwd: "/repo",
-    subagentSystemPrompt: "child instructions",
+    parentPrompt: { shared: "child instructions", environment: "parent directory" },
+    includeAgentContext: true,
     persona: { ...personas[0], subagentLaunchModels: [] },
     modelResolver: loadModelResolver().resolveModel,
     ...rest,
     supervisor,
   };
-  return { options, supervisor, api: createAgentsPackage(options, capabilities, "origin").api };
+  return { options, supervisor, api: createAgentsPackage(options, capabilities).api };
 }
 
 describe("agents capability", () => {
@@ -142,18 +144,17 @@ describe("agents capability", () => {
     expect(supervisor.spawn).toHaveBeenCalledTimes(2);
   });
 
-  it("inherits launch settings and binds the launching conversation origin", async () => {
+  it("inherits launch settings", async () => {
     const { api, options, supervisor } = fixture();
     await api.spawn(["task", { title: "child" }], context());
     expect(supervisor.spawn).toHaveBeenCalledWith(
       expect.objectContaining({
-        originHistoryEntryId: "origin",
         prompt: "task",
         title: "child",
         runtimeConfig: expect.objectContaining({
           kind: "native",
           model: options.persona.model,
-          systemPrompt: "child instructions",
+          base: options.parentPrompt,
           workingDirectory: "/repo",
         }),
       }),
@@ -165,7 +166,10 @@ describe("agents capability", () => {
     const { api, supervisor } = fixture({ resolveSubagentPrompt: resolver });
     await api.spawn(["task", { title: "child", workingDirectory: "other" }], context());
     expect(resolver).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/repo/other" }));
-    expect(supervisor.spawn.mock.calls[0][0].runtimeConfig.systemPrompt).toBe("other instructions");
+    expect(supervisor.spawn.mock.calls[0][0].runtimeConfig.base).toEqual({
+      shared: "child instructions",
+      environment: "other instructions",
+    });
     const unavailable = fixture();
     await expect(
       unavailable.api.spawn(["task", { title: "child", workingDirectory: "other" }], context()),
@@ -277,7 +281,7 @@ describe("agents capability", () => {
         id: "partial",
         status: "idle",
         reason: "failed",
-        error: { code: "provider-error", message: "failed" },
+        error: { code: "providerError", message: "failed" },
       },
       { id: "empty", status: "idle", reason: "completed" },
       { id: "broken", status: "idle", reason: "completed" },
@@ -475,7 +479,7 @@ describe("subagent compaction thresholds", () => {
       budget === undefined ? {} : { [key]: budget };
     await api.spawn(["work", { title: "child", ...(model ? { model } : {}) }], context());
     const config = supervisor.spawn.mock.calls[0][0].runtimeConfig;
-    expect(config.autoCompactThresholdTokens).toBe(
+    expect(config.settings.effectiveAutoCompactThresholdTokens).toBe(
       Math.min(expected ?? Infinity, config.model.contextWindow - 16384),
     );
   });

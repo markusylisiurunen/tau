@@ -1,20 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { personas } from "../dist/core/personas.js";
 import { createExecutionEnvironmentSubagentPromptResolver } from "../dist/host/execution_runtime.js";
-
-function createPersona(overrides = {}) {
-  return {
-    id: "target-persona",
-    label: "target persona",
-    model: personas[0].model,
-    systemPrompt: "source main instructions",
-    settings: { reasoning: "high" },
-    source: "project",
-    tools: ["bash", "agents"],
-    subagentLaunchModels: [],
-    ...overrides,
-  };
-}
 
 function createPromptBootstrap(cwd = "/workspace/repo") {
   return {
@@ -31,8 +16,7 @@ function createPromptBootstrap(cwd = "/workspace/repo") {
 }
 
 describe("execution environment subagent prompt resolver", () => {
-  it("combines the source persona with target-directory prompt context", async () => {
-    const sourcePersona = createPersona();
+  it("resolves target-directory context and current MCP access without reading a persona", async () => {
     const skills = [
       {
         name: "target-skill",
@@ -68,14 +52,13 @@ describe("execution environment subagent prompt resolver", () => {
     const resolvePrompts = createExecutionEnvironmentSubagentPromptResolver({
       sessionId: "session-1",
       executionEnvironment,
-      includeAgentContext: true,
       sessionStartedAt: Date.parse("2026-01-01T00:00:00.000Z"),
-      mcpServers: [],
+      mcpServers: () => [{ name: "current" }],
     });
 
     const prompts = await resolvePrompts({
       cwd: "/workspace/repo",
-      persona: sourcePersona,
+      includeAgentContext: true,
     });
 
     expect(executionEnvironment.inspectSession).not.toHaveBeenCalled();
@@ -83,8 +66,7 @@ describe("execution environment subagent prompt resolver", () => {
       cwd: "/workspace/repo",
       includeAgentContext: true,
     });
-    expect(prompts).toContain("source main instructions");
-    expect(prompts).not.toContain("conflicting target main instructions");
+    expect(prompts).toContain("`current`");
     expect(prompts).toContain("target AGENTS context");
     expect(prompts).toContain(skills[0].path);
     expect(prompts).toContain("- Current working directory: `/workspace/repo`");

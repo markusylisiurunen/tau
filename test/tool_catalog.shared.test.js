@@ -39,7 +39,6 @@ function executionContext() {
   return {
     agentId: "child-agent",
     turnId: "child-turn",
-    assistantMessageId: "child-assistant",
     signal: new AbortController().signal,
     emitActivity: async () => {},
   };

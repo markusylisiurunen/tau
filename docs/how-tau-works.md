@@ -23,8 +23,8 @@ Each session has one execution environment, fixed when the session is created. P
 
 | You want to change | Change it on | Then |
 | --- | --- | --- |
-| Project config, personas, prompts, skills, `AGENTS.md` | Execution environment | `/reload` while idle |
-| MCP servers | Execution environment, for local sessions (they run on the host) | New session |
+| Project config, personas, prompts, skills, `AGENTS.md` | Execution environment | [`/reload`](sessions.md#reload) with all agents idle |
+| MCP servers | Local execution environment only | `/reload` with all agents idle |
 | Theme, voice, recording shortcut, client tools | Client | Restart the client |
 | API keys and service credentials used by the agent | Host | Restart the host |
 | `tau auth` accounts | Host | Nothing, later requests use them |

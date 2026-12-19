@@ -253,7 +253,10 @@ describe("MCP OAuth", () => {
         reason: { kind: "insufficient_scope" },
         scopes: ["dns.write"],
       });
-      const tool = createPackageTool({}, createMcpPackage(client));
+      const tool = createPackageTool(
+        {},
+        createMcpPackage(() => client),
+      );
       const failure = await tool.execute(
         {
           id: "oauth",
@@ -266,7 +269,6 @@ describe("MCP OAuth", () => {
         {
           agentId: "agent",
           turnId: "turn",
-          assistantMessageId: "message",
           signal: signal(),
           emitActivity: async () => {},
         },

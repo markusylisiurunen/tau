@@ -6,9 +6,12 @@ Start and steer workers and read what they did. You can manage the workers you s
 import { spawn } from "@tau/agents";
 import { printText } from "@tau/core";
 
-const worker = await spawn("Review src/auth for unchecked errors. Report file, line, and problem.", {
-  title: "Review src/auth",
-});
+const worker = await spawn(
+  "Review src/auth for unchecked errors. Report file, line, and problem.",
+  {
+    title: "Review src/auth",
+  },
+);
 printText(`${worker.id}: notifyOnCompletion=${worker.notifyOnCompletion}`);
 ```
 
@@ -27,14 +30,28 @@ function launchOptions(): Promise<{
 function spawn(prompt: string, options: SpawnOptions): Promise<Worker>;
 function list(): Promise<{ agents: Worker[]; capacity: Capacity }>;
 function read(id: string): Promise<Worker>;
-function sendInput(id: string, message: string, options: { mode: "queue" | "steer" }): Promise<Worker>;
-function interrupt(id: string, options?: { wait?: boolean; scope?: "agent" | "subtree" }): Promise<Worker>;
+function sendInput(
+  id: string,
+  message: string,
+  options: { mode: "queue" | "steer" },
+): Promise<Worker>;
+function interrupt(
+  id: string,
+  options?: { wait?: boolean; scope?: "agent" | "subtree" },
+): Promise<Worker>;
 function waitUntilIdle(id: string): Promise<Worker>;
 function readResponse(id: string): Promise<string>;
 function trace(id: string, options?: TraceOptions): Promise<TracePage>;
 function readText(id: string, ref: string): Promise<string>;
-function readContent(id: string, ref: string, options?: { cursor?: string }): Promise<ContentPage>;
-function setCompletionNotification(id: string, enabled: boolean): Promise<Worker>;
+function readContent(
+  id: string,
+  ref: string,
+  options?: { cursor?: string },
+): Promise<ContentPage>;
+function setCompletionNotification(
+  id: string,
+  enabled: boolean,
+): Promise<Worker>;
 
 type SpawnOptions = {
   title: string; // one line
@@ -66,7 +83,11 @@ type Worker = {
 } & (
   | { status: "working" | "stopping" }
   | { status: "idle"; reason: "completed" | "interrupted" }
-  | { status: "idle"; reason: "failed"; error: { code: string; message: string } }
+  | {
+      status: "idle";
+      reason: "failed";
+      error: { code: string; message: string };
+    }
 );
 
 type TraceOptions = {
@@ -79,7 +100,12 @@ type TracePage = { entries: TraceEntry[]; nextCursor?: string };
 type TraceEntry =
   | { kind: "input"; content: TraceContent }
   | { kind: "assistant"; content: TraceContent }
-  | { kind: "tool_call"; callId: string; toolName: string; arguments: TraceContent }
+  | {
+      kind: "tool_call";
+      callId: string;
+      toolName: string;
+      arguments: TraceContent;
+    }
   | {
       kind: "tool_result";
       callId: string;
@@ -108,13 +134,13 @@ When your instructions list completion notifications as unavailable, `notifyOnCo
 
 `waitUntilIdle` returns once the worker has no active turn or pending input, also after a failed or interrupted turn. It does not wait for the worker's descendants or jobs, and cancelling the wait leaves the worker running.
 
-Workers keep their conversation when Tau restarts and come back idle. A turn cut off by the restart ends as interrupted, and its pending input is dropped.
+Workers come back idle after a restart. A turn cut short ends as interrupted. Native workers keep pending input as conversation history without acting on it. You can still read their saved messages with `trace` even if they cannot run.
 
 ## Responses and traces
 
-`readResponse` returns the full text of the latest turn and fails unless that turn completed normally. A completed turn can still report that the worker did not accomplish its task.
+`readResponse` reads the latest reply from the worker’s conversation. It fails if the latest turn did not complete normally or the reply is unavailable. A completed turn can still report that the task failed.
 
-`trace` reads the worker's conversation: the messages it received, its replies, and its tool calls and results. It returns the newest matching entries, and `nextCursor` pages back through older ones. Small content is inline. Larger content has a `ref`: read its text with `readText`, or page through it with `readContent`, joining text blocks in order. Compaction replaces older messages with a summary, so they leave the trace and their refs and cursors expire. Pending input and status are in `read`, not in the trace.
+`trace` reads the worker's conversation: the messages it received, its replies, and its tool calls and results. It returns the newest matching entries, and `nextCursor` pages back through older ones. Small content is inline. Larger content has a `ref`: read its text with `readText`, or page through it with `readContent`, joining text blocks in order. A native worker’s trace includes earlier messages even after it compacts its context. Pending input and status are in `read`, not in the trace.
 
 ## Errors
 
@@ -124,4 +150,4 @@ Workers keep their conversation when Tau restarts and come back idle. A turn cut
 | `operation_failed` | The request cannot be done now, such as a full capacity, a stopping worker, a model you may not use, or a turn that did not complete. |
 | `expired_content` | The content is no longer available or not complete. |
 | `invalid_cursor` | The cursor does not belong to this query. |
-| `unavailable` | The call needs a capability you lack: starting and managing subagents, which every function needs, or completion notifications. |
+| `unavailable` | The worker cannot run, or you lack the capability to manage workers or request completion notifications. |

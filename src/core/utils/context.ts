@@ -1,5 +1,4 @@
 export {
-  buildBaseSystemPrompt,
   buildEnvironmentTag,
   buildMcpServersBlock,
   buildProjectContextBlock,

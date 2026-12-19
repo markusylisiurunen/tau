@@ -73,7 +73,6 @@ async function runTool(tool, toolCall, signal = new AbortController().signal) {
   const outcome = await tool.execute(toolCall, {
     agentId: "test-agent",
     turnId: "test-turn",
-    assistantMessageId: "test-assistant",
     signal,
     emitActivity: async (activity) => activities.push(activity),
   });

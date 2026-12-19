@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { startTauSdkDiffReview } from "../dist/sdk/diff_review.js";
+import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
 
 const temporaryDirectories = [];
 
@@ -37,12 +38,10 @@ function createSession(cwd) {
   return {
     session: {
       id: "session-1",
-      async snapshot() {
-        return {
-          executionEnvironment: { kind: "local", cwd },
-          bootstrap: { model: { contextWindow: 200_000 } },
-        };
-      },
+      state: createProtocolSnapshot({
+        executionEnvironment: { kind: "local", cwd, home: cwd },
+        model: { contextWindow: 200_000 },
+      }),
       async exec(command, options = {}) {
         const result = spawnSync("/bin/bash", ["-lc", command, ...(options.args ?? [])], {
           cwd: options.cwd ?? cwd,

@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { z } from "zod";
+import type { SessionProtocolAgent } from "../../protocol/session_protocol.js";
 import {
   type AgentCapabilities,
   type Availability,
@@ -9,7 +10,7 @@ import type { SessionRuntimeSettings } from "../config/index.js";
 import type { HistoryQuery } from "../history/types.js";
 import type { McpManager } from "../mcp/manager.js";
 import type { ModelResolver } from "../models/catalog.js";
-import { getEffectiveAutoCompactThresholdTokens } from "../session/auto_compaction_threshold.js";
+import { capturePolicy, captureSettings } from "../runtime/agent_config.js";
 import type { AgentSupervisor } from "../subagents/agent_supervisor.js";
 import { AgentRequestError } from "../subagents/errors.js";
 import { parseSubagentLaunchModel } from "../subagents/launch_model.js";
@@ -19,14 +20,15 @@ import {
 } from "../subagents/registry.js";
 import { relayPreset } from "../subagents/relay_presets.js";
 import type {
+  InheritedPrompt,
   ResolveSubagentPrompt,
   SubagentLaunchModel,
   SubagentRuntimeConfig,
-  SubagentStateSnapshot,
 } from "../subagents/types.js";
 import type { AgentJobRegistry } from "../tools/agent_jobs.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import type { Persona } from "../types.js";
+import { resolveModelNotice } from "../utils/model_notices.js";
 import { type CodeModeMethod, type CodeModePackage, definePackage, method } from "./package.js";
 
 export type AgentsPackageOptions = {
@@ -36,11 +38,13 @@ export type AgentsPackageOptions = {
   supervisor: AgentSupervisor;
   persona: Persona;
   autoCompactThresholdTokens: number | null;
+  defaultAutoCompactThresholdTokens: number | null;
   config: SessionRuntimeSettings;
   modelResolver: ModelResolver;
-  subagentSystemPrompt: string;
+  parentPrompt: InheritedPrompt;
+  includeAgentContext: boolean;
   history: HistoryQuery;
-  mcp: McpManager;
+  mcp: () => McpManager;
   cwd: string;
   resolveSubagentPrompt?: ResolveSubagentPrompt;
 };
@@ -84,38 +88,80 @@ async function resolveSubagentConfig(
   const settings = resolveSubagentEffectiveSettings({ persona: options.persona, launchModel });
   if (settings.kind === "claude-code" || settings.kind === "antigravity")
     return { ...settings, workingDirectory: cwd };
-  const systemPrompt =
+  const environment =
     cwd === resolve(options.cwd)
-      ? options.subagentSystemPrompt
-      : await options.resolveSubagentPrompt?.({ cwd, persona: options.persona });
-  if (!systemPrompt) throw new Error("Subagent working-directory instructions are unavailable");
+      ? options.parentPrompt.environment
+      : await options.resolveSubagentPrompt?.({
+          cwd,
+          includeAgentContext: options.includeAgentContext,
+        });
+  if (environment === undefined)
+    throw new Error("Subagent working-directory instructions are unavailable");
+  const persona = { ...options.persona, model: settings.model, settings: settings.settings };
+  const threshold = launchModel
+    ? (persona.subagentAutoCompactThresholdTokens?.[
+        `${settings.model.provider}/${settings.model.id}`
+      ] ?? null)
+    : options.defaultAutoCompactThresholdTokens;
+  const policy = capturePolicy(persona, threshold, options.includeAgentContext);
+  const modelNotice = launchModel
+    ? resolveModelNotice(options.config, settings.model)
+    : options.parentPrompt.modelNotice;
   return {
-    ...settings,
+    kind: "native",
+    model: settings.model,
     workingDirectory: cwd,
-    systemPrompt,
-    autoCompactThresholdTokens: getEffectiveAutoCompactThresholdTokens(
-      settings.model.contextWindow,
-      launchModel
-        ? (options.persona.subagentAutoCompactThresholdTokens?.[
-            `${settings.model.provider}/${settings.model.id}`
-          ] ?? null)
-        : options.autoCompactThresholdTokens,
+    policy,
+    settings: captureSettings(
+      persona,
+      policy,
+      launchModel ? null : options.autoCompactThresholdTokens,
+      false,
     ),
+    base: { shared: options.parentPrompt.shared, environment, ...(modelNotice && { modelNotice }) },
   };
 }
 
-/** Rebuilds a reopened worker's configuration from the parent's current persona and catalog. */
-export function resolveSavedSubagentConfig(
+/** Rebind only resources. A saved worker has its own instructions and launch policy. */
+export async function resolveSavedSubagentConfig(
   options: AgentsPackageOptions,
-  state: SubagentStateSnapshot,
+  state: SessionProtocolAgent,
 ): Promise<SubagentRuntimeConfig> {
-  const model = `${state.model.provider}/${state.model.id}:${state.model.reasoning}`;
-  const inherited = describeSubagentLaunchChoices(options.persona).inherited === model;
-  const { launchModel, error } = inherited
-    ? {}
-    : parseSubagentLaunchModel(model, { resolveModel: options.modelResolver });
-  if (!inherited && !launchModel) throw new Error(error ?? `unknown model '${model}'`);
-  return resolveSubagentConfig(options, launchModel, state.workingDirectory);
+  const { workingDirectory, model, settings } = state;
+  if (state.runtime === "native") {
+    if (workingDirectory !== options.cwd) await options.backend.listDir(workingDirectory);
+    return {
+      kind: "native",
+      workingDirectory,
+      model: state.model,
+      settings: state.settings,
+      policy: state.policy,
+      prompt: state.prompt,
+    };
+  }
+  const identity = `${model.provider}/${model.id}:${settings.reasoning}`;
+  const { launchModel, error } = parseSubagentLaunchModel(identity, {
+    resolveModel: options.modelResolver,
+  });
+  if (state.runtime === "claudeCode" && launchModel?.kind === "claude-code") {
+    return {
+      kind: launchModel.kind,
+      model: launchModel.model,
+      effort: launchModel.reasoning,
+      relay: state.settings.relay,
+      workingDirectory,
+    };
+  }
+  if (state.runtime === "antigravity" && launchModel?.kind === "antigravity") {
+    return {
+      kind: launchModel.kind,
+      model: launchModel.model,
+      effort: launchModel.reasoning,
+      relay: state.settings.relay,
+      workingDirectory,
+    };
+  }
+  throw new Error(error ?? `unknown external model '${identity}'`);
 }
 
 export const agentsPackageDescription =
@@ -153,7 +199,6 @@ export function createUnavailableAgentsPackage(delegation: Availability): CodeMo
 export function createAgentsPackage(
   options: AgentsPackageOptions,
   capabilities: AgentCapabilities,
-  originHistoryEntryId: string,
 ): CodeModePackage {
   const supervisor = options.supervisor.scope(options.callerId);
   const notifications = capabilities.completionNotifications;
@@ -204,7 +249,6 @@ export function createAgentsPackage(
         agents: options,
         prompt,
         title: input.title,
-        originHistoryEntryId,
         personaId: options.persona.id,
       });
     }),

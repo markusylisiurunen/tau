@@ -4,13 +4,15 @@
 
 ## Sending input
 
-Enter submits, and Shift+Enter or Ctrl+J inserts a newline. While a turn is running:
+Enter submits, and Shift+Enter or Ctrl+J inserts a newline. While the agent is working:
 
-- **Enter steers:** the running turn takes the message at its next safe point.
-- **Ctrl+Enter queues:** the message starts its own turn when the session is idle.
-- **Alt+Up** cancels pending messages and puts their text back in the editor.
+- **Enter steers:** the agent reads all steering messages before its next model call.
+- **Ctrl+Enter queues:** the agent takes one queued message each time it would otherwise stop.
+- **Alt+Up** brings back pending messages without interrupting the agent.
 
-Escape interrupts the session, and Ctrl+C does not. Pressing Enter twice on an empty editor retries from the current history. Pressing Escape twice clears the editor.
+**Escape** interrupts the main agent and brings back pending messages. Both Escape and Alt+Up restore steering messages first, then queued messages, then your draft, only in your terminal.
+
+Pressing Enter twice on an empty editor retries from the current history. Pressing Escape twice clears the editor.
 
 `@src/main.ts` mentions a file and `@@skill:code-review` activates a skill. Tab completes both. Piped input becomes the first message: `printf 'summarize the changes' | tau`.
 
@@ -28,12 +30,10 @@ Escape interrupts the session, and Ctrl+C does not. Pressing Enter twice on an e
 | Command | Behavior |
 | --- | --- |
 | `/new` | Start another session in the same environment. |
-| `/rewind` | Remove an earlier message and everything after it. |
 | `/diff [git diff args]` | Review changes in the browser. |
-| `/compact-all [guidance]` | Replace the model's context with a summary. |
-| `/compact-keep-last [guidance]` | Same, keeping the last response word for word. |
+| `/compact` | Start a fresh context window while no turn is running. |
 | `/auto-compact [tokens\|default]` | Show or set the automatic-compaction threshold. |
-| `/reload` | Reload configuration and content from the execution environment. |
+| `/reload` | [Refresh instructions and shared resources](sessions.md#reload) with all agents idle. |
 | `/persona:<id>`, `/prompt:<id>`, `/theme:<id>` | Switch persona, fill the editor from a prompt, or switch theme for this run. |
 | `/copy-text`, `/copy-code` | Copy from the last response. |
 | `/export-response` | Send the last response to your Markdown service. |

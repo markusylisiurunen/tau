@@ -1,5 +1,5 @@
 import type { AssistantMessage, Message, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
-import { stripTauUserDisplayText } from "./user_metadata.js";
+import { getTauUserDisplayText } from "./user_text.js";
 
 export function extractAssistantText(message: AssistantMessage): string {
   return message.content
@@ -15,10 +15,10 @@ export function extractUserText(message: Message): string {
   }
 
   if (typeof message.content === "string") {
-    return stripTauUserDisplayText(message.content);
+    return getTauUserDisplayText(message.content);
   }
 
-  return stripTauUserDisplayText(
+  return getTauUserDisplayText(
     message.content
       .filter((block) => block.type === "text")
       .map((block) => block.text)

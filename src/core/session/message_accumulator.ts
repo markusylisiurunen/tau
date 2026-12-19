@@ -9,27 +9,20 @@ export type AssistantPartialSnapshot = {
 };
 
 export class MessageAccumulator {
-  private text = "";
+  private readonly textBlocks = new Map<number, string>();
   private thinkingBlocks: string[] = [];
   private thinkingCurrent = "";
   private toolCalls: ToolCall[] = [];
-  private hasTextStarted = false;
 
   processEvent(event: AssistantMessageEvent): void {
     switch (event.type) {
       case "text_delta": {
-        this.text += event.delta;
-        if (!this.hasTextStarted && this.text.trim()) {
-          this.hasTextStarted = true;
-        }
+        const previous = this.textBlocks.get(event.contentIndex) ?? "";
+        this.textBlocks.set(event.contentIndex, previous + event.delta);
         return;
       }
-
       case "text_end": {
-        this.text = event.content;
-        if (!this.hasTextStarted && this.text.trim()) {
-          this.hasTextStarted = true;
-        }
+        this.textBlocks.set(event.contentIndex, event.content);
         return;
       }
 
@@ -63,15 +56,16 @@ export class MessageAccumulator {
   }
 
   get snapshot(): AssistantPartialSnapshot {
+    const text = [...this.textBlocks.values()].join("");
     const thinking = [...this.thinkingBlocks, this.thinkingCurrent]
       .filter((s) => s.trim())
       .join("\n\n");
 
     return {
-      text: this.text,
+      text,
       thinking,
       toolCalls: [...this.toolCalls],
-      hasTextStarted: this.hasTextStarted,
+      hasTextStarted: Boolean(text.trim()),
       hasAnyThinking: Boolean(thinking.trim()),
     };
   }

@@ -4,7 +4,6 @@ import type { Theme } from "./theme/index.js";
 
 export type UserMessageModel = {
   text: string;
-  kind?: "review";
 };
 
 export class UserMessageComponent extends Container implements UiComponent<UserMessageModel> {
@@ -17,14 +16,8 @@ export class UserMessageComponent extends Container implements UiComponent<UserM
   }
 
   update(model: UserMessageModel): void {
-    const bgColor =
-      model.kind === "review"
-        ? this.theme.palette.userReviewSurface
-        : this.theme.palette.userSurface;
-    const color =
-      model.kind === "review" ? this.theme.palette.userReviewText : this.theme.palette.userText;
-
+    const { userText, userSurface } = this.theme.palette;
     this.clear();
-    this.addChild(new Text(this.theme.text.bold(color(model.text)), 1, 0, bgColor));
+    this.addChild(new Text(this.theme.text.bold(userText(model.text)), 1, 0, userSurface));
   }
 }

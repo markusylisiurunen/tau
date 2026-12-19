@@ -14,7 +14,6 @@ async function execute(path) {
     {
       agentId: "test-agent",
       turnId: "test-turn",
-      assistantMessageId: "test-assistant",
       signal: new AbortController().signal,
       emitActivity: async () => {},
     },

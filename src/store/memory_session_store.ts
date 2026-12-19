@@ -1,25 +1,14 @@
 import {
-  createMemorySubagentStateStore,
-  type SubagentStateStore,
-} from "../core/subagents/state_store.js";
-import type { SessionProtocolSnapshot } from "../protocol/session_protocol.js";
-import {
-  assertExpectedSessionRevision,
-  type SessionStore,
-  type SessionStoreCommitOptions,
-  validateSessionStoreSnapshot,
-} from "./session_store.js";
+  mainAgent,
+  type SessionProtocolBatch,
+  type SessionProtocolHeader,
+  type SessionProtocolSnapshot,
+} from "../protocol/session_protocol.js";
+import { prepareSessionCommit, type SessionHeader, type SessionStore } from "./session_store.js";
 
 export class MemorySessionStore implements SessionStore {
   private readonly snapshots = new Map<string, SessionProtocolSnapshot>();
   private readonly leases = new Set<string>();
-
-  private readonly states = new Map<string, SubagentStateStore>();
-  subagentStates(sessionId: string): SubagentStateStore {
-    const states = this.states.get(sessionId) ?? createMemorySubagentStateStore();
-    this.states.set(sessionId, states);
-    return states;
-  }
 
   async acquireSession(sessionId: string): Promise<() => Promise<void>> {
     if (this.leases.has(sessionId)) throw new Error(`session is already in use: ${sessionId}`);
@@ -29,29 +18,23 @@ export class MemorySessionStore implements SessionStore {
     };
   }
 
-  async commitSessionSnapshot(
-    snapshot: SessionProtocolSnapshot,
-    options: SessionStoreCommitOptions = {},
+  async commitSessionBatch(
+    header: SessionProtocolHeader,
+    batch: SessionProtocolBatch,
   ): Promise<void> {
-    const validated = validateSessionStoreSnapshot(snapshot);
-    assertExpectedSessionRevision(
-      validated.sessionId,
-      options.expectedRevision,
-      this.snapshots.get(validated.sessionId),
-    );
-    this.snapshots.set(validated.sessionId, cloneSessionSnapshot(validated));
+    const { snapshot } = prepareSessionCommit(header, batch, this.snapshots.get(header.sessionId));
+    this.snapshots.set(header.sessionId, snapshot);
   }
 
   async loadSession(sessionId: string): Promise<SessionProtocolSnapshot | undefined> {
-    const snapshot = this.snapshots.get(sessionId);
-    return snapshot ? cloneSessionSnapshot(snapshot) : undefined;
+    return structuredClone(this.snapshots.get(sessionId));
   }
 
-  async listSessionSnapshots(): Promise<SessionProtocolSnapshot[]> {
-    return [...this.snapshots.values()].map((snapshot) => cloneSessionSnapshot(snapshot));
+  async listSessionHeaders(): Promise<SessionHeader[]> {
+    return [...this.snapshots.values()].map((snapshot) => ({
+      sessionId: snapshot.sessionId,
+      executionEnvironment: structuredClone(snapshot.executionEnvironment),
+      lifecycle: mainAgent(snapshot).lifecycle,
+    }));
   }
-}
-
-function cloneSessionSnapshot(snapshot: SessionProtocolSnapshot): SessionProtocolSnapshot {
-  return structuredClone(snapshot);
 }

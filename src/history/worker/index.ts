@@ -567,38 +567,6 @@ export async function applyOperation(
             .bind(updatedAt, operation.sessionId),
         );
       }
-    } else {
-      await requireSession(database, operation.sessionId);
-      if (operation.afterEntryId === null) {
-        statements.push(
-          database.prepare("DELETE FROM entries WHERE session_id = ?").bind(operation.sessionId),
-        );
-      } else {
-        const retained = await database
-          .prepare("SELECT position FROM entries WHERE session_id = ? AND entry_id = ?")
-          .bind(operation.sessionId, operation.afterEntryId)
-          .first<{ position: number }>();
-        if (!retained) {
-          throw new HistoryApiError(
-            "not_found",
-            `truncate entry '${operation.afterEntryId}' was not found`,
-            404,
-          );
-        }
-        statements.push(
-          database
-            .prepare("DELETE FROM entries WHERE session_id = ? AND position > ?")
-            .bind(operation.sessionId, retained.position),
-        );
-      }
-      statements.push(
-        database.prepare("DELETE FROM sessions_fts WHERE session_id = ?").bind(operation.sessionId),
-        database
-          .prepare(
-            "UPDATE sessions SET updated_at = ?, digest_title = NULL, digest_summary = NULL, digest_through_entry_id = NULL, transcript_revision = transcript_revision + 1 WHERE session_id = ?",
-          )
-          .bind(appliedAt, operation.sessionId),
-      );
     }
 
     statements.push(
@@ -1585,17 +1553,6 @@ function parseOperations(raw: unknown): HistoryReplicationOperation[] {
         sessionId,
         type: "append",
         entries: operation.entries.map(parseEntry),
-      };
-    }
-    if (operation.type === "truncate") {
-      return {
-        id,
-        sessionId,
-        type: "truncate",
-        afterEntryId:
-          operation.afterEntryId === null
-            ? null
-            : requiredString(operation.afterEntryId, "operation.afterEntryId", 512),
       };
     }
     throw invalidRequest("unsupported history operation type");

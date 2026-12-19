@@ -1,11 +1,35 @@
 import { Readable } from "node:stream";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import { runHeadlessCommand } from "../dist/core/modes/run.js";
+import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
 
-function harness(turn = { status: "completed", stopReason: "stop" }, response = "final\nanswer") {
+function harness(idleReason = { status: "completed" }, response = "final\nanswer") {
+  const entries = [
+    { id: "earlier", message: fauxAssistantMessage("earlier") },
+    {
+      id: "user",
+      message: { role: "user", content: [{ type: "text", text: "task" }], timestamp: 1 },
+    },
+  ];
+  const windows = [{ entries }];
+  if (response) {
+    entries.push({ id: "intermediate", message: fauxAssistantMessage("intermediate") });
+    windows.push({
+      entries: [
+        {
+          id: "handoff",
+          message: { role: "user", content: [{ type: "text", text: "summary" }], timestamp: 2 },
+        },
+        { id: "assistant", message: fauxAssistantMessage(response) },
+      ],
+    });
+  }
   const session = {
     id: "saved-session",
-    submit: vi.fn(async () => ({ userHistoryEntryId: "user", turn, response })),
+    send: vi.fn(async () => ({ messageId: "user" })),
+    waitForIdle: vi.fn(async () => idleReason),
+    state: createProtocolSnapshot({ sessionId: "saved-session", windows, idleReason }),
     interrupt: vi.fn(async () => ({})),
   };
   const client = {
@@ -23,16 +47,12 @@ function harness(turn = { status: "completed", stopReason: "stop" }, response = 
 }
 
 describe("headless run", () => {
-  it("creates one normal session, reports its ID before submitting, and writes only the final text", async () => {
+  it("creates one normal session, reports its ID before submitting, and writes only the final text across compaction", async () => {
     const { session, client, options } = harness();
-    session.submit.mockImplementation(async () => {
+    session.send.mockImplementation(async () => {
       expect(options.stderr).toHaveBeenCalledWith(expect.stringContaining(session.id));
       expect(options.stdout).not.toHaveBeenCalled();
-      return {
-        userHistoryEntryId: "user",
-        turn: { status: "completed", stopReason: "stop" },
-        response: "final\nanswer",
-      };
+      return { messageId: "user" };
     });
     expect(await runHeadlessCommand(["--persona", "example:high"], options)).toBe(0);
     expect(client.sessions.create).toHaveBeenCalledWith({
@@ -42,7 +62,7 @@ describe("headless run", () => {
       personaId: "example",
       reasoning: "high",
     });
-    expect(session.submit).toHaveBeenCalledWith("task\n");
+    expect(session.send).toHaveBeenCalledWith("task\n");
     expect(options.stdout).toHaveBeenCalledExactlyOnceWith("final\nanswer");
     expect(client.close.mock.invocationCallOrder[0]).toBeLessThan(
       options.stdout.mock.invocationCallOrder[0],
@@ -50,21 +70,21 @@ describe("headless run", () => {
   });
 
   it.each([
-    { status: "completed", stopReason: "stop" },
-    { status: "failed", stopReason: "error", errorMessage: "provider failed" },
-    { status: "aborted", stopReason: "aborted" },
-    { status: "blocked", reason: "auto-compaction-failed", message: "blocked" },
-  ])("continues without creating a session and preserves outcome $status", async (turn) => {
-    const response = turn.status === "failed" ? "" : "final\nanswer";
-    const { client, options } = harness(turn, response);
+    { status: "completed" },
+    { status: "failed", message: "provider failed" },
+    { status: "interrupted" },
+    { status: "blocked", message: "blocked" },
+  ])("continues without creating a session and preserves outcome $status", async (idleReason) => {
+    const response = idleReason.status === "failed" ? "" : "final\nanswer\n";
+    const { client, options } = harness(idleReason, response);
     expect(await runHeadlessCommand(["--session", "saved-session", "--json"], options)).toBe(
-      turn.status === "completed" ? 0 : 1,
+      idleReason.status === "completed" ? 0 : 1,
     );
     expect(client.sessions.create).not.toHaveBeenCalled();
     expect(client.sessions.observe).toHaveBeenCalledExactlyOnceWith("saved-session");
     expect(JSON.parse(options.stdout.mock.calls[0][0])).toEqual({
       sessionId: "saved-session",
-      turn,
+      idleReason,
       response,
     });
   });
@@ -73,20 +93,14 @@ describe("headless run", () => {
     const { session, client, options } = harness();
     const controller = new AbortController();
     let finish;
-    session.submit.mockImplementation(
+    session.waitForIdle.mockImplementation(
       () =>
         new Promise((resolve) => {
           finish = resolve;
           controller.abort();
         }),
     );
-    session.interrupt.mockImplementation(async () =>
-      finish({
-        userHistoryEntryId: "user",
-        turn: { status: "aborted", stopReason: "aborted" },
-        response: "",
-      }),
-    );
+    session.interrupt.mockImplementation(async () => finish({ status: "interrupted" }));
     expect(await runHeadlessCommand([], { ...options, signal: controller.signal })).toBe(1);
     expect(session.interrupt).toHaveBeenCalledTimes(1);
     expect(client.close).toHaveBeenCalledTimes(1);
@@ -103,7 +117,7 @@ describe("headless run", () => {
       if (args.includes("--json")) {
         expect(JSON.parse(output)).toEqual({
           sessionId: "saved-session",
-          turn: { status: "completed", stopReason: "stop" },
+          idleReason: { status: "completed" },
           response: "final\nanswer",
         });
       } else {
@@ -124,7 +138,7 @@ describe("headless run", () => {
     await expect(
       runHeadlessCommand(["--json"], { ...options, signal: controller.signal }),
     ).rejects.toThrow();
-    expect(session.submit).not.toHaveBeenCalled();
+    expect(session.send).not.toHaveBeenCalled();
     expect(options.stdout).not.toHaveBeenCalled();
     expect(client.close).toHaveBeenCalledTimes(1);
   });

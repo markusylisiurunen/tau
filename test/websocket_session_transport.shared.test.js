@@ -5,217 +5,22 @@ import {
   runWebSocketSessionServer,
   WebSocketSessionServer,
 } from "../dist/core/modes/websocket_server.js";
-import { SESSION_PROTOCOL_VERSION } from "../dist/protocol/session_protocol.js";
+import { mainAgent, SESSION_PROTOCOL_VERSION } from "../dist/protocol/session_protocol.js";
 import { createTauSdkClientFromTransport } from "../dist/sdk/session.js";
 import { WebSocketSessionProtocolTransport } from "../dist/transport/websocket_session_transport.js";
 import {
-  createProtocolBootstrap,
+  createProtocolConfig,
   createProtocolExecResult,
-  createProtocolSnapshot,
 } from "./helpers/session_protocol_fixtures.js";
-
-const bootstrap = createProtocolBootstrap();
+import { createHost } from "./helpers/transport_host.js";
 
 const localCreateInput = {
   executionEnvironment: { kind: "local", cwd: "/repo" },
   attributes: { source: "test" },
 };
 
-function createNoticeDelta(sessionId, revision, text) {
-  return {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.delta",
-    sessionId,
-    fromRevision: revision,
-    toRevision: revision + 1,
-    cause: { type: "notice" },
-    delta: {
-      type: "snapshot.patch",
-      changes: [
-        {
-          type: "timeline.append",
-          item: {
-            type: "notice",
-            id: `notice-${revision}`,
-            sequence: revision,
-            createdAt: revision,
-            notice: {
-              kind: "tau.test.notice",
-              version: 1,
-              severity: "info",
-              subject: { type: "session" },
-              presentation: { title: text },
-              data: {},
-            },
-          },
-        },
-      ],
-    },
-  };
-}
-
-function createHostedSession(sessionId, sessions, options = {}) {
-  const deltaHandlers = new Set();
-  const historyEntries = [];
-  let nextHistoryEntryId = 1;
-  let running = false;
-  let releaseTurn;
-  let pendingTurnResult = { status: "completed", stopReason: "stop" };
-
-  const hostedSession = {
-    get isTurnRunning() {
-      return running;
-    },
-    holdTurnAdmission: vi.fn(() => () => {}),
-    waitForActiveTurn: async () => {},
-    onTurnIdle: () => () => {},
-    get canAcceptSteering() {
-      return running;
-    },
-    get sessionId() {
-      return sessionId;
-    },
-    onDelta(handler) {
-      deltaHandlers.add(handler);
-      return () => deltaHandlers.delete(handler);
-    },
-    onEphemeral() {
-      return () => {};
-    },
-    subagentActivities() {
-      return { revision: 1, agents: {} };
-    },
-    onSubagentActivities() {
-      return () => {};
-    },
-    session: {
-      addUserText(text, options) {
-        const id = options?.historyEntryId ?? `history-${nextHistoryEntryId++}`;
-        historyEntries.push({
-          id,
-          message: {
-            role: "user",
-            content: [{ type: "text", text }],
-          },
-        });
-        return id;
-      },
-      reset() {},
-      get historyEntries() {
-        return historyEntries;
-      },
-      get sessionId() {
-        return sessionId;
-      },
-    },
-    async record(options) {
-      const userHistoryEntryId = hostedSession.session.addUserText(
-        options.text,
-        options.historyEntryId ? { historyEntryId: options.historyEntryId } : undefined,
-      );
-      return {
-        snapshot: await hostedSession.snapshot(),
-        userHistoryEntryId,
-      };
-    },
-    async acceptTurn(options) {
-      return await hostedSession.record(options);
-    },
-    async runAcceptedTurn(userHistoryEntryId) {
-      return { userHistoryEntryId, turn: await hostedSession.runTurn(), response: "" };
-    },
-    async runTurn() {
-      running = true;
-      try {
-        for (const handler of deltaHandlers) {
-          handler(createNoticeDelta(sessionId, historyEntries.length + 1, `running ${sessionId}`));
-        }
-        if (options.holdTurns) {
-          await new Promise((resolve) => {
-            releaseTurn = resolve;
-          });
-        }
-        return pendingTurnResult;
-      } finally {
-        running = false;
-        releaseTurn = undefined;
-        pendingTurnResult = { status: "completed", stopReason: "stop" };
-      }
-    },
-    async retryTurn() {
-      return await hostedSession.runTurn();
-    },
-    requestTurnBoundaryStop: vi.fn(() => running),
-    cancelTurnBoundaryStop: vi.fn(() => running),
-    cancelSteering: () => [],
-    interruptTurn: vi.fn(() => {
-      if (!running || !releaseTurn) {
-        return false;
-      }
-
-      pendingTurnResult = { status: "aborted", stopReason: "aborted" };
-      releaseTurn();
-      return true;
-    }),
-    interruptActiveWork: vi.fn(() => hostedSession.interruptTurn()),
-    async waitForActiveWork() {},
-    async exec() {
-      return createProtocolExecResult({
-        output: "/repo\n",
-      });
-    },
-    async snapshot() {
-      return createProtocolSnapshot({
-        sessionId,
-        revision: historyEntries.length + 1,
-        lifecycle: running ? "running" : "idle",
-        bootstrap,
-        historyEntries: historyEntries.map((entry) => ({
-          id: entry.id,
-          message: entry.message,
-        })),
-      });
-    },
-    dispose() {
-      sessions.delete(sessionId);
-    },
-  };
-
-  sessions.set(sessionId, hostedSession);
-  return hostedSession;
-}
-
-function createHost(options = {}) {
-  const sessions = new Map();
-  let nextSessionId = 1;
-  const createSession = () =>
-    createHostedSession(`session-${nextSessionId++}`, sessions, options.sessionOptions);
-
-  return {
-    sessions,
-    host: {
-      async createSession() {
-        return createSession();
-      },
-      async observeSession(sessionId) {
-        return sessions.get(sessionId);
-      },
-      releaseSession() {},
-      async listSessions() {
-        return [...sessions.values()].map((session) => ({
-          sessionId: session.sessionId,
-          lifecycle: session.isTurnRunning ? "running" : "idle",
-        }));
-      },
-      async shutdown() {
-        sessions.clear();
-      },
-    },
-  };
-}
-
 async function withServer(options, run) {
-  const { host } = createHost({ sessionOptions: options?.sessionOptions });
+  const { host, sessions } = createHost({ sessionOptions: options?.sessionOptions });
   const abortController = new AbortController();
   let serverPromise;
   const listening = new Promise((resolve) => {
@@ -231,20 +36,10 @@ async function withServer(options, run) {
   const address = await listening;
 
   try {
-    return await run(`ws://${address.hostname}:${address.port}`);
+    return await run(`ws://${address.hostname}:${address.port}`, sessions);
   } finally {
     abortController.abort();
     await serverPromise;
-  }
-}
-
-async function waitFor(predicate, timeoutMs = 2000) {
-  const start = Date.now();
-  while (!predicate()) {
-    if (Date.now() - start > timeoutMs) {
-      throw new Error("waitFor timeout");
-    }
-    await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
 
@@ -341,48 +136,87 @@ describe("WebSocketSessionProtocolTransport", () => {
       const transport = new WebSocketSessionProtocolTransport({ url });
       const client = await createTauSdkClientFromTransport(transport);
       const session = await client.sessions.create(localCreateInput);
-      const deltas = [];
-      const unsubscribe = session.onDelta((delta) => deltas.push(delta));
+      const revisions = [];
+      const unsubscribe = session.subscribe((state) => revisions.push(state.revision));
 
-      await expect(session.submit("hello")).resolves.toEqual({
-        userHistoryEntryId: "history-1",
-        response: "",
-        turn: { status: "completed", stopReason: "stop" },
-      });
+      await expect(session.send("hello")).resolves.toEqual({ messageId: expect.any(String) });
+      await expect(session.waitForIdle()).resolves.toEqual({ status: "completed" });
       await expect(session.exec("pwd")).resolves.toEqual(
         createProtocolExecResult({ output: "/repo\n" }),
       );
 
-      expect(deltas).toEqual([createNoticeDelta("session-1", 2, "running session-1")]);
+      expect(revisions).toEqual([1, 2, 3]);
 
       unsubscribe();
       await client.close();
     });
   });
 
+  it("shows the same native worker draft on live updates and a fresh attach", async () => {
+    await withServer(undefined, async (url, sessions) => {
+      const client = await createTauSdkClientFromTransport(
+        new WebSocketSessionProtocolTransport({ url }),
+      );
+      try {
+        const session = await client.sessions.create(localCreateInput);
+        const hosted = sessions.get(session.id);
+        const agentId = "worker";
+        const updates = [];
+        session.subscribe((_state, change) => {
+          if (change) updates.push(change);
+        });
+        hosted.publish([
+          {
+            type: "agent.created",
+            parentId: session.id,
+            agentId,
+            title: "research",
+            config: createProtocolConfig({ settings: { notifications: false } }),
+          },
+          { type: "agent.started", agentId },
+          { type: "assistant.started", agentId, messageId: "answer" },
+        ]);
+        const preview = {
+          type: "assistant.preview",
+          agentId,
+          messageId: "answer",
+          text: { append: "partial" },
+        };
+        hosted.publish([preview]);
+        const live = await hosted.snapshot();
+        await vi.waitFor(() => expect(session.state).toEqual(live));
+        expect(updates.at(-1)).toMatchObject({ type: "events", events: [preview] });
+        expect(live.agents[agentId].draft.message.content).toEqual([
+          { type: "text", text: "partial" },
+        ]);
+        await expect(session.waitForIdle()).resolves.toBeNull();
+        await session.unobserve();
+        const reattached = await client.sessions.observe(session.id);
+        expect(reattached.state).toEqual(live);
+      } finally {
+        await client.close();
+      }
+    });
+  });
+
   it("delivers pending user messages over websocket", async () => {
-    await withServer({ sessionOptions: { holdTurns: true } }, async (url) => {
+    await withServer({ sessionOptions: { holdWork: true } }, async (url) => {
       const transport = new WebSocketSessionProtocolTransport({ url });
       const client = await createTauSdkClientFromTransport(transport);
       const session = await client.sessions.create(localCreateInput);
-      const submit = session.submit("start");
-
-      await waitFor(() => session.pendingUserMessages().revision === 1);
-      const queued = expect(session.queue("run tests")).rejects.toMatchObject({
-        code: "cancelled",
-      });
-      await waitFor(() => session.pendingUserMessages().messages.length === 1);
-
-      expect(session.pendingUserMessages().messages).toEqual([
-        expect.objectContaining({ mode: "queue", text: "run tests" }),
-      ]);
-      await expect(session.cancelPendingMessages()).resolves.toEqual({
-        cancelled: [expect.objectContaining({ mode: "queue", text: "run tests" })],
-      });
-      await queued;
-
+      await session.send("start");
+      const idle = session.waitForIdle();
+      const { messageId } = await session.send("run tests", { mode: "queue" });
+      const queued = {
+        id: messageId,
+        mode: "queue",
+        content: [{ type: "text", text: "run tests" }],
+      };
+      expect(mainAgent(session.state).pendingUserMessages.messages).toEqual([queued]);
+      await expect(session.cancelPendingMessages()).resolves.toEqual({ cancelled: [queued] });
+      expect(mainAgent(session.state).pendingUserMessages.messages).toEqual([]);
       await session.interrupt();
-      await submit;
+      await expect(idle).resolves.toEqual({ status: "interrupted" });
       await client.close();
     });
   });
@@ -704,7 +538,7 @@ describe("WebSocketSessionProtocolTransport", () => {
   });
 
   it("interrupts active turns before websocket host shutdown", async () => {
-    const { host, sessions } = createHost({ sessionOptions: { holdTurns: true } });
+    const { host, sessions } = createHost({ sessionOptions: { holdWork: true } });
     const abortController = new AbortController();
     let serverPromise;
     const listening = new Promise((resolve) => {
@@ -724,15 +558,15 @@ describe("WebSocketSessionProtocolTransport", () => {
     const session = await client.sessions.create(localCreateInput);
     const hostedSession = sessions.get("session-1");
 
-    const submitResult = session.submit("long websocket turn").catch((error) => error);
-    await waitFor(() => hostedSession.isTurnRunning);
+    await session.send("long websocket task");
+    const idle = session.waitForIdle().catch((error) => error);
 
     abortController.abort();
     await serverPromise;
 
-    await expect(submitResult).resolves.toBeInstanceOf(Error);
-    expect(hostedSession.interruptTurn).toHaveBeenCalled();
-    expect(hostedSession.isTurnRunning).toBe(false);
+    await expect(idle).resolves.toBeInstanceOf(Error);
+    expect(hostedSession.interruptActiveWork).toHaveBeenCalled();
+    expect(mainAgent(await hostedSession.snapshot()).lifecycle).toBe("idle");
     expect(sessions.size).toBe(0);
   });
 

@@ -22,7 +22,7 @@ Tau has not reached v1, so it changes contracts freely to keep them clean. Break
 - Make a field required when every caller can provide it. Use optional fields only when absence is a real domain state, and test how consumers handle it. Keep types narrow so invalid states cannot be represented.
 - When required data cannot be produced, fail at the owning boundary instead of silently leaving it out.
 
-**Stored sessions are the exception.** Session documents under `~/.config/tau/sessions` are user data, and newer Tau must open supported older ones. Compatibility code lives only in `src/store/session_snapshot_migrations.ts`, `src/store/file_session_store.ts`, and `src/host/local_session_host.ts`, so old shapes never reach runtime, protocol, host, or TUI types. Test an old document through store loading, host recovery, and the affected consumer.
+**Saved sessions are user data.** The switch to the v4 JSONL log is a one-time break with all earlier formats. Leave unsupported files untouched and out of session listings. Handle future format changes at load time so the reducer only sees current events.
 
 ## Working in the repository
 
@@ -43,14 +43,14 @@ Tests live flat in `test/`, mostly named after the module they cover.
 | `src/main.ts`, `src/core/cli.ts`, `src/core/modes/` | CLI entry, `tau serve`, and other modes |
 | `src/tui/` | Terminal client; `session_chat_controller.ts` handles input and slash commands |
 | `src/sdk/`, `src/transport/` | Node SDK, in-process and WebSocket transports |
-| `src/protocol/` | Wire types, snapshot schema, deltas, limits |
+| `src/protocol/` | Wire types, events, snapshot schema, shared reducer, limits |
 | `src/host/` | Session host, bootstrap, recovery, client-tool broker |
 | `src/core/runtime/`, `src/core/agent/`, `src/core/session/` | `ChatRuntime`, `AgentRuntime`, compaction |
-| `src/core/subagents/` | Supervisor and the native and Claude Code runtimes |
+| `src/core/subagents/` | Supervisor and worker runtimes |
 | `src/core/tools/` | Agent tools, Bash and code jobs, tool presentation |
 | `src/code_mode/`, `src/core/code_mode/` | Code-mode sandbox and its `@tau/*` APIs |
 | `src/execution/` | Local and Fly Sprite execution environments |
-| `src/store/` | Session persistence and migrations |
+| `src/store/` | Session logs, locking and replay |
 | `src/core/config/`, `src/core/personas.ts`, `src/core/models/`, `src/core/auth/` | Config layers, personas and base prompts, model catalogs, credentials |
 | `src/core/mcp/`, `src/core/telegram/`, `src/core/tool/` | MCP, the Telegram runner, `tau tool` commands |
 | `src/core/history/`, `src/history/worker/` | Local history, and the Cloudflare history service |
@@ -125,12 +125,12 @@ Remote sessions shape the architecture: client, host, and execution environment 
 | Execution environment | Everything the agent can see: paths, `cwd`, home, repository, project config, `AGENTS.md`, skills, `PATH`, files, commands |
 | Telegram runner | Polling, routing, attachments, prepared workspaces, and runner state, as a client of in-process sessions |
 
-- Every client (TUI, WebSocket attach, SDK, Telegram) goes through the protocol transport and host, and observes the session through protocol deltas from the host's snapshot projection.
+- Every client (TUI, WebSocket attach, SDK, Telegram) gets the full session snapshot through the protocol transport, then incremental events. Fetch a fresh snapshot on a revision gap.
 - Everything the agent can see goes through `ExecutionEnvironment` and `ToolExecutionBackend`, also locally. Client and host code do not inspect execution-environment paths, except for narrow pre-creation metadata from an environment the client manages itself.
 - The host sets the `machine` and `cwd` creation attributes. Clients own the others, and nothing infers, normalizes, or changes them, including recovery.
 - Tau's own temporary paths come from `tmpdir()` locally and from target capabilities on an execution environment, never from a hard-coded `/tmp`.
 - Each config field has one owner, in `src/core/config/ownership.ts`. A setting that depends on the session's project comes from `src/host/session_bootstrap.ts` or the session's runtime config, and clients learn it through the snapshot catalog. Reading it from a startup directory gives a remote session the wrong value.
-- The host injects credentials at bootstrap, so they stay out of what the execution environment resolves.
+- The host binds credentials and tool implementations privately. Keep credentials, model headers and executable MCP definitions out of agent configuration and snapshots.
 - The host owns model catalogs, the only source of model metadata. A live session keeps one catalog until an explicit reload, and the startup refresh runs once in the background.
 - API keys are global-only, and Codex OAuth has exactly one active account. Choosing an account is the user's decision, so Tau does not pin accounts to sessions, select them by quota, or fail over.
 - Execution environments and tool backends stay generic: they run commands and read and write files. Tau logic, such as prompts, personas, and config precedence, belongs in `src/core/config/`, `src/core/runtime/`, or `src/host/`.
@@ -139,35 +139,37 @@ Remote sessions shape the architecture: client, host, and execution environment 
 
 `src/core/agent/agent_runtime.ts` is the one runtime for main sessions, native subagents, and ephemeral threads. Subturns, retries, compaction, steering, and recovery live there, and a new mode reuses them instead of getting its own runner.
 
-- Read reasoning and the compaction threshold before each model call. Persona and model changes and reload require idle.
-- Each `AgentRuntime` has one required `AgentEventSink`, and semantic events are awaited: mutate durable state, emit, wait for acknowledgement, then continue. A sink failure aborts execution. Recovery and every observer rely on this order, so new events should follow it.
+- Reopen native agents with their saved instructions, model and settings, even if the persona template is gone. Check current resource access separately. Built-in tools follow the installed Tau. Bind tools per model call and keep those bindings until its tools finish.
+- Read reasoning and the compaction threshold before each model call. Persona and model changes require idle. `/reload` requires **all** agents idle at admission and commit. Refresh the main agent and shared resources, including MCP, together. Preserve user overrides and existing workers' configurations. On failure keep the old bindings and configuration.
+- Each `AgentRuntime` has one required `AgentEventSink`. Await acknowledgement of every semantic event before proceeding. A sink failure aborts execution because recovery and observers rely on this order.
 
 **Subagents.** `AgentSupervisor` holds one flat pool of agents per session. Parent IDs and depth decide policy, such as who may manage whom, and never select a different execution path.
 
 - Workers are general-purpose, without named types or definitions. Only the launch-model allowlist is configurable.
 - Agents manage descendants through `@tau/agents` and wait with `wait_for_agents`. Both bind the caller's identity, so the model never supplies a parent or caller ID.
-- Native children inherit the immediate parent's prompt, model, settings, working directory, and eligible tools. A worker in another directory rebuilds only target-dependent context, and persona and tool policy stay with the parent.
-- Native and Claude Code runtimes implement one contract, `src/core/subagents/runtime.ts`, so a new runtime adds an adapter that feeds the history recorder in `src/core/history/recorder.ts` and answers trace requests from its own conversation. An adapter records input only after the worker consumes it, and never invents a result for a tool call that did not finish, because history must show only what the worker did. The supervisor owns queued input, and a runtime only delivers steering into its active turn.
+- Native children inherit their immediate parent's saved instructions, policy, model and settings. Resolve directory-dependent context afresh only for a different directory. Each child gets its own identity and capabilities.
+- Worker runtimes implement one contract, `src/core/subagents/runtime.ts`, so a new runtime adds an adapter that feeds the history recorder in `src/core/history/recorder.ts` and answers trace requests from its own conversation. An adapter records input only after the worker consumes it, and never invents a result for a tool call that did not finish, because history must show only what the worker did. The supervisor owns queued input, and a runtime only delivers steering into its active turn.
 - Only input from an ancestor wakes an idle worker. Its jobs, notifications, and finishing children do not.
-- Native conversations share the session log. Claude Code owns its conversation on the execution environment, so read it through the Agent SDK.
-- Claude Code workers resolve their own model, instructions, skills, credentials, and MCP servers on the execution environment. They cannot start subagents. Never copy Claude credentials to the host or forward Tau's MCP connections to Claude Code.
+- Read replies from the worker's conversation. Never duplicate them in run state or substitute a previous reply for a missing one.
+- External workers own their conversations, instructions, credentials and tools on the execution environment. Never copy their credentials to the host or forward Tau's MCP connections to them.
 
 ## Sessions and protocol
 
-`src/protocol/session_protocol.ts` owns wire types, parsers, the snapshot schema, delta application, and limits. Import limits and field lists from there so copies cannot drift. Test payload bounds, including UTF-8 projection, at the protocol and host boundaries.
+`src/protocol/session_protocol.ts` owns wire types, parsers, the snapshot schema, and limits. Import limits and field lists from there so copies cannot drift. Test payload bounds, including UTF-8 projection, at the protocol and host boundaries.
 
-- **Snapshot.** The host, clients, and session log replay use the same reducer. Render from `timeline.items` and read tool outcomes from snapshot status. Compaction changes model context without removing earlier messages or workers.
-- **Transitions.** Compaction and resync carry structured delta causes, and notices carry a `kind`. Clients switch on those and on the request outcome, never on titles, IDs, counts, content, or timing. `tau.*` notice kinds are reserved.
+- **Events.** The host, clients and JSONL replay apply ordered event batches with one deterministic reducer. Record facts, never snapshot diffs. The main agent and native workers share one state shape and log.
+- **Display.** Render from `timeline.items` and read tool outcomes from snapshot status. React to events such as `context.compacted` for the relevant agent, explicit SDK resyncs and notice kinds. Never infer transitions from text, IDs, counts or timing.
 - **Input.** Persist accepted input before starting work. A client key identifies one message for the life of the session, even after cancellation. Idle requires empty queues, and the idle reason describes the agent, not an individual request.
-- **Durable writes.** One mutation queue per session serializes durable writes with projections. Publish only state built on a committed predecessor, and roll back when persistence fails.
-- **Recovery.** Reopen idle and move pending input into history. Never repeat an admitted tool call: it may already have acted. Keep saved results and distinguish unknown outcomes from calls that never started.
-- **Streaming.** Publish drafts through the shared delta path. Save completed blocks and tool calls, never partial arguments. Subagent activity and ephemeral notices are live only. Searchable history cannot recover a session.
+- **Durable writes.** Serialize mutations per session. Commit related facts in one batch before publishing or acknowledging. Chain stored batches from the last durable revision, even across live updates. Roll back failed writes.
+- **Recovery.** Reopen idle and move pending input into the conversation. Never repeat an admitted tool call: it may already have acted. Keep saved results and distinguish unknown outcomes from calls that never started.
+- **Streaming.** Publish previews through deltas only. Persist completed blocks, calls and starts before execution, never partial arguments. Live activity stays out of the log. Searchable history cannot recover a session.
 - **Retention.** Attached clients, a retention hold, and running work are independent reasons to stay loaded, and operations that use the execution environment count as running work. Retention duration is client policy, so the host has no default.
-- **Instructions in messages.** Tau keeps exactly one native system prompt, stored first. New instructions go into user messages as leading `<system>...</system>\n` blocks through `src/core/utils/user_metadata.ts`, including in storage migrations. `src/protocol/system_message.ts` supports existing native intermediate system messages, but do not add new ones. Snapshot user text is raw, so strip metadata before model calls and display, and hide `<system>` blocks only in user messages.
+- **Conversation.** Only the last window is current. Compaction keeps earlier windows and moves any entries after the summary boundary into the new window verbatim. Intermediate system messages compact like other entries. The base prompt belongs to agent configuration.
+- **User text.** Send it to the model as stored. Hide leading `<system>...</system>\n` blocks only when displaying user messages. Put structured facts in events, never in encoded text.
 
 ## Tools
 
-- **MCP.** Stdio servers run on the host with host authority, so remote execution environments bind no servers, and remote config must never become host commands. Each hosted session owns one manager, and definitions stay frozen while the session is loaded. Keep calls bounded and cancellable, await cleanup at disposal, and never retry a mutation.
+- **MCP.** Stdio servers run on the host with host authority, so remote execution environments bind no servers, and remote config must never become host commands. Share one manager across the session. Keep calls bounded and cancellable, await cleanup on replacement and disposal, and never retry a mutation.
 - **Client tools** belong to attached clients and run on the client machine, so they are not host registry entries. Validate arguments against the schema, honor cancellation, and kill active process groups on detach or transport failure.
 - **Code mode.** Generated code receives only the declared API. Credentials stay in the trusted parent, and target access goes through the execution backend. Model usage is an awaited `tool_usage` event, persisted even if the program fails.
 - **Bash.** Capture, timeouts, environment sanitization, and termination stay in `src/core/tools/execution_backend.ts`. Each agent owns its Bash and code job registries and shares them with no other agent. Jobs are never recovered.

@@ -259,7 +259,12 @@ describe("native agent history projection", () => {
         historyEntryId: "user",
         message: { role: "user", content: "task", timestamp: 1 },
       });
-      recorder.record({ type: "tool_run_blocked", toolCallId: call.id });
+      recorder.record({
+        type: "tool_call_admitted",
+        historyEntryId: "assistant",
+        toolCall: call,
+        blocked: { message: result, outcome: "blocked" },
+      });
       recorder.record({
         type: "assistant_final",
         historyEntryId: "assistant",

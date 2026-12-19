@@ -47,11 +47,11 @@ type McpServer = {
 
 Servers come from global configuration and every `.tau/config.json` from the filesystem root to the session's working directory, and server names add up across levels. Stdio servers run on the host with the host's full environment and permissions, so any of those files can start commands there, including one in a directory above the repository. See [security](security.md).
 
-Sessions on a remote execution environment, such as a Fly Sprite, have no MCP servers. Subagents use the servers of their parent session.
+Sessions on a remote execution environment, such as a Fly Sprite, have no MCP servers.
 
 ## Applying changes
 
-The host reads definitions when it loads a session. `/reload` warns if they changed but does not apply them, so start a new session, or reopen the session after the host has unloaded it. Restart the host after changing environment variables that servers use.
+Run [`/reload`](sessions.md#reload) with all agents idle to apply new definitions. The main agent and all native workers share the refreshed servers. Restart the host after changing environment variables that servers use.
 
 ## Sign in with OAuth
 

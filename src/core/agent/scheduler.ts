@@ -1,22 +1,27 @@
 import { randomUUID } from "node:crypto";
-import type {
-  SessionProtocolIdleReason,
-  SessionProtocolPendingUserMessage,
+import {
+  pendingUserText,
+  type SessionProtocolIdleReason,
+  type SessionProtocolPendingUserMessage,
 } from "../../protocol/session_protocol.js";
 import type { AgentRunOptions, AgentTurnResult } from "./agent_runtime.js";
 
 type Input = SessionProtocolPendingUserMessage;
+export function pendingUserInput(text: string, mode: Input["mode"]): Input {
+  return { id: randomUUID(), mode, content: [{ type: "text", text }] };
+}
+
 type Source = "input" | "notification" | "retry";
 
 type Scheduling = {
   pending(): readonly Input[];
   accept(input: Input, clientKey?: string): Promise<void>;
-  cancel(ids: string[]): Promise<void>;
+  cancel(ids: string[], interrupt: boolean): Promise<void>;
   runTurn(options: AgentRunOptions): Promise<AgentTurnResult>;
   interrupt(): void;
   record(input: Input, clientKey?: string): Promise<void>;
   recover(): Promise<void>;
-  idle(reason: SessionProtocolIdleReason, result?: AgentTurnResult): Promise<void>;
+  idle(reason: SessionProtocolIdleReason): Promise<void>;
   failure(error: unknown): void;
 };
 
@@ -44,7 +49,7 @@ export class AgentScheduler {
 
   /** Called under admit(), along with permission checks and key deduplication. */
   async send(text: string, mode: Input["mode"], clientKey?: string): Promise<string> {
-    const input = { id: `history-${randomUUID()}`, text, mode };
+    const input = pendingUserInput(text, mode);
     if (!this.work && mode === "record") {
       await this.agent.record(input, clientKey);
     } else {
@@ -65,7 +70,10 @@ export class AgentScheduler {
       .pending()
       .filter(({ id, mode }) => mode !== "record" && !this.applying.has(id));
     if (cancelled.length || (interrupt && this.work))
-      await this.agent.cancel(cancelled.map(({ id }) => id));
+      await this.agent.cancel(
+        cancelled.map(({ id }) => id),
+        interrupt && !!this.work,
+      );
     if (interrupt) this.stop();
     return structuredClone(cancelled);
   }
@@ -87,12 +95,9 @@ export class AgentScheduler {
   private async run(source: Source): Promise<void> {
     while (true) {
       let reason: SessionProtocolIdleReason;
-      let result: AgentTurnResult | undefined;
       try {
-        result = await this.agent.runTurn({
-          ...(source === "notification"
-            ? { notificationHistoryEntryId: `history-${randomUUID()}` }
-            : {}),
+        const result = await this.agent.runTurn({
+          ...(source === "notification" ? { notificationHistoryEntryId: randomUUID() } : {}),
           retry: source === "retry",
           pendingInput: this.pendingInput(source === "input"),
         });
@@ -110,7 +115,7 @@ export class AgentScheduler {
         )
           return false;
         try {
-          await this.finish(reason, result);
+          await this.finish(reason);
         } catch (error) {
           await this.finish({ status: "failed", message: formatErrorDiagnostic(error) });
         }
@@ -122,9 +127,9 @@ export class AgentScheduler {
     }
   }
 
-  private async finish(reason: SessionProtocolIdleReason, result?: AgentTurnResult): Promise<void> {
+  private async finish(reason: SessionProtocolIdleReason): Promise<void> {
     for (const input of this.agent.pending()) await this.agent.record(input);
-    await this.agent.idle(reason, result);
+    await this.agent.idle(reason);
   }
 
   private pendingInput(allowQueue: boolean) {
@@ -136,10 +141,10 @@ export class AgentScheduler {
         const queued = messages.find((m) => m.mode === "queue");
         if (queued) selected.push(queued);
       }
-      return selected.map(({ id, text, mode }) => ({
-        historyEntryId: id,
-        text,
-        record: mode === "record",
+      return selected.map((input) => ({
+        historyEntryId: input.id,
+        text: pendingUserText(input),
+        record: input.mode === "record",
       }));
     };
     return {
@@ -168,8 +173,18 @@ export function formatErrorDiagnostic(error: unknown): string {
 }
 
 function idleReason(result: AgentTurnResult): SessionProtocolIdleReason {
-  if (result.blocked) return { status: "blocked", message: result.blocked.message };
-  if (result.limitReached) return { status: "failed", message: result.limitReached.message };
+  if (result.blocked)
+    return {
+      status: "blocked",
+      message: result.blocked.message,
+      details: { kind: "autoCompactionFailed" },
+    };
+  if (result.limitReached)
+    return {
+      status: "failed",
+      message: result.limitReached.message,
+      details: { kind: "modelSubturnLimit" },
+    };
   const message = result.finalMessage;
   if (result.aborted || message?.stopReason === "aborted") return { status: "interrupted" };
   if (result.skipped) return { status: "completed" };
@@ -177,7 +192,11 @@ function idleReason(result: AgentTurnResult): SessionProtocolIdleReason {
     throw new Error("agent stopped without a final assistant message");
   }
   if (message.stopReason === "error") {
-    return { status: "failed", message: message.errorMessage ?? "model request failed" };
+    return {
+      status: "failed",
+      message: message.errorMessage ?? "model request failed",
+      details: { kind: "providerError", stopReason: message.stopReason },
+    };
   }
   return { status: "completed" };
 }

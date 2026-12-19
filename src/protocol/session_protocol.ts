@@ -1,7 +1,10 @@
 import type {
+  Api,
   AssistantMessage,
   ImageContent,
   Message,
+  Model,
+  SystemMessage,
   TextContent,
   ThinkingContent,
   Tool,
@@ -16,9 +19,8 @@ import {
   speechToTextKeywordSchema,
 } from "../core/utils/speech_to_text_keywords.js";
 import { environmentVariablesSchema } from "./environment_variables.js";
-import { type IntermediateSystemMessage, isIntermediateSystemMessage } from "./system_message.js";
 
-export const SESSION_PROTOCOL_VERSION = 24 as const;
+export const SESSION_PROTOCOL_VERSION = 25 as const;
 export const MIN_AUTO_COMPACT_THRESHOLD_TOKENS = 50_000;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES = 16;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_CONTENT_BLOCKS = 1024;
@@ -193,7 +195,7 @@ export type SessionProtocolCancelExecParams = SessionProtocolSessionIdParams & {
 };
 export type SessionProtocolSampleContext = {
   systemPrompt: string;
-  messages: (Exclude<Message, { role: "system" }> | IntermediateSystemMessage)[];
+  messages: Message[];
   tools?: Tool[];
 };
 export type SessionProtocolSampleOptions = {
@@ -317,15 +319,14 @@ export type SessionProtocolInitializeResult = {
   alreadyInitialized: boolean;
 };
 
-export type SessionProtocolIdleReason =
-  { status: "completed" | "interrupted" } | { status: "failed" | "blocked"; message: string };
+export type SessionProtocolIdleReason = z.infer<typeof sessionProtocolIdleReasonSchema>;
 
 export type SessionProtocolSendResult = { messageId: string };
 
 export type SessionProtocolPendingUserMessage = {
   id: string;
   mode: SessionProtocolSendParams["mode"];
-  text: string;
+  content: TextContent[];
 };
 
 export type SessionProtocolPendingUserMessagesState = {
@@ -372,7 +373,7 @@ export type SessionProtocolSubagentActivitiesState = {
   agents: Record<string, SessionProtocolSubagentActivitiesAgentState>;
 };
 
-export type SessionProtocolSubagentActivitiesChange =
+export type SessionProtocolSubagentActivitiesEvent =
   | {
       type: "agent.set";
       agentId: string;
@@ -425,31 +426,14 @@ export type SessionProtocolListResult = {
   sessions: SessionProtocolSessionSummary[];
 };
 
-export type SessionProtocolSystemMessage = {
-  role: "system";
-  content: string;
-  timestamp: number;
-};
+export type SessionProtocolMessage = { id: string; message: Message };
+export type SessionProtocolWindow = { entries: SessionProtocolMessage[] };
 
-export type SessionProtocolDraftAssistantMessage = {
-  role: "assistant";
-  content: (TextContent | ThinkingContent | ToolCall)[];
-  timestamp: number;
-};
-
-export type SessionProtocolMessagePayload =
-  | SessionProtocolSystemMessage
-  | IntermediateSystemMessage
-  | Exclude<Message, { role: "system" }>
-  | SessionProtocolDraftAssistantMessage;
-
-export type SessionProtocolMessageState = "draft" | "committed" | "interrupted" | "discarded";
-
-export type SessionProtocolMessage = {
+export type SessionProtocolDraft = {
   id: string;
-  state: SessionProtocolMessageState;
-  modelVisible: boolean;
-  message: SessionProtocolMessagePayload;
+  message: Pick<AssistantMessage, "role" | "content" | "timestamp">;
+  modelContextKey: string;
+  completedBlocks: Record<string, TextContent | ToolCall>;
 };
 
 export type SessionProtocolSubject =
@@ -459,22 +443,12 @@ export type SessionProtocolSubject =
   | { type: "agent"; id: string }
   | { type: "operation"; id: string };
 
-export type SessionProtocolTimelineNotice = {
-  kind: string;
-  version: number;
-  severity: "info" | "warn" | "error";
-  subject: SessionProtocolSubject;
-  presentation: {
-    title: string;
-    content?: string[];
-  };
-  data: Record<string, unknown>;
-};
+export type SessionProtocolTimelineNotice = z.infer<typeof sessionProtocolNoticeSchema>;
 
 export function projectSessionProtocolNoticePresentation(
   title: string,
   content?: readonly string[],
-): SessionProtocolTimelineNotice["presentation"] {
+): Pick<SessionProtocolTimelineNotice, "title" | "content"> {
   const projectedContent = content
     ? content
         .slice(0, SESSION_PROTOCOL_NOTICE_CONTENT_MAX_ENTRIES)
@@ -734,29 +708,12 @@ export type SessionProtocolTimeline = {
   items: SessionProtocolTimelineItem[];
 };
 
-type SessionProtocolOperationBase = {
+export type SessionProtocolOperationOutcome = z.infer<typeof operationOutcomeSchema>;
+export type SessionProtocolOperation = {
   id: string;
-  kind: "auto-compaction" | "manual-compaction" | "reload";
+  kind: z.infer<typeof operationKindSchema>;
   startedAt: number;
-};
-
-export type SessionProtocolOperation = SessionProtocolOperationBase &
-  (
-    | { status: "running" }
-    | { status: "succeeded"; finishedAt: number }
-    | { status: "failed"; finishedAt: number; error: string }
-    | { status: "skipped"; finishedAt: number; reason: "no-eligible-history" }
-    | {
-        status: "cancelled";
-        finishedAt: number;
-        reason: "interrupted" | "session-recovered";
-      }
-  );
-
-export type SessionProtocolPromptCompositionSnapshot = {
-  environmentTag: string;
-  subagentSystemPrompt?: string;
-};
+} & ({ status: "running" } | ({ finishedAt: number } & SessionProtocolOperationOutcome));
 
 export type SessionProtocolReasoningEffort =
   "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -766,32 +723,12 @@ export type SessionProtocolThinkingLevel =
 
 export type SessionProtocolServiceTier = "priority" | "flex";
 
-export type SessionProtocolModelSnapshot = {
-  id: string;
-  name: string;
-  api: string;
-  provider: string;
-  baseUrl: string;
-  reasoning: boolean;
-  thinkingLevelMap?: Partial<Record<SessionProtocolThinkingLevel, string | null>>;
-  input: ("text" | "image")[];
-  cost: {
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-    tiers?: Array<{
-      inputTokensAbove: number;
-      input: number;
-      output: number;
-      cacheRead: number;
-      cacheWrite: number;
-    }>;
-  };
-  contextWindow: number;
-  maxTokens: number;
-  compat?: unknown;
-};
+export type SessionProtocolModelSnapshot = Omit<Model<Api>, "headers">;
+
+export function modelSnapshot(model: Model<Api>): SessionProtocolModelSnapshot {
+  const { headers: _, ...snapshot } = model;
+  return snapshot;
+}
 
 export type SessionProtocolPersonaSettingsSnapshot = {
   reasoning?: SessionProtocolReasoningEffort;
@@ -806,11 +743,6 @@ export type SessionProtocolPersonaSnapshot = {
   allowedReasoningLevels?: SessionProtocolReasoningEffort[];
   subagentLaunchModels: string[];
   source: "builtin" | "user" | "project";
-};
-
-export type SessionProtocolBootstrapSnapshot = {
-  model: SessionProtocolModelSnapshot;
-  prompt: SessionProtocolPromptCompositionSnapshot;
 };
 
 export type SessionProtocolPromptTemplateSnapshot = {
@@ -830,16 +762,14 @@ export type SessionProtocolContentCatalogSnapshot = {
   skills: SessionProtocolSkillSnapshot[];
   mcp:
     | { status: "available"; servers: string[] }
-    | { status: "unavailable"; reason: "remote-execution" };
+    | { status: "unavailable"; reason: "remoteExecution" };
   speechVocabulary: string[];
 };
 
-export type SessionProtocolSettingsSnapshot = {
+export type SessionProtocolSettingsSnapshot = SessionProtocolPersonaSettingsSnapshot & {
   autoCompactThresholdTokens: number | null;
   effectiveAutoCompactThresholdTokens: number;
   personaId: string;
-  reasoning?: SessionProtocolReasoningEffort;
-  serviceTier?: SessionProtocolServiceTier;
   notifications: boolean;
 };
 
@@ -861,89 +791,153 @@ export type SessionProtocolExecutionEnvironmentSnapshot =
   | SessionProtocolLocalExecutionEnvironmentSnapshot
   | SessionProtocolFlySpriteExecutionEnvironmentSnapshot;
 
-export type SessionProtocolAgentStateSnapshot = {
-  revision: number;
-  modelContextKey: string;
-  usageCheckpoint?: {
-    historyEntryId: string;
-    modelContextKey: string;
-    tokens: number;
+export type SessionProtocolPrompt = z.infer<typeof promptSchema>;
+export type SessionProtocolPolicy = z.infer<typeof policySchema>;
+export type SessionProtocolNativeAgentConfig = z.infer<typeof nativeAgentConfigSchema>;
+export type SessionProtocolExternalAgentConfig = z.infer<typeof externalAgentConfigSchema>;
+export type SessionProtocolAgentConfig =
+  SessionProtocolNativeAgentConfig | SessionProtocolExternalAgentConfig;
+export type SessionProtocolUsage = z.infer<typeof sessionProtocolAgentUsageSchema>;
+export type SessionProtocolUsageCheckpoint = z.infer<typeof usageCheckpointSchema>;
+export type SessionProtocolPendingCall = z.infer<typeof pendingCallSchema>;
+
+type AgentBase = {
+  id: string;
+  parentId: string | null;
+  title?: string;
+  depth: number;
+  createdAt: number;
+  lifecycle: SessionProtocolSessionLifecycle;
+  idleReason: SessionProtocolIdleReason | null;
+  execution?: {
+    revision: number;
+    startedAt: number;
+    interruptRequested: boolean;
+    finishedAt?: number;
   };
+  pendingUserMessages: SessionProtocolPendingUserMessagesState;
+  usage: SessionProtocolUsage;
+  costTotal: number;
 };
+export type SessionProtocolNativeAgent = AgentBase &
+  SessionProtocolNativeAgentConfig & {
+    windows: SessionProtocolWindow[];
+    usageCheckpoint?: SessionProtocolUsageCheckpoint;
+    draft?: SessionProtocolDraft;
+    pendingCalls: SessionProtocolPendingCall[];
+    timeline: SessionProtocolTimeline;
+    tools: Record<string, SessionProtocolToolRun>;
+    operations: Record<string, SessionProtocolOperation>;
+    facets: Record<string, SessionProtocolFacet>;
+  };
+export type SessionProtocolExternalAgent = AgentBase &
+  SessionProtocolExternalAgentConfig & {
+    externalSessionId?: string;
+  };
+export type SessionProtocolAgent = SessionProtocolNativeAgent | SessionProtocolExternalAgent;
 
-export type SessionProtocolAgent = z.infer<typeof agentSchema>;
-
-export type SessionProtocolSnapshot = {
+export type SessionProtocolHeader = {
   sessionId: string;
+  executionEnvironment: SessionProtocolExecutionEnvironmentSnapshot;
+};
+export type SessionProtocolSnapshot = SessionProtocolHeader & {
   attributes: Record<string, string>;
   createdAt: number;
   revision: number;
   costTotal: number;
-  settings: SessionProtocolSettingsSnapshot;
-  bootstrap: SessionProtocolBootstrapSnapshot;
   catalog: SessionProtocolContentCatalogSnapshot;
   unavailable: Record<string, string>;
-  executionEnvironment: SessionProtocolExecutionEnvironmentSnapshot;
   clientKeys: Record<string, string>;
   agents: Record<string, SessionProtocolAgent>;
 };
 
-export function mainAgent(snapshot: SessionProtocolSnapshot): SessionProtocolAgent {
-  return snapshot.agents[snapshot.sessionId]!;
+export function nativeAgent(
+  snapshot: SessionProtocolSnapshot,
+  id: string,
+): SessionProtocolNativeAgent {
+  const agent = snapshot.agents[id];
+  if (agent?.runtime !== "native") throw new Error(`expected native agent '${id}'`);
+  return agent;
+}
+
+export function mainAgent(snapshot: SessionProtocolSnapshot): SessionProtocolNativeAgent {
+  return nativeAgent(snapshot, snapshot.sessionId);
+}
+
+export function currentEntries(agent: SessionProtocolNativeAgent): SessionProtocolMessage[] {
+  return agent.windows.at(-1)!.entries;
+}
+
+export function allEntries(agent: SessionProtocolNativeAgent): SessionProtocolMessage[] {
+  return agent.windows.flatMap((window) => window.entries);
+}
+
+export function pendingUserText(input: SessionProtocolPendingUserMessage): string {
+  return input.content.map((block) => block.text).join("");
+}
+
+export function agentSystemPrompt(prompt: SessionProtocolPrompt): string {
+  return [prompt.identity, prompt.shared, prompt.environment, prompt.agent]
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 export function workerRun(agent: SessionProtocolAgent): SessionProtocolAgentRun {
-  const { id, parentId, worker, lifecycle, pendingUserMessages } = agent;
-  if (!worker || !parentId) throw new Error(`agent '${id}' is not a worker`);
-  const { run, ...descriptor } = worker;
+  const { id, parentId, title, execution, idleReason, model, pendingUserMessages } = agent;
+  if (!parentId || !title || !execution) throw new Error(`agent '${id}' is not a started worker`);
+  const { finishedAt, ...base } = execution;
+  let run: SessionProtocolAgentRunState;
+  if (agent.lifecycle === "running") run = { ...base, status: "running" };
+  else if (!idleReason || finishedAt === undefined) throw new Error(`agent '${id}' has no outcome`);
+  else if (idleReason.status === "completed") run = { ...base, status: "succeeded", finishedAt };
+  else if (idleReason.status === "interrupted")
+    run = {
+      ...base,
+      status: "interrupted",
+      finishedAt,
+      failure: {
+        kind: "interrupted",
+        message: idleReason.message ?? "Subagent run was interrupted.",
+      },
+    };
+  else
+    run = {
+      ...base,
+      status: "failed",
+      finishedAt,
+      failure: {
+        ...(idleReason.details ?? { kind: "runtimeError" as const }),
+        message: idleReason.message,
+      },
+    };
   return {
     id,
     parentId,
-    ...descriptor,
-    availability: lifecycle,
+    title,
+    depth: agent.depth,
+    createdAt: agent.createdAt,
+    workingDirectory: agent.workingDirectory,
+    availability: agent.lifecycle,
+    model: {
+      provider: model.provider,
+      id: model.id,
+      reasoning: agent.settings.reasoning ?? "none",
+    },
+    ...(agent.runtime !== "native" && agent.externalSessionId
+      ? { externalSessionId: agent.externalSessionId }
+      : {}),
     ...(pendingUserMessages.messages.length ? { pendingInput: pendingUserMessages.messages } : {}),
-    run:
-      run.status === "succeeded"
-        ? { ...run, response: run.response ?? latestResponse(agent) }
-        : run,
+    run,
+    costTotal: agent.costTotal,
+    usage: agent.usage,
   };
-}
-
-function latestResponse(agent: SessionProtocolAgent) {
-  const message = agent.messages.findLast((entry) => entry.message.role === "assistant")?.message;
-  if (message?.role !== "assistant") return "";
-  return message.content
-    .filter((block) => block.type === "text")
-    .map((block) => block.text)
-    .join("\n")
-    .trim();
 }
 
 export function workerRuns(snapshot: SessionProtocolSnapshot) {
   return Object.values(snapshot.agents)
-    .filter((agent) => agent.parentId !== null)
+    .filter((agent) => agent.parentId !== null && agent.execution)
     .map(workerRun);
-}
-
-export function createSessionAgent(
-  id: string,
-  agentState: SessionProtocolAgentStateSnapshot,
-  parentId: string | null = null,
-): SessionProtocolAgent {
-  return {
-    id,
-    parentId,
-    agentState,
-    lifecycle: "idle",
-    idleReason: null,
-    pendingUserMessages: { revision: 0, messages: [] },
-    messages: [],
-    pendingCalls: [],
-    timeline: { sequence: 0, items: [] },
-    tools: {},
-    operations: {},
-    facets: {},
-  };
 }
 
 type SessionProtocolToolRunBase = {
@@ -969,43 +963,24 @@ export type SessionProtocolToolRun =
       startedAt?: number;
       finishedAt?: number;
       resultMessageId?: string;
-      summary?: string;
+      cancellation?: "notStarted" | "mayHaveRun";
       error?: string;
     });
 
-export type SessionProtocolAgentRunFailure =
-  | { kind: "interrupted"; message: string }
-  | {
-      kind: "auto-compaction-failed" | "model-subturn-limit" | "runtime-error";
-      message: string;
-    }
-  | {
-      kind: "provider-error";
-      message: string;
-      stopReason: string;
-    };
-
-type SessionProtocolAgentFailedRunFailure = Exclude<
-  SessionProtocolAgentRunFailure,
-  { kind: "interrupted" }
->;
-type SessionProtocolAgentInterruptedRunFailure = Extract<
-  SessionProtocolAgentRunFailure,
-  { kind: "interrupted" }
->;
-
-type SessionProtocolAgentRunStateBase = {
-  revision: number;
-  startedAt: number;
-  interruptRequested: boolean;
+type SessionProtocolAgentFailedRunFailure = z.infer<typeof failureDetailsSchema> & {
+  message: string;
 };
+type SessionProtocolAgentInterruptedRunFailure = { kind: "interrupted"; message: string };
+export type SessionProtocolAgentRunFailure =
+  SessionProtocolAgentFailedRunFailure | SessionProtocolAgentInterruptedRunFailure;
+
+type SessionProtocolAgentRunStateBase = Omit<NonNullable<AgentBase["execution"]>, "finishedAt">;
 
 export type SessionProtocolAgentRunState =
   | (SessionProtocolAgentRunStateBase & { status: "running" })
   | (SessionProtocolAgentRunStateBase & {
       status: "succeeded";
       finishedAt: number;
-      response: string;
     })
   | (SessionProtocolAgentRunStateBase & {
       status: "failed";
@@ -1036,14 +1011,7 @@ export type SessionProtocolAgentRun = {
   pendingInput?: SessionProtocolPendingUserMessage[];
   run: SessionProtocolAgentRunState;
   costTotal: number;
-  usage: {
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-    contextWindowUsageTokens: number;
-    contextWindow: number;
-  };
+  usage: SessionProtocolUsage;
 };
 
 export type SessionProtocolFacetSubject = SessionProtocolSubject;
@@ -1185,36 +1153,16 @@ export type SessionProtocolParsedSuccessResponseMessage = Omit<
 export type SessionProtocolParsedResponseMessage =
   SessionProtocolParsedSuccessResponseMessage | SessionProtocolErrorResponseMessage;
 
-export type SessionProtocolDeltaCause =
-  | {
-      type:
-        | "user-message"
-        | "system-message"
-        | "assistant-stream"
-        | "assistant-message"
-        | "tool-run"
-        | "tool-result"
-        | "notice"
-        | "agent-run"
-        | "maintenance"
-        | "configuration";
-    }
-  | {
-      type: "compaction";
-      kind: "auto" | "manual";
-    }
-  | { type: "resync" };
-
-export type SessionProtocolChange = z.infer<typeof sessionProtocolChangeSchema>;
-
-export type SessionProtocolDeltaMessage = {
+export type SessionProtocolEvent = z.infer<typeof sessionProtocolEventSchema>;
+export type SessionProtocolBatch = {
+  fromRevision: number;
+  toRevision: number;
+  events: SessionProtocolEvent[];
+};
+export type SessionProtocolDeltaMessage = SessionProtocolBatch & {
   version: typeof SESSION_PROTOCOL_VERSION;
   type: "session.delta";
   sessionId: string;
-  fromRevision: number;
-  toRevision: number;
-  cause: SessionProtocolDeltaCause;
-  changes: SessionProtocolChange[];
 };
 
 export type SessionProtocolReadyMessage = {
@@ -1274,15 +1222,8 @@ export type SessionProtocolFeedbackEvent = {
   durationMs: number;
 };
 
-export type SessionProtocolEphemeralTimelineEvent = {
-  type: "timeline.item";
-  item: Extract<SessionProtocolTimelineItem, { type: "notice" }>;
-};
-
 export type SessionProtocolEphemeralEvent =
-  | SessionProtocolEphemeralAgentThreadUpdateEvent
-  | SessionProtocolFeedbackEvent
-  | SessionProtocolEphemeralTimelineEvent;
+  SessionProtocolEphemeralAgentThreadUpdateEvent | SessionProtocolFeedbackEvent;
 
 export type SessionProtocolEphemeralMessage = {
   version: typeof SESSION_PROTOCOL_VERSION;
@@ -1296,7 +1237,7 @@ export type SessionProtocolSubagentActivitiesMessage = {
   type: "session.subagentActivities";
   sessionId: string;
   revision: number;
-  changes: SessionProtocolSubagentActivitiesChange[];
+  events: SessionProtocolSubagentActivitiesEvent[];
 };
 
 export type SessionProtocolOutgoingMessage =
@@ -1438,32 +1379,33 @@ const modelTextContentSchema = z
     text: z.string(),
     textSignature: z.string().optional(),
   })
-  .strip();
+  .loose();
 const modelImageContentSchema = z
   .object({
     type: z.literal("image"),
     data: z.string(),
     mimeType: nonEmptyStringSchema,
   })
-  .strip();
-const modelThinkingContentSchema = z
+  .loose();
+const modelThinkingContentSchema: z.ZodType<ThinkingContent> = z
   .object({
     type: z.literal("thinking"),
     thinking: z.string(),
     thinkingSignature: z.string().optional(),
     redacted: z.boolean().optional(),
   })
-  .strip();
-export const modelToolCallSchema = z
+  .loose();
+export const modelToolCallSchema: z.ZodType<ToolCall> = z
   .object({
     type: z.literal("toolCall"),
     id: nonEmptyStringSchema,
     name: nonEmptyStringSchema,
-    arguments: z.record(z.string(), z.unknown()),
+    arguments: z.record(z.string(), z.json()),
+    namespace: z.string().optional(),
     argumentsError: z.string().optional(),
     thoughtSignature: z.string().optional(),
   })
-  .strip();
+  .loose();
 const modelUsageSchema = z
   .object({
     input: z.number().int().nonnegative(),
@@ -1481,9 +1423,9 @@ const modelUsageSchema = z
         cacheWrite: z.number().nonnegative(),
         total: z.number().nonnegative(),
       })
-      .strip(),
+      .loose(),
   })
-  .strip();
+  .loose();
 const modelUserMessageSchema = z
   .object({
     role: z.literal("user"),
@@ -1493,7 +1435,7 @@ const modelUserMessageSchema = z
     ]),
     timestamp: z.number().finite(),
   })
-  .strip();
+  .loose();
 const modelDiagnosticErrorSchema = z
   .object({
     name: z.string().optional(),
@@ -1501,7 +1443,7 @@ const modelDiagnosticErrorSchema = z
     stack: z.string().optional(),
     code: z.union([z.string(), z.number()]).optional(),
   })
-  .strip();
+  .loose();
 const modelDiagnosticSchema = z
   .object({
     type: z.string(),
@@ -1509,7 +1451,7 @@ const modelDiagnosticSchema = z
     error: modelDiagnosticErrorSchema.optional(),
     details: z.record(z.string(), z.unknown()).optional(),
   })
-  .strip();
+  .loose();
 const assistantSchema = z
   .object({
     role: z.literal("assistant"),
@@ -1521,29 +1463,43 @@ const assistantSchema = z
     model: nonEmptyStringSchema,
     responseModel: nonEmptyStringSchema.optional(),
     responseId: z.string().optional(),
+    thinkingLevel: z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
     providerThinkingLevel: z.string().optional(),
     diagnostics: z.array(modelDiagnosticSchema).optional(),
     usage: modelUsageSchema,
-    stopReason: z.enum(["stop", "length", "toolUse", "error", "aborted"]),
+    stopReason: z.enum(["pending", "stop", "length", "toolUse", "error", "aborted", "deferred"]),
     errorMessage: z.string().optional(),
     timestamp: z.number().finite(),
   })
-  .strip();
+  .loose();
 const modelAssistantMessageSchema = assistantSchema as z.ZodType<AssistantMessage>;
-export const modelToolResultMessageSchema = z
+export const modelToolResultMessageSchema: z.ZodType<ToolResultMessage> = z
   .object({
     role: z.literal("toolResult"),
     toolCallId: nonEmptyStringSchema,
     toolName: nonEmptyStringSchema,
     content: z.array(z.union([modelTextContentSchema, modelImageContentSchema])),
-    details: z.unknown().optional(),
-    addedToolNames: z.array(nonEmptyStringSchema).optional(),
+    details: z.json().optional(),
+    usage: modelUsageSchema.optional(),
     isError: z.boolean(),
     timestamp: z.number().finite(),
   })
-  .strip();
+  .loose();
+const modelToolSchema = z.looseObject({
+  name: nonEmptyStringSchema,
+  description: z.string(),
+  parameters: z.record(z.string(), z.unknown()),
+});
+const modelSystemMessageSchema: z.ZodType<SystemMessage> = z.looseObject({
+  role: z.literal("system"),
+  timestamp: z.number().finite(),
+  content: z.union([z.string(), z.array(modelTextContentSchema)]),
+  sections: z.record(z.string(), z.string().nullable()).optional(),
+  toolsAdded: z.array(modelToolSchema).optional(),
+  toolsRemoved: z.array(z.looseObject({ name: nonEmptyStringSchema })).optional(),
+});
 export const modelMessageSchema = z.union([
-  z.custom<IntermediateSystemMessage>(isIntermediateSystemMessage),
+  modelSystemMessageSchema,
   modelUserMessageSchema,
   modelAssistantMessageSchema,
   modelToolResultMessageSchema,
@@ -1708,14 +1664,6 @@ const sessionProtocolReasoningEffortSchema = z.enum([
   "max",
 ]);
 
-const sessionProtocolSampleToolSchema = z
-  .object({
-    name: nonEmptyStringSchema,
-    description: z.string(),
-    parameters: z.record(z.string(), z.unknown()),
-  })
-  .strip();
-
 const sessionProtocolSampleParamsSchema = z
   .object({
     sessionId: nonEmptyStringSchema,
@@ -1723,7 +1671,7 @@ const sessionProtocolSampleParamsSchema = z
       .object({
         systemPrompt: z.string(),
         messages: z.array(modelMessageSchema),
-        tools: z.array(sessionProtocolSampleToolSchema).optional(),
+        tools: z.array(modelToolSchema).optional(),
       })
       .strip(),
     options: z
@@ -2016,16 +1964,17 @@ const sessionProtocolModelSnapshotSchema = z
                 cacheRead: z.number().nonnegative(),
                 cacheWrite: z.number().nonnegative(),
               })
-              .strip(),
+              .loose(),
           )
           .optional(),
       })
-      .strip(),
+      .loose(),
     contextWindow: z.number().int().positive(),
     maxTokens: z.number().int().positive(),
-    compat: z.unknown().optional(),
+    headers: z.unknown().optional(),
   })
-  .strip();
+  .loose()
+  .transform(({ headers: _, ...model }) => model) as z.ZodType<SessionProtocolModelSnapshot>;
 
 const sessionProtocolPersonaSettingsSnapshotSchema = z
   .object({
@@ -2033,7 +1982,7 @@ const sessionProtocolPersonaSettingsSnapshotSchema = z
     interleavedThinking: z.boolean().optional(),
     serviceTier: sessionProtocolServiceTierSchema.optional(),
   })
-  .strip();
+  .strict();
 
 const sessionProtocolPersonaSnapshotSchema = z
   .object({
@@ -2044,14 +1993,14 @@ const sessionProtocolPersonaSnapshotSchema = z
     subagentLaunchModels: z.array(nonEmptyStringSchema),
     source: z.enum(["builtin", "user", "project"]),
   })
-  .strip();
+  .strict();
 
 const sessionProtocolPromptTemplateSnapshotSchema = z
   .object({
     id: nonEmptyStringSchema,
     label: nonEmptyStringSchema,
   })
-  .strip();
+  .strict();
 
 const sessionProtocolSkillSnapshotSchema = z
   .object({
@@ -2059,7 +2008,7 @@ const sessionProtocolSkillSnapshotSchema = z
     description: nonEmptyStringSchema,
     path: nonEmptyStringSchema,
   })
-  .strip();
+  .strict();
 
 const sessionProtocolContentCatalogSnapshotSchema = z
   .object({
@@ -2068,9 +2017,7 @@ const sessionProtocolContentCatalogSnapshotSchema = z
     skills: z.array(sessionProtocolSkillSnapshotSchema),
     mcp: z.discriminatedUnion("status", [
       z.object({ status: z.literal("available"), servers: z.array(nonEmptyStringSchema) }).strict(),
-      z
-        .object({ status: z.literal("unavailable"), reason: z.literal("remote-execution") })
-        .strict(),
+      z.object({ status: z.literal("unavailable"), reason: z.literal("remoteExecution") }).strict(),
     ]),
     speechVocabulary: z
       .array(speechToTextKeywordSchema)
@@ -2081,30 +2028,63 @@ const sessionProtocolContentCatalogSnapshotSchema = z
           SPEECH_TO_TEXT_MAX_VOCABULARY_CHARACTERS,
       ),
   })
-  .strip();
+  .strict();
 
 const sessionProtocolSettingsSnapshotSchema = z
   .object({
     autoCompactThresholdTokens: autoCompactThresholdTokensSchema,
     effectiveAutoCompactThresholdTokens: z.number().int(),
     personaId: nonEmptyStringSchema,
-    reasoning: sessionProtocolReasoningEffortSchema.optional(),
-    serviceTier: sessionProtocolServiceTierSchema.optional(),
+    ...sessionProtocolPersonaSettingsSnapshotSchema.shape,
     notifications: z.boolean(),
   })
-  .strip();
+  .strict();
 
-const sessionProtocolBootstrapSnapshotSchema = z
-  .object({
-    model: sessionProtocolModelSnapshotSchema,
-    prompt: z
-      .object({
-        environmentTag: z.string(),
-        subagentSystemPrompt: nonEmptyStringSchema.optional(),
-      })
-      .strip(),
-  })
-  .strip();
+const promptSchema = z.strictObject({
+  identity: z.string(),
+  shared: z.string(),
+  environment: z.string(),
+  agent: z.string(),
+  modelNotice: nonEmptyStringSchema.optional(),
+});
+const policySchema = z.strictObject({
+  personaSource: sessionProtocolPersonaSnapshotSchema.shape.source,
+  personaLabel: nonEmptyStringSchema,
+  allowedReasoningLevels: sessionProtocolPersonaSnapshotSchema.shape.allowedReasoningLevels,
+  subagentLaunchModels: sessionProtocolPersonaSnapshotSchema.shape.subagentLaunchModels,
+  subagentAutoCompactThresholdTokens: z
+    .record(nonEmptyStringSchema, z.number().int().positive())
+    .optional(),
+  defaultAutoCompactThresholdTokens: z.number().int().nullable(),
+  includeAgentContext: z.boolean(),
+});
+const nativeAgentConfigSchema = z.strictObject({
+  runtime: z.literal("native"),
+  workingDirectory: absolutePathSchema,
+  model: sessionProtocolModelSnapshotSchema,
+  modelContextKey: nonEmptyStringSchema,
+  settings: sessionProtocolSettingsSnapshotSchema,
+  prompt: promptSchema,
+  policy: policySchema,
+});
+const externalAgentConfigSchema = z.strictObject({
+  runtime: z.enum(["claudeCode", "antigravity"]),
+  workingDirectory: absolutePathSchema,
+  model: z.strictObject({
+    provider: nonEmptyStringSchema,
+    id: nonEmptyStringSchema,
+    contextWindow: z.number().int().nonnegative(),
+  }),
+  settings: z.strictObject({
+    personaId: nonEmptyStringSchema,
+    reasoning: sessionProtocolReasoningEffortSchema,
+    relay: z.boolean(),
+  }),
+});
+export const sessionProtocolAgentConfigSchema = z.discriminatedUnion("runtime", [
+  nativeAgentConfigSchema,
+  externalAgentConfigSchema,
+]);
 
 const sessionProtocolLocalExecutionEnvironmentSnapshotSchema = z
   .object({
@@ -2113,7 +2093,7 @@ const sessionProtocolLocalExecutionEnvironmentSnapshotSchema = z
     home: nonEmptyStringSchema,
     env: environmentVariablesSchema.optional(),
   })
-  .strip();
+  .strict();
 
 const sessionProtocolFlySpriteExecutionEnvironmentSnapshotSchema = z
   .object({
@@ -2122,120 +2102,86 @@ const sessionProtocolFlySpriteExecutionEnvironmentSnapshotSchema = z
     cwd: nonEmptyStringSchema,
     home: nonEmptyStringSchema,
   })
-  .strip();
+  .strict();
 
-const sessionProtocolExecutionEnvironmentSnapshotSchema = z.discriminatedUnion("kind", [
+export const sessionProtocolExecutionEnvironmentSnapshotSchema = z.discriminatedUnion("kind", [
   sessionProtocolLocalExecutionEnvironmentSnapshotSchema,
   sessionProtocolFlySpriteExecutionEnvironmentSnapshotSchema,
 ]);
 
-const sessionProtocolSystemMessageSchema = z.strictObject({
-  role: z.literal("system"),
-  content: z.string(),
-  timestamp: z.number().finite(),
+const agentId = nonEmptyStringSchema;
+const messageId = nonEmptyStringSchema;
+const toolCallId = nonEmptyStringSchema;
+const timestamp = z.number().finite().nonnegative();
+const contentIndex = z.number().int().nonnegative();
+const textBlock: z.ZodType<TextContent> = modelTextContentSchema;
+const inputContentSchema = z.array(textBlock).min(1);
+const failureDetailsSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.enum(["runtimeError", "autoCompactionFailed", "modelSubturnLimit"]) }),
+  z.strictObject({ kind: z.literal("providerError"), stopReason: nonEmptyStringSchema }),
+]);
+const sessionProtocolIdleReasonSchema = z.discriminatedUnion("status", [
+  z.strictObject({ status: z.literal("completed") }),
+  z.strictObject({ status: z.literal("interrupted"), message: z.string().optional() }),
+  z.strictObject({
+    status: z.enum(["failed", "blocked"]),
+    message: z.string(),
+    details: failureDetailsSchema.optional(),
+  }),
+]);
+const sessionProtocolMessageSchema = z.strictObject({ id: messageId, message: modelMessageSchema });
+const draftSchema = z.strictObject({
+  id: messageId,
+  modelContextKey: nonEmptyStringSchema,
+  message: z.strictObject({
+    role: z.literal("assistant"),
+    content: z.array(z.union([textBlock, modelThinkingContentSchema, modelToolCallSchema])),
+    timestamp,
+  }),
+  completedBlocks: z.record(
+    z.string().regex(/^(0|[1-9]\d*)$/),
+    z.union([textBlock, modelToolCallSchema]),
+  ),
 });
 
-const sessionProtocolDraftAssistantMessageSchema = z
-  .object({
-    role: z.literal("assistant"),
-    content: z.array(z.unknown()),
-    timestamp: z.number().finite(),
-  })
-  .strip() as z.ZodType<SessionProtocolDraftAssistantMessage>;
-
-const sessionProtocolMessagePayloadSchema = z.union([
-  sessionProtocolSystemMessageSchema,
-  modelMessageSchema,
-  sessionProtocolDraftAssistantMessageSchema,
-]) as z.ZodType<SessionProtocolMessagePayload>;
-
-const sessionProtocolIdleReasonSchema = z.union([
-  z.object({ status: z.enum(["completed", "interrupted"]) }),
-  z.object({ status: z.enum(["failed", "blocked"]), message: z.string() }),
-]);
-
-const sessionProtocolMessageSchema = z
-  .object({
-    id: nonEmptyStringSchema,
-    state: z.enum(["draft", "committed", "interrupted", "discarded"]),
-    modelVisible: z.boolean(),
-    message: sessionProtocolMessagePayloadSchema,
-  })
-  .strip() as z.ZodType<SessionProtocolMessage>;
-
 const sessionProtocolSubjectSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("session") }).strip(),
-  z.object({ type: z.literal("message"), id: nonEmptyStringSchema }).strip(),
-  z.object({ type: z.literal("tool"), id: nonEmptyStringSchema }).strip(),
-  z.object({ type: z.literal("agent"), id: nonEmptyStringSchema }).strip(),
-  z.object({ type: z.literal("operation"), id: nonEmptyStringSchema }).strip(),
+  z.object({ type: z.literal("session") }).strict(),
+  z.object({ type: z.literal("message"), id: nonEmptyStringSchema }).strict(),
+  z.object({ type: z.literal("tool"), id: nonEmptyStringSchema }).strict(),
+  z.object({ type: z.literal("agent"), id: nonEmptyStringSchema }).strict(),
+  z.object({ type: z.literal("operation"), id: nonEmptyStringSchema }).strict(),
 ]);
 
-const timelineNoticeKindSchema = nonEmptyStringSchema.regex(
-  /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/,
-  "timeline notice kind must be a lowercase dotted identifier",
-);
-
-const sessionProtocolNoticeSchema = z
-  .object({
-    kind: timelineNoticeKindSchema,
-    version: z.number().int().positive(),
-    severity: z.enum(["info", "warn", "error"]),
-    subject: sessionProtocolSubjectSchema,
-    presentation: z
-      .object({
-        title: noticeTitleSchema,
-        content: z
-          .array(z.string().max(SESSION_PROTOCOL_NOTICE_CONTENT_ENTRY_MAX_CHARS))
-          .min(1)
-          .max(SESSION_PROTOCOL_NOTICE_CONTENT_MAX_ENTRIES)
-          .optional(),
-      })
-      .strip(),
-    data: z.record(z.string(), z.unknown()),
-  })
-  .strip();
-
-const sessionProtocolOperationBaseSchema = {
-  id: nonEmptyStringSchema,
-  kind: z.enum(["auto-compaction", "manual-compaction", "reload"]),
-  startedAt: z.number().finite(),
+const noticeFields = {
+  severity: z.enum(["info", "warn", "error"]),
+  title: noticeTitleSchema,
+  content: z
+    .array(z.string().max(SESSION_PROTOCOL_NOTICE_CONTENT_ENTRY_MAX_CHARS))
+    .min(1)
+    .max(SESSION_PROTOCOL_NOTICE_CONTENT_MAX_ENTRIES)
+    .optional(),
 };
-
-const sessionProtocolOperationSchema = z.discriminatedUnion("status", [
-  z.object({ ...sessionProtocolOperationBaseSchema, status: z.literal("running") }).strip(),
-  z
-    .object({
-      ...sessionProtocolOperationBaseSchema,
-      status: z.literal("succeeded"),
-      finishedAt: z.number().finite(),
-    })
-    .strip(),
-  z
-    .object({
-      ...sessionProtocolOperationBaseSchema,
-      status: z.literal("failed"),
-      finishedAt: z.number().finite(),
-      error: nonEmptyStringSchema,
-    })
-    .strip(),
-  z
-    .object({
-      ...sessionProtocolOperationBaseSchema,
-      status: z.literal("skipped"),
-      finishedAt: z.number().finite(),
-      reason: z.literal("no-eligible-history"),
-    })
-    .strip(),
-  z
-    .object({
-      ...sessionProtocolOperationBaseSchema,
-      status: z.literal("cancelled"),
-      finishedAt: z.number().finite(),
-      reason: z.enum(["interrupted", "session-recovered"]),
-    })
-    .strip(),
+const sessionProtocolNoticeSchema = z.strictObject({
+  kind: z.enum(["historyUnavailable", "notifications"]),
+  ...noticeFields,
+});
+const operationKindSchema = z.enum(["autoCompaction", "manualCompaction", "reload"]);
+const operationOutcomeSchema = z.discriminatedUnion("status", [
+  z.strictObject({ status: z.literal("succeeded") }),
+  z.strictObject({ status: z.literal("failed"), error: nonEmptyStringSchema }),
+  z.strictObject({ status: z.literal("skipped"), reason: z.literal("noEligibleHistory") }),
+  z.strictObject({
+    status: z.literal("cancelled"),
+    reason: z.enum(["interrupted", "sessionRecovered"]),
+  }),
 ]);
+const operationBase = { id: nonEmptyStringSchema, kind: operationKindSchema, startedAt: timestamp };
+const sessionProtocolOperationSchema = z.discriminatedUnion("status", [
+  z.strictObject({ ...operationBase, status: z.literal("running") }),
+  ...operationOutcomeSchema.options.map((schema) =>
+    schema.extend({ ...operationBase, finishedAt: timestamp }),
+  ),
+]) as z.ZodType<SessionProtocolOperation>;
 
 const sessionProtocolTimelineItemBaseSchema = {
   id: nonEmptyStringSchema,
@@ -2250,28 +2196,28 @@ const sessionProtocolTimelineItemSchema = z.discriminatedUnion("type", [
       type: z.literal("message"),
       messageId: nonEmptyStringSchema,
     })
-    .strip(),
+    .strict(),
   z
     .object({
       ...sessionProtocolTimelineItemBaseSchema,
       type: z.literal("tool"),
       toolId: nonEmptyStringSchema,
     })
-    .strip(),
+    .strict(),
   z
     .object({
       ...sessionProtocolTimelineItemBaseSchema,
       type: z.literal("notice"),
       notice: sessionProtocolNoticeSchema,
     })
-    .strip(),
+    .strict(),
   z
     .object({
       ...sessionProtocolTimelineItemBaseSchema,
       type: z.literal("operation"),
       operationId: nonEmptyStringSchema,
     })
-    .strip(),
+    .strict(),
 ]);
 
 const sessionProtocolTimelineSchema = z
@@ -2279,7 +2225,7 @@ const sessionProtocolTimelineSchema = z
     sequence: z.number().int().nonnegative(),
     items: z.array(sessionProtocolTimelineItemSchema),
   })
-  .strip();
+  .strict();
 
 const sessionProtocolToolRunBaseSchema = z.object({
   id: nonEmptyStringSchema,
@@ -2293,7 +2239,7 @@ const sessionProtocolToolPositionSchema = z
     messageId: nonEmptyStringSchema,
     contentIndex: z.number().int().nonnegative(),
   })
-  .strip();
+  .strict();
 
 const sessionProtocolToolRunSchema = z.discriminatedUnion("status", [
   sessionProtocolToolRunBaseSchema
@@ -2301,7 +2247,7 @@ const sessionProtocolToolRunSchema = z.discriminatedUnion("status", [
       status: z.literal("streaming"),
       origin: sessionProtocolToolPositionSchema,
     })
-    .strip(),
+    .strict(),
   sessionProtocolToolRunBaseSchema
     .extend({
       status: z.enum(["queued", "running", "succeeded", "failed", "blocked", "cancelled"]),
@@ -2309,94 +2255,22 @@ const sessionProtocolToolRunSchema = z.discriminatedUnion("status", [
       startedAt: z.number().finite().optional(),
       finishedAt: z.number().finite().optional(),
       resultMessageId: nonEmptyStringSchema.optional(),
-      summary: z.string().optional(),
+      cancellation: z.enum(["notStarted", "mayHaveRun"]).optional(),
       error: z.string().optional(),
     })
-    .strip(),
+    .strict(),
 ]);
 
 const sessionProtocolAgentUsageSchema = z
   .object({
-    input: z.number().finite(),
-    output: z.number().finite(),
-    cacheRead: z.number().finite(),
-    cacheWrite: z.number().finite(),
-    contextWindowUsageTokens: z.number().finite(),
-    contextWindow: z.number().finite(),
+    input: z.number().int().nonnegative(),
+    output: z.number().int().nonnegative(),
+    cacheRead: z.number().int().nonnegative(),
+    cacheWrite: z.number().int().nonnegative(),
+    contextWindowUsageTokens: z.number().int().nonnegative(),
+    contextWindow: z.number().int().nonnegative(),
   })
-  .strip();
-
-const sessionProtocolAgentFailedRunFailureSchema = z.discriminatedUnion("kind", [
-  z
-    .object({
-      kind: z.enum(["auto-compaction-failed", "model-subturn-limit", "runtime-error"]),
-      message: z.string(),
-    })
-    .strip(),
-  z
-    .object({
-      kind: z.literal("provider-error"),
-      message: z.string(),
-      stopReason: z.string(),
-    })
-    .strip(),
-]);
-
-const sessionProtocolAgentInterruptedRunFailureSchema = z
-  .object({
-    kind: z.literal("interrupted"),
-    message: z.string(),
-  })
-  .strip();
-
-const sessionProtocolAgentRunStateBaseSchema = z.object({
-  revision: z.number().int().positive(),
-  startedAt: z.number().finite(),
-  interruptRequested: z.boolean(),
-});
-
-const sessionProtocolAgentRunStateSchema = z.discriminatedUnion("status", [
-  sessionProtocolAgentRunStateBaseSchema.extend({ status: z.literal("running") }).strip(),
-  sessionProtocolAgentRunStateBaseSchema
-    .extend({
-      status: z.literal("succeeded"),
-      finishedAt: z.number().finite(),
-      response: z.string().optional(),
-    })
-    .strip(),
-  sessionProtocolAgentRunStateBaseSchema
-    .extend({
-      status: z.literal("failed"),
-      finishedAt: z.number().finite(),
-      failure: sessionProtocolAgentFailedRunFailureSchema,
-    })
-    .strip(),
-  sessionProtocolAgentRunStateBaseSchema
-    .extend({
-      status: z.literal("interrupted"),
-      finishedAt: z.number().finite(),
-      failure: sessionProtocolAgentInterruptedRunFailureSchema,
-    })
-    .strip(),
-]);
-
-const workerSchema = z.object({
-  depth: z.number().int().min(1).max(2),
-  title: nonEmptyStringSchema,
-  model: z
-    .object({
-      provider: nonEmptyStringSchema,
-      id: nonEmptyStringSchema,
-      reasoning: sessionProtocolReasoningEffortSchema,
-    })
-    .strip(),
-  workingDirectory: nonEmptyStringSchema,
-  createdAt: z.number().finite(),
-  externalSessionId: nonEmptyStringSchema.optional(),
-  run: sessionProtocolAgentRunStateSchema,
-  costTotal: z.number().finite(),
-  usage: sessionProtocolAgentUsageSchema,
-});
+  .strict();
 
 const sessionProtocolFacetSchema = z
   .object({
@@ -2406,37 +2280,28 @@ const sessionProtocolFacetSchema = z
     version: z.number().int().positive(),
     data: z.record(z.string(), z.unknown()),
   })
-  .strip();
+  .strict();
 
-export const sessionProtocolAgentStateSnapshotSchema = z
-  .object({
-    revision: z.number().int().nonnegative(),
-    modelContextKey: nonEmptyStringSchema,
-    usageCheckpoint: z
-      .object({
-        historyEntryId: nonEmptyStringSchema,
-        modelContextKey: nonEmptyStringSchema,
-        tokens: z.number().int().nonnegative(),
-      })
-      .strip()
-      .optional(),
-  })
-  .strip();
+const usageCheckpointSchema = z.strictObject({
+  historyEntryId: messageId,
+  modelContextKey: nonEmptyStringSchema,
+  tokens: z.number().int().nonnegative(),
+});
 
 const sessionProtocolPendingUserMessageSchema = z
   .object({
     id: nonEmptyStringSchema,
     mode: z.enum(["queue", "steer", "record"]),
-    text: nonEmptyStringSchema,
+    content: inputContentSchema,
   })
-  .strip();
+  .strict();
 
 const sessionProtocolPendingUserMessagesStateSchema = z
   .object({
     revision: z.number().int().nonnegative(),
     messages: z.array(sessionProtocolPendingUserMessageSchema),
   })
-  .strip()
+  .strict()
   .superRefine((state, ctx) => {
     const ids = new Set<string>();
     for (const message of state.messages) {
@@ -2460,599 +2325,540 @@ const clientKeysSchema = z.custom<Record<string, string>>(
     Object.entries(value).every(([key, id]) => key.trim() && typeof id === "string" && id.trim()),
 );
 
-const admittedCallSchema: z.ZodType<ToolCall> = modelToolCallSchema.extend({
-  arguments: z.record(z.string(), z.json()),
-});
-const bufferedResultSchema: z.ZodType<ToolResultMessage> = modelToolResultMessageSchema.extend({
-  details: z.json().optional(),
-});
-const pendingCallSchema = z.object({
+const pendingCallSchema = z.strictObject({
   started: z.boolean(),
-  messageId: nonEmptyStringSchema,
-  call: admittedCallSchema,
-  result: bufferedResultSchema.optional(),
+  messageId,
+  call: modelToolCallSchema,
+  result: modelToolResultMessageSchema.optional(),
 });
-const agentSchema = z.object({
-  id: nonEmptyStringSchema,
-  parentId: nonEmptyStringSchema.nullable(),
-  worker: workerSchema.optional(),
-  incompleteTranscript: z.literal(true).optional(),
-  missingHistory: z.literal(true).optional(),
-  pendingCalls: z.array(pendingCallSchema),
-  completedBlocks: z
-    .record(z.string(), z.union([modelTextContentSchema, admittedCallSchema]))
-    .optional(),
-  agentState: sessionProtocolAgentStateSnapshotSchema,
+const agentBase = {
+  id: agentId,
+  parentId: agentId.nullable(),
+  title: nonEmptyStringSchema.optional(),
+  depth: z.number().int().nonnegative(),
+  createdAt: timestamp,
   lifecycle: sessionProtocolSessionLifecycleSchema,
-  messages: z.array(sessionProtocolMessageSchema),
   idleReason: sessionProtocolIdleReasonSchema.nullable(),
+  execution: z
+    .strictObject({
+      revision: z.number().int().positive(),
+      startedAt: timestamp,
+      interruptRequested: z.boolean(),
+      finishedAt: timestamp.optional(),
+    })
+    .optional(),
   pendingUserMessages: sessionProtocolPendingUserMessagesStateSchema,
-  timeline: sessionProtocolTimelineSchema,
-  tools: z.record(nonEmptyStringSchema, sessionProtocolToolRunSchema),
-  operations: z.record(nonEmptyStringSchema, sessionProtocolOperationSchema),
-  facets: z.record(nonEmptyStringSchema, sessionProtocolFacetSchema),
-});
-
-export const sessionSnapshotFields = {
+  usage: sessionProtocolAgentUsageSchema,
+  costTotal: z.number().nonnegative(),
+};
+const agentSchema: z.ZodType<SessionProtocolAgent> = z.discriminatedUnion("runtime", [
+  nativeAgentConfigSchema.extend({
+    ...agentBase,
+    windows: z.array(z.strictObject({ entries: z.array(sessionProtocolMessageSchema) })).min(1),
+    usageCheckpoint: usageCheckpointSchema.optional(),
+    draft: draftSchema.optional(),
+    pendingCalls: z.array(pendingCallSchema),
+    timeline: sessionProtocolTimelineSchema,
+    tools: z.record(nonEmptyStringSchema, sessionProtocolToolRunSchema),
+    operations: z.record(nonEmptyStringSchema, sessionProtocolOperationSchema),
+    facets: z.record(nonEmptyStringSchema, sessionProtocolFacetSchema),
+  }),
+  externalAgentConfigSchema.extend({
+    ...agentBase,
+    externalSessionId: nonEmptyStringSchema.optional(),
+  }),
+]);
+const sessionSnapshotFields = {
   agents: z.record(nonEmptyStringSchema, agentSchema),
   unavailable: z.record(nonEmptyStringSchema, nonEmptyStringSchema),
   sessionId: nonEmptyStringSchema,
   attributes: sessionAttributesSchema,
-  createdAt: z.number().finite().nonnegative(),
+  createdAt: timestamp,
   revision: z.number().int().positive(),
   costTotal: z.number().nonnegative(),
-  settings: sessionProtocolSettingsSnapshotSchema,
-  bootstrap: sessionProtocolBootstrapSnapshotSchema,
   catalog: sessionProtocolContentCatalogSnapshotSchema,
   executionEnvironment: sessionProtocolExecutionEnvironmentSnapshotSchema,
   clientKeys: clientKeysSchema,
 };
 
-const sessionProtocolSnapshotSchema = z
-  .object(sessionSnapshotFields)
+export const sessionProtocolSnapshotSchema: z.ZodType<SessionProtocolSnapshot> = z
+  .strictObject(sessionSnapshotFields)
   .superRefine((session, ctx) => {
     if (!Object.hasOwn(session.agents, session.sessionId))
       ctx.addIssue({ code: "custom", message: "missing main agent" });
-    for (const [id, snapshot] of Object.entries(session.agents)) {
-      if (
-        id !== snapshot.id ||
-        (id === session.sessionId) !== (snapshot.parentId === null) ||
-        (snapshot.parentId !== null) !== !!snapshot.worker ||
-        (snapshot.parentId &&
-          (!Object.hasOwn(session.agents, snapshot.parentId) ||
-            snapshot.worker?.depth !== (session.agents[snapshot.parentId]?.worker?.depth ?? 0) + 1))
+    for (const id of Object.keys(session.unavailable)) {
+      if (!Object.hasOwn(session.agents, id))
+        ctx.addIssue({ code: "custom", path: ["unavailable", id], message: "unknown agent" });
+    }
+    for (const [id, agent] of Object.entries(session.agents)) {
+      const issue = (field: string, message: string) =>
+        ctx.addIssue({ code: "custom", path: ["agents", id, field], message });
+      const parent = agent.parentId === null ? undefined : session.agents[agent.parentId];
+      const validIdentity =
+        id === session.sessionId
+          ? agent.parentId === null &&
+            agent.depth === 0 &&
+            agent.title === undefined &&
+            agent.runtime === "native"
+          : agent.title && parent?.runtime === "native" && agent.depth === parent.depth + 1;
+      if (id !== agent.id || !validIdentity) issue("parentId", "invalid agent identity or parent");
+      if (agent.lifecycle === "idle") {
+        if (
+          agent.pendingUserMessages.messages.length ||
+          (agent.runtime === "native" && (agent.draft || agent.pendingCalls.length))
+        )
+          issue("lifecycle", "idle agent has unfinished work");
+        if (
+          agent.execution
+            ? agent.execution.finishedAt === undefined || !agent.idleReason
+            : agent.idleReason !== null
+        )
+          issue("execution", "inconsistent idle outcome");
+      } else if (
+        !agent.execution ||
+        agent.execution.finishedAt !== undefined ||
+        agent.idleReason !== null
       ) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["agents", id],
-          message: "invalid agent identity or parent",
-        });
+        issue("execution", "inconsistent running agent");
       }
-      const messagesById = new Map<string, SessionProtocolMessage>();
-      for (const message of snapshot.messages) {
-        if (messagesById.has(message.id)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["messages"],
-            message: `duplicate message id '${message.id}'`,
-          });
-        }
-        if (message.message.role === "system") {
-          const isInitialPrompt = message.id === "system" && message === snapshot.messages[0];
-          const isIntermediate = "metadata" in message.message;
-          if (isInitialPrompt === isIntermediate) {
-            ctx.addIssue({
-              code: "custom",
-              path: ["messages"],
-              message: isInitialPrompt
-                ? "the initial system prompt must not have intermediate metadata"
-                : "intermediate system messages require metadata",
-            });
-          }
-        }
-        messagesById.set(message.id, message);
+      if (agent.runtime !== "native") continue;
+      const messages = new Map<string, SessionProtocolMessage | SessionProtocolDraft>();
+      const entries: (SessionProtocolMessage | SessionProtocolDraft)[] = allEntries(agent);
+      if (agent.draft) entries.push(agent.draft);
+      for (const entry of entries) {
+        if (messages.has(entry.id)) issue("windows", `duplicate message id '${entry.id}'`);
+        messages.set(entry.id, entry);
+      }
+      for (const input of agent.pendingUserMessages.messages) {
+        if (messages.has(input.id))
+          issue("pendingUserMessages", `pending input '${input.id}' is already in history`);
+      }
+      const checkpoint = agent.usageCheckpoint;
+      if (checkpoint) {
+        const source = agent.windows
+          .at(-1)
+          ?.entries.find((entry) => entry.id === checkpoint.historyEntryId)?.message;
+        if (
+          checkpoint.modelContextKey !== agent.modelContextKey ||
+          source?.role !== "assistant" ||
+          source.stopReason === "aborted" ||
+          source.stopReason === "error" ||
+          source.provider !== agent.model.provider ||
+          source.model !== agent.model.id ||
+          checkpoint.tokens !==
+            source.usage.input +
+              source.usage.cacheRead +
+              source.usage.cacheWrite +
+              source.usage.output
+        )
+          issue(
+            "usageCheckpoint",
+            "checkpoint does not match the current context and completed assistant usage",
+          );
       }
       const calls = new Set<string>();
-      for (const { messageId, call, result } of snapshot.pendingCalls) {
-        const tool = snapshot.tools[call.id];
+      for (const { messageId, call, result, started } of agent.pendingCalls) {
+        const tool = agent.tools[call.id];
         if (
           calls.has(call.id) ||
-          !Object.hasOwn(snapshot.tools, call.id) ||
+          !Object.hasOwn(agent.tools, call.id) ||
           !tool ||
           tool.status === "streaming" ||
           tool.call.messageId !== messageId ||
+          tool.toolName !== call.name ||
+          tool.resultMessageId !== undefined ||
+          (tool.startedAt !== undefined) !== started ||
+          (tool.finishedAt !== undefined) !== Boolean(result) ||
           (result && (result.toolCallId !== call.id || result.toolName !== call.name))
-        ) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["agents", id, "pendingCalls"],
-            message: "invalid pending tool call",
-          });
-        }
+        )
+          issue("pendingCalls", `invalid pending tool call '${call.id}'`);
         calls.add(call.id);
       }
-      const checkpoint = snapshot.agentState.usageCheckpoint;
-      if (checkpoint) {
-        if (checkpoint.modelContextKey !== snapshot.agentState.modelContextKey) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["agentState", "usageCheckpoint", "modelContextKey"],
-            message: "usage checkpoint model context key must match agent state",
-          });
-        }
-        const checkpointMessage = messagesById.get(checkpoint.historyEntryId);
-        const checkpointAssistant =
-          checkpointMessage?.message.role === "assistant" &&
-          "stopReason" in checkpointMessage.message
-            ? checkpointMessage.message
-            : undefined;
-        if (
-          !checkpointMessage?.modelVisible ||
-          checkpointMessage.state !== "committed" ||
-          !checkpointAssistant ||
-          checkpointAssistant.stopReason === "aborted" ||
-          checkpointAssistant.stopReason === "error"
-        ) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["agentState", "usageCheckpoint", "historyEntryId"],
-            message: "usage checkpoint must reference a completed model-visible assistant response",
-          });
-        }
-      }
-
-      const subjectExists = (subject: SessionProtocolSubject): boolean =>
-        subject.type === "session" ||
-        (subject.type === "message" && messagesById.has(subject.id)) ||
-        (subject.type === "tool" && snapshot.tools[subject.id] !== undefined) ||
-        (subject.type === "agent" && Object.hasOwn(session.agents, subject.id)) ||
-        (subject.type === "operation" && snapshot.operations[subject.id] !== undefined);
-
       const timelineIds = new Set<string>();
-      const timelineToolIds = new Set<string>();
-      const timelineOperationIds = new Set<string>();
-      let previousTimelineSequence = 0;
-      for (const item of snapshot.timeline.items) {
-        if (timelineIds.has(item.id)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["timeline", "items"],
-            message: `duplicate timeline item id '${item.id}'`,
-          });
-        }
+      const timelineTools = new Set<string>();
+      const timelineOperations = new Set<string>();
+      if (agent.timeline.sequence !== agent.timeline.items.length)
+        issue("timeline", "invalid timeline length");
+      for (const [index, item] of agent.timeline.items.entries()) {
+        if (timelineIds.has(item.id) || item.sequence !== index + 1)
+          issue("timeline", `invalid timeline identity or position '${item.id}'`);
         timelineIds.add(item.id);
-        if (
-          item.sequence <= previousTimelineSequence ||
-          item.sequence > snapshot.timeline.sequence
-        ) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["timeline", "items"],
-            message: `timeline item '${item.id}' has invalid sequence '${item.sequence}'`,
-          });
-        }
-        previousTimelineSequence = item.sequence;
-        if (item.type === "message" && !messagesById.has(item.messageId)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["timeline", "items"],
-            message: `timeline message item '${item.id}' references unknown message '${item.messageId}'`,
-          });
-        }
+        if (item.type === "message" && !messages.has(item.messageId))
+          issue("timeline", `unknown message '${item.messageId}'`);
         if (item.type === "tool") {
-          if (timelineToolIds.has(item.toolId)) {
-            ctx.addIssue({
-              code: "custom",
-              path: ["timeline", "items"],
-              message: `tool '${item.toolId}' has multiple timeline items`,
-            });
-          }
-          timelineToolIds.add(item.toolId);
-          if (snapshot.tools[item.toolId] === undefined) {
-            ctx.addIssue({
-              code: "custom",
-              path: ["timeline", "items"],
-              message: `timeline tool item '${item.id}' references unknown tool '${item.toolId}'`,
-            });
-          }
+          if (timelineTools.has(item.toolId) || !Object.hasOwn(agent.tools, item.toolId))
+            issue("timeline", `invalid tool reference '${item.toolId}'`);
+          timelineTools.add(item.toolId);
         }
         if (item.type === "operation") {
-          if (timelineOperationIds.has(item.operationId)) {
-            ctx.addIssue({
-              code: "custom",
-              path: ["timeline", "items"],
-              message: `operation '${item.operationId}' has multiple timeline items`,
-            });
-          }
-          timelineOperationIds.add(item.operationId);
-          if (snapshot.operations[item.operationId] === undefined) {
-            ctx.addIssue({
-              code: "custom",
-              path: ["timeline", "items"],
-              message: `timeline operation item '${item.id}' references unknown operation '${item.operationId}'`,
-            });
-          }
-        }
-        if (item.type === "notice" && !subjectExists(item.notice.subject)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["timeline", "items"],
-            message: `timeline notice '${item.id}' references an unknown ${item.notice.subject.type} subject`,
-          });
+          if (
+            timelineOperations.has(item.operationId) ||
+            !Object.hasOwn(agent.operations, item.operationId)
+          )
+            issue("timeline", `invalid operation reference '${item.operationId}'`);
+          timelineOperations.add(item.operationId);
         }
       }
-
-      for (const [id, operation] of Object.entries(snapshot.operations)) {
-        if (!timelineOperationIds.has(id)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["operations", id],
-            message: `operation '${id}' has no timeline item`,
-          });
-        }
-        if (id !== operation.id) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["operations", id],
-            message: `operation map key '${id}' does not match embedded id '${operation.id}'`,
-          });
-        }
+      for (const [key, operation] of Object.entries(agent.operations)) {
+        if (!timelineOperations.has(key) || key !== operation.id)
+          issue("operations", `invalid operation identity '${key}'`);
       }
-
-      for (const [id, tool] of Object.entries(snapshot.tools)) {
-        if (!timelineToolIds.has(id)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["tools", id],
-            message: `tool '${id}' has no timeline item`,
-          });
-        }
-        if (id !== tool.id || id !== tool.toolCallId) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["tools", id],
-            message: `tool map key '${id}' does not match embedded identity`,
-          });
-        }
+      for (const [key, tool] of Object.entries(agent.tools)) {
+        if (!timelineTools.has(key) || key !== tool.id || key !== tool.toolCallId)
+          issue("tools", `invalid tool identity '${key}'`);
         for (const facetId of tool.facetIds) {
-          const facet = snapshot.facets[facetId];
-          if (facet === undefined || facet.subject.type !== "tool" || facet.subject.id !== id) {
-            ctx.addIssue({
-              code: "custom",
-              path: ["tools", id, "facetIds"],
-              message: `tool '${id}' references invalid facet '${facetId}'`,
-            });
-          }
+          const facet = agent.facets[facetId];
+          if (
+            !Object.hasOwn(agent.facets, facetId) ||
+            facet?.subject.type !== "tool" ||
+            facet.subject.id !== key
+          )
+            issue("tools", `tool '${key}' references invalid facet '${facetId}'`);
         }
         if (tool.status === "streaming") {
-          const originMessage = messagesById.get(tool.origin.messageId);
-          if (
-            originMessage === undefined ||
-            originMessage.state !== "draft" ||
-            originMessage.message.role !== "assistant"
-          ) {
-            ctx.addIssue({
-              code: "custom",
-              path: ["tools", id, "origin"],
-              message: `streaming tool '${id}' does not reference a draft assistant message`,
-            });
-          }
+          if (tool.origin.messageId !== agent.draft?.id)
+            issue("tools", `streaming tool '${key}' has no matching draft`);
           continue;
         }
-
-        const callMessage = messagesById.get(tool.call.messageId);
-        if (callMessage === undefined) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["tools", id, "call", "messageId"],
-            message: `tool '${id}' references unknown call message '${tool.call.messageId}'`,
-          });
-        } else {
-          const callContent =
-            callMessage.message.role === "assistant"
-              ? callMessage.message.content[tool.call.contentIndex]
+        const { messageId, contentIndex } = tool.call;
+        const source = messages.get(messageId);
+        // Draft text/thinking previews combine blocks, so their indices aren't Pi's indices.
+        const block =
+          source && source === agent.draft
+            ? source.completedBlocks[contentIndex]
+            : source?.message.role === "assistant"
+              ? source.message.content[contentIndex]
               : undefined;
-          if (
-            typeof callContent !== "object" ||
-            callContent === null ||
-            !("type" in callContent) ||
-            callContent.type !== "toolCall" ||
-            !("id" in callContent) ||
-            callContent.id !== tool.toolCallId ||
-            !("name" in callContent) ||
-            callContent.name !== tool.toolName
-          ) {
-            ctx.addIssue({
-              code: "custom",
-              path: ["tools", id, "call"],
-              message: `tool '${id}' does not match its call message content`,
-            });
-          }
-        }
+        if (block?.type !== "toolCall" || block.id !== key || block.name !== tool.toolName)
+          issue("tools", `tool '${key}' does not match its assistant block`);
+        if ((tool.status === "queued" || tool.status === "running") && !calls.has(key))
+          issue("tools", `tool '${key}' has no pending call`);
+        if ((tool.status === "cancelled") !== (tool.cancellation !== undefined))
+          issue("tools", `invalid cancellation for '${key}'`);
         if (tool.resultMessageId !== undefined) {
-          const resultMessage = messagesById.get(tool.resultMessageId);
-          if (resultMessage === undefined) {
-            ctx.addIssue({
-              code: "custom",
-              path: ["tools", id, "resultMessageId"],
-              message: `tool '${id}' references unknown result message '${tool.resultMessageId}'`,
-            });
-          } else if (
-            resultMessage.message.role !== "toolResult" ||
-            resultMessage.message.toolCallId !== tool.toolCallId ||
-            resultMessage.message.toolName !== tool.toolName
-          ) {
-            ctx.addIssue({
-              code: "custom",
-              path: ["tools", id, "resultMessageId"],
-              message: `tool '${id}' does not match its result message`,
-            });
-          }
+          const result = messages.get(tool.resultMessageId)?.message;
+          if (
+            result?.role !== "toolResult" ||
+            result.toolCallId !== key ||
+            result.toolName !== tool.toolName
+          )
+            issue("tools", `tool '${key}' has no matching result message`);
         }
       }
-
-      if (snapshot.lifecycle === "idle" && snapshot.pendingUserMessages.messages.length > 0) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["pendingUserMessages"],
-          message: "idle session has pending input",
-        });
-      }
-      for (const pending of snapshot.pendingUserMessages.messages) {
-        if (messagesById.has(pending.id)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["pendingUserMessages"],
-            message: `pending message '${pending.id}' is already in history`,
-          });
-        }
-      }
-
-      for (const [id, facet] of Object.entries(snapshot.facets)) {
-        if (id !== facet.id) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["facets", id],
-            message: `facet map key '${id}' does not match embedded id '${facet.id}'`,
-          });
-        }
-        if (!subjectExists(facet.subject)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["facets", id, "subject"],
-            message: `facet '${id}' references unknown ${facet.subject.type} subject`,
-          });
-        }
+      for (const [key, facet] of Object.entries(agent.facets)) {
+        const { subject } = facet;
+        if (
+          key !== facet.id ||
+          (subject.type === "message" && !messages.has(subject.id)) ||
+          (subject.type === "tool" && !Object.hasOwn(agent.tools, subject.id)) ||
+          (subject.type === "agent" && !Object.hasOwn(session.agents, subject.id)) ||
+          (subject.type === "operation" && !Object.hasOwn(agent.operations, subject.id))
+        )
+          issue("facets", `invalid facet identity or subject '${key}'`);
       }
     }
   });
 
-const sessionProtocolDeltaCauseSchema = z.union([
-  z
-    .object({
-      type: z.enum([
-        "user-message",
-        "system-message",
-        "assistant-stream",
-        "assistant-message",
-        "tool-run",
-        "tool-result",
-        "notice",
-        "agent-run",
-        "maintenance",
-        "configuration",
-      ]),
-    })
-    .strip(),
-  z
-    .object({
-      type: z.literal("compaction"),
-      kind: z.enum(["auto", "manual"]),
-    })
-    .strip(),
-  z.object({ type: z.literal("resync") }).strip(),
-]);
-
-const agentId = nonEmptyStringSchema;
-const messageId = nonEmptyStringSchema;
-const toolCallId = nonEmptyStringSchema;
-const timestamp = z.number().finite().nonnegative();
-const contentIndex = z.number().int().nonnegative();
 const completedContentSchema = z.union([
-  z.object({
-    type: z.literal("reference"),
-    index: contentIndex,
-    textSignature: z.string().optional(),
-  }),
-  modelTextContentSchema,
+  z.strictObject({ type: z.literal("reference"), contentIndex }),
+  textBlock,
   modelThinkingContentSchema,
-  admittedCallSchema,
+  modelToolCallSchema,
 ]);
-const toolActivitySchema = z.looseObject({
+const toolActivitySchema = z.strictObject({
   toolCallId,
   type: nonEmptyStringSchema,
-  presentation: z.object({}).loose(),
+  toolName: z.string().optional(),
+  command: z.string().optional(),
+  path: z.string().optional(),
+  status: z.enum(["success", "error"]).optional(),
+  reason: z.string().optional(),
+  exitCode: z.number().nullable().optional(),
+  presentation: z
+    .strictObject({
+      actionByStatus: z.strictObject({
+        preparing: nonEmptyStringSchema,
+        queued: nonEmptyStringSchema,
+        running: nonEmptyStringSchema,
+        succeeded: nonEmptyStringSchema,
+        failed: nonEmptyStringSchema,
+        blocked: nonEmptyStringSchema,
+        cancelled: nonEmptyStringSchema,
+      }),
+      operation: nonEmptyStringSchema.optional(),
+      subject: nonEmptyStringSchema,
+      subjectWrap: z.enum(["word", "character"]),
+      details: z
+        .array(
+          z.strictObject({
+            text: clientToolPresentationDetailSchema,
+            tone: z.enum(["added", "removed"]).optional(),
+            wrap: z.enum(["word", "character"]),
+          }),
+        )
+        .max(SESSION_PROTOCOL_MAX_CLIENT_TOOL_PRESENTATION_DETAILS)
+        .optional(),
+      metadata: z
+        .array(clientToolPresentationMetadataSchema)
+        .max(SESSION_PROTOCOL_MAX_CLIENT_TOOL_PRESENTATION_METADATA),
+    })
+    .refine(
+      (value) =>
+        utf8ByteLength(JSON.stringify(value)) <=
+        2 * SESSION_PROTOCOL_MAX_CLIENT_TOOL_PRESENTATION_BYTES,
+    ),
 });
-const sessionProtocolChangeSchema = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("settings.changed"),
-    settings: sessionProtocolSettingsSnapshotSchema,
-  }),
-  z.object({
-    type: z.literal("model.selected"),
-    model: sessionProtocolModelSnapshotSchema,
-    modelContextKey: nonEmptyStringSchema,
-  }),
-  z.object({
-    type: z.literal("environment.resolved"),
+const previewUpdateSchema = z.union([
+  z.strictObject({ append: z.string() }),
+  z.strictObject({ replace: z.string() }),
+]);
+const agentEvent = { agentId, timestamp };
+const messageEvent = { ...agentEvent, messageId };
+const sessionProtocolEventSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("session.initialized"),
+    timestamp,
+    attributes: sessionAttributesSchema,
     catalog: sessionProtocolContentCatalogSnapshotSchema,
-    unavailable: sessionSnapshotFields.unavailable,
-    prompt: sessionProtocolBootstrapSnapshotSchema.shape.prompt,
-    systemPrompt: z.string(),
   }),
-  z.object({
-    type: z.literal("agent.spawned"),
-    agentId,
-    parentId: nonEmptyStringSchema,
-    worker: workerSchema,
-    modelContextKey: nonEmptyStringSchema,
+  z.strictObject({
+    type: z.literal("catalog.changed"),
+    timestamp,
+    catalog: sessionProtocolContentCatalogSnapshotSchema,
   }),
-  z.object({
-    type: z.literal("agent.started"),
-    agentId,
-    run: sessionProtocolAgentRunStateSchema.optional(),
+  z.strictObject({
+    type: z.literal("agent.created"),
+    ...agentEvent,
+    parentId: agentId.nullable(),
+    title: nonEmptyStringSchema.optional(),
+    config: sessionProtocolAgentConfigSchema,
   }),
-  z.object({
+  z.strictObject({
+    type: z.literal("agent.availabilityChanged"),
+    ...agentEvent,
+    reason: nonEmptyStringSchema.nullable(),
+  }),
+  z.strictObject({ type: z.literal("agent.started"), ...agentEvent }),
+  z.strictObject({ type: z.literal("agent.interruptRequested"), ...agentEvent }),
+  z.strictObject({
     type: z.literal("agent.idle"),
-    agentId,
+    ...agentEvent,
     reason: sessionProtocolIdleReasonSchema,
-    run: sessionProtocolAgentRunStateSchema.optional(),
   }),
-  z.object({ type: z.literal("agent.interruptRequested"), agentId }),
-  z.object({
-    type: z.literal("agent.usage"),
-    agentId,
+  z.strictObject({
+    type: z.literal("externalAgent.usageReported"),
+    ...agentEvent,
     usage: sessionProtocolAgentUsageSchema,
     costTotal: z.number().nonnegative(),
-    externalSessionId: nonEmptyStringSchema.optional(),
   }),
-  z.object({
+  z.strictObject({
+    type: z.literal("externalAgent.sessionBound"),
+    ...agentEvent,
+    externalSessionId: nonEmptyStringSchema,
+  }),
+  z.strictObject({
+    type: z.literal("settings.changed"),
+    ...agentEvent,
+    settings: sessionProtocolSettingsSnapshotSchema,
+  }),
+  z.strictObject({
+    type: z.literal("model.changed"),
+    ...agentEvent,
+    model: sessionProtocolModelSnapshotSchema,
+  }),
+  z.strictObject({
+    type: z.literal("instructions.changed"),
+    ...agentEvent,
+    prompt: promptSchema,
+    policy: policySchema,
+  }),
+  z.strictObject({
+    type: z.literal("context.keyChanged"),
+    ...agentEvent,
+    modelContextKey: nonEmptyStringSchema,
+  }),
+  z.strictObject({
     type: z.literal("input.accepted"),
-    agentId,
-    input: sessionProtocolPendingUserMessageSchema,
+    ...messageEvent,
+    mode: sessionProtocolPendingUserMessageSchema.shape.mode,
+    content: inputContentSchema,
     clientKey: nonEmptyStringSchema.optional(),
   }),
-  z.object({ type: z.literal("input.cancelled"), agentId, ids: z.array(messageId) }),
-  z.object({
-    type: z.literal("input.consumed"),
-    agentId,
-    messageId,
-    timestamp,
-    content: modelUserMessageSchema.shape.content.optional(),
-    clientKey: nonEmptyStringSchema.optional(),
-    notification: sessionProtocolNoticeSchema.optional(),
+  z.strictObject({
+    type: z.literal("input.recorded"),
+    ...messageEvent,
+    content: inputContentSchema.optional(),
   }),
-  z.object({
-    type: z.literal("system.received"),
-    agentId,
-    messageId,
-    message: z.custom<IntermediateSystemMessage>(isIntermediateSystemMessage),
+  z.strictObject({
+    type: z.literal("input.cancelled"),
+    ...agentEvent,
+    messageIds: z.array(messageId).min(1),
   }),
-  z.object({ type: z.literal("assistant.started"), agentId, messageId, timestamp }),
-  z.object({ type: z.literal("assistant.retried"), agentId, messageId }),
-  z.object({
-    type: z.literal("text.delta"),
-    agentId,
-    messageId,
-    text: z.string(),
-    thinking: z.string(),
-    replace: z.boolean().optional(),
+  z.strictObject({
+    type: z.literal("notification.recorded"),
+    ...messageEvent,
+    content: inputContentSchema,
+    titles: z.array(z.string()),
+    omitted: z.number().int().nonnegative(),
   }),
-  z.object({
-    type: z.literal("text.completed"),
-    agentId,
-    messageId,
+  z.strictObject({
+    type: z.literal("system.recorded"),
+    ...messageEvent,
+    message: modelSystemMessageSchema,
+  }),
+  z.strictObject({ type: z.literal("assistant.started"), ...messageEvent }),
+  z
+    .strictObject({
+      type: z.literal("assistant.preview"),
+      ...messageEvent,
+      text: previewUpdateSchema.optional(),
+      thinking: previewUpdateSchema.optional(),
+    })
+    .refine((event) => event.text || event.thinking),
+  z.strictObject({
+    type: z.literal("assistant.textCompleted"),
+    ...messageEvent,
     contentIndex,
-    text: z.string(),
+    block: textBlock,
   }),
-  z.object({
+  z.strictObject({ type: z.literal("assistant.retried"), ...messageEvent }),
+  z.strictObject({
     type: z.literal("assistant.completed"),
-    agentId,
-    messageId,
-    metadata: assistantSchema.omit({ content: true }) as z.ZodType<
+    ...messageEvent,
+    metadata: assistantSchema.extend({ content: z.never().optional() }) as z.ZodType<
       Omit<AssistantMessage, "content">
     >,
     content: z.array(completedContentSchema),
-    usageCheckpoint: sessionProtocolAgentStateSnapshotSchema.shape.usageCheckpoint,
   }),
-  z.object({
-    type: z.literal("tool.streaming"),
-    agentId,
-    messageId,
+  z.strictObject({
+    type: z.literal("tool.previewed"),
+    ...messageEvent,
     contentIndex,
     toolName: nonEmptyStringSchema,
     activity: toolActivitySchema,
-    timestamp,
   }),
-  z.object({ type: z.literal("tool.discarded"), agentId, toolCallId }),
-  z.object({
+  z.strictObject({ type: z.literal("tool.discarded"), ...agentEvent, toolCallId }),
+  z.strictObject({
     type: z.literal("tool.called"),
-    agentId,
-    messageId,
+    ...messageEvent,
     contentIndex,
-    call: admittedCallSchema,
-    timestamp,
+    call: modelToolCallSchema,
   }),
-  z.object({ type: z.literal("tool.started"), agentId, toolCallId, timestamp }),
-  z.object({ type: z.literal("tool.blocked"), agentId, toolCallId, timestamp }),
-  z.object({ type: z.literal("tool.activity"), agentId, activity: toolActivitySchema }),
-  z.object({
-    type: z.literal("tool.completed"),
-    agentId,
-    result: bufferedResultSchema,
-    outcome: z.enum(["succeeded", "failed", "blocked", "cancelled"]),
-    activity: toolActivitySchema.optional(),
-    resultDetails: z.enum(["word", "character"]).optional(),
-  }),
-  z.object({ type: z.literal("tool.recorded"), agentId, messageId, toolCallId }),
-  z.object({
-    type: z.literal("tools.recovered"),
-    agentId,
-    messageId,
-    timestamp,
+  z.strictObject({ type: z.literal("tool.activity"), ...agentEvent, activity: toolActivitySchema }),
+  z.strictObject({ type: z.literal("tool.started"), ...agentEvent, toolCallId }),
+  z
+    .strictObject({
+      type: z.literal("tool.completed"),
+      ...agentEvent,
+      result: modelToolResultMessageSchema,
+      outcome: z.enum(["succeeded", "failed", "blocked", "cancelled"]),
+      cancellation: z.enum(["notStarted", "mayHaveRun"]).optional(),
+      activity: toolActivitySchema.optional(),
+      resultDetails: z.enum(["word", "character"]).optional(),
+    })
+    .refine((event) => (event.outcome === "cancelled") === (event.cancellation !== undefined)),
+  z.strictObject({ type: z.literal("tool.recorded"), ...messageEvent, toolCallId }),
+  z.strictObject({
+    type: z.literal("toolRecovery.recorded"),
+    ...messageEvent,
+    toolCallIds: z.array(toolCallId).min(1),
     errorMessage: z.string().optional(),
     continueOriginalRequest: z.boolean(),
   }),
-  z.object({ type: z.literal("context.changed"), agentId, modelContextKey: nonEmptyStringSchema }),
-  z.object({
+  z.strictObject({
     type: z.literal("context.compacted"),
-    agentId,
-    through: nonEmptyStringSchema,
-    messageId,
-    summary: modelUserMessageSchema,
+    ...messageEvent,
+    throughMessageId: messageId,
+    content: inputContentSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal("operation.started"),
-    agentId,
-    operation: sessionProtocolOperationSchema,
+    ...agentEvent,
+    operationId: nonEmptyStringSchema,
+    kind: operationKindSchema,
   }),
-  z.object({
+  z.strictObject({
     type: z.literal("operation.finished"),
-    agentId,
-    operation: sessionProtocolOperationSchema,
+    ...agentEvent,
+    operationId: nonEmptyStringSchema,
+    outcome: operationOutcomeSchema,
   }),
-  z.object({ type: z.literal("notice"), agentId, item: sessionProtocolTimelineItemSchema }),
-  z.object({ type: z.literal("feedback.shown"), agentId }),
+  z.strictObject({
+    type: z.literal("notice.recorded"),
+    ...agentEvent,
+    noticeId: nonEmptyStringSchema,
+    kind: z.literal("historyUnavailable"),
+    ...noticeFields,
+  }),
 ]);
 
-const sessionProtocolDeltaMessageSchema = z
-  .object({
+const batchFields = {
+  fromRevision: z.number().int().nonnegative(),
+  toRevision: z.number().int().positive(),
+  events: z.array(sessionProtocolEventSchema).min(1),
+};
+function revisionAdvances(batch: SessionProtocolBatch) {
+  return batch.toRevision > batch.fromRevision;
+}
+const revisionError = {
+  path: ["toRevision"],
+  message: "toRevision must be greater than fromRevision",
+};
+export const sessionProtocolBatchSchema: z.ZodType<SessionProtocolBatch> = z
+  .strictObject(batchFields)
+  .refine(revisionAdvances, revisionError);
+const sessionProtocolDeltaMessageSchema: z.ZodType<SessionProtocolDeltaMessage> = z
+  .strictObject({
+    ...batchFields,
+    fromRevision: z.number().int().positive(),
     version: z.literal(SESSION_PROTOCOL_VERSION),
     type: z.literal("session.delta"),
     sessionId: nonEmptyStringSchema,
-    fromRevision: z.number().int().positive(),
-    toRevision: z.number().int().positive(),
-    cause: sessionProtocolDeltaCauseSchema,
-    changes: z.array(sessionProtocolChangeSchema),
   })
-  .strip()
-  .superRefine((message, ctx) => {
-    if (message.toRevision <= message.fromRevision) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["toRevision"],
-        message: "session.delta toRevision must be greater than fromRevision",
-      });
-    }
-    const handoffs = message.changes.filter((change) => change.type === "context.compacted").length;
-    if (message.cause.type === "compaction" ? handoffs !== 1 : handoffs !== 0) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["cause"],
-        message: "compaction must advance to the next context window",
-      });
-    }
+  .refine(revisionAdvances, revisionError);
+
+export function createInitialSessionBatch(options: {
+  sessionId: string;
+  timestamp: number;
+  attributes: Record<string, string>;
+  catalog: SessionProtocolContentCatalogSnapshot;
+  config: SessionProtocolNativeAgentConfig;
+}): SessionProtocolBatch {
+  const { sessionId, timestamp, attributes, catalog, config } = options;
+  return sessionProtocolBatchSchema.parse({
+    fromRevision: 0,
+    toRevision: 1,
+    events: [
+      { type: "session.initialized", timestamp, attributes, catalog },
+      { type: "agent.created", timestamp, agentId: sessionId, parentId: null, config },
+    ],
   });
+}
+
+export function isDurableSessionEvent(event: SessionProtocolEvent): boolean {
+  switch (event.type) {
+    case "agent.availabilityChanged":
+    case "assistant.preview":
+    case "tool.previewed":
+    case "tool.discarded":
+    case "tool.activity":
+      return false;
+    default:
+      return true;
+  }
+}
+export const storedSessionBatchSchema = sessionProtocolBatchSchema.refine(
+  (batch) => batch.events.every(isDurableSessionEvent),
+  "stored batch contains live events",
+);
+
+export function durableSessionBatch(
+  batch: SessionProtocolBatch,
+  fromRevision: number,
+): SessionProtocolBatch | undefined {
+  const events = batch.events.filter(isDurableSessionEvent);
+  return events.length ? { fromRevision, toRevision: batch.toRevision, events } : undefined;
+}
 
 const sessionProtocolEphemeralAgentThreadUpdateEventSchema = z
   .object({
@@ -3079,20 +2885,9 @@ const sessionProtocolFeedbackEventSchema = z
   })
   .strip();
 
-const sessionProtocolEphemeralTimelineEventSchema = z
-  .object({
-    type: z.literal("timeline.item"),
-    item: sessionProtocolTimelineItemSchema.refine(
-      (item) => item.type === "notice",
-      "ephemeral timeline items must be notices",
-    ),
-  })
-  .strip();
-
 const sessionProtocolEphemeralEventSchema = z.union([
   sessionProtocolEphemeralAgentThreadUpdateEventSchema,
   sessionProtocolFeedbackEventSchema,
-  sessionProtocolEphemeralTimelineEventSchema,
 ]);
 
 const sessionProtocolEphemeralMessageSchema = z
@@ -3202,15 +2997,15 @@ const sessionProtocolSubagentActivitiesStateSchema = z
   })
   .strip() as z.ZodType<SessionProtocolSubagentActivitiesState>;
 
-const sessionProtocolSubagentActivitiesChangeSchema = z.discriminatedUnion("type", [
+const sessionProtocolSubagentActivitiesEventSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("agent.set"),
       agentId: nonEmptyStringSchema,
       state: sessionProtocolSubagentActivitiesAgentStateSchema,
     })
-    .strip(),
-  z.object({ type: z.literal("agent.remove"), agentId: nonEmptyStringSchema }).strip(),
+    .strict(),
+  z.object({ type: z.literal("agent.remove"), agentId: nonEmptyStringSchema }).strict(),
 ]);
 
 const sessionProtocolSubagentActivitiesMessageSchema = z
@@ -3219,14 +3014,14 @@ const sessionProtocolSubagentActivitiesMessageSchema = z
     type: z.literal("session.subagentActivities"),
     sessionId: nonEmptyStringSchema,
     revision: z.number().int().positive(),
-    changes: z
-      .array(sessionProtocolSubagentActivitiesChangeSchema)
+    events: z
+      .array(sessionProtocolSubagentActivitiesEventSchema)
       .refine(
-        (changes) => new Set(changes.map((change) => change.agentId)).size === changes.length,
+        (events) => new Set(events.map((event) => event.agentId)).size === events.length,
         "must not contain duplicate agent ids",
       ),
   })
-  .strip();
+  .strict();
 
 const sessionProtocolInitializeResultSchema = z
   .object({
@@ -3448,22 +3243,10 @@ export function createSessionProtocolErrorResponse(
   return parsed.data as SessionProtocolErrorResponseMessage;
 }
 
-export function createSessionProtocolDeltaMessage(options: {
-  sessionId: string;
-  fromRevision: number;
-  toRevision: number;
-  cause: SessionProtocolDeltaCause;
-  changes: SessionProtocolChange[];
-}): SessionProtocolDeltaMessage {
-  const message = {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.delta",
-    sessionId: options.sessionId,
-    fromRevision: options.fromRevision,
-    toRevision: options.toRevision,
-    cause: options.cause,
-    changes: options.changes,
-  };
+export function createSessionProtocolDeltaMessage(
+  options: SessionProtocolBatch & { sessionId: string },
+): SessionProtocolDeltaMessage {
+  const message = { version: SESSION_PROTOCOL_VERSION, type: "session.delta", ...options };
   const parsedMessage = sessionProtocolDeltaMessageSchema.safeParse(message);
   if (!parsedMessage.success) {
     throw new Error(
@@ -3503,11 +3286,11 @@ export function applySessionProtocolSubagentActivitiesMessage(
   }
 
   const agents = { ...state.agents };
-  for (const change of message.changes) {
-    if (change.type === "agent.set") {
-      agents[change.agentId] = structuredClone(change.state);
+  for (const event of message.events) {
+    if (event.type === "agent.set") {
+      agents[event.agentId] = structuredClone(event.state);
     } else {
-      delete agents[change.agentId];
+      delete agents[event.agentId];
     }
   }
   return { revision: message.revision, agents };
@@ -3516,14 +3299,14 @@ export function applySessionProtocolSubagentActivitiesMessage(
 export function createSessionProtocolSubagentActivitiesMessage(options: {
   sessionId: string;
   revision: number;
-  changes: SessionProtocolSubagentActivitiesChange[];
+  events: SessionProtocolSubagentActivitiesEvent[];
 }): SessionProtocolSubagentActivitiesMessage {
   const message = {
     version: SESSION_PROTOCOL_VERSION,
     type: "session.subagentActivities",
     sessionId: options.sessionId,
     revision: options.revision,
-    changes: options.changes,
+    events: options.events,
   };
   const parsedMessage = sessionProtocolSubagentActivitiesMessageSchema.safeParse(message);
   if (!parsedMessage.success) {
@@ -3535,7 +3318,7 @@ export function createSessionProtocolSubagentActivitiesMessage(options: {
   return parsedMessage.data as SessionProtocolSubagentActivitiesMessage;
 }
 
-export { applySessionProtocolDelta } from "./session_reducer.js";
+export { applySessionBatch, applySessionProtocolDelta } from "./session_reducer.js";
 
 export function createSessionProtocolReadyMessage(): SessionProtocolReadyMessage {
   return {
@@ -4593,29 +4376,10 @@ function parseSessionProtocolDeltaMessage(payload: unknown): SessionProtocolOutg
       return fail("session.delta.toRevision must be a positive integer");
     }
 
-    if (hasIssue(deltaMessage.error, ["cause"])) {
-      return fail("session.delta.cause is invalid");
-    }
-
-    if (hasIssue(deltaMessage.error, ["changes"])) {
-      return fail("session.delta.changes is invalid");
-    }
-
+    if (hasIssue(deltaMessage.error, ["events"])) return fail("session.delta.events is invalid");
     return fail(`invalid session.delta message: ${formatZodError(deltaMessage.error)}`);
   }
-
-  return {
-    ok: true,
-    message: {
-      version: SESSION_PROTOCOL_VERSION,
-      type: "session.delta",
-      sessionId: deltaMessage.data.sessionId,
-      fromRevision: deltaMessage.data.fromRevision,
-      toRevision: deltaMessage.data.toRevision,
-      cause: deltaMessage.data.cause,
-      changes: deltaMessage.data.changes,
-    },
-  };
+  return { ok: true, message: deltaMessage.data };
 }
 
 function parseSessionProtocolClientToolMessage(
@@ -4686,8 +4450,8 @@ function parseSessionProtocolSubagentActivitiesMessage(
     if (hasIssue(message.error, ["revision"])) {
       return fail("session.subagentActivities.revision is invalid");
     }
-    if (hasIssue(message.error, ["changes"])) {
-      return fail("session.subagentActivities.changes are invalid");
+    if (hasIssue(message.error, ["events"])) {
+      return fail("session.subagentActivities.events are invalid");
     }
     return fail(`invalid session.subagentActivities message: ${formatZodError(message.error)}`);
   }

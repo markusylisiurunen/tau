@@ -5,11 +5,11 @@ import type {
   SessionProtocolClientToolDefinition,
   SessionProtocolCompactResult,
   SessionProtocolCreateParams,
-  SessionProtocolDeltaCause,
   SessionProtocolEphemeralCloseResult,
   SessionProtocolEphemeralCreateResult,
   SessionProtocolEphemeralMessage,
   SessionProtocolEphemeralSubmitResult,
+  SessionProtocolEvent,
   SessionProtocolExecResult,
   SessionProtocolIdleReason,
   SessionProtocolInitializeParams,
@@ -169,10 +169,9 @@ export type TauSdkSessionSendOptions = Partial<
   Pick<SessionProtocolSendParams, "mode" | "clientKey">
 >;
 
-export type TauSdkSessionChange = {
-  previous: SessionProtocolSnapshot;
-  cause: SessionProtocolDeltaCause;
-};
+export type TauSdkSessionChange =
+  | { type: "events"; previous: SessionProtocolSnapshot; events: SessionProtocolEvent[] }
+  | { type: "resync"; previous: SessionProtocolSnapshot };
 export type TauSdkSessionListener = (
   state: SessionProtocolSnapshot,
   change: TauSdkSessionChange | null,

@@ -16,7 +16,7 @@ import type { TraceAnswers, TraceRequest } from "./trace.js";
 import type { SubagentRunFailure, SubagentRuntimeConfig, SubagentStateSnapshot } from "./types.js";
 
 export type SubagentRuntimeOutcome =
-  | { status: "succeeded"; response: string }
+  | { status: "succeeded" }
   | { status: "failed"; failure: Exclude<SubagentRunFailure, { kind: "interrupted" }> }
   | { status: "interrupted" };
 
@@ -50,8 +50,7 @@ export type SubagentRuntimeOptions = {
   jobs: AgentJobRegistry;
   history: HistoryQuery;
   openHistory?: () => HistoryRecordSink;
-  mcp: McpManager;
-  personaId?: string;
+  mcp: () => McpManager;
   deps: CoreDeps;
   onEvent: (event: SubagentRuntimeEvent) => Promise<void>;
 };

@@ -21,6 +21,12 @@ describe("sampleModel", () => {
       systemPrompt: "Classify the request.",
       messages: [
         {
+          role: "system",
+          content: [{ type: "text", text: "instruction" }],
+          sections: { task: "current" },
+          timestamp: 0,
+        },
+        {
           role: "user",
           content: [{ type: "text", text: "A request" }],
           timestamp: 1,
@@ -46,33 +52,15 @@ describe("sampleModel", () => {
     expect(stream).toHaveBeenCalledOnce();
     const [sampledContext, options] = stream.mock.calls[0];
     expect(sampledContext).toEqual(context);
-    expect(sampledContext).not.toBe(context);
+    expect(sampledContext.messages[0]).not.toBe(context.messages[0]);
     expect(options).toMatchObject({
       reasoning: "high",
       serviceTier: "priority",
       maxTokens: 500,
       signal: controller.signal,
     });
-    expect(options.sessionId).toMatch(/^sample-/);
+    expect(options.sessionId).toEqual(expect.any(String));
     expect(cleanupSession).toHaveBeenCalledWith(options.sessionId);
-  });
-
-  it("projects system metadata out of isolated samples without mutating input", async () => {
-    const stream = vi.fn(() => createResultStream(fauxAssistantMessage("done")));
-    const message = {
-      role: "system",
-      content: "instruction",
-      timestamp: 1,
-      metadata: { type: "instruction", version: 1 },
-    };
-    await sampleModel(
-      { model: { stream, cleanupSession: () => {} }, streamOptions: {} },
-      { context: { systemPrompt: "persona", messages: [message] }, options: {} },
-    );
-    expect(stream.mock.calls[0][0].messages).toEqual([
-      { role: "system", content: "instruction", timestamp: 1 },
-    ]);
-    expect(message.metadata).toEqual({ type: "instruction", version: 1 });
   });
 
   it("cleans up the isolated model session when sampling fails", async () => {
@@ -96,6 +84,6 @@ describe("sampleModel", () => {
     ).rejects.toBe(error);
 
     expect(cleanupSession).toHaveBeenCalledOnce();
-    expect(cleanupSession.mock.calls[0][0]).toMatch(/^sample-/);
+    expect(cleanupSession.mock.calls[0][0]).toEqual(expect.any(String));
   });
 });

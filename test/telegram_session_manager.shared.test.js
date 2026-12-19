@@ -12,9 +12,16 @@ import {
   buildToolRunPresentation,
   TOOL_UI_FACET_VERSION,
 } from "../dist/core/tools/presentation.js";
-import { mainAgent, SESSION_PROTOCOL_VERSION } from "../dist/protocol/session_protocol.js";
+import {
+  applySessionBatch,
+  mainAgent,
+  SESSION_PROTOCOL_VERSION,
+} from "../dist/protocol/session_protocol.js";
 import { TauSessionProtocolResponseError } from "../dist/transport/errors.js";
-import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
+import {
+  createProtocolConfig,
+  createProtocolSnapshot,
+} from "./helpers/session_protocol_fixtures.js";
 
 function telegramUserText(text, ...configuredSystemMessages) {
   const configuredText =
@@ -50,46 +57,53 @@ function createClientHarness() {
   function publish(state) {
     const previous = session.state;
     session.state = state;
-    eventListener?.(state, { previous, cause: { type: "resync" } });
+    eventListener?.(state, { previous, type: "resync" });
   }
-  function update(agent, shared = {}) {
-    publish({
-      ...session.state,
-      revision: session.state.revision + 1,
-      agents: { ...session.state.agents, [session.id]: { ...mainAgent(session.state), ...agent } },
-      ...shared,
+  function apply(...updates) {
+    const previous = session.state;
+    const events = updates.map((event) => ({
+      agentId: session.id,
+      timestamp: previous.revision,
+      ...event,
+    }));
+    session.state = applySessionBatch(previous, {
+      fromRevision: previous.revision,
+      toRevision: previous.revision + 1,
+      events,
     });
+    eventListener?.(session.state, { previous, type: "events", events });
   }
-  function finish(idleReason = { status: "completed" }) {
-    update({ lifecycle: "idle", idleReason });
+  function finish(reason = { status: "completed" }) {
+    apply({ type: "agent.idle", reason });
   }
-  function reply(message) {
-    const { messages } = mainAgent(session.state);
-    update({ messages: [...messages.filter((entry) => entry.id !== message.id), message] });
+  function reply({ id: messageId, message }, agentId = session.id) {
+    const { content, ...metadata } = message;
+    if (!session.state.agents[agentId].draft)
+      apply({ type: "assistant.started", agentId, messageId });
+    apply({ type: "assistant.completed", agentId, messageId, content, metadata });
   }
   function toolActivity(id, events) {
-    update({
-      facets: {
-        [id]: {
-          id,
-          subject: { type: "tool", id },
-          kind: "tau.tool-ui-events",
-          version: TOOL_UI_FACET_VERSION,
-          data: { events },
-        },
-      },
-    });
+    const state = structuredClone(session.state);
+    state.revision++;
+    mainAgent(state).facets[id] = {
+      id,
+      subject: { type: "tool", id },
+      kind: "tau.tool-ui-events",
+      version: TOOL_UI_FACET_VERSION,
+      data: { events },
+    };
+    publish(state);
   }
   const session = {
     id: "session-1",
-    send: vi.fn(async (_text, options) => {
+    send: vi.fn(async (text, { mode = "steer", clientKey }) => {
       const messageId = `host-message-${nextId++}`;
-      if (options.mode !== "record") {
-        update(
-          { lifecycle: "running", idleReason: null },
-          { clientKeys: { ...session.state.clientKeys, [options.clientKey]: messageId } },
-        );
-      }
+      const start = mode !== "record" && mainAgent(session.state).lifecycle === "idle";
+      apply(
+        { type: "input.accepted", messageId, mode, content: [{ type: "text", text }], clientKey },
+        ...(start ? [{ type: "agent.started" }] : []),
+        { type: "input.recorded", messageId },
+      );
       return { messageId };
     }),
     resolvePrompt: vi.fn(async (promptId) => ({ promptId, text: "Saved prompt body" })),
@@ -143,7 +157,7 @@ function createClientHarness() {
     session,
     finish,
     publish,
-    update,
+    apply,
     reply,
     toolActivity,
   };
@@ -152,8 +166,6 @@ function createClientHarness() {
 function createAssistantProtocolMessage(id, content, stopReason = "stop") {
   return {
     id,
-    state: "committed",
-    modelVisible: true,
     message: {
       role: "assistant",
       api: "openai-responses",
@@ -557,7 +569,7 @@ describe("telegram session manager", () => {
     try {
       const created = await manager.createSession({ projectId: "demo" });
       await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
-      harness.update({}, { unavailable: { [harness.session.id]: "missing model" } });
+      harness.apply({ type: "agent.availabilityChanged", reason: "missing model" });
       expect(manager.getSessionSnapshot(created.id)).toBe(harness.session.state);
       await expect(manager.sendMessage(created.id, "task")).rejects.toMatchObject({
         code: "not_ready",
@@ -1123,16 +1135,25 @@ describe("telegram session manager", () => {
         sessionId: "session-1",
         revision: 1,
         executionEnvironment: { kind: "local", cwd: workspacePath, home: tempRoot },
-        historyEntries: [
+        windows: [
           {
-            id: "recovered-assistant",
-            message: {
-              role: "assistant",
-              provider: "openai",
-              model: "gpt-5.5",
-              stopReason: "stop",
-              content: [{ type: "text", text: "already delivered" }],
-            },
+            entries: [
+              createAssistantProtocolMessage("recovered-assistant", [
+                { type: "text", text: "already delivered" },
+              ]),
+            ],
+          },
+          {
+            entries: [
+              {
+                id: "handoff",
+                message: {
+                  role: "user",
+                  timestamp: 1,
+                  content: [{ type: "text", text: "summary" }],
+                },
+              },
+            ],
           },
         ],
         timeline: [
@@ -1145,9 +1166,9 @@ describe("telegram session manager", () => {
             type: "notice",
             id: "recovered-warning",
             notice: {
+              kind: "historyUnavailable",
               severity: "warn",
               title: "already delivered warning",
-              subject: { type: "session" },
             },
           },
         ],
@@ -1187,7 +1208,7 @@ describe("telegram session manager", () => {
         ),
       ).toEqual([]);
 
-      recoveredClientHarness.publish({ ...recoveredSnapshot, revision: 2 });
+      recoveredClientHarness.publish({ ...structuredClone(recoveredSnapshot), revision: 2 });
       expect(
         recoveredEvents.filter(
           (event) => event.type === "session-notice" || event.type === "session-progress",
@@ -1347,7 +1368,7 @@ describe("telegram session manager", () => {
     const created = await manager.createSession({ projectId: "demo" });
     await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
     try {
-      harness.update({ lifecycle: "running" });
+      harness.apply({ type: "agent.started" });
       expect(manager.getSession(created.id).state).toBe("running");
       expect((await manager.interruptSession(created.id)).interrupted).toBe(true);
       expect(harness.session.interrupt).toHaveBeenCalledTimes(1);
@@ -1376,6 +1397,69 @@ describe("telegram session manager", () => {
     }
   });
 
+  it("delivers only main replies and warnings once across compaction and resync", async () => {
+    const harness = createClientHarness();
+    const manager = createDemoSessionManager(harness);
+    const events = [];
+    manager.onEvent((event) => events.push(event));
+    const { created } = await startRunningSession(manager);
+    try {
+      harness.apply(
+        {
+          type: "agent.created",
+          agentId: "worker",
+          parentId: harness.session.id,
+          title: "research",
+          config: createProtocolConfig({ settings: { notifications: false } }),
+        },
+        { type: "agent.started", agentId: "worker" },
+      );
+      harness.reply(
+        createAssistantProtocolMessage("private", [{ type: "text", text: "worker reply" }]),
+        "worker",
+      );
+      harness.apply(
+        { type: "agent.idle", agentId: "worker", reason: { status: "completed" } },
+        {
+          type: "notification.recorded",
+          messageId: "injected",
+          content: [{ type: "text", text: "notification" }],
+          titles: ["worker completed"],
+          omitted: 0,
+        },
+        {
+          type: "notice.recorded",
+          kind: "historyUnavailable",
+          noticeId: "warning",
+          severity: "warn",
+          title: "history unavailable",
+          content: ["private details"],
+        },
+      );
+      expect(manager.getSession(created.id).state).toBe("running");
+      harness.reply(createAssistantProtocolMessage("main", [{ type: "text", text: "main reply" }]));
+      harness.finish();
+      await waitFor(() => manager.getSession(created.id).state === "waiting-input");
+      harness.apply({
+        type: "context.compacted",
+        throughMessageId: "main",
+        messageId: "handoff",
+        content: [{ type: "text", text: "summary" }],
+      });
+      harness.publish(structuredClone(harness.session.state));
+      expect(assistantProgressTexts(events)).toEqual(["main reply"]);
+      expect(events.filter((event) => event.type === "session-response-completed")).toHaveLength(1);
+      expect(events.filter((event) => event.type === "session-notice")).toEqual([
+        expect.objectContaining({
+          severity: "warn",
+          text: expect.not.stringContaining("private details"),
+        }),
+      ]);
+    } finally {
+      await manager.close();
+    }
+  });
+
   it("emits committed tool-use assistant preambles without streaming draft text", async () => {
     const clientHarness = createClientHarness();
     const manager = createDemoSessionManager(clientHarness);
@@ -1385,25 +1469,65 @@ describe("telegram session manager", () => {
     });
     const { created, sendPromise } = await startRunningSession(manager);
 
-    clientHarness.reply({
-      id: "assistant-1",
-      state: "draft",
-      modelVisible: false,
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "streaming draft" }],
-        timestamp: 0,
+    const call = {
+      type: "toolCall",
+      id: "tool-1",
+      name: "bash",
+      arguments: { command: "npm test" },
+    };
+    clientHarness.apply(
+      { type: "assistant.started", messageId: "assistant-1" },
+      { type: "assistant.preview", messageId: "assistant-1", text: { append: "streaming draft" } },
+    );
+    clientHarness.publish(structuredClone(clientHarness.session.state));
+    clientHarness.apply(
+      {
+        type: "assistant.textCompleted",
+        messageId: "assistant-1",
+        contentIndex: 0,
+        block: { type: "text", text: "I’ll inspect that now." },
       },
-    });
+      { type: "tool.called", messageId: "assistant-1", contentIndex: 1, call },
+      { type: "tool.started", toolCallId: call.id },
+      {
+        type: "tool.activity",
+        activity: {
+          type: "bash_started",
+          toolCallId: call.id,
+          command: call.arguments.command,
+          presentation: buildToolRunPresentation({
+            toolName: call.name,
+            subject: call.arguments.command,
+          }),
+        },
+      },
+    );
+    expect(assistantProgressTexts(events)).toEqual([]);
+    expect(events.filter((event) => event.progress?.type === "bash-command")).toHaveLength(1);
     clientHarness.reply(
       createAssistantProtocolMessage(
         "assistant-1",
         [
-          { type: "text", text: "I’ll inspect that now." },
-          { type: "toolCall", id: "tool-1", name: "bash", arguments: { command: "npm test" } },
+          { type: "reference", contentIndex: 0 },
+          { type: "reference", contentIndex: 1 },
         ],
         "toolUse",
       ),
+    );
+    clientHarness.apply(
+      {
+        type: "tool.completed",
+        outcome: "succeeded",
+        result: {
+          role: "toolResult",
+          toolCallId: call.id,
+          toolName: call.name,
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+          timestamp: 2,
+        },
+      },
+      { type: "tool.recorded", messageId: "tool-result", toolCallId: call.id },
     );
     clientHarness.reply(
       createAssistantProtocolMessage("assistant-2", [{ type: "text", text: "final answer" }]),

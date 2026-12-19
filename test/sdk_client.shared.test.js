@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  createSessionProtocolDeltaMessage,
+  createSessionProtocolSubagentActivitiesMessage,
+  currentEntries,
   mainAgent,
   SESSION_PROTOCOL_METHODS,
   SESSION_PROTOCOL_VERSION,
@@ -10,7 +13,7 @@ import {
   TauTransportError,
 } from "../dist/sdk/index.js";
 import {
-  createProtocolBootstrap,
+  createProtocolConfig,
   createProtocolExecResult,
   createProtocolImage,
   createProtocolSnapshot,
@@ -24,53 +27,27 @@ function createReadyMessage() {
   };
 }
 
-const bootstrap = createProtocolBootstrap();
-
 function describeClientTool(toolName, subject = toolName) {
   return { subject };
 }
 
-const localCreateInput = {
-  executionEnvironment: { kind: "local", cwd: "/repo" },
-  attributes: { source: "test" },
-};
-
-function createSnapshot(sessionId) {
-  return createProtocolSnapshot({
-    sessionId,
-    bootstrap,
-  });
-}
-
-function createNoticeDelta(sessionId, revision, text) {
-  return {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.delta",
+function createDelta(sessionId, revision, ...events) {
+  return createSessionProtocolDeltaMessage({
     sessionId,
     fromRevision: revision,
     toRevision: revision + 1,
-    cause: { type: "notice" },
-    changes: [
-      {
-        type: "notice",
-        agentId: sessionId,
-        item: {
-          type: "notice",
-          id: `notice-${revision}`,
-          sequence: revision,
-          createdAt: revision,
-          notice: {
-            kind: "tau.test.notice",
-            version: 1,
-            severity: "info",
-            subject: { type: "session" },
-            presentation: { title: text },
-            data: {},
-          },
-        },
-      },
-    ],
-  };
+    events: events.map((event) => ({ agentId: sessionId, timestamp: revision, ...event })),
+  });
+}
+
+function createRecordDelta(sessionId, revision, text) {
+  const messageId = `m${revision}`;
+  return createDelta(
+    sessionId,
+    revision,
+    { type: "input.accepted", mode: "record", messageId, content: [{ type: "text", text }] },
+    { type: "input.recorded", messageId },
+  );
 }
 
 class FakeSessionProtocolTransport {
@@ -92,14 +69,11 @@ class FakeSessionProtocolTransport {
         case "session.observe":
           return createObserveResult(params.sessionId);
         case "session.snapshot":
-          return createSnapshot(params.sessionId);
+          return createProtocolSnapshot({ sessionId: params.sessionId });
         case "session.setReasoning":
           return {
             revision: 2,
-            settings: {
-              personaId: bootstrap.persona.id,
-              reasoning: params.reasoning,
-            },
+            settings: createProtocolConfig({ settings: { reasoning: params.reasoning } }).settings,
           };
         case "session.resolvePrompt":
           return { promptId: params.promptId, text: `prompt body for ${params.promptId}` };
@@ -230,17 +204,11 @@ class FakeSessionProtocolTransport {
   }
 }
 
-function createSubagentActivitiesMessage(sessionId, revision, changes) {
-  return {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.subagentActivities",
-    sessionId,
-    revision,
-    changes,
-  };
+function createSubagentActivitiesMessage(sessionId, revision, events) {
+  return createSessionProtocolSubagentActivitiesMessage({ sessionId, revision, events });
 }
 
-function createObserveResult(sessionId, snapshot = createSnapshot(sessionId)) {
+function createObserveResult(sessionId, snapshot = createProtocolSnapshot({ sessionId })) {
   return {
     snapshot,
     subagentActivities: { revision: 1, agents: {} },
@@ -448,7 +416,7 @@ describe("sdk_client", () => {
     const activity = { runRevision: 1, activities: [{ type: "assistant", text: "working" }] };
     transport.onRequest = (method) => {
       if (method === "session.observe") {
-        transport.emitDelta(createNoticeDelta(id, 1, "early"));
+        transport.emitDelta(createRecordDelta(id, 1, "early"));
         transport.emitSubagentActivities(
           createSubagentActivitiesMessage(id, 2, [
             { type: "agent.set", agentId: "worker", state: activity },
@@ -462,17 +430,18 @@ describe("sdk_client", () => {
     expect(first.revision).toBe(2);
     const changes = vi.fn();
     const stop = session.subscribe(changes);
-    transport.emitDelta(createNoticeDelta("other", 2, "unrelated"));
-    transport.emitDelta(createNoticeDelta(id, 1, "stale"));
-    transport.emitDelta(createNoticeDelta(id, 2, "new"));
+    transport.emitDelta(createRecordDelta("other", 2, "unrelated"));
+    transport.emitDelta(createRecordDelta(id, 1, "stale"));
+    const next = createRecordDelta(id, 2, "new");
+    transport.emitDelta(next);
     expect(changes.mock.calls).toEqual([
       [first, null],
-      [session.state, { previous: first, cause: { type: "notice" } }],
+      [session.state, { previous: first, type: "events", events: next.events }],
     ]);
     expect(mainAgent(first).timeline.items).toHaveLength(1);
     stop();
     for (let revision = 3; revision < 100; revision++)
-      transport.emitDelta(createNoticeDelta(id, revision, "more"));
+      transport.emitDelta(createRecordDelta(id, revision, "more"));
     const late = vi.fn();
     session.subscribe(late);
     expect(late).toHaveBeenCalledExactlyOnceWith(session.state, null);
@@ -574,11 +543,8 @@ describe("sdk_client", () => {
     const client = await createTauSdkClientFromTransport(transport);
     const session = await client.sessions.observe("session-1");
     await expect(session.waitForIdle()).resolves.toBeNull();
-    const publish = (change) => {
-      const delta = createNoticeDelta(session.id, session.state.revision, "");
-      delta.changes = [{ agentId: session.id, ...change }];
-      transport.emitDelta(delta);
-    };
+    const publish = (event) =>
+      transport.emitDelta(createDelta(session.id, session.state.revision, event));
     publish({ type: "agent.started" });
     const waiting = [session.waitForIdle(), session.waitForIdle()];
     const reason = { status: "blocked", message: "compaction failed" };
@@ -613,20 +579,21 @@ describe("sdk_client", () => {
     const listener = vi.fn();
     session.subscribe(listener);
     const before = session.state;
-    transport.emitDelta(createNoticeDelta(session.id, 5, "gap"));
+    transport.emitDelta(createRecordDelta(session.id, 5, "gap"));
     const idle = session.waitForIdle();
-    transport.emitDelta(createNoticeDelta(session.id, 6, "concurrent"));
-    const done = createNoticeDelta(session.id, 7, "");
+    transport.emitDelta(createRecordDelta(session.id, 6, "concurrent"));
     const reason = { status: "interrupted" };
-    done.changes = [{ type: "agent.idle", agentId: session.id, reason }];
-    transport.emitDelta(done);
+    transport.emitDelta(createDelta(session.id, 7, { type: "agent.idle", reason }));
     repair.resolve(createProtocolSnapshot({ revision: 6, lifecycle: "running" }));
     expect(await idle).toEqual(reason);
     expect(session.state.revision).toBe(8);
-    expect(mainAgent(session.state).timeline.items.at(-1).id).toBe("notice-6");
+    expect(currentEntries(mainAgent(session.state)).at(-1)).toMatchObject({
+      id: "m6",
+      message: { role: "user", content: [{ type: "text", text: "concurrent" }] },
+    });
     expect(listener.mock.calls).toEqual([
       [before, null],
-      [session.state, { previous: before, cause: { type: "resync" } }],
+      [session.state, { previous: before, type: "resync" }],
     ]);
     expect(transport.requests.map((request) => request.method)).toEqual([
       "session.observe",
@@ -641,7 +608,7 @@ describe("sdk_client", () => {
     const session = await client.sessions.observe("session-1");
     const failed = vi.fn();
     session.subscribe(vi.fn(), failed);
-    transport.emitDelta(createNoticeDelta(session.id, 5, "gap"));
+    transport.emitDelta(createRecordDelta(session.id, 5, "gap"));
     await expect(session.waitForIdle()).rejects.toBeInstanceOf(TauSessionClientError);
     expect(failed).toHaveBeenCalledTimes(1);
     expect(transport.listeners.size).toBe(0);

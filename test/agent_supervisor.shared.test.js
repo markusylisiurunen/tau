@@ -17,6 +17,9 @@ import { CodeJobRegistry } from "../dist/core/tools/code_jobs.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
 import { ModelRuntime } from "../dist/core/utils/model_stream.js";
 import { ClientToolBroker } from "../dist/host/client_tool_broker.js";
+import { pendingUserText } from "../dist/protocol/session_protocol.js";
+import { savedWorker } from "./helpers/saved_worker.js";
+import { createProtocolConfig } from "./helpers/session_protocol_fixtures.js";
 
 function createAssistant(text, options = {}) {
   const model = personas[0].model;
@@ -53,18 +56,27 @@ function createStream(message, gate) {
 }
 
 function createSpawnOptions(overrides = {}) {
+  const { policy, settings } = createProtocolConfig({
+    settings: {
+      personaId: "parent-persona",
+      reasoning: "medium",
+      effectiveAutoCompactThresholdTokens: 80000,
+      notifications: false,
+    },
+    policy: { defaultAutoCompactThresholdTokens: 80000 },
+  });
+  const mcp = new McpManager();
   return {
     parentId: "main",
     notifyOnCompletion: false,
     launchEpoch: 0,
     runtimeConfig: {
       kind: "native",
-      systemPrompt: "child system",
-      autoCompactThresholdTokens: 80000,
-      description: "child",
+      base: { shared: "child system", environment: "child context" },
       workingDirectory: "/repo",
       model: personas[0].model,
-      settings: { reasoning: "medium" },
+      settings,
+      policy,
     },
     prompt: "do work",
     title: "child task",
@@ -72,7 +84,7 @@ function createSpawnOptions(overrides = {}) {
     backend: createLocalToolExecutionBackend(),
     jobs: new AgentJobRegistry(),
     history: {},
-    mcp: new McpManager(),
+    mcp: () => mcp,
     agents: { persona: personas[0] },
     personaId: "parent-persona",
     ...overrides,
@@ -139,10 +151,11 @@ describe("AgentSupervisor", () => {
 
   it("reopens saved workers idle from their own conversation", async () => {
     const store = createMemorySubagentStateStore();
+    const events = [];
     const options = {
       store,
       mainAgentId: "main",
-      onEvent: () => {},
+      onEvent: (event) => events.push(event),
       onCompletion: () => {},
       recordUsage: () => {},
     };
@@ -151,7 +164,7 @@ describe("AgentSupervisor", () => {
     getRecord(supervisor, done.id).runtime.agent.spec.model.stream = () =>
       createStream(createAssistant("first answer"));
     await supervisor.waitForAgents([done.id]);
-    const saved = [supervisor.getSnapshot(done.id)];
+    const saved = [savedWorker(events, done.id)];
     saved.push({ ...saved[0], id: "missing" });
     supervisor.dispose();
 
@@ -161,11 +174,14 @@ describe("AgentSupervisor", () => {
       ...launch,
       ...launch.agents,
       cwd: "/repo",
-      subagentSystemPrompt: "child system",
+      parentPrompt: { shared: "current system", environment: "current context" },
+      includeAgentContext: true,
       autoCompactThresholdTokens: 80000,
+      defaultAutoCompactThresholdTokens: null,
       modelResolver: () => personas[0].model,
     };
     const { unavailable, modelContextKeys } = await reopened.restore(agents, saved, {
+      resolveRestoredModel: agents.modelResolver,
       notifyOnCompletion: true,
     });
     expect(Object.keys(unavailable)).toEqual(["missing"]);
@@ -180,6 +196,9 @@ describe("AgentSupervisor", () => {
     await expect(reopened.getLastResponse(done.id)).resolves.toBe("first answer");
 
     const record = getRecord(reopened, done.id);
+    expect(record.runtime.agentConfig.prompt).toEqual(saved[0].prompt);
+    expect(record.runtime.agentConfig.settings).toEqual(saved[0].settings);
+    expect(record.runtime.agentConfig.policy).toEqual(saved[0].policy);
     record.runtime.agent.spec.model.stream = () => createStream(createAssistant("second answer"));
     await reopened.sendInput({ id: done.id, prompt: "continue", mode: "queue" });
     await reopened.waitForAgents([done.id]);
@@ -193,10 +212,11 @@ describe("AgentSupervisor", () => {
 
   it("keeps native history readable and other workers runnable when a directory is unavailable", async () => {
     const store = createMemorySubagentStateStore();
+    const events = [];
     const options = {
       store,
       mainAgentId: "main",
-      onEvent: () => {},
+      onEvent: (event) => events.push(event),
       onCompletion: () => {},
       recordUsage: () => {},
     };
@@ -212,18 +232,21 @@ describe("AgentSupervisor", () => {
     getRecord(supervisor, nested.id).runtime.agent.spec.model.stream = () =>
       createStream(createAssistant("nested reply"));
     await supervisor.waitForIdle();
-    const saved = [supervisor.getSnapshot(elsewhere.id), supervisor.getSnapshot(nested.id)];
+    const saved = [savedWorker(events, nested.id), savedWorker(events, elsewhere.id)];
     supervisor.dispose();
     const agents = {
       ...spawnOptions,
       ...spawnOptions.agents,
       cwd: "/repo",
-      subagentSystemPrompt: "child system",
+      parentPrompt: { shared: "current system", environment: "current context" },
+      includeAgentContext: true,
       autoCompactThresholdTokens: 80000,
+      defaultAutoCompactThresholdTokens: null,
       modelResolver: () => personas[0].model,
     };
     const reopened = new AgentSupervisor(options);
     const { unavailable } = await reopened.restore(agents, saved, {
+      resolveRestoredModel: agents.modelResolver,
       notifyOnCompletion: false,
     });
     expect(Object.keys(unavailable)).toEqual([elsewhere.id]);
@@ -265,9 +288,10 @@ describe("AgentSupervisor", () => {
     const supervisor = new AgentSupervisor({
       store: createMemorySubagentStateStore(),
       mainAgentId: "main",
+      recordUsage: () => {},
       onEvent: () => {},
     });
-    const mcp = { available: true, listServers: vi.fn(() => [{ name: "host" }]) };
+    let mcp = { listServers: vi.fn(() => [{ name: "host" }]) };
     try {
       const spawned = supervisor.spawn(
         createSpawnOptions({
@@ -276,30 +300,35 @@ describe("AgentSupervisor", () => {
             workingDirectory: "/repo/alternate",
           },
           config: { mcpServers: { target: { type: "stdio", command: "must-not-run" } } },
-          mcp,
+          mcp: () => mcp,
         }),
       );
 
-      const tool = getRecord(supervisor, spawned.id).runtime.agent.spec.tools.get("code");
-      const result = await tool.execute(
-        {
-          id: "mcp-call",
-          name: "code",
-          arguments: {
-            timeout: 10_000,
-            code: "import * as mcp from '@tau/mcp'; import { printText } from '@tau/core'; printText(JSON.stringify(await mcp.listServers()))",
+      const { agent } = getRecord(supervisor, spawned.id).runtime;
+      agent.spec.model.stream = () => createStream(createAssistant("done"));
+      await supervisor.waitForIdle();
+      const tool = agent.spec.tools.get("code");
+      const listServers = () =>
+        tool.execute(
+          {
+            id: "mcp-call",
+            name: "code",
+            arguments: {
+              timeout: 10_000,
+              code: "import * as mcp from '@tau/mcp'; import { printText } from '@tau/core'; printText(JSON.stringify(await mcp.listServers()))",
+            },
           },
-        },
-        {
-          agentId: spawned.id,
-          turnId: "turn",
-          signal: new AbortController().signal,
-          emitActivity: async () => {},
-        },
-      );
-      expect(result.outcome).toBe("succeeded");
-      expect(JSON.parse(result.content[0].text)).toEqual([{ name: "host" }]);
+          {
+            agentId: spawned.id,
+            turnId: "turn",
+            signal: new AbortController().signal,
+            emitActivity: async () => {},
+          },
+        );
+      expect(JSON.parse((await listServers()).content[0].text)).toEqual([{ name: "host" }]);
       expect(mcp.listServers).toHaveBeenCalledOnce();
+      mcp = { listServers: vi.fn(() => [{ name: "reloaded" }]) };
+      expect(JSON.parse((await listServers()).content[0].text)).toEqual([{ name: "reloaded" }]);
     } finally {
       supervisor.dispose();
     }
@@ -342,13 +371,16 @@ describe("AgentSupervisor", () => {
         cwd: "/repo",
         config: {},
         persona: personas[0],
-        subagentSystemPrompt: "child system",
+        parentPrompt: { shared: "current system", environment: "current context" },
+        includeAgentContext: true,
+        autoCompactThresholdTokens: null,
+        defaultAutoCompactThresholdTokens: null,
         modelResolver: () => undefined,
         supervisor,
         bashJobs: new BashJobRegistry(),
         codeJobs: new CodeJobRegistry(),
         history: {},
-        mcp: new McpManager(),
+        mcp: () => new McpManager(),
         capabilities: mainAgentCapabilities({ notifications: true, config: {} }),
         clientTools: () => broker.getToolDefinitions("parent-session"),
       });
@@ -393,8 +425,8 @@ describe("AgentSupervisor", () => {
       mainAgentId: "main",
       onEvent: async (event) => {
         if (
-          event.input?.text === "rejected" ||
-          event.state.pendingInput?.some(({ text }) => text === "rejected")
+          (event.input && pendingUserText(event.input) === "rejected") ||
+          event.state.pendingInput?.some((input) => pendingUserText(input) === "rejected")
         )
           throw new Error("save failed");
       },
@@ -620,7 +652,7 @@ it("isolates main and sibling jobs while retaining child jobs across follow-ups"
     bashJobs: mainJobs.bashJobs,
     codeJobs: mainJobs.codeJobs,
     history: {},
-    mcp: new McpManager(),
+    mcp: () => new McpManager(),
     notifications: new NotificationInbox(),
     capabilities: workerCapabilities({ delegation: unavailable("test"), config: {} }),
   });
@@ -763,7 +795,7 @@ describe("worker conversation scheduling", () => {
     await supervisor.sendInput({ id: record.id, prompt: "change focus", mode: "steer" });
     release();
     await supervisor.waitForAgents([record.id]);
-    expect(record.run.response).toBe("steered answer");
+    await expect(supervisor.getLastResponse(record.id)).resolves.toBe("steered answer");
     expect(
       (
         await supervisor.readTrace(record.id, { type: "trace", options: { kinds: ["input"] } })
@@ -791,8 +823,10 @@ describe("worker conversation scheduling", () => {
       const { agent } = getRecord(supervisor, id).runtime;
       agent.spec.model.stream = vi.fn(() => ({
         async *[Symbol.asyncIterator]() {
-          yield { type: "text_end", contentIndex: 0, content: "first" };
-          yield { type: "text_end", contentIndex: 1, content: " second" };
+          const partial = createAssistant("first");
+          yield { type: "text_end", contentIndex: 0, content: "first", partial };
+          partial.content.push({ type: "text", text: " second", textSignature: "sig" });
+          yield { type: "text_end", contentIndex: 1, content: " second", partial };
           await stream.promise;
           throw new Error("provider failed");
         },
@@ -803,8 +837,11 @@ describe("worker conversation scheduling", () => {
       const drafts = events.filter(({ type }) => type === "assistant_partial");
       expect(drafts.map(({ snapshot }) => snapshot.text)).toEqual(["first", "first second"]);
       expect(
-        events.filter(({ type }) => type === "assistant_text_completed").map(({ text }) => text),
-      ).toEqual(["first", " second"]);
+        events.filter(({ type }) => type === "assistant_text_completed").map(({ block }) => block),
+      ).toEqual([
+        { type: "text", text: "first" },
+        { type: "text", text: " second", textSignature: "sig" },
+      ]);
       const sent = supervisor
         .scope("main")
         .sendInput({ id, mode: "queue", prompt: "remember this" });
@@ -913,11 +950,14 @@ it("cancels a background program’s wait without stopping its worker", async ()
       cwd: "/repo",
       config: {},
       persona: personas[0],
-      subagentSystemPrompt: "child system",
+      parentPrompt: { shared: "current system", environment: "current context" },
+      includeAgentContext: true,
+      autoCompactThresholdTokens: null,
+      defaultAutoCompactThresholdTokens: null,
       modelResolver: () => undefined,
       supervisor,
       history: {},
-      mcp: new McpManager(),
+      mcp: () => new McpManager(),
       capabilities: mainAgentCapabilities({ notifications: true, config: {} }),
     });
     const tool = registry.get("code");
@@ -969,9 +1009,12 @@ describe("nested supervision", () => {
         jobs: options.jobs,
         config: options.config,
         persona: personas[0],
-        autoCompactThresholdTokens: options.runtimeConfig.autoCompactThresholdTokens,
+        autoCompactThresholdTokens: options.runtimeConfig.settings.autoCompactThresholdTokens,
+        defaultAutoCompactThresholdTokens:
+          options.runtimeConfig.policy.defaultAutoCompactThresholdTokens,
         modelResolver: () => undefined,
-        subagentSystemPrompt: options.runtimeConfig.systemPrompt,
+        parentPrompt: options.runtimeConfig.base,
+        includeAgentContext: true,
         history: {},
         mcp: options.mcp,
         cwd: options.runtimeConfig.workingDirectory,

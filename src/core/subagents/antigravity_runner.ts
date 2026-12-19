@@ -206,7 +206,7 @@ export async function runAntigravity(
       const messageId =
         typeof update.messageId === "string" && update.messageId
           ? update.messageId
-          : (currentAssistant?.id ?? `assistant-${randomUUID()}`);
+          : (currentAssistant?.id ?? randomUUID());
       if (currentAssistant && currentAssistant.id !== messageId) flushAssistant();
       if (!currentAssistant) currentAssistant = { id: messageId, text };
       else currentAssistant.text += text;

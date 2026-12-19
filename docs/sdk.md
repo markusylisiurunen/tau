@@ -29,7 +29,9 @@ try {
 
 `cwd` must be an absolute path in the execution environment, which can also be `{ kind: "fly-sprite", spriteName, cwd }`.
 
-`send` returns when Tau has saved the input. `waitForIdle()` waits for the main agent to stop, even if subagents keep working. It returns `{ status: "completed" | "interrupted" }`, `{ status: "failed" | "blocked", message: string }`, or `null` before any work has run. The reason applies to the agent, not to an individual message.
+`send` returns when Tau has saved the input. `waitForIdle()` reports why the main agent stopped, not the outcome of an individual message. It returns `null` before the first run. Otherwise `reason.status` is `completed`, `interrupted`, `failed` or `blocked`. Failures and blocks include a `message`.
+
+Workers can still be running when `waitForIdle()` resolves. [`reload()`](sessions.md#reload) requires all agents to be idle.
 
 ## Choose a client
 
@@ -62,7 +64,7 @@ The in-process client accepts `persona`, `reasoning`, `noAgentContextFiles`, `re
 const result = await session.exec("git status --short", { timeoutMs: 10_000 });
 ```
 
-`sample` runs a standalone model call with the session's model and only the context you pass, and it never changes the session. Ephemeral contexts run separate agent threads that are not saved, for side tasks such as answering a question about a diff.
+`sample` runs a standalone call with the main agent's model and only the context you pass, and it never changes the session. Ephemeral contexts run separate agent threads that are not saved, for side tasks such as answering a question about a diff.
 
 `session.send(text)` steers the agent before its next model call. Use `{ mode: "queue" }` to wait until the agent would otherwise stop. Both start work when idle. `{ mode: "record" }` adds text without starting work.
 
@@ -78,17 +80,22 @@ import { mainAgent } from "@markusylisiurunen/tau/sdk";
 const session = await client.sessions.observe(id);
 const stop = session.subscribe((state, change) => {
   const main = mainAgent(state);
-  console.log(main.lifecycle, main.pendingUserMessages.messages);
+  console.log(main.lifecycle, main.settings, change?.type);
 });
 ```
 
-`change` is `null` at subscription, then contains `previous` and `cause`. Pass a second callback to `subscribe` to handle a lost connection or failed resync. `state.unavailable[agentId]` explains why an agent cannot run. You can still read its messages.
+`change` is `null` at subscription. Later calls include `previous` and a `type`:
+
+- `"events"`: `change.events` is the ordered batch that produced `state`.
+- `"resync"`: the SDK replaced the snapshot after a gap. Rebuild your view from `state` because events may be missing.
+
+Pass a second callback to `subscribe` to handle a lost connection or failed resync. `state.unavailable[agentId]` explains why an agent cannot run.
 
 Calling `stop()` removes just that listener. Observing the same ID twice on one client returns the same session, so `unobserve()` ends both observations.
 
-`onSubagentActivities` sends the current activity state and each update. `onEphemeral` carries live notices that are not guaranteed to arrive.
+`onSubagentActivities` sends the current activity state and each update. `onEphemeral` carries temporary feedback and thread updates that can be missed.
 
-Before showing user text from a snapshot, use `getTauUserDisplayText`, which removes Tau metadata and hidden `<system>` blocks.
+For [display](session-protocol.md#session-state), use `getTauUserDisplayText` to hide leading `<system>` blocks in user text.
 
 ## Provide client tools
 

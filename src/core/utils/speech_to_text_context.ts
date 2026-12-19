@@ -1,5 +1,5 @@
-import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
-import type { SessionProtocolAgent } from "../../protocol/session_protocol.js";
+import { allEntries, type SessionProtocolNativeAgent } from "../../protocol/session_protocol.js";
+import { isModelMessage } from "../session/transcript.js";
 import { extractAssistantText, extractUserText } from "./messages.js";
 import { truncateForTokens } from "./truncate.js";
 
@@ -15,36 +15,30 @@ export type SpeechToTextContext = {
   messages: SpeechToTextContextMessage[];
 };
 
-export function collectSpeechToTextContext(agent: SessionProtocolAgent): SpeechToTextContext {
-  const startIndex = findContextStartIndex(agent);
-  if (startIndex === undefined) {
-    return { messages: [] };
+export function collectSpeechToTextContext(agent: SessionProtocolNativeAgent): SpeechToTextContext {
+  const entries = allEntries(agent);
+  let turns = 0;
+  let start = entries.length;
+  for (let index = entries.length - 1; index >= 0; index--) {
+    if (entries[index]!.message.role !== "user") continue;
+    start = index;
+    if (++turns === MAX_SPEECH_TO_TEXT_CONTEXT_TURNS) break;
   }
 
   const messages: SpeechToTextContextMessage[] = [];
-  for (let index = startIndex; index < agent.messages.length; index += 1) {
-    const entry = agent.messages[index];
-    if (entry?.state !== "committed") {
-      continue;
-    }
-
-    const message = entry.message;
+  for (const { message } of entries.slice(start)) {
     if (message.role === "user") {
-      const text = truncateContextMessage(extractUserText(message as Message));
-      if (text) {
-        messages.push({ role: "user", text });
-      }
-      continue;
-    }
-
-    if (message.role === "assistant" && isAssistantFinalResponse(message as AssistantMessage)) {
-      const text = truncateContextMessage(extractAssistantText(message as AssistantMessage));
-      if (text) {
-        messages.push({ role: "assistant", text });
-      }
+      const text = truncateContextMessage(extractUserText(message));
+      if (text) messages.push({ role: "user", text });
+    } else if (
+      message.role === "assistant" &&
+      isModelMessage(message) &&
+      !message.content.some((part) => part.type === "toolCall")
+    ) {
+      const text = truncateContextMessage(extractAssistantText(message));
+      if (text) messages.push({ role: "assistant", text });
     }
   }
-
   return { messages };
 }
 
@@ -67,32 +61,6 @@ export function formatSpeechToTextContext(context: SpeechToTextContext | undefin
 
 function escapeXml(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-function findContextStartIndex(agent: SessionProtocolAgent): number | undefined {
-  let turns = 0;
-
-  for (let index = agent.messages.length - 1; index >= 0; index -= 1) {
-    const entry = agent.messages[index];
-    if (entry?.state !== "committed" || entry.message.role !== "user") {
-      continue;
-    }
-
-    turns += 1;
-    if (turns >= MAX_SPEECH_TO_TEXT_CONTEXT_TURNS) {
-      return index;
-    }
-  }
-
-  return turns > 0
-    ? agent.messages.findIndex(
-        (entry) => entry.state === "committed" && entry.message.role === "user",
-      )
-    : undefined;
-}
-
-function isAssistantFinalResponse(message: AssistantMessage): boolean {
-  return message.content.every((part) => part.type !== "toolCall");
 }
 
 function truncateContextMessage(text: string): string {

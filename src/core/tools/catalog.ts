@@ -8,7 +8,7 @@ import type { ModelResolver } from "../models/catalog.js";
 import { Transcript } from "../session/transcript.js";
 import { AgentSupervisor } from "../subagents/agent_supervisor.js";
 import { createMemorySubagentStateStore } from "../subagents/state_store.js";
-import type { ResolveSubagentPrompt } from "../subagents/types.js";
+import type { InheritedPrompt, ResolveSubagentPrompt } from "../subagents/types.js";
 import type { Persona } from "../types.js";
 import { AgentJobRegistry } from "./agent_jobs.js";
 import { createJobToolDefinitions } from "./background_jobs.js";
@@ -33,7 +33,7 @@ export type AgentToolsOptions = {
   codeJobs: CodeJobRegistry;
   history: HistoryQuery;
   transcript: () => Transcript;
-  mcp: McpManager;
+  mcp: () => McpManager;
   /** The agent's own inbox, which is empty for agents nothing notifies. */
   notifications: NotificationInbox;
   capabilities: AgentCapabilities;
@@ -75,14 +75,17 @@ export const ToolCatalog = {
     history: HistoryQuery;
   }): ToolRegistry {
     const jobs = new AgentJobRegistry();
+    const mcp = new McpManager(options.config.mcpServers);
     return this.createSessionRegistry({
       ...options,
       transcript: () => new Transcript(),
       jobs,
       ...jobs.create(),
-      mcp: new McpManager(options.config.mcpServers),
-      subagentSystemPrompt: "",
-      autoCompactThresholdTokens: options.persona.autoCompactThresholdTokens ?? null,
+      mcp: () => mcp,
+      parentPrompt: { shared: options.persona.systemPrompt, environment: "" },
+      includeAgentContext: false,
+      autoCompactThresholdTokens: null,
+      defaultAutoCompactThresholdTokens: options.persona.autoCompactThresholdTokens ?? null,
       supervisor: new AgentSupervisor({
         store: createMemorySubagentStateStore(),
         mainAgentId: "main",
@@ -98,8 +101,10 @@ export const ToolCatalog = {
   createSessionRegistry(
     options: Omit<AgentToolsOptions, "agents"> & {
       persona: Persona;
-      subagentSystemPrompt: string;
+      parentPrompt: InheritedPrompt;
+      includeAgentContext: boolean;
       autoCompactThresholdTokens: number | null;
+      defaultAutoCompactThresholdTokens: number | null;
       modelResolver: ModelResolver;
       supervisor: AgentSupervisor;
       jobs: AgentJobRegistry;

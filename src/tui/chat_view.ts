@@ -77,6 +77,7 @@ export interface ChatView {
   updateMessage(id: string, model: ChatMessageModel): void;
   updateAssistantMessage(id: string, model: AssistantMessageModel): void;
   showFooterNotice(text: string, tone: SessionProtocolFeedbackTone, durationMs?: number): void;
+  clearFooterNotice(): void;
   addTranscriptNotice(title: string, tone: SessionProtocolFeedbackTone, content?: string[]): void;
   setThinkingVisibility(show: boolean): void;
   updateStatus(status: ChatViewStatus): void;
@@ -209,6 +210,10 @@ export class TuiChatView implements ChatView {
     if (noticeText) {
       this.footer.showNotice(noticeText, tone, durationMs);
     }
+  }
+
+  clearFooterNotice(): void {
+    this.footer.clearNotice();
   }
 
   addTranscriptNotice(title: string, tone: SessionProtocolFeedbackTone, content?: string[]): void {

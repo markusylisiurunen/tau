@@ -30,7 +30,7 @@ describe("composeSessionPrompts", () => {
           : "Nested rules.",
     });
 
-    const { baseSystemPrompt, subagentSystemPrompt } = composeSessionPrompts({
+    const { baseSystemPrompt, prompt: parts } = composeSessionPrompts({
       persona: customPersona,
       capabilities: mainAgentCapabilities({ notifications: true, config: {} }),
       sessionId: "session-1",
@@ -41,7 +41,7 @@ describe("composeSessionPrompts", () => {
       mcpServers: [{ name: "tracker", description: "Issues\nand projects" }],
     });
 
-    for (const prompt of [baseSystemPrompt, subagentSystemPrompt]) {
+    for (const prompt of [baseSystemPrompt, `${parts.shared}\n\n${parts.environment}`]) {
       expect(prompt.startsWith(`${customPersona.systemPrompt}\n\n${TAU_HARNESS_PROMPT}`)).toBe(
         true,
       );
@@ -67,7 +67,7 @@ describe("composeSessionPrompts", () => {
         mcpServers: [],
       });
     const notes = formatModelPromptNotes({ provider: "openai-codex", id: "gpt-6.2-sol" });
-    const { baseSystemPrompt, subagentSystemPrompt } = compose({
+    const { baseSystemPrompt, prompt: parts } = compose({
       ...customPersona.model,
       provider: "openai-codex",
       id: "gpt-6.2-sol",
@@ -75,7 +75,9 @@ describe("composeSessionPrompts", () => {
 
     expect(notes).toContain("gpt-6.2-sol");
     expect(baseSystemPrompt.endsWith(notes)).toBe(true);
-    expect(subagentSystemPrompt).not.toContain(notes);
+    expect(parts.agent).toContain(notes);
+    expect(parts.shared).not.toContain(notes);
+    expect(parts.environment).not.toContain(notes);
     for (const id of [
       "gpt-6-astra",
       "gpt-6-luna",

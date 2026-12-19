@@ -423,7 +423,15 @@ describe("session runner", () => {
       argumentsError: 'Invalid JSON: {"dryRun":true,"label": broken}',
     };
     const admission = runner.prepare(call);
-    expect(admission.lifecycleEvent.type).toBe("tool_run_blocked");
+    expect(admission.blocked).toMatchObject({
+      outcome: "blocked",
+      activity: { type: "tool_call_blocked", toolCallId: call.id },
+      message: {
+        toolCallId: call.id,
+        isError: true,
+        content: [{ type: "text", text: call.argumentsError }],
+      },
+    });
     admission.start();
     const completion = runner.finish();
     const events = [];
@@ -433,16 +441,7 @@ describe("session runner", () => {
     }
     await completion;
     expect(sendCall).not.toHaveBeenCalled();
-    expect(events).toContainEqual({
-      type: "tool_result",
-      outcome: "blocked",
-      activity: admission.activityEvent.activity,
-      message: expect.objectContaining({
-        toolCallId: call.id,
-        isError: true,
-        content: [{ type: "text", text: call.argumentsError }],
-      }),
-    });
+    expect(events).toEqual([{ type: "tool_result", alreadyBuffered: true, ...admission.blocked }]);
   });
 
   it("previews the result only for tools that report no activity of their own", async () => {

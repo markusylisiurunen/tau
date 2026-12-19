@@ -1,25 +1,23 @@
 import { loadSkillsFromToolBackend } from "../core/config/runtime_config_snapshot.js";
 import type { McpServerSummary } from "../core/mcp/manager.js";
 import { createRuntimePromptContext } from "../core/runtime/runtime_bootstrap.js";
-import { composeSubagentSystemPrompt } from "../core/runtime/session_prompt_composer.js";
+import { composeEnvironment } from "../core/runtime/session_prompt_composer.js";
 import type { ResolveSubagentPrompt } from "../core/subagents/types.js";
 import type { ExecutionEnvironment } from "../execution/execution_environment.js";
 
 export function createExecutionEnvironmentSubagentPromptResolver(options: {
   sessionId: string;
   executionEnvironment: ExecutionEnvironment;
-  includeAgentContext: boolean;
   sessionStartedAt: number;
-  mcpServers: readonly McpServerSummary[];
+  mcpServers: () => readonly McpServerSummary[];
 }): ResolveSubagentPrompt {
-  return async ({ cwd, persona }) => {
+  return async ({ cwd, includeAgentContext }) => {
     const promptContext = await resolveDirectoryPromptContext(
       options.executionEnvironment,
       cwd,
-      options.includeAgentContext,
+      includeAgentContext,
     );
-    return composeSubagentSystemPrompt({
-      persona,
+    return composeEnvironment({
       sessionId: options.sessionId,
       cwd: promptContext.cwd,
       repoRoot: promptContext.repoRoot,
@@ -28,7 +26,7 @@ export function createExecutionEnvironmentSubagentPromptResolver(options: {
       platform: promptContext.platform,
       skillsBlock: promptContext.skillsBlock,
       projectContextBlock: promptContext.projectContextBlock,
-      mcpServers: options.mcpServers,
+      mcpServers: options.mcpServers(),
     });
   };
 }

@@ -1,110 +1,52 @@
 import { describe, expect, it } from "vitest";
-import { mainAgent } from "../dist/protocol/session_protocol.js";
+import { applySessionBatch, mainAgent } from "../dist/protocol/session_protocol.js";
 import { MemorySessionStore } from "../dist/store/memory_session_store.js";
-import { durableSnapshot, SessionStoreConflictError } from "../dist/store/session_store.js";
-import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
-
-function createSnapshot(sessionId, text, revision = 1) {
-  const message = {
-    role: "user",
-    content: [{ type: "text", text }],
-  };
-
-  return createProtocolSnapshot({
-    sessionId,
-    revision,
-    historyEntries: [{ id: "entry-1", message }],
-  });
-}
+import { SessionStoreConflictError } from "../dist/store/session_store.js";
+import { createProtocolSession } from "./helpers/session_protocol_fixtures.js";
 
 describe("MemorySessionStore", () => {
-  it("commits, loads, and lists session snapshots", async () => {
+  it("isolates durable state from callers and exposes the current lifecycle", async () => {
     const store = new MemorySessionStore();
-
-    await expect(
-      store.commitSessionSnapshot(createSnapshot("session-1", "hello")),
-    ).resolves.toBeUndefined();
-
-    await expect(store.listSessionHeaders()).resolves.toEqual([
-      expect.objectContaining({ sessionId: "session-1" }),
-    ]);
-    await expect(store.loadSession("session-1")).resolves.toEqual(
-      durableSnapshot(createSnapshot("session-1", "hello")),
-    );
-
-    await expect(
-      store.commitSessionSnapshot(createSnapshot("session-1", "updated", 7)),
-    ).resolves.toBeUndefined();
-    await expect(store.loadSession("session-1")).resolves.toEqual(
-      durableSnapshot(createSnapshot("session-1", "updated", 7)),
-    );
-
-    await store.commitSessionSnapshot(createSnapshot("session-2", "hi"));
-    await expect(store.listSessionHeaders()).resolves.toEqual([
-      expect.objectContaining({ sessionId: "session-1" }),
-      expect.objectContaining({ sessionId: "session-2" }),
-    ]);
+    const { header, batch, snapshot } = createProtocolSession();
+    const started = {
+      fromRevision: 1,
+      toRevision: 3,
+      events: [{ type: "agent.started", agentId: header.sessionId, timestamp: 5 }],
+    };
+    await store.commitSessionBatch(header, batch);
+    await store.commitSessionBatch(snapshot, started);
+    const expected = structuredClone(applySessionBatch(snapshot, started));
+    const headers = await store.listSessionHeaders();
+    expect(headers).toEqual([{ ...header, lifecycle: "running" }]);
+    headers[0].executionEnvironment.cwd = "/changed";
+    batch.events[1].config.prompt.shared = "new prompt";
+    const loaded = await store.loadSession(header.sessionId);
+    expect(loaded).toEqual(expected);
+    mainAgent(loaded).windows.length = 0;
+    expect(await store.loadSession(header.sessionId)).toEqual(expected);
   });
 
-  it("isolates stored snapshots from caller mutation", async () => {
+  it("rejects stale, live-only and invalid batches without applying earlier facts", async () => {
     const store = new MemorySessionStore();
-    const snapshot = createSnapshot("session-1", "hello");
-
-    await store.commitSessionSnapshot(snapshot);
-    mainAgent(snapshot).messages.push({
-      id: "entry-2",
-      state: "committed",
-      modelVisible: true,
-      message: { role: "user", content: [{ type: "text", text: "mutated" }] },
-    });
-
-    const loaded = await store.loadSession("session-1");
-    expect(mainAgent(loaded).messages.filter((entry) => entry.id !== "system")).toHaveLength(1);
-
-    mainAgent(loaded).messages.push({
-      id: "entry-3",
-      state: "committed",
-      modelVisible: true,
-      message: { role: "user", content: [{ type: "text", text: "loaded" }] },
-    });
-    expect(
-      mainAgent(await store.loadSession("session-1")).messages.filter(
-        (entry) => entry.id !== "system",
-      ),
-    ).toHaveLength(1);
-  });
-
-  it("rejects commits when the expected revision is stale", async () => {
-    const store = new MemorySessionStore();
-    await store.commitSessionSnapshot(createSnapshot("session-1", "hello", 1), {
-      expectedRevision: 0,
-    });
-
-    await expect(
-      store.commitSessionSnapshot(createSnapshot("session-1", "stale", 3), {
-        expectedRevision: 0,
-      }),
-    ).rejects.toBeInstanceOf(SessionStoreConflictError);
-    await expect(
-      store.commitSessionSnapshot(createSnapshot("session-1", "updated", 2), {
-        expectedRevision: 1,
-      }),
-    ).resolves.toBeUndefined();
-    await expect(store.loadSession("session-1")).resolves.toEqual(
-      durableSnapshot(createSnapshot("session-1", "updated", 2)),
+    const { header, batch, snapshot } = createProtocolSession();
+    const agentId = header.sessionId;
+    await store.commitSessionBatch(header, batch);
+    await expect(store.commitSessionBatch(header, batch)).rejects.toBeInstanceOf(
+      SessionStoreConflictError,
     );
-  });
-
-  it("rejects invalid snapshots before committing them", async () => {
-    const store = new MemorySessionStore();
-
-    await expect(
-      store.commitSessionSnapshot({
-        ...createSnapshot("session-1", "entry"),
-        settings: "invalid",
-      }),
-    ).rejects.toThrow("session snapshot is invalid");
-
-    await expect(store.loadSession("session-1")).resolves.toBeUndefined();
+    const started = { type: "agent.started", agentId, timestamp: 5 };
+    for (const event of [
+      { type: "agent.availabilityChanged", agentId, timestamp: 6, reason: "offline" },
+      { type: "input.recorded", agentId, timestamp: 6, messageId: "unknown" },
+    ]) {
+      await expect(
+        store.commitSessionBatch(header, {
+          fromRevision: 1,
+          toRevision: 2,
+          events: [started, event],
+        }),
+      ).rejects.toThrow();
+      expect(await store.loadSession(agentId)).toEqual(snapshot);
+    }
   });
 });

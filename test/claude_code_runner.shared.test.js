@@ -336,11 +336,12 @@ describe("bundled Claude Agent SDK runner", () => {
           backend: options.backend,
           config: {},
           title: "steering test",
+          personaId: "parent",
           prompt: "initial instruction",
         });
         const [settled] = await supervisor.waitForAgents([state.id]);
         expect(settled).toMatchObject({ status: "idle", reason: "completed" });
-        expect(supervisor.getSnapshot(state.id).run.revision).toBe(outcome === "success" ? 1 : 2);
+        expect(supervisor.getSnapshot(state.id).run.revision).toBe(1);
         expect(JSON.parse(readFileSync(marker, "utf8")).message.message.content).toBe(
           "updated instruction",
         );
@@ -445,7 +446,7 @@ describe("bundled Claude Agent SDK runner", () => {
       const marker = fakeClaude(directory, true);
       const result = await runtime.submit("perform the task");
       expect(result).toMatchObject({
-        outcome: { status: "succeeded", response: "finished" },
+        outcome: { status: "succeeded" },
         unconsumed: [],
       });
       expect(entries.map((entry) => entry.type)).toEqual(["user", "assistant", "tool", "tool"]);
@@ -518,7 +519,7 @@ describe("bundled Claude Agent SDK runner", () => {
         fakeClaude(directory, true, false, outcome);
         const result = await runtime.submit("task");
         expect(result).toMatchObject({
-          outcome: { status: "failed", failure: { kind: "provider-error" } },
+          outcome: { status: "failed", failure: { kind: "providerError" } },
           unconsumed: [],
         });
         const finalUsage = events.filter((event) => event.type === "usage").at(-1);
@@ -628,7 +629,7 @@ describe("bundled Claude Agent SDK runner", () => {
       await expect(runtime.submit("must not run")).resolves.toMatchObject({
         outcome: {
           status: "failed",
-          failure: { kind: "runtime-error", message: expect.stringMatching(/subscription/) },
+          failure: { kind: "runtimeError", message: expect.stringMatching(/subscription/) },
         },
       });
       expect(() => readFileSync(marker)).toThrow();

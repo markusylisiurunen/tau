@@ -100,7 +100,7 @@ export function createCodeToolDefinition(options: {
   codeJobs: CodeJobRegistry;
   history: HistoryQuery;
   transcript: () => Transcript;
-  mcp: McpManager;
+  mcp: () => McpManager;
   notifications: NotificationInbox;
   capabilities: AgentCapabilities;
   agents?: AgentsPackageOptions;

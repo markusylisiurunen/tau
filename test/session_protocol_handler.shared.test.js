@@ -3,108 +3,15 @@ import { describe, expect, it, vi } from "vitest";
 import { SessionExecBusyError } from "../dist/host/session_host.js";
 import { SessionProtocolHandler } from "../dist/host/session_protocol_handler.js";
 import {
+  createSessionProtocolSubagentActivitiesMessage,
   SESSION_PROTOCOL_ERROR_CODES,
   SESSION_PROTOCOL_VERSION,
 } from "../dist/protocol/session_protocol.js";
 import {
-  createProtocolBootstrap,
+  createProtocolConfig,
   createProtocolExecResult,
-  createProtocolSnapshot,
 } from "./helpers/session_protocol_fixtures.js";
-
-const bootstrap = createProtocolBootstrap();
-
-function createNoticeDelta(sessionId, revision, text) {
-  return {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.delta",
-    sessionId,
-    fromRevision: revision,
-    toRevision: revision + 1,
-    cause: { type: "notice" },
-    changes: [
-      {
-        type: "notice",
-        agentId: sessionId,
-        item: {
-          type: "notice",
-          id: `notice-${revision}-${text}`,
-          sequence: revision,
-          createdAt: revision,
-          notice: {
-            kind: "tau.test.notice",
-            version: 1,
-            severity: "info",
-            subject: { type: "session" },
-            presentation: { title: text },
-            data: {},
-          },
-        },
-      },
-    ],
-  };
-}
-
-function createAgentDelta(sessionId, revision, event) {
-  const agent = {
-    id: event.id,
-
-    title: event.title ?? event.id,
-    availability: event.type === "finished" ? "idle" : "running",
-    model: { provider: "anthropic", id: "claude-opus-4-8", reasoning: "medium" },
-    workingDirectory: "/repo",
-    createdAt: revision,
-    run:
-      event.type === "finished"
-        ? {
-            revision: 1,
-            status: "succeeded",
-            startedAt: revision,
-            finishedAt: revision + 1,
-            interruptRequested: false,
-            response: "done",
-          }
-        : {
-            revision: 1,
-            status: "running",
-            startedAt: revision,
-            interruptRequested: false,
-          },
-    costTotal: event.costTotal ?? 0,
-    usage: event.usage ?? {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      contextWindowUsageTokens: 0,
-      contextWindow: 200000,
-    },
-  };
-  return {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.delta",
-    sessionId,
-    fromRevision: revision,
-    toRevision: revision + 1,
-    cause: { type: "agent-run" },
-    changes: [
-      event.type === "finished"
-        ? {
-            type: "agent.idle",
-            agentId: agent.id,
-            reason: { status: "completed" },
-            run: agent.run,
-          }
-        : {
-            type: "agent.spawned",
-            agentId: agent.id,
-            parentId: sessionId,
-            modelContextKey: "model",
-            worker: { ...agent, depth: 1 },
-          },
-    ],
-  };
-}
+import { createTransportSession } from "./helpers/transport_host.js";
 
 function request(id, method, params) {
   return {
@@ -136,16 +43,12 @@ function createHarness(options = {}) {
   let nextSessionId = 1;
 
   const createHostedSession = () => {
-    const deltaHandlers = new Set();
     const subagentActivitiesHandlers = new Set();
     const subagentActivitiesByAgent = {};
     let subagentActivitiesRevision = 1;
-    const historyEntries = [];
     const snapshotDelays = [...(options.snapshotDelays ?? [])];
     const sessionId = `session-${nextSessionId++}`;
-    let running = false;
-    let nextHistoryId = 1;
-    let reasoning = bootstrap.persona.settings.reasoning;
+    const session = createTransportSession(sessionId, { holdWork: true });
     const ephemeralContexts = new Set();
     const activeWorkAbortControllers = new Set();
     const activeWorkPromises = new Set();
@@ -167,26 +70,13 @@ function createHarness(options = {}) {
       }
     };
 
-    const emitDelta = (delta) => {
-      for (const handler of deltaHandlers) {
-        handler(delta);
-      }
-    };
-
     const hostedSession = {
+      sessionId,
       get isRunning() {
-        return running;
+        return session.isRunning;
       },
-      get sessionId() {
-        return sessionId;
-      },
-      onDelta(handler) {
-        deltaHandlers.add(handler);
-        return () => deltaHandlers.delete(handler);
-      },
-      onEphemeral() {
-        return () => {};
-      },
+      onDelta: session.onDelta,
+      onEphemeral: session.onEphemeral,
       subagentActivities() {
         return {
           revision: subagentActivitiesRevision,
@@ -198,6 +88,7 @@ function createHarness(options = {}) {
         return () => subagentActivitiesHandlers.delete(handler);
       },
       async snapshot() {
+        const snapshot = await session.snapshot();
         const snapshotDelay = snapshotDelays.shift() ?? 0;
         if (typeof snapshotDelay === "function") {
           await snapshotDelay();
@@ -205,37 +96,9 @@ function createHarness(options = {}) {
           await new Promise((resolve) => setTimeout(resolve, snapshotDelay));
         }
 
-        const snapshot = createProtocolSnapshot({
-          sessionId,
-          revision: historyEntries.length + 1,
-          lifecycle: running ? "running" : "idle",
-          bootstrap: {
-            ...bootstrap,
-            persona: {
-              ...bootstrap.persona,
-              settings: { ...bootstrap.persona.settings, reasoning },
-            },
-          },
-          executionEnvironment: { kind: "local", cwd: "/repo", home: "/home/user" },
-          historyEntries: historyEntries.map((entry) => ({
-            id: entry.id,
-            message: entry.message,
-          })),
-        });
         return snapshot;
       },
-      send: vi.fn(async ({ text, mode }) => {
-        const messageId = `history-${nextHistoryId++}`;
-        historyEntries.push({
-          id: messageId,
-          message: { role: "user", content: [{ type: "text", text }], timestamp: Date.now() },
-        });
-        if (mode !== "record") running = true;
-        return { messageId };
-      }),
-      retry: vi.fn(async () => {
-        running = true;
-      }),
+      send: vi.fn(session.send),
       async interrupt() {
         const interrupted = hostedSession.interruptActiveWork();
         return { interrupted, cancelled: [] };
@@ -273,41 +136,15 @@ function createHarness(options = {}) {
           sampleOptions.signal,
         );
       },
-      async setReasoning(nextReasoning) {
-        reasoning = nextReasoning;
-        const snapshot = await hostedSession.snapshot();
-        const fromRevision = Math.max(1, snapshot.revision - 1);
-        emitDelta({
-          version: SESSION_PROTOCOL_VERSION,
-          type: "session.delta",
-          sessionId,
-          fromRevision,
-          toRevision: snapshot.revision,
-          cause: { type: "configuration" },
-          changes: [{ type: "settings.changed", settings: snapshot.settings }],
-        });
-        return { revision: snapshot.revision, settings: snapshot.settings };
-      },
+      setReasoning: session.setReasoning,
       async compact(compactOptions) {
         if (options.compact) {
           return await runActiveWork((signal) => options.compact({ ...compactOptions, signal }));
         }
-        const compactionMessage = "compacted";
-        historyEntries.splice(0, historyEntries.length, {
-          id: `history-${nextHistoryId++}`,
-          message: {
-            role: "user",
-            content: [{ type: "text", text: compactionMessage }],
-            timestamp: Date.now(),
-          },
-        });
-        return {
-          revision: (await hostedSession.snapshot()).revision,
-        };
+        return session.compact();
       },
       interruptActiveWork: vi.fn(() => {
-        let interrupted = running;
-        running = false;
+        let interrupted = session.interruptActiveWork();
         for (const abortController of activeWorkAbortControllers) {
           if (!abortController.signal.aborted) {
             abortController.abort();
@@ -334,33 +171,36 @@ function createHarness(options = {}) {
       closeEphemeralContext: vi.fn(async (contextId) => ({
         closed: ephemeralContexts.delete(contextId),
       })),
-      emitNotice: (text, revision = historyEntries.length + 1) => {
-        emitDelta(createNoticeDelta(sessionId, revision, text));
+      emitNotice(title) {
+        session.publish([
+          {
+            type: "notice.recorded",
+            agentId: sessionId,
+            noticeId: "notice-1",
+            kind: "historyUnavailable",
+            severity: "warn",
+            title,
+          },
+        ]);
       },
-      emitSubagent: (event) => {
-        emitDelta(createAgentDelta(sessionId, historyEntries.length + 1, event));
-        if (event.type === "spawned") {
-          subagentActivitiesByAgent[event.id] = { runRevision: 1, activities: [] };
-        } else if (event.activity) {
-          subagentActivitiesByAgent[event.id] = {
-            runRevision: 1,
-            activities: [event.activity],
-          };
-        }
-        subagentActivitiesRevision += 1;
-        const message = {
-          version: SESSION_PROTOCOL_VERSION,
-          type: "session.subagentActivities",
+      spawnWorker(agentId, title) {
+        session.publish([
+          {
+            type: "agent.created",
+            agentId,
+            parentId: sessionId,
+            title,
+            config: createProtocolConfig({ settings: { notifications: false } }),
+          },
+          { type: "agent.started", agentId },
+        ]);
+        const state = { runRevision: 1, activities: [] };
+        subagentActivitiesByAgent[agentId] = state;
+        const message = createSessionProtocolSubagentActivitiesMessage({
           sessionId,
-          revision: subagentActivitiesRevision,
-          changes: [
-            {
-              type: "agent.set",
-              agentId: event.id,
-              state: structuredClone(subagentActivitiesByAgent[event.id]),
-            },
-          ],
-        };
+          revision: ++subagentActivitiesRevision,
+          events: [{ type: "agent.set", agentId, state }],
+        });
         for (const handler of subagentActivitiesHandlers) {
           handler(message);
         }
@@ -407,8 +247,7 @@ function createHarness(options = {}) {
     hostShutdown,
     releaseSession,
     seededSession,
-    emitNotice: (text, revision) => seededSession?.emitNotice(text, revision),
-    emitSubagent: (event) => seededSession?.emitSubagent(event),
+    emitNotice: (title) => seededSession.emitNotice(title),
   };
 }
 
@@ -425,19 +264,7 @@ async function waitFor(predicate, timeoutMs = 2000) {
 function deltaHasNotice(line, text) {
   return (
     line.type === "session.delta" &&
-    line.changes.some(
-      (change) => change.type === "notice" && change.item.notice?.presentation.title === text,
-    )
-  );
-}
-
-function deltaHasAgent(line, id) {
-  return (
-    line.type === "session.delta" &&
-    line.changes.some(
-      (change) =>
-        change.agentId === id && (change.type === "agent.spawned" || change.type === "agent.idle"),
-    )
+    line.events.some((event) => event.type === "notice.recorded" && event.title === text)
   );
 }
 
@@ -605,9 +432,14 @@ describe("SessionProtocolHandler", () => {
       });
     }
     expect(harness.seededSession.isRunning).toBe(true);
-    harness.emitSubagent({ type: "spawned", id: "agent-1", title: "research" });
-    expect(harness.lines.some((line) => deltaHasAgent(line, "agent-1"))).toBe(true);
-    expect(harness.lines.some((line) => line.type === "session.subagentActivities")).toBe(true);
+    harness.seededSession.spawnWorker("agent-1", "research");
+    expect(harness.lines.findLast((line) => line.type === "session.delta").events).toMatchObject([
+      { type: "agent.created", agentId: "agent-1", parentId: "session-1" },
+      { type: "agent.started", agentId: "agent-1" },
+    ]);
+    expect(
+      harness.lines.find((line) => line.type === "session.subagentActivities").events,
+    ).toMatchObject([{ type: "agent.set", agentId: "agent-1" }]);
   });
 
   it("broadcasts session updates across handlers and stops after detach", async () => {
@@ -626,22 +458,13 @@ describe("SessionProtocolHandler", () => {
       }),
     );
 
-    await waitFor(() =>
-      observerLines.some(
-        (line) =>
-          line.type === "session.delta" &&
-          line.sessionId === "session-1" &&
-          line.cause?.type === "configuration",
-      ),
-    );
-    expect(observerLines.find((line) => line.type === "session.delta")).toEqual(
-      expect.objectContaining({
-        sessionId: "session-1",
-        toRevision: expect.any(Number),
-        cause: { type: "configuration" },
-        changes: expect.any(Array),
-      }),
-    );
+    await waitFor(() => observerLines.some((line) => line.type === "session.delta"));
+    expect(observerLines.find((line) => line.type === "session.delta")).toMatchObject({
+      sessionId: "session-1",
+      fromRevision: 1,
+      toRevision: 2,
+      events: [{ type: "settings.changed", agentId: "session-1", settings: { reasoning: "high" } }],
+    });
 
     await observer.handleRequest(
       request("detach", "session.unobserve", { sessionId: "session-1" }),
@@ -676,7 +499,7 @@ describe("SessionProtocolHandler", () => {
     harness = createHarness({
       snapshotDelays: [
         async () => {
-          harness.emitNotice("during observe snapshot", 1);
+          harness.emitNotice("during observe snapshot");
         },
       ],
     });
@@ -720,7 +543,7 @@ describe("SessionProtocolHandler", () => {
       snapshotDelays: [
         0,
         async () => {
-          harness.emitNotice("during repeated observe snapshot", 1);
+          harness.emitNotice("during repeated observe snapshot");
         },
       ],
     });
@@ -776,7 +599,7 @@ describe("SessionProtocolHandler", () => {
       ]),
     );
 
-    harness.emitNotice("after failed observe", 1);
+    harness.emitNotice("after failed observe");
     await Promise.resolve();
 
     expect(observerLines.some((line) => deltaHasNotice(line, "after failed observe"))).toBe(false);
@@ -825,7 +648,7 @@ describe("SessionProtocolHandler", () => {
       expect.objectContaining({ ok: true }),
     );
 
-    harness.emitNotice("after overlapping observe", 1);
+    harness.emitNotice("after overlapping observe");
     expect(observerLines.some((line) => deltaHasNotice(line, "after overlapping observe"))).toBe(
       true,
     );
@@ -839,7 +662,7 @@ describe("SessionProtocolHandler", () => {
       snapshotDelays: [
         0,
         async () => {
-          harness.emitNotice("during failed repeated observe", 1);
+          harness.emitNotice("during failed repeated observe");
           throw new Error("snapshot unavailable");
         },
       ],

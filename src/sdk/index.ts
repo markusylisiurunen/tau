@@ -19,20 +19,44 @@ export {
   TAU_CODE_MODE_MAX_OUTPUT_TOKENS,
 } from "../code_mode/runtime.js";
 export type {
-  SessionProtocolDeltaCause,
+  SessionProtocolAgent,
+  SessionProtocolAgentConfig,
+  SessionProtocolAgentRun,
+  SessionProtocolBatch,
+  SessionProtocolDeltaMessage,
+  SessionProtocolDraft,
+  SessionProtocolEvent,
+  SessionProtocolExternalAgent,
+  SessionProtocolExternalAgentConfig,
   SessionProtocolFeedbackEvent,
   SessionProtocolFeedbackTone,
   SessionProtocolIdleReason,
+  SessionProtocolMessage,
+  SessionProtocolNativeAgent,
+  SessionProtocolNativeAgentConfig,
   SessionProtocolPendingUserMessage,
   SessionProtocolPendingUserMessagesState,
+  SessionProtocolSettingsSnapshot,
   SessionProtocolSnapshot,
   SessionProtocolSubagentActivitiesAgentState,
-  SessionProtocolSubagentActivitiesChange,
+  SessionProtocolSubagentActivitiesEvent,
   SessionProtocolSubagentActivitiesMessage,
   SessionProtocolSubagentActivitiesState,
   SessionProtocolSubagentActivity,
+  SessionProtocolTimelineItem,
+  SessionProtocolTimelineNotice,
+  SessionProtocolWindow,
 } from "../protocol/index.js";
-export { mainAgent, type SessionProtocolAgent, workerRuns } from "../protocol/session_protocol.js";
+export {
+  agentSystemPrompt,
+  allEntries,
+  currentEntries,
+  mainAgent,
+  nativeAgent,
+  pendingUserText,
+  SESSION_PROTOCOL_VERSION,
+  workerRuns,
+} from "../protocol/session_protocol.js";
 export type {
   SessionProtocolDeltaListener,
   SessionProtocolEphemeralListener,
@@ -126,5 +150,4 @@ export type {
   TauSdkTransportClientOptions,
   TauSdkWebSocketClientOptions,
 } from "./types.js";
-export type { TauSdkUserTextProjection } from "./user_text.js";
-export { getTauUserDisplayText, getTauUserModelText, projectTauUserText } from "./user_text.js";
+export { getTauUserDisplayText } from "./user_text.js";

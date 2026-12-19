@@ -19,17 +19,16 @@ import {
   TOOL_UI_FACET_VERSION,
 } from "../dist/core/tools/presentation.js";
 import { ModelRuntime } from "../dist/core/utils/model_stream.js";
-import {
-  isTauUserMessageHidden,
-  prependTauUserMetadata,
-  stripTauUserDisplayText,
-} from "../dist/core/utils/user_metadata.js";
+import { getTauUserDisplayText, isTauUserMessageHidden } from "../dist/core/utils/user_text.js";
 import { CompositeExecutionEnvironmentResolver } from "../dist/execution/execution_environment.js";
 import { HostedEphemeralAgentSession } from "../dist/host/hosted_ephemeral_agent_session.js";
 import { LocalSessionHost } from "../dist/host/local_session_host.js";
-import { EphemeralThreadBusyError } from "../dist/host/session_host.js";
+import { EphemeralThreadBusyError, SessionBusyError } from "../dist/host/session_host.js";
 import {
+  agentSystemPrompt,
+  allEntries,
   applySessionProtocolDelta,
+  currentEntries,
   mainAgent,
   SESSION_PROTOCOL_MAX_SUBAGENT_ASSISTANT_TEXT_BYTES,
   SESSION_PROTOCOL_MAX_SUBAGENT_NOTICE_CONTENT_BYTES,
@@ -43,16 +42,11 @@ import {
 import { createTauSdkClientFromTransport } from "../dist/sdk/session.js";
 import { FileSessionStore } from "../dist/store/file_session_store.js";
 import { MemorySessionStore } from "../dist/store/memory_session_store.js";
-import {
-  LEGACY_SESSION_MODEL_CONTEXT_KEY,
-  STORED_SESSION_DOCUMENT_FORMAT,
-} from "../dist/store/session_snapshot_migrations.js";
-import { durableSnapshot } from "../dist/store/session_store.js";
 import { InProcessSessionProtocolTransport } from "../dist/transport/in_process_session_transport.js";
 import {
+  createProtocolConfig,
   createProtocolImage,
-  createProtocolSnapshot,
-  legacySessionSnapshot,
+  createProtocolSession,
 } from "./helpers/session_protocol_fixtures.js";
 
 const localCreateInput = {
@@ -203,13 +197,6 @@ function createHostForEnvironment(store, executionEnvironment, options = {}) {
   });
 }
 
-function promptFixture() {
-  return {
-    environmentTag: "<environment></environment>",
-    baseSystemPrompt: "system prompt",
-  };
-}
-
 function createRunningSubagentState(id = "child-1") {
   return {
     id,
@@ -243,108 +230,26 @@ function createRunningSubagentState(id = "child-1") {
   };
 }
 
-function expectedModel(persona = personas[0]) {
-  const thinkingLevelMap = persona.model.thinkingLevelMap
-    ? Object.fromEntries(
-        Object.entries(persona.model.thinkingLevelMap).filter((entry) => entry[1] !== undefined),
-      )
-    : undefined;
-  return {
-    id: persona.model.id,
-    name: persona.model.name,
-    api: persona.model.api,
-    provider: persona.model.provider,
-    baseUrl: persona.model.baseUrl,
-    reasoning: persona.model.reasoning,
-    ...(thinkingLevelMap && Object.keys(thinkingLevelMap).length > 0 ? { thinkingLevelMap } : {}),
-    input: [...persona.model.input],
-    cost: { ...persona.model.cost },
-    contextWindow: persona.model.contextWindow,
-    maxTokens: persona.model.maxTokens,
-    ...(persona.model.compat !== undefined
-      ? { compat: structuredClone(persona.model.compat) }
-      : {}),
-  };
-}
-
-function expectedCatalogPersona(persona = personas[0]) {
-  return {
-    id: persona.id,
-    label: persona.label,
-    ...(persona.description !== undefined ? { description: persona.description } : {}),
-    ...(persona.allowedReasoningLevels
-      ? { allowedReasoningLevels: [...persona.allowedReasoningLevels] }
-      : {}),
-    subagentLaunchModels: [...(persona.subagentLaunchModels ?? [])],
-    source: persona.source,
-  };
-}
-
-function expectedCatalog(persona = personas[0]) {
-  return {
-    personas: [expectedCatalogPersona(persona)],
-    prompts: [],
-    skills: [],
-    mcp: { status: "available", servers: [] },
-    speechVocabulary: [],
-  };
-}
-
-function expectedSettings(persona = personas[0]) {
-  return {
-    autoCompactThresholdTokens: null,
-    effectiveAutoCompactThresholdTokens: persona.model.contextWindow - 16384,
-    personaId: persona.id,
-    notifications: true,
-    ...(persona.settings.reasoning !== undefined ? { reasoning: persona.settings.reasoning } : {}),
-    ...(persona.settings.serviceTier !== undefined
-      ? { serviceTier: persona.settings.serviceTier }
-      : {}),
-  };
-}
-
-function createStoredSnapshot(overrides = {}) {
-  const persona = overrides.persona ?? personas[0];
-  const systemPrompt = overrides.systemPrompt ?? "system prompt";
-  const historyEntries = overrides.historyEntries ?? [];
-  const messages = overrides.messages ?? [
-    {
-      id: "system",
-      state: "committed",
-      modelVisible: true,
-      message: { role: "system", content: systemPrompt, timestamp: 0 },
-    },
-    ...historyEntries.map((entry) => ({
-      id: entry.id,
-      state: "committed",
-      modelVisible: true,
-      message: {
-        timestamp: entry.message.timestamp ?? 0,
-        ...entry.message,
-      },
-    })),
-  ];
-  return createProtocolSnapshot({
-    ...overrides,
-    sessionId: overrides.sessionId ?? "stored-session",
-    agentState: overrides.agentState ?? {
-      revision: historyEntries.length,
-      modelContextKey: "stored-context",
-    },
-    bootstrap: overrides.bootstrap ?? {
-      model: expectedModel(persona),
-      prompt: {
-        environmentTag: promptFixture().environmentTag,
-        subagentSystemPrompt: promptFixture().subagentSystemPrompt,
-      },
-    },
-    catalog: overrides.catalog ?? expectedCatalog(persona),
-    settings: overrides.settings ?? expectedSettings(persona),
-    messages,
+async function seedSession(store, sessionId, events = [], executionEnvironment) {
+  const { header, batch } = createProtocolSession({
+    sessionId,
+    executionEnvironment,
+    model: personas[0].model,
+    settings: { personaId: personas[0].id, ...personas[0].settings },
   });
+  await store.commitSessionBatch(header, batch);
+  if (events.length) {
+    await store.commitSessionBatch(header, {
+      fromRevision: batch.toRevision,
+      toRevision: batch.toRevision + 1,
+      events: events.map((event) => ({ agentId: sessionId, timestamp: 1, ...event })),
+    });
+  }
 }
 
-function spawnNative(session, prompt, backend = createLocalToolExecutionBackend()) {
+function spawnNative(session, prompt, workingDirectory = "/repo") {
+  const { model, policy, settings, prompt: base } = session.runtime.agentConfig;
+  const options = session.runtime.toolOptions();
   const supervisor = session.runtime.supervisor;
   const child = supervisor.spawn({
     parentId: supervisor.mainAgentId,
@@ -352,20 +257,21 @@ function spawnNative(session, prompt, backend = createLocalToolExecutionBackend(
     launchEpoch: supervisor.prepareSpawn(supervisor.mainAgentId),
     runtimeConfig: {
       kind: "native",
-      systemPrompt: "child system",
-      autoCompactThresholdTokens: 80000,
-      workingDirectory: "/repo",
-      model: personas[0].model,
-      settings: {},
+      base: { shared: base.shared, environment: base.environment },
+      workingDirectory,
+      model,
+      policy,
+      settings: { ...settings, notifications: false },
     },
     prompt,
     title: "child",
-    config: {},
-    backend,
-    jobs: session.runtime.jobs,
-    history: {},
-    mcp: new McpManager(),
-    agents: { persona: personas[0] },
+    config: options.config,
+    backend: options.backend,
+    jobs: options.jobs,
+    history: options.history,
+    mcp: options.mcp,
+    agents: options,
+    personaId: settings.personaId,
   });
   return { id: child.id, agent: supervisor.records.get(child.id).runtime.agent };
 }
@@ -373,40 +279,6 @@ function spawnNative(session, prompt, backend = createLocalToolExecutionBackend(
 function mockSpawn(supervisor) {
   vi.spyOn(supervisor, "accepted").mockImplementation(async (state) => state);
   return vi.spyOn(supervisor, "spawn").mockReturnValue({ id: "worker", status: "working" });
-}
-
-function snapshotUserMessageCount(snapshot) {
-  return mainAgent(snapshot).messages.filter((message) => message.message.role === "user").length;
-}
-
-function assistantMessageWithToolCalls(toolCalls, costTotal = 0) {
-  return {
-    role: "assistant",
-    api: "anthropic",
-    provider: "anthropic",
-    model: "claude-opus-4-8-20260115",
-    stopReason: "tool_call",
-    content: toolCalls,
-    usage: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 0,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: costTotal },
-    },
-    timestamp: 1,
-  };
-}
-
-function assistantPartial(text) {
-  return {
-    text,
-    thinking: "",
-    toolCalls: [],
-    hasTextStarted: Boolean(text),
-    hasAnyThinking: false,
-  };
 }
 
 class BlockingCommitStore extends MemorySessionStore {
@@ -429,14 +301,14 @@ class BlockingCommitStore extends MemorySessionStore {
     return gate;
   }
 
-  async commitSessionSnapshot(snapshot, options = {}) {
+  async commitSessionBatch(header, batch) {
     const gate = this.nextCommitGate;
     if (gate) {
       this.nextCommitGate = undefined;
       gate.markStarted();
       await gate.released;
     }
-    await super.commitSessionSnapshot(snapshot, options);
+    await super.commitSessionBatch(header, batch);
   }
 }
 
@@ -454,23 +326,17 @@ describe("HostedEphemeralAgentSession", () => {
       interrupt: vi.fn(),
       dispose: vi.fn(),
     };
-    const session = await HostedEphemeralAgentSession.create({
-      promptContext: {
-        cwd: "/repo",
-        home: "/home/user",
-        platform: "linux",
-        includeAgentContext: false,
-      },
+    const mcp = new McpManager();
+    const session = HostedEphemeralAgentSession.create({
+      cwd: "/repo",
+      prompt: { shared: "shared", environment: "environment" },
       contextId: "context-1",
-      sessionId: "session-1",
-      sessionStartedAt: 0,
       persona: personas[0],
       config: toSessionConfig({}),
-      includeAgentContext: false,
       executionEnvironment: createTestExecutionEnvironment(),
       instructions: "review",
       history: {},
-      mcp: new McpManager(),
+      mcp: () => mcp,
       reasoning: "medium",
       emitUpdate: vi.fn(),
     });
@@ -545,16 +411,26 @@ describe("LocalSessionHost", () => {
         clientKey: "command-output",
       });
       const stored = await store.loadSession(session.sessionId);
+      expect(observed.state).toEqual(await session.snapshot());
+      expect(stored).toEqual(observed.state);
       expect(stored.clientKeys["command-output"]).toBe(result.messageId);
       expect(mainAgent(stored)).toMatchObject({
         pendingUserMessages: {
-          messages: [{ mode: "record", id: result.messageId, text: "command output" }],
+          messages: [
+            {
+              mode: "record",
+              id: result.messageId,
+              content: [{ type: "text", text: "command output" }],
+            },
+          ],
         },
       });
       expect(await session.cancelPendingMessages()).toEqual({ cancelled: [] });
       gate.resolve();
       expect(await observed.waitForIdle()).toEqual({ status: "completed" });
-      expect(mainAgent(await session.snapshot()).messages.at(-1).id).toBe(result.messageId);
+      expect(currentEntries(mainAgent(observed.state)).at(-1).id).toBe(result.messageId);
+      expect(observed.state).toEqual(await session.snapshot());
+      expect(observed.state).toEqual(await store.loadSession(session.sessionId));
       expect(calls).toBe(1);
     } finally {
       gate.resolve();
@@ -591,13 +467,13 @@ describe("LocalSessionHost", () => {
       expect(stream).toHaveBeenCalledTimes(1);
       expect(session.runtime.notifications.list().every((entry) => !entry.read)).toBe(true);
       const notices = mainAgent(projected).timeline.items.filter(
-        (item) => item.type === "notice" && item.notice.kind === "tau.notifications",
+        (item) => item.type === "notice" && item.notice.kind === "notifications",
       );
       expect(notices).toHaveLength(1);
       expect(JSON.stringify(notices)).not.toContain("<system>");
       expect(
-        mainAgent(projected)
-          .messages.filter((entry) => entry.message.role === "user")
+        currentEntries(mainAgent(projected))
+          .filter((entry) => entry.message.role === "user")
           .every((entry) => isTauUserMessageHidden(entry.message)),
       ).toBe(true);
       expect(projected).toEqual(await session.snapshot());
@@ -608,7 +484,7 @@ describe("LocalSessionHost", () => {
       expect(session.runtime.notifications.signal()).toBeUndefined();
       expect(
         mainAgent(projected).timeline.items.filter(
-          (item) => item.type === "notice" && item.notice.kind === "tau.notifications",
+          (item) => item.type === "notice" && item.notice.kind === "notifications",
         ),
       ).toHaveLength(2);
     } finally {
@@ -811,14 +687,19 @@ describe("LocalSessionHost", () => {
         return fauxAssistantMessage("done");
       },
     });
-    const commit = store.commitSessionSnapshot.bind(store);
+    const commit = store.commitSessionBatch.bind(store);
     let failures = 0;
-    vi.spyOn(store, "commitSessionSnapshot").mockImplementation(async (snapshot, options) => {
-      if (mainAgent(snapshot).idleReason?.status === "completed" && failures === 0) {
+    vi.spyOn(store, "commitSessionBatch").mockImplementation(async (header, batch) => {
+      if (
+        failures === 0 &&
+        batch.events.some(
+          (event) => event.type === "agent.idle" && event.reason.status === "completed",
+        )
+      ) {
         failures += 1;
         throw new Error("settlement write failed");
       }
-      return await commit(snapshot, options);
+      return await commit(header, batch);
     });
     try {
       session.runtime.notifications.add("child finished");
@@ -826,7 +707,7 @@ describe("LocalSessionHost", () => {
       await session.waitForActiveWork();
       const snapshot = await session.snapshot();
       expect(mainAgent(snapshot).idleReason).toMatchObject({ status: "failed" });
-      expect(await store.loadSession(session.sessionId)).toEqual(durableSnapshot(snapshot));
+      expect(await store.loadSession(session.sessionId)).toEqual(snapshot);
       expect(await run(session, "continue")).toEqual({ status: "completed" });
       session.runtime.notifications.add("another child finished");
       await vi.waitFor(() => expect(session.runtime.notifications.hasUndelivered()).toBe(false));
@@ -865,7 +746,7 @@ describe("LocalSessionHost", () => {
     const recoveredHost = createHost(store);
     const session = await recoveredHost.observeSession(created.sessionId);
     try {
-      expect((await session.snapshot()).settings.notifications).toBe(false);
+      expect(mainAgent(await session.snapshot()).settings.notifications).toBe(false);
       expect(session.runtime.notifications).toBeUndefined();
       const result = await session.runtime.agent.spec.tools.get("code").execute(
         {
@@ -910,7 +791,7 @@ describe("LocalSessionHost", () => {
       host.releaseSession(session);
       await started.promise;
       expect(session.isDisposed).toBe(false);
-      expect(mainAgent(await session.snapshot()).messages[1].id).toBe(messageId);
+      expect(currentEntries(mainAgent(await session.snapshot()))[0].id).toBe(messageId);
       gate.resolve();
       await vi.waitFor(() => expect(session.isDisposed).toBe(true));
     } finally {
@@ -1020,7 +901,7 @@ describe("LocalSessionHost", () => {
     try {
       let session = await host.createSession(localCreateInput);
       const id = session.sessionId;
-      expect((await session.snapshot()).settings).toMatchObject({
+      expect(mainAgent(await session.snapshot()).settings).toMatchObject({
         autoCompactThresholdTokens: null,
         effectiveAutoCompactThresholdTokens: 128000,
       });
@@ -1028,35 +909,37 @@ describe("LocalSessionHost", () => {
       await session.setPersona("first", { autoCompactThresholdTokens: 100000 });
       await session.reload();
       await session.setReasoning("high");
-      expect((await session.snapshot()).settings.autoCompactThresholdTokens).toBe(100000);
+      expect(mainAgent(await session.snapshot()).settings.autoCompactThresholdTokens).toBe(100000);
       await host.shutdown();
       host = createHostForEnvironment(store, environment, options);
       session = await host.observeSession(id);
-      expect((await session.snapshot()).settings.autoCompactThresholdTokens).toBe(100000);
+      expect(mainAgent(await session.snapshot()).settings.autoCompactThresholdTokens).toBe(100000);
       const before = await session.snapshot();
       const deltas = [];
       session.onDelta((delta) => deltas.push(delta));
       await session.setPersona("second");
       const after = await session.snapshot();
       expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(after);
-      expect(after.settings).toMatchObject({
+      expect(mainAgent(after).settings).toMatchObject({
         autoCompactThresholdTokens: null,
         effectiveAutoCompactThresholdTokens: 73616,
       });
       await session.setAutoCompactThreshold(50000);
       await session.setAutoCompactThreshold(null);
-      expect((await session.snapshot()).settings.effectiveAutoCompactThresholdTokens).toBe(73616);
+      expect(mainAgent(await session.snapshot()).settings.effectiveAutoCompactThresholdTokens).toBe(
+        73616,
+      );
       await host.shutdown();
       options.autoCompactDefaults.thresholdTokens = 70000;
       host = createHostForEnvironment(store, environment, options);
       session = await host.observeSession(id);
-      expect((await session.snapshot()).settings).toMatchObject({
+      expect(mainAgent(await session.snapshot()).settings).toMatchObject({
         personaId: "second",
         autoCompactThresholdTokens: null,
-        effectiveAutoCompactThresholdTokens: 70000,
+        effectiveAutoCompactThresholdTokens: 73616,
       });
       await session.setPersona("first");
-      expect((await session.snapshot()).settings).toMatchObject({
+      expect(mainAgent(await session.snapshot()).settings).toMatchObject({
         autoCompactThresholdTokens: null,
         effectiveAutoCompactThresholdTokens: 70000,
       });
@@ -1082,7 +965,7 @@ describe("LocalSessionHost", () => {
         const config = await load();
         config.personas = catalog;
         config.bootstrap.modelResolver.resolveConfiguredModel = () =>
-          scenario === "available" ? original.model : undefined;
+          scenario === "missing-model" ? undefined : original.model;
         return config;
       };
       host = createHostForEnvironment(store, environment, {
@@ -1092,18 +975,23 @@ describe("LocalSessionHost", () => {
       try {
         const recovered = await host.observeSession(session.sessionId);
         const snapshot = await recovered.snapshot();
-        expect(snapshot.bootstrap.model.id).toBe(original.model.id);
-        expect(snapshot.agents[session.sessionId].messages.at(-1).id).toBe(accepted.messageId);
+        expect(mainAgent(snapshot).model.id).toBe(original.model.id);
+        expect(currentEntries(mainAgent(snapshot)).at(-1).id).toBe(accepted.messageId);
         expect(recovered.runtime.persona.model.id).toBe(original.model.id);
-        if (scenario !== "available") {
+        if (scenario === "missing-model") {
           expect(snapshot.unavailable[session.sessionId]).toBeTruthy();
           expect((await store.loadSession(session.sessionId)).unavailable).toEqual({});
           await expect(recovered.retry()).rejects.toThrow();
           await expect(recovered.send({ mode: "steer", text: "task" })).rejects.toThrow();
-          if (!catalog.length) catalog.push(alternate);
-          await recovered.reload();
+          await expect(recovered.reload()).rejects.toThrow();
           await recovered.setPersona(alternate.id);
           expect(recovered.runtime.persona.model.id).toBe(alternate.model.id);
+        } else if (scenario === "missing-persona") {
+          await expect(recovered.reload()).rejects.toThrow();
+          expect(recovered.runtime.agentConfig.prompt).toEqual(mainAgent(snapshot).prompt);
+        } else {
+          await recovered.reload();
+          expect(recovered.runtime.persona.model.id).toBe(original.model.id);
         }
         expect((await recovered.snapshot()).unavailable).toEqual({});
         recovered.runtime.agent.spec.model.stream = () => ({
@@ -1118,6 +1006,157 @@ describe("LocalSessionHost", () => {
       }
     },
   );
+
+  it("refreshes worker model access and private headers only on a committed reload", async () => {
+    const store = new MemorySessionStore();
+    const environment = createTestExecutionEnvironment();
+    const load = environment.runtimeConfig;
+    const config = createProtocolConfig({
+      model: { id: "worker-only" },
+      settings: { notifications: false },
+    });
+    let current;
+    environment.runtimeConfig = async () => {
+      const runtime = await load();
+      runtime.bootstrap.modelResolver.resolveConfiguredModel = () => current;
+      return runtime;
+    };
+    environment.getToolExecutionBackend().listDir = async () => {
+      throw new Error("missing directory");
+    };
+    const sessionId = "worker-models";
+    await seedSession(
+      store,
+      sessionId,
+      ["worker", "other"].flatMap((agentId) => [
+        {
+          type: "agent.created",
+          agentId,
+          parentId: sessionId,
+          title: agentId,
+          config: agentId === "worker" ? config : { ...config, workingDirectory: "/missing" },
+        },
+        { type: "agent.started", agentId },
+        { type: "agent.idle", agentId, reason: { status: "completed" } },
+      ]),
+    );
+    const host = createHostForEnvironment(store, environment);
+    const stream = vi.spyOn(ModelRuntime.prototype, "streamModel").mockImplementation(() => ({
+      async *[Symbol.asyncIterator]() {},
+      async result() {
+        return fauxAssistantMessage("done");
+      },
+    }));
+    try {
+      const session = await host.observeSession(sessionId);
+      const supervisor = session.runtime.supervisor.scope(sessionId);
+      const send = async (id) => supervisor.sendInput({ id, prompt: "continue", mode: "queue" });
+      const unavailable = { code: "unavailable" };
+      const before = await session.snapshot();
+      const deltas = [];
+      session.onDelta((delta) => deltas.push(delta));
+      expect(before.unavailable.worker).toBeTruthy();
+      await expect(send("worker")).rejects.toMatchObject(unavailable);
+
+      const headers = { Authorization: "private-worker-header" };
+      current = { ...config.model, contextWindow: 99999, headers };
+      await session.reload();
+      expect((await session.snapshot()).unavailable).toEqual({ other: before.unavailable.other });
+      await expect(send("other")).rejects.toMatchObject(unavailable);
+      supervisor.setCompletionNotification("worker", false);
+
+      current = undefined;
+      const commit = store.commitSessionBatch.bind(store);
+      vi.spyOn(store, "commitSessionBatch").mockImplementation(async (header, batch) => {
+        if (
+          batch.events.some(
+            (event) => event.type === "operation.finished" && event.outcome.status === "succeeded",
+          )
+        )
+          throw new Error("reload write failed");
+        await commit(header, batch);
+      });
+      await expect(session.reload()).rejects.toThrow("reload write failed");
+      store.commitSessionBatch.mockRestore();
+      await send("worker");
+      await supervisor.waitForAgents(["worker"]);
+      expect(stream.mock.calls[0][0]).toEqual({ ...config.model, headers });
+
+      await session.reload();
+      await expect(send("worker")).rejects.toMatchObject(unavailable);
+      await expect(supervisor.getLastResponse("worker")).resolves.toBe("done");
+      current = config.model;
+      await session.reload();
+      await send("worker");
+      await supervisor.waitForAgents(["worker"]);
+      expect(stream.mock.calls[1][0]).toEqual(config.model);
+      const after = await session.snapshot();
+      expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(after);
+      expect(JSON.stringify([deltas, after, await store.loadSession(sessionId)])).not.toContain(
+        headers.Authorization,
+      );
+    } finally {
+      stream.mockRestore();
+      await host.shutdown();
+    }
+  });
+
+  it("refuses reload when a worker is running at admission or starts during inspection", async () => {
+    const environment = createTestExecutionEnvironment();
+    const host = createHostForEnvironment(new MemorySessionStore(), environment);
+    const finishInspection = deferred();
+    const finishWorker = deferred();
+    try {
+      const session = await host.createSession(localCreateInput);
+      const previous = session.runtime.mcp;
+      const inspecting = deferred();
+      const inspect = environment.inspectSession.bind(environment);
+      const inspections = vi
+        .spyOn(environment, "inspectSession")
+        .mockImplementationOnce(async (input) => {
+          inspecting.resolve();
+          await finishInspection.promise;
+          return inspect(input);
+        });
+      const pending = session.reload();
+      await inspecting.promise;
+      const { id, agent } = spawnNative(session, "worker task");
+      const started = deferred();
+      agent.spec.model.stream = () => ({
+        async *[Symbol.asyncIterator]() {
+          started.resolve();
+          await finishWorker.promise;
+          yield* [];
+        },
+        async result() {
+          return fauxAssistantMessage("done");
+        },
+      });
+      await started.promise;
+      finishInspection.resolve();
+      await expect(pending).rejects.toBeInstanceOf(SessionBusyError);
+      const before = await session.snapshot();
+      expect(mainAgent(before).lifecycle).toBe("idle");
+      expect(before.agents[id].lifecycle).toBe("running");
+      expect(Object.values(mainAgent(before).operations)).toMatchObject([
+        { kind: "reload", status: "failed" },
+      ]);
+      await expect(session.reload()).rejects.toBeInstanceOf(SessionBusyError);
+      expect(inspections).toHaveBeenCalledOnce();
+      expect(await session.snapshot()).toEqual(before);
+      expect(session.runtime.mcp).toBe(previous);
+      finishWorker.resolve();
+      await session.runtime.supervisor.waitForIdle();
+      await session.reload();
+      expect(Object.values(mainAgent(await session.snapshot()).operations).at(-1).status).toBe(
+        "succeeded",
+      );
+    } finally {
+      finishInspection.resolve();
+      finishWorker.resolve();
+      await host.shutdown();
+    }
+  });
 
   it("keeps a persona selected while reload reads instructions", async () => {
     const environment = createTestExecutionEnvironment();
@@ -1147,75 +1186,57 @@ describe("LocalSessionHost", () => {
       await session.setPersona(second.id);
       finish.resolve();
       await reload;
-      expect((await session.snapshot()).settings.personaId).toBe(second.id);
+      expect(mainAgent(await session.snapshot()).settings.personaId).toBe(second.id);
     } finally {
       finish.resolve();
       await host.shutdown();
     }
   });
 
-  it.each([false, true])(
-    "recovers the auto-compaction setting from disk (legacy: %s)",
-    async (legacy) => {
-      const directory = mkdtempSync(join(tmpdir(), "tau-threshold-recovery-"));
-      const host = createHost(new FileSessionStore({ directory }));
-      let recoveredHost;
-      try {
-        await expect(
-          host.createSession({ ...localCreateInput, autoCompactThresholdTokens: 49999 }),
-        ).rejects.toThrow();
-        const session = await host.createSession({
-          ...localCreateInput,
-          autoCompactThresholdTokens: 50000,
-        });
-        await session.send({ mode: "record", text: "keep this conversation" });
-        await session.reload();
-        await session.setPersona(session.runtime.persona.id, { autoCompactThresholdTokens: 50000 });
-        const snapshot = await session.snapshot();
-        expect(snapshot.settings.autoCompactThresholdTokens).toBe(50000);
-        const { contextId } = await session.createEphemeralContext({
-          instructions: "independent",
-        });
-        const thread = await session.ephemeralAgentSessions.get(contextId).createThread("thread");
-        expect(thread.runtime.spec.autoCompactThresholdTokens).toBeNull();
-        await host.shutdown();
-        if (legacy) {
-          rmSync(join(directory, `${Buffer.from(snapshot.sessionId).toString("base64url")}.jsonl`));
-          delete snapshot.settings.autoCompactThresholdTokens;
-          delete snapshot.settings.effectiveAutoCompactThresholdTokens;
-          writeFileSync(
-            join(directory, `${Buffer.from(snapshot.sessionId).toString("base64url")}.json`),
-            JSON.stringify({
-              format: STORED_SESSION_DOCUMENT_FORMAT,
-              version: 11,
-              snapshot: legacySessionSnapshot(snapshot),
-            }),
-          );
-        }
-        recoveredHost = createHost(new FileSessionStore({ directory }));
-        const recovered = await recoveredHost.observeSession(snapshot.sessionId);
-        const restored = await recovered.snapshot();
-        expect(mainAgent(restored).messages).toEqual(mainAgent(snapshot).messages);
-        expect(restored.settings.autoCompactThresholdTokens).toBe(legacy ? null : 50000);
-        expect(recovered.runtime.agent.spec.autoCompactThresholdTokens).toBe(legacy ? null : 50000);
-        expect(restored.settings.effectiveAutoCompactThresholdTokens).toBe(
-          Math.min(legacy ? Infinity : 50000, restored.bootstrap.model.contextWindow - 16384),
-        );
-        await recovered.setAutoCompactThreshold(100000);
-        const deltas = [];
-        recovered.onDelta((delta) => deltas.push(delta));
-        const before = await recovered.snapshot();
-        await recovered.setAutoCompactThreshold(null);
-        expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(
-          await recovered.snapshot(),
-        );
-      } finally {
-        await host.shutdown();
-        await recoveredHost?.shutdown();
-        rmSync(directory, { recursive: true, force: true });
-      }
-    },
-  );
+  it("recovers the auto-compaction setting from disk", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "tau-threshold-recovery-"));
+    const host = createHost(new FileSessionStore({ directory }));
+    let recoveredHost;
+    try {
+      await expect(
+        host.createSession({ ...localCreateInput, autoCompactThresholdTokens: 49999 }),
+      ).rejects.toThrow();
+      const session = await host.createSession({
+        ...localCreateInput,
+        autoCompactThresholdTokens: 50000,
+      });
+      await session.send({ mode: "record", text: "keep this conversation" });
+      await session.reload();
+      await session.setPersona(session.runtime.persona.id, { autoCompactThresholdTokens: 50000 });
+      const snapshot = await session.snapshot();
+      expect(mainAgent(snapshot).settings.autoCompactThresholdTokens).toBe(50000);
+      const { contextId } = await session.createEphemeralContext({
+        instructions: "independent",
+      });
+      const thread = await session.ephemeralAgentSessions.get(contextId).createThread("thread");
+      expect(thread.runtime.spec.autoCompactThresholdTokens).toBeNull();
+      await host.shutdown();
+      recoveredHost = createHost(new FileSessionStore({ directory }));
+      const recovered = await recoveredHost.observeSession(snapshot.sessionId);
+      const restored = await recovered.snapshot();
+      expect(mainAgent(restored).windows).toEqual(mainAgent(snapshot).windows);
+      expect(mainAgent(restored).settings).toMatchObject({
+        autoCompactThresholdTokens: 50000,
+        effectiveAutoCompactThresholdTokens: 50000,
+      });
+      expect(recovered.runtime.agent.spec.autoCompactThresholdTokens).toBe(50000);
+      await recovered.setAutoCompactThreshold(100000);
+      const deltas = [];
+      recovered.onDelta((delta) => deltas.push(delta));
+      const before = await recovered.snapshot();
+      await recovered.setAutoCompactThreshold(null);
+      expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(await recovered.snapshot());
+    } finally {
+      await host.shutdown();
+      await recoveredHost?.shutdown();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 
   it("starts and accepts agent work while background history initialization fails", async () => {
     const root = mkdtempSync(join(tmpdir(), "tau-unavailable-history-"));
@@ -1232,7 +1253,9 @@ describe("LocalSessionHost", () => {
         expect.objectContaining({ event: "history_recording", status: "dropped" }),
       );
       const snapshot = await session.snapshot();
-      expect(mainAgent(snapshot).messages.some((item) => item.message.role === "user")).toBe(true);
+      expect(currentEntries(mainAgent(snapshot)).some((item) => item.message.role === "user")).toBe(
+        true,
+      );
     } finally {
       await expect(host.shutdown()).rejects.toThrow();
       rmSync(root, { recursive: true, force: true });
@@ -1268,7 +1291,8 @@ describe("LocalSessionHost", () => {
       expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(snapshot);
       const stored = await store.loadSession(session.sessionId);
       expect(
-        mainAgent(stored).messages.find((entry) => entry.message.role === "assistant").message,
+        currentEntries(mainAgent(stored)).find((entry) => entry.message.role === "assistant")
+          .message,
       ).toEqual(reply);
       await originalHost.shutdown();
       recoveredHost = createHost(new FileSessionStore({ directory }));
@@ -1315,33 +1339,31 @@ describe("LocalSessionHost", () => {
       const previous = await session.snapshot();
       const deltas = [];
       session.onDelta((delta) => deltas.push(delta));
-      const metadata = { type: "instruction", version: 1 };
       const historyEntryId = await session.runtime.commitSystemMessage(
         "Preserve the exact identifier ProjectAlpha.",
-        metadata,
       );
       const snapshot = await session.snapshot();
       const systemEntry = {
         id: historyEntryId,
-        state: "committed",
-        modelVisible: true,
         message: {
           role: "system",
           content: "Preserve the exact identifier ProjectAlpha.",
           timestamp: expect.any(Number),
-          metadata,
         },
       };
 
-      expect(mainAgent(snapshot).messages).toEqual([...mainAgent(previous).messages, systemEntry]);
+      expect(currentEntries(mainAgent(snapshot))).toEqual([
+        ...currentEntries(mainAgent(previous)),
+        systemEntry,
+      ]);
       expect(mainAgent(snapshot).timeline).toEqual(mainAgent(previous).timeline);
       expect(mainAgent(snapshot).idleReason).toEqual(mainAgent(previous).idleReason);
       expect(deltas).toHaveLength(1);
-      expect(deltas[0].cause.type).toBe("system-message");
+      expect(deltas[0].events).toMatchObject([
+        { type: "system.recorded", messageId: historyEntryId, message: systemEntry.message },
+      ]);
       expect(deltas.reduce(applySessionProtocolDelta, previous)).toEqual(snapshot);
-      await expect(store.loadSession(session.sessionId)).resolves.toEqual(
-        durableSnapshot(snapshot),
-      );
+      await expect(store.loadSession(session.sessionId)).resolves.toEqual(snapshot);
       await expect(
         historyStore.read({ sessionId: session.sessionId, limit: 10 }),
       ).resolves.toMatchObject({
@@ -1374,13 +1396,9 @@ describe("LocalSessionHost", () => {
       const recoveredSession = await recoveredHost.observeSession(session.sessionId);
       expect(recoveredSession).toBeDefined();
       const recoveredSnapshot = await recoveredSession.snapshot();
-      expect(mainAgent(recoveredSnapshot).messages.slice(1)).toEqual(
-        mainAgent(snapshot).messages.slice(1),
-      );
+      expect(mainAgent(recoveredSnapshot).windows).toEqual(mainAgent(snapshot).windows);
       expect(recoveredSession.runtime.rawHistoryEntries).toEqual(
-        mainAgent(snapshot)
-          .messages.slice(1)
-          .map(({ id, message }) => ({ id, message })),
+        currentEntries(mainAgent(snapshot)),
       );
 
       const contexts = [];
@@ -1397,16 +1415,16 @@ describe("LocalSessionHost", () => {
         status: "completed",
       });
       expect(contexts).toHaveLength(1);
-      expect(contexts[0].systemPrompt).toBe(recoveredSession.runtime.agent.spec.systemPrompt);
-      expect(contexts[0].systemPrompt).toContain("instructions changed while unloaded");
+      expect(contexts[0].systemPrompt).toBe(agentSystemPrompt(mainAgent(snapshot).prompt));
       expect(contexts[0].messages.map((message) => message.role)).toEqual([
         "user",
         "system",
         "user",
       ]);
-      const { metadata: _metadata, ...nativeSystemMessage } = systemEntry.message;
-      expect(contexts[0].messages[1]).toEqual(nativeSystemMessage);
-      expect(mainAgent(await recoveredSession.snapshot()).messages).toContainEqual(systemEntry);
+      expect(contexts[0].messages[1]).toEqual(systemEntry.message);
+      expect(currentEntries(mainAgent(await recoveredSession.snapshot()))).toContainEqual(
+        systemEntry,
+      );
     } finally {
       await recoveredHost?.shutdown();
       await originalHost.shutdown();
@@ -1422,33 +1440,26 @@ describe("LocalSessionHost", () => {
     try {
       const session = await host.createSession(localCreateInput);
       await session.send({ mode: "record", text: "persisted request" });
-      await session.runtime.commitSystemMessage("persisted instruction", {
-        type: "instruction",
-        version: 1,
-      });
+      await session.runtime.commitSystemMessage("persisted instruction");
       const persisted = await session.snapshot();
       const runtimeState = session.runtime.snapshot();
       const rawHistory = session.runtime.rawHistory;
       const deltas = [];
       session.onDelta((delta) => deltas.push(delta));
-      const commitSessionSnapshot = vi.spyOn(store, "commitSessionSnapshot");
-      commitSessionSnapshot.mockRejectedValueOnce(new Error("system persistence failed"));
+      const commitSessionBatch = vi.spyOn(store, "commitSessionBatch");
+      commitSessionBatch.mockRejectedValueOnce(new Error("system persistence failed"));
 
-      await expect(
-        session.runtime.commitSystemMessage("uncommitted instruction", {
-          type: "instruction",
-          version: 1,
-        }),
-      ).rejects.toThrow("system persistence failed");
+      await expect(session.runtime.commitSystemMessage("uncommitted instruction")).rejects.toThrow(
+        "system persistence failed",
+      );
 
-      expect(commitSessionSnapshot).toHaveBeenCalledTimes(1);
-      expect(
-        mainAgent(commitSessionSnapshot.mock.calls[0][0]).messages.at(-1).message,
-      ).toMatchObject({
-        role: "system",
-        content: "uncommitted instruction",
-        metadata: { type: "instruction", version: 1 },
-      });
+      expect(commitSessionBatch).toHaveBeenCalledTimes(1);
+      expect(commitSessionBatch.mock.calls[0][1].events).toMatchObject([
+        {
+          type: "system.recorded",
+          message: { role: "system", content: "uncommitted instruction" },
+        },
+      ]);
       expect(
         (await historyStore.read({ sessionId: session.sessionId, limit: 10 })).entries.map(
           (entry) => entry.type,
@@ -1456,9 +1467,7 @@ describe("LocalSessionHost", () => {
       ).toEqual(["user", "system"]);
       expect(session.runtime.rawHistory).toEqual(rawHistory);
       expect(session.runtime.snapshot()).toEqual(runtimeState);
-      await expect(store.loadSession(session.sessionId)).resolves.toEqual(
-        durableSnapshot(persisted),
-      );
+      await expect(store.loadSession(session.sessionId)).resolves.toEqual(persisted);
       expect(deltas).toEqual([]);
     } finally {
       await host.shutdown();
@@ -1501,7 +1510,7 @@ describe("LocalSessionHost", () => {
       expect(await duplicate).toEqual(accepted);
       expect(mainAgent(events[0]).lifecycle).toBe("running");
       expect(mainAgent(events[0]).pendingUserMessages.messages).toEqual([
-        { id: accepted.messageId, text: input.text, mode: input.mode },
+        { id: accepted.messageId, content: [{ type: "text", text: input.text }], mode: input.mode },
       ]);
       expect(events[0].clientKeys[input.clientKey]).toBe(accepted.messageId);
       await started.promise;
@@ -1520,7 +1529,7 @@ describe("LocalSessionHost", () => {
         pendingUserMessages: { messages: [] },
       });
       expect(projected).toEqual(await session.snapshot());
-      expect(durableSnapshot(projected)).toEqual(await store.loadSession(session.sessionId));
+      expect(projected).toEqual(await store.loadSession(session.sessionId));
     } finally {
       gate.release();
       finish.resolve();
@@ -1545,7 +1554,9 @@ describe("LocalSessionHost", () => {
       const { messageId } = await admission;
       expect(await interrupt).toEqual({
         interrupted: true,
-        cancelled: [{ id: messageId, ...input }],
+        cancelled: [
+          { id: messageId, mode: input.mode, content: [{ type: "text", text: input.text }] },
+        ],
       });
       await session.waitForActiveWork();
       expect(stream).not.toHaveBeenCalled();
@@ -1576,10 +1587,10 @@ describe("LocalSessionHost", () => {
       };
     };
     const lifecycle = [];
-    session.onDelta(({ changes }) => {
-      for (const change of changes) {
-        if (change.type === "input.accepted" && !lifecycle.length) lifecycle.push("running");
-        if (change.type === "agent.idle") lifecycle.push("idle");
+    session.onDelta(({ events }) => {
+      for (const event of events) {
+        if (event.type === "agent.started") lifecycle.push("running");
+        if (event.type === "agent.idle") lifecycle.push("idle");
       }
     });
     try {
@@ -1591,7 +1602,7 @@ describe("LocalSessionHost", () => {
       const also = await session.send({ mode: "steer", text: "also" });
       gate.resolve();
       await session.waitForActiveWork();
-      const users = mainAgent(await session.snapshot()).messages.filter(
+      const users = currentEntries(mainAgent(await session.snapshot())).filter(
         ({ message }) => message.role === "user",
       );
       expect(users.map(({ id }) => id)).toEqual(
@@ -1618,7 +1629,7 @@ describe("LocalSessionHost", () => {
     }));
     session.runtime.agent.spec.model.stream = stream;
     const input = { text: "task", mode: "queue", clientKey: "once" };
-    vi.spyOn(store, "commitSessionSnapshot").mockRejectedValueOnce(new Error("write failed"));
+    vi.spyOn(store, "commitSessionBatch").mockRejectedValueOnce(new Error("write failed"));
     await expect(session.send(input)).rejects.toThrow();
     expect(await session.snapshot()).toEqual(baseline);
     expect(stream).not.toHaveBeenCalled();
@@ -1651,11 +1662,10 @@ describe("LocalSessionHost", () => {
         idleReason: { status },
         pendingUserMessages: { messages: [] },
       });
-      expect(
-        mainAgent(snapshot)
-          .messages.slice(1)
-          .map(({ id }) => id),
-      ).toEqual([second.messageId, first.messageId]);
+      expect(currentEntries(mainAgent(snapshot)).map(({ id }) => id)).toEqual([
+        second.messageId,
+        first.messageId,
+      ]);
       expect(runTurn).toHaveBeenCalledTimes(1);
       await host.shutdown();
     },
@@ -1686,8 +1696,8 @@ describe("LocalSessionHost", () => {
         const first = await session.send(queued);
         const second = await session.send({ mode: "steer", text: "now" });
         const cancelled = [
-          { id: second.messageId, mode: "steer", text: "now" },
-          { id: first.messageId, mode: "queue", text: "later" },
+          { id: second.messageId, mode: "steer", content: [{ type: "text", text: "now" }] },
+          { id: first.messageId, mode: "queue", content: [{ type: "text", text: "later" }] },
         ];
         expect(
           mainAgent(await store.loadSession(session.sessionId)).pendingUserMessages.messages,
@@ -1704,7 +1714,11 @@ describe("LocalSessionHost", () => {
         const recovered = await host.observeSession(session.sessionId);
         expect(await recovered.send(queued)).toEqual(first);
         expect(mainAgent(await recovered.snapshot()).lifecycle).toBe("idle");
-        expect(snapshotUserMessageCount(await recovered.snapshot())).toBe(1);
+        expect(
+          currentEntries(mainAgent(await recovered.snapshot())).filter(
+            ({ message }) => message.role === "user",
+          ),
+        ).toHaveLength(1);
       } finally {
         gate.resolve();
         await host.shutdown();
@@ -1712,65 +1726,47 @@ describe("LocalSessionHost", () => {
     },
   );
 
-  it("retains original messages outside the recovered compacted context", async () => {
+  it("preserves an unprocessed note after the handoff across restart", async () => {
     const store = new MemorySessionStore();
-    const host = createHost(store);
-    const session = await host.createSession(localCreateInput);
-    const accepted = await session.send({ mode: "record", text: "compact while running" });
-    const previousSnapshot = await session.snapshot();
-    const deltas = [];
-    session.onDelta((delta) => deltas.push(delta));
-    const previousState = session.runtime.agent.snapshot();
-    const summaryText = prependTauUserMetadata("summary", [
-      {
-        type: "auto-compaction",
-        version: 1,
-        summary: "summary",
-
-        cutType: "split-turn",
-        retainedMessageCount: 0,
-      },
-    ]);
-    const revision = previousState.revision + 1;
-    await session.enqueueRuntimeEvent({
-      type: "compaction_end",
-      reason: "threshold",
-      outcome: "compacted",
-      result: {
-        summary: {
-          id: "split-turn-summary",
-          message: { role: "user", content: [{ type: "text", text: summaryText }], timestamp: 1 },
-        },
-        through: accepted.messageId,
-      },
-      revision,
-    });
-
-    const snapshot = await session.snapshot();
-    expect(
-      mainAgent(snapshot).messages.find((message) => message.id === accepted.messageId),
-    ).toMatchObject({
-      modelVisible: false,
-    });
-    expect(deltas.reduce(applySessionProtocolDelta, previousSnapshot)).toEqual(snapshot);
-    await host.shutdown();
-    const recoveredHost = createHost(store);
+    let host = createHost(store);
     try {
-      const recovered = await recoveredHost.observeSession(session.sessionId);
-      expect(recovered.runtime.agent.rawHistoryEntriesSnapshot[0].message.content[0].text).toBe(
-        summaryText,
-      );
+      const session = await host.createSession(localCreateInput);
+      const responses = ["first answer", "handoff"];
+      session.runtime.agent.spec.model.stream = () => ({
+        async *[Symbol.asyncIterator]() {},
+        async result() {
+          return fauxAssistantMessage(responses.shift());
+        },
+      });
+      await run(session, "first request");
+      const { messageId } = await session.send({ mode: "record", text: "unprocessed note" });
+      const previous = await session.snapshot();
+      const note = currentEntries(mainAgent(previous)).at(-1);
+      expect(note.id).toBe(messageId);
+      const deltas = [];
+      session.onDelta((delta) => deltas.push(delta));
+      await session.compact();
+      const snapshot = await session.snapshot();
+      expect(deltas.reduce(applySessionProtocolDelta, previous)).toEqual(snapshot);
+      const [old, current] = mainAgent(snapshot).windows;
+      expect(old.entries).toEqual(currentEntries(mainAgent(previous)).slice(0, -1));
+      expect(current.entries).toEqual([expect.anything(), note]);
+      await host.shutdown();
+      host = createHost(store);
+      const recovered = await host.observeSession(session.sessionId);
       const stream = vi.fn(() => ({
         async *[Symbol.asyncIterator]() {},
         async result() {
-          return fauxAssistantMessage("continued from checkpoint");
+          return fauxAssistantMessage("continued");
         },
       }));
       recovered.runtime.agent.spec.model.stream = stream;
-      await expect(run(recovered, "continue")).resolves.toMatchObject({ status: "completed" });
-      expect(stream.mock.calls[0][0].messages[0].content[0].text).toBe("summary");
+      expect(await run(recovered)).toEqual({ status: "completed" });
+      expect(stream.mock.calls[0][0].messages).toEqual(
+        current.entries.map((entry) => entry.message),
+      );
     } finally {
-      await recoveredHost.shutdown();
+      await host.shutdown();
     }
   });
 
@@ -1866,10 +1862,10 @@ describe("LocalSessionHost", () => {
         limit: 10,
       });
       expect(
-        mainAgent(snapshotAfterRetry)
-          .messages.slice(0, mainAgent(snapshotBeforeRetry).messages.length)
+        currentEntries(mainAgent(snapshotAfterRetry))
+          .slice(0, currentEntries(mainAgent(snapshotBeforeRetry)).length)
           .map((message) => message.id),
-      ).toEqual(mainAgent(snapshotBeforeRetry).messages.map((message) => message.id));
+      ).toEqual(currentEntries(mainAgent(snapshotBeforeRetry)).map((message) => message.id));
       expect(
         session.runtime.rawHistoryEntries
           .slice(0, runtimeIdsBeforeRetry.length)
@@ -1907,27 +1903,24 @@ describe("LocalSessionHost", () => {
     const persistenceReached = deferred();
     const releasePersistence = deferred();
     const finalText = "after steering";
-    const commitSessionSnapshot = store.commitSessionSnapshot.bind(store);
-    let paused = false;
+    const commitSessionBatch = store.commitSessionBatch.bind(store);
+    let recorded = 0;
     let injectedFailure = false;
-    store.commitSessionSnapshot = vi.fn(async (snapshot, options) => {
-      if (!paused && snapshotUserMessageCount(snapshot) >= 2) {
-        paused = true;
+    store.commitSessionBatch = vi.fn(async (header, batch) => {
+      if (batch.events.some((event) => event.type === "input.recorded") && ++recorded === 2) {
         persistenceReached.resolve();
         await releasePersistence.promise;
       }
-      const hasFinalMessage = mainAgent(snapshot).messages.some(
-        (message) =>
-          message.message.role === "assistant" &&
-          message.message.content.some(
-            (content) => content.type === "text" && content.text === finalText,
-          ),
+      const hasFinalMessage = batch.events.some(
+        (event) =>
+          event.type === "assistant.completed" &&
+          event.content.some((block) => block.text === finalText),
       );
       if (!injectedFailure && hasFinalMessage) {
         injectedFailure = true;
         throw new Error("steering event sink failed");
       }
-      await commitSessionSnapshot(snapshot, options);
+      await commitSessionBatch(header, batch);
     });
     hostedSession.runtime.agent.spec.model.stream = vi
       .fn()
@@ -1955,14 +1948,12 @@ describe("LocalSessionHost", () => {
       message: "steering event sink failed",
     });
     expect(
-      mainAgent(snapshot)
-        .messages.filter(({ message }) => message.role === "user")
+      currentEntries(mainAgent(snapshot))
+        .filter(({ message }) => message.role === "user")
         .map(({ id }) => id),
     ).toEqual([accepted.messageId, steering.messageId]);
     expect(projected).toEqual(snapshot);
-    await expect(store.loadSession(hostedSession.sessionId)).resolves.toEqual(
-      durableSnapshot(snapshot),
-    );
+    await expect(store.loadSession(hostedSession.sessionId)).resolves.toEqual(snapshot);
     await host.shutdown();
   });
 
@@ -1970,11 +1961,8 @@ describe("LocalSessionHost", () => {
     const recordUsage = vi.fn();
     const host = createHost(new MemorySessionStore(), { recordUsage });
     const hostedSession = await host.createSession(localCreateInput);
-    const message = {
-      ...assistantMessageWithToolCalls([], 0.25),
-      stopReason: "stop",
-      content: [{ type: "text", text: "measured" }],
-    };
+    const message = structuredClone(fauxAssistantMessage("measured"));
+    message.usage.cost.input = message.usage.cost.total = 0.25;
     hostedSession.runtime.agent.spec.model.stream = () => ({
       async *[Symbol.asyncIterator]() {},
       async result() {
@@ -1993,6 +1981,7 @@ describe("LocalSessionHost", () => {
         cost: { total: 0.25 },
       }),
     );
+    await host.shutdown();
   });
 
   it.each(["success", "failure"])(
@@ -2066,92 +2055,6 @@ describe("LocalSessionHost", () => {
       } finally {
         fetchImpl.mockRestore();
         await host.shutdown();
-      }
-    },
-  );
-
-  it.each(["active", "blocked", null])(
-    "recovers version 10 goal history without autonomous continuation (%s)",
-    async (status) => {
-      const directory = mkdtempSync(join(tmpdir(), "tau-old-goal-session-"));
-      const store = new FileSessionStore({ directory });
-      const objective = "Ship <all> requirements";
-      const policy =
-        "<system>An active session goal is in effect. Call update_goal when complete.</system>\n";
-      const metadata = Buffer.from(JSON.stringify([{ type: "goal-turn", version: 1 }])).toString(
-        "base64url",
-      );
-      const snapshot = createStoredSnapshot({
-        sessionId: "old-goals",
-        historyEntries: [
-          {
-            id: "objective",
-            message: {
-              role: "user",
-              content: `\u001eTAU_METADATA_V1:${metadata}\u001e${policy}${objective}`,
-            },
-          },
-          {
-            id: "continuation",
-            message: {
-              role: "user",
-              content: [{ type: "text", text: `\u001eTAU_METADATA_V1:${metadata}\u001e${policy}` }],
-            },
-          },
-        ],
-      });
-      snapshot.goal = status ? { objective, status } : null;
-      const path = join(directory, `${Buffer.from(snapshot.sessionId).toString("base64url")}.json`);
-      writeFileSync(
-        path,
-        JSON.stringify({
-          format: STORED_SESSION_DOCUMENT_FORMAT,
-          version: 10,
-          snapshot: legacySessionSnapshot(snapshot),
-        }),
-      );
-      const host = createHost(store);
-      try {
-        const loaded = await store.loadSession(snapshot.sessionId);
-        expect(loaded).not.toHaveProperty("goal");
-        expect(
-          mainAgent(loaded).messages.find((entry) => entry.id === "objective").message.content,
-        ).toBe(`${policy}${objective}`);
-        const session = await host.observeSession(snapshot.sessionId);
-        const recovered = await session.snapshot();
-        expect(mainAgent(recovered).lifecycle).toBe("idle");
-        expect(recovered).not.toHaveProperty("goal");
-        expect(mainAgent(recovered).messages).toHaveLength(mainAgent(snapshot).messages.length + 1);
-        expect(mainAgent(recovered).timeline).toEqual(mainAgent(snapshot).timeline);
-        const retirement = mainAgent(recovered).messages.at(-1).message;
-        expect(retirement.role).toBe("user");
-        expect(isTauUserMessageHidden(retirement)).toBe(true);
-        expect(
-          stripTauUserDisplayText(
-            mainAgent(recovered).messages.find((entry) => entry.id === "objective").message.content,
-          ),
-        ).toBe(objective);
-        for (const name of ["get_goal", "create_goal", "update_goal"]) {
-          expect(session.runtime.agent.spec.tools.get(name)).toBeUndefined();
-        }
-        const stream = vi.fn(() => ({
-          async *[Symbol.asyncIterator]() {},
-          async result() {
-            return fauxAssistantMessage("More work remains.");
-          },
-        }));
-        session.runtime.agent.spec.model.stream = stream;
-        await expect(run(session)).resolves.toMatchObject({ status: "completed" });
-        expect(stream).toHaveBeenCalledTimes(1);
-        expect(stream.mock.calls[0][0].messages).toContainEqual(retirement);
-        const persisted = await new FileSessionStore({ directory }).loadSession(snapshot.sessionId);
-        expect(persisted).not.toHaveProperty("goal");
-        expect(mainAgent(await store.loadSession(snapshot.sessionId)).messages).toEqual(
-          mainAgent(persisted).messages,
-        );
-      } finally {
-        await host.shutdown();
-        rmSync(directory, { recursive: true, force: true });
       }
     },
   );
@@ -2280,20 +2183,19 @@ describe("LocalSessionHost", () => {
     await expect(run(hostedSession, "fail after streaming")).resolves.toEqual({
       status: "failed",
       message: providerError,
+      details: { kind: "providerError", stopReason: "error" },
     });
 
     const persistedSnapshot = await store.loadSession(hostedSession.sessionId);
-    const observedAssistant = mainAgent(observedSnapshot).messages.find(
+    const observedAssistant = currentEntries(mainAgent(observedSnapshot)).find(
       (message) => message.message.role === "assistant",
     );
-    const persistedAssistant = mainAgent(persistedSnapshot).messages.find(
+    const persistedAssistant = currentEntries(mainAgent(persistedSnapshot)).find(
       (message) => message.message.role === "assistant",
     );
     expect(mainAgent(observedSnapshot).lifecycle).toBe("idle");
     expect(mainAgent(persistedSnapshot).lifecycle).toBe("idle");
     expect(observedAssistant).toMatchObject({
-      state: "committed",
-      modelVisible: true,
       message: {
         stopReason: "error",
         errorMessage: providerError,
@@ -2303,11 +2205,9 @@ describe("LocalSessionHost", () => {
     expect(persistedAssistant).toEqual(observedAssistant);
 
     expect(mainAgent(persistedSnapshot).timeline).toEqual(mainAgent(observedSnapshot).timeline);
-    expect(
-      mainAgent(observedSnapshot).timeline.items.some(
-        (item) => item.type === "notice" && item.notice.subject.type === "message",
-      ),
-    ).toBe(false);
+    expect(mainAgent(observedSnapshot).timeline.items.some((item) => item.type === "notice")).toBe(
+      false,
+    );
 
     await host.shutdown();
   });
@@ -2359,62 +2259,14 @@ describe("LocalSessionHost", () => {
     const hostedSession = await host.createSession(localCreateInput);
     const snapshot = await hostedSession.snapshot();
 
-    expect(snapshot.bootstrap.model).toEqual(expectedModel(persona));
-    expect(snapshot.bootstrap.model).not.toHaveProperty("headers");
-  });
-
-  it("converts an old compacted session and worker together only after both validate", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "tau-old-windows-"));
-    const store = new FileSessionStore({ directory });
-    const id = "legacy-worker";
-    const path = join(directory, `${Buffer.from(id).toString("base64url")}.json`);
-    const note = prependTauUserMetadata("an old summary", [
-      { type: "compaction", version: 1, summary: "an old summary" },
-    ]);
-    const snapshot = legacySessionSnapshot(
-      createProtocolSnapshot({
-        sessionId: id,
-        historyEntries: [{ id: "note", message: { role: "user", content: note, timestamp: 1 } }],
-      }),
+    const { headers, ...model } = persona.model;
+    expect(hostedSession.runtime.persona.model.headers).toEqual(headers);
+    expect(mainAgent(snapshot).model).toEqual(model);
+    expect(mainAgent(snapshot).model).not.toHaveProperty("headers");
+    expect(JSON.stringify(await store.loadSession(snapshot.sessionId))).not.toContain(
+      "Bearer secret",
     );
-    snapshot.agents.child = { ...createRunningSubagentState("child"), parentId: id };
-    const childPath = join(`${path}.subagents`, "Y2hpbGQ.json");
-    const state = {
-      agentId: "child",
-      revision: 1,
-      modelContextKey: "model",
-      historyEntries: [
-        { id: "task", message: { role: "user", content: "worker input", timestamp: 1 } },
-      ],
-    };
-    try {
-      mkdirSync(`${path}.subagents`);
-      writeFileSync(
-        path,
-        JSON.stringify({
-          format: STORED_SESSION_DOCUMENT_FORMAT,
-          version: 19,
-          snapshot,
-        }),
-      );
-      writeFileSync(childPath, JSON.stringify({ version: 999, state }));
-      await expect(store.loadSession(id)).rejects.toThrow("newer Tau version");
-      expect(JSON.parse(readFileSync(path, "utf8")).snapshot.sessionId).toBe(id);
-      writeFileSync(childPath, JSON.stringify({ version: 1, state }));
-      expect(mainAgent(await store.loadSession(id)).messages).toEqual(snapshot.messages.slice(1));
-      const host = createHost(new FileSessionStore({ directory }));
-      try {
-        const session = await host.observeSession(id);
-        const supervisor = session.runtime.supervisor;
-        expect(supervisor.transcript(id).incomplete).toBe(true);
-        expect(supervisor.transcript("child").incomplete).toBe(false);
-        expect(supervisor.transcript("child").items[0].message.content).toBe("worker input");
-      } finally {
-        await host.shutdown();
-      }
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
+    await host.shutdown();
   });
 
   it("replays compacted windows, keeping original messages and client keys", async () => {
@@ -2428,7 +2280,7 @@ describe("LocalSessionHost", () => {
       });
       const id = session.sessionId;
       const path = join(directory, `${Buffer.from(id).toString("base64url")}.jsonl`);
-      const first = fauxAssistantMessage("first answer");
+      const first = structuredClone(fauxAssistantMessage("first answer"));
       Object.assign(first, {
         model: personas[0].model.id,
         provider: personas[0].model.provider,
@@ -2460,23 +2312,28 @@ describe("LocalSessionHost", () => {
       expect(JSON.stringify(stream.mock.calls[1][0].messages)).not.toContain("don’t push");
       const next = stream.mock.calls[2][0].messages;
       expect(next).toHaveLength(2);
-      expect(next[0].content[0].text).toContain("first handoff");
+      expect(next[0].content[1].text).toContain("first handoff");
       expect(next[1].content[0].text).toBe("don’t push");
       const lines = readFileSync(path, "utf8").trim().split("\n").map(JSON.parse);
-      expect(lines[1].type).toBe("session.created");
-      for (const field of ["catalog", "unavailable", "bootstrap"])
-        expect(lines[1]).not.toHaveProperty(field);
-      expect(lines[2].changes[0].type).toBe("input.accepted");
-      const changes = lines.flatMap((line) => line.changes ?? []);
-      const handoff = changes.find((change) => change.type === "context.compacted");
-      expect(handoff.summary.content[0].text).toContain("first handoff");
+      expect(lines[1].events.map((event) => event.type)).toEqual([
+        "session.initialized",
+        "agent.created",
+      ]);
+      expect(lines[2].events.map((event) => event.type)).toEqual([
+        "input.accepted",
+        "agent.started",
+      ]);
+      const handoff = lines
+        .slice(1)
+        .flatMap((line) => line.events)
+        .find((event) => event.type === "context.compacted");
+      expect(handoff.content).toEqual(next[0].content);
       const two = (await session.snapshot()).clientKeys.two;
       await session.compact();
       const sent = await session.send({ text: "third request", mode: "steer", clientKey: "three" });
       await session.waitForActiveWork();
       const before = await session.snapshot();
-      expect(mainAgent(before).messages.filter((entry) => entry.modelVisible)).toHaveLength(4);
-      expect(mainAgent(before).messages).toHaveLength(9);
+      expect(mainAgent(before).windows.map((window) => window.entries.length)).toEqual([2, 3, 3]);
       const restart = async () => {
         await host.shutdown();
         store = new FileSessionStore({ directory });
@@ -2492,7 +2349,7 @@ describe("LocalSessionHost", () => {
           code: `import {get,read} from "@tau/transcript";
         import {printText} from "@tau/core";
         const page=await read({before:"${two}",limit:1});
-        printText((await get(page.entries[0].id)).content[0].text);`,
+        printText((await get(page.entries[0].id)).content[1].text);`,
         }),
         {
           agentId: id,
@@ -2503,10 +2360,10 @@ describe("LocalSessionHost", () => {
       );
       expect(lookup.outcome).toBe("succeeded");
       expect(JSON.stringify(lookup)).toContain("first handoff");
-      expect(log.items[1].id).toBe(handoff.through);
+      expect(log.items[1].id).toBe(handoff.throughMessageId);
       expect(log.items[3].id).toBe(two);
       expect(log.items[3].message.content[0].text).toBe("don’t push");
-      expect(mainAgent(await session.snapshot()).messages).toEqual(mainAgent(before).messages);
+      expect(mainAgent(await session.snapshot()).windows).toEqual(mainAgent(before).windows);
       await expect(
         session.send({ clientKey: "three", mode: "steer", text: "third request" }),
       ).resolves.toEqual(sent);
@@ -2551,17 +2408,57 @@ describe("LocalSessionHost", () => {
         mainAgent(previousSnapshot).timeline.items.length,
       ),
     ).toEqual(mainAgent(previousSnapshot).timeline.items);
-    expect(mainAgent(compacted).messages.filter((m) => m.modelVisible)).toHaveLength(2);
-    expect(Object.values(mainAgent(compacted).operations).at(-1).status).toBe("succeeded");
-    expect(deltas.at(-1)).toMatchObject({
-      cause: {
-        type: "compaction",
-        kind: "manual",
+    expect(currentEntries(mainAgent(compacted))).toHaveLength(1);
+    const operation = Object.values(mainAgent(compacted).operations).at(-1);
+    expect(operation).toMatchObject({ kind: "manualCompaction", status: "succeeded" });
+    expect(deltas.at(-1).events).toMatchObject([
+      {
+        type: "context.compacted",
+        throughMessageId: currentEntries(mainAgent(previousSnapshot)).at(-1).id,
       },
-      changes: expect.arrayContaining([expect.objectContaining({ type: "context.compacted" })]),
-    });
+      { type: "operation.finished", operationId: operation.id, outcome: { status: "succeeded" } },
+    ]);
 
     await host.shutdown();
+  });
+
+  it("settles a failed manual handoff write without replacing the current window", async () => {
+    const store = new MemorySessionStore();
+    const host = createHost(store);
+    try {
+      const session = await host.createSession(localCreateInput);
+      session.runtime.agent.spec.model.stream = () => ({
+        async *[Symbol.asyncIterator]() {},
+        async result() {
+          return fauxAssistantMessage("answer");
+        },
+      });
+      await run(session, "first request");
+      const before = await session.snapshot();
+      const deltas = [];
+      session.onDelta((delta) => deltas.push(delta));
+      const commit = store.commitSessionBatch.bind(store);
+      let failed = false;
+      vi.spyOn(store, "commitSessionBatch").mockImplementation(async (header, batch) => {
+        if (!failed && batch.events.some((event) => event.type === "context.compacted")) {
+          failed = true;
+          throw new Error("handoff write failed");
+        }
+        await commit(header, batch);
+      });
+      await expect(session.compact()).rejects.toThrow("handoff write failed");
+      const after = await session.snapshot();
+      expect(mainAgent(after).windows).toEqual(mainAgent(before).windows);
+      expect(Object.values(mainAgent(after).operations)).toMatchObject([
+        { kind: "manualCompaction", status: "failed" },
+      ]);
+      expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(after);
+      expect(await store.loadSession(session.sessionId)).toEqual(after);
+      await session.compact();
+      expect(mainAgent(await session.snapshot()).windows).toHaveLength(2);
+    } finally {
+      await host.shutdown();
+    }
   });
 
   it("keeps the session usable when interrupted during final compaction persistence", async () => {
@@ -2588,15 +2485,15 @@ describe("LocalSessionHost", () => {
     const previousSnapshot = await hostedSession.snapshot();
     const persistenceReached = deferred();
     const releasePersistence = deferred();
-    const commitSessionSnapshot = store.commitSessionSnapshot.bind(store);
+    const commitSessionBatch = store.commitSessionBatch.bind(store);
     let paused = false;
-    store.commitSessionSnapshot = vi.fn(async (snapshot, options) => {
-      if (!paused && options.event?.cause.type === "compaction") {
+    store.commitSessionBatch = vi.fn(async (header, batch) => {
+      if (!paused && batch.events.some((event) => event.type === "context.compacted")) {
         paused = true;
         persistenceReached.resolve();
         await releasePersistence.promise;
       }
-      return await commitSessionSnapshot(snapshot, options);
+      return await commitSessionBatch(header, batch);
     });
     const deltas = [];
     hostedSession.onDelta((delta) => deltas.push(delta));
@@ -2609,11 +2506,9 @@ describe("LocalSessionHost", () => {
     const { revision } = await compaction;
     const compacted = await hostedSession.snapshot();
     expect(compacted.revision).toBe(revision);
-    expect(mainAgent(compacted).messages.filter((entry) => entry.modelVisible)).toHaveLength(2);
+    expect(currentEntries(mainAgent(compacted))).toHaveLength(1);
     expect(deltas.reduce(applySessionProtocolDelta, previousSnapshot)).toEqual(compacted);
-    await expect(store.loadSession(hostedSession.sessionId)).resolves.toEqual(
-      durableSnapshot(compacted),
-    );
+    await expect(store.loadSession(hostedSession.sessionId)).resolves.toEqual(compacted);
     await expect(run(hostedSession, "continue after compaction")).resolves.toMatchObject({
       status: "completed",
     });
@@ -2646,134 +2541,126 @@ describe("LocalSessionHost", () => {
     );
   });
 
-  it("streams assistant partials as content appends without persisting every frame", async () => {
-    const store = new MemorySessionStore();
-    const originalCommit = store.commitSessionSnapshot.bind(store);
-    store.commitSessionSnapshot = vi.fn(originalCommit);
+  it("streams draft appends to clients and chains the next durable batch from the last write", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "tau-streaming-"));
+    const store = new FileSessionStore({ directory });
     const host = createHost(store);
-    const hostedSession = await host.createSession(localCreateInput);
-    await hostedSession.snapshot();
-    Object.defineProperty(hostedSession.runtime, "isTurnRunning", {
-      configurable: true,
-      get: () => true,
-    });
-
-    const deltas = [];
-    hostedSession.onDelta((delta) => deltas.push(delta));
-
-    await hostedSession.enqueueRuntimeEvent({
-      type: "assistant_start",
-      historyEntryId: "assistant-streaming",
-    });
-    await hostedSession.enqueueRuntimeEvent({
-      type: "assistant_partial",
-      historyEntryId: "assistant-streaming",
-      snapshot: assistantPartial("hello"),
-    });
-    await hostedSession.enqueueRuntimeEvent({
-      type: "assistant_partial",
-      historyEntryId: "assistant-streaming",
-      snapshot: assistantPartial("hello world"),
-    });
-    await hostedSession.enqueueRuntimeEvent({
-      type: "assistant_partial",
-      historyEntryId: "assistant-streaming",
-      snapshot: assistantPartial("hello world"),
-    });
-
-    expect(store.commitSessionSnapshot).toHaveBeenCalledTimes(2);
-    expect(deltas.map((delta) => delta.changes)).toEqual([
-      expect.arrayContaining([expect.objectContaining({ type: "assistant.started" })]),
-      [
-        expect.objectContaining({
-          type: "text.delta",
-          messageId: "assistant-streaming",
-          text: "hello",
-        }),
-      ],
-      [
-        expect.objectContaining({
-          type: "text.delta",
-          messageId: "assistant-streaming",
-          text: " world",
-        }),
-      ],
-    ]);
-    const snapshot = await hostedSession.snapshot();
-    expect(snapshot.revision).toBe(4);
-    expect(mainAgent(snapshot)).toEqual(
-      expect.objectContaining({
-        messages: expect.arrayContaining([
-          expect.objectContaining({
-            id: "assistant-streaming",
-            message: expect.objectContaining({
-              content: [{ type: "text", text: "hello world" }],
-            }),
-          }),
-        ]),
-      }),
+    const client = await createTauSdkClientFromTransport(
+      new InProcessSessionProtocolTransport({ host }),
     );
-    expect(store.commitSessionSnapshot).toHaveBeenCalledTimes(2);
+    const finish = deferred();
+    try {
+      const session = await host.createSession(localCreateInput);
+      const observed = await client.sessions.observe(session.sessionId);
+      const deltas = [];
+      session.onDelta((delta) => deltas.push(delta));
+      const response = fauxAssistantMessage("hello world");
+      session.runtime.agent.spec.model.stream = () => ({
+        async *[Symbol.asyncIterator]() {
+          for (const delta of ["hello", " world"]) {
+            yield { type: "text_delta", contentIndex: 0, delta, partial: response };
+          }
+          await finish.promise;
+        },
+        async result() {
+          return response;
+        },
+      });
+      await observed.send("start");
+      await vi.waitFor(() =>
+        expect(mainAgent(observed.state).draft?.message.content).toEqual([
+          { type: "text", text: "hello world" },
+        ]),
+      );
+      const live = await session.snapshot();
+      expect(observed.state).toEqual(live);
+      const previews = deltas
+        .flatMap((delta) => delta.events)
+        .filter((event) => event.type === "assistant.preview");
+      expect(previews.map((event) => event.text)).toEqual([
+        { append: "hello" },
+        { append: " world" },
+      ]);
+      const replay = () => new FileSessionStore({ directory }).loadSession(session.sessionId);
+      const stored = await replay();
+      expect(mainAgent(stored).draft).toEqual({
+        ...mainAgent(live).draft,
+        message: { ...mainAgent(live).draft.message, content: [] },
+      });
+      expect(stored.revision).toBe(live.revision - previews.length);
+      const pending = await observed.send("later", { mode: "queue", clientKey: "pending" });
+      expect(observed.state).toEqual(await session.snapshot());
+      const queued = await replay();
+      expect(queued.revision).toBe(observed.state.revision);
+      expect(mainAgent(queued).pendingUserMessages).toEqual(
+        mainAgent(observed.state).pendingUserMessages,
+      );
+      expect(queued.clientKeys.pending).toBe(pending.messageId);
+      expect(mainAgent(queued).draft.message.content).toEqual([]);
+      finish.resolve();
+      expect(await observed.waitForIdle()).toEqual({ status: "completed" });
+      expect(observed.state).toEqual(await session.snapshot());
+      expect(await replay()).toEqual(observed.state);
+    } finally {
+      finish.resolve();
+      await client.close();
+      await host.shutdown();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
-  it("serializes durable user writes with later transient tool projections", async () => {
-    const store = new MemorySessionStore();
+  it("serializes a pending user write with a later live tool preview", async () => {
+    const store = new BlockingCommitStore();
     const host = createHost(store);
-    const hostedSession = await host.createSession(localCreateInput);
-    await hostedSession.snapshot();
-
-    const persistenceReached = deferred();
-    const releasePersistence = deferred();
-    const commitSessionSnapshot = store.commitSessionSnapshot.bind(store);
-    store.commitSessionSnapshot = vi.fn(async (snapshot, options) => {
-      if (mainAgent(snapshot).messages.some((entry) => entry.message.role === "user")) {
-        persistenceReached.resolve();
-        await releasePersistence.promise;
-      }
-      await commitSessionSnapshot(snapshot, options);
-    });
-
-    const deltas = [];
-    hostedSession.onDelta((delta) => deltas.push(delta));
-    const record = hostedSession.send({ mode: "record", text: "Persist in order" });
-    await persistenceReached.promise;
-
-    const toolCall = fauxToolCall("bash", { command: "pwd" }, { id: "ordered-tool" });
-    const assistantStart = hostedSession.enqueueRuntimeEvent({
-      type: "assistant_start",
-      historyEntryId: "assistant-ordered",
-    });
-    const assistantPartial = hostedSession.enqueueRuntimeEvent({
-      type: "tool_call_admitted",
-      historyEntryId: "assistant-ordered",
-      contentIndex: 0,
-      toolCall,
-    });
-
-    await Promise.resolve();
-    expect(deltas).toEqual([]);
-    releasePersistence.resolve();
-    await Promise.all([record, assistantStart, assistantPartial]);
-
-    expect(deltas.map((delta) => [delta.fromRevision, delta.toRevision])).toEqual([
-      [1, 2],
-      [2, 3],
-      [3, 4],
-    ]);
-    expect(mainAgent(await hostedSession.snapshot())).toMatchObject({
-      messages: [
-        expect.anything(),
-        expect.objectContaining({ message: expect.objectContaining({ role: "user" }) }),
-        expect.objectContaining({ id: "assistant-ordered", state: "draft" }),
-      ],
-      tools: {
-        [toolCall.id]: expect.objectContaining({
-          status: "queued",
-          call: { messageId: "assistant-ordered", contentIndex: 0 },
-        }),
+    const session = await host.createSession(localCreateInput);
+    const started = deferred();
+    const finish = deferred();
+    session.runtime.agent.spec.model.stream = () => ({
+      async *[Symbol.asyncIterator]() {
+        started.resolve();
+        await finish.promise;
+        yield* [];
+      },
+      async result() {
+        return fauxAssistantMessage("done");
       },
     });
-    await host.shutdown();
+    await session.send({ mode: "steer", text: "task" });
+    await started.promise;
+    const before = await session.snapshot();
+    const deltas = [];
+    session.onDelta((delta) => deltas.push(delta));
+    const gate = store.blockNextCommit();
+    try {
+      const record = session.send({ mode: "record", text: "persist in order" });
+      await gate.started;
+      const preview = session.enqueueRuntimeEvent({
+        type: "tool_call_streaming",
+        historyEntryId: mainAgent(before).draft.id,
+        contentIndex: 0,
+        toolCallId: "ordered-tool",
+        toolName: "bash",
+      });
+      await Promise.resolve();
+      expect(deltas).toEqual([]);
+      gate.release();
+      await Promise.all([record, preview]);
+      expect(deltas.map((delta) => delta.events.map((event) => event.type))).toEqual([
+        ["input.accepted"],
+        ["tool.previewed"],
+      ]);
+      expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(await session.snapshot());
+      expect(await store.loadSession(session.sessionId)).toEqual(
+        applySessionProtocolDelta(before, deltas[0]),
+      );
+      finish.resolve();
+      await session.waitForActiveWork();
+      expect(await store.loadSession(session.sessionId)).toEqual(await session.snapshot());
+    } finally {
+      gate.release();
+      finish.resolve();
+      await host.shutdown();
+    }
   });
 
   it.each(["main", "worker"])(
@@ -2789,18 +2676,18 @@ describe("LocalSessionHost", () => {
       try {
         const session = await host.createSession(localCreateInput);
         await session.snapshot();
-        const commit = store.commitSessionSnapshot.bind(store);
+        const commit = store.commitSessionBatch.bind(store);
         let failed = false;
-        store.commitSessionSnapshot = async (next, options) => {
-          if (!failed && options.event?.changes.some((change) => change.type === "tool.started")) {
+        store.commitSessionBatch = async (header, batch) => {
+          if (!failed && batch.events.some((event) => event.type === "tool.started")) {
             failed = true;
             throw new Error("injected start write failure");
           }
-          await commit(next, options);
+          await commit(header, batch);
         };
         const { id, agent } =
           target === "worker"
-            ? spawnNative(session, "run bash", backend)
+            ? spawnNative(session, "run bash")
             : { id: session.sessionId, agent: session.runtime.agent };
         const call = fauxToolCall(
           "bash",
@@ -2823,9 +2710,12 @@ describe("LocalSessionHost", () => {
         const stopped = (await session.snapshot()).agents[id];
         expect(failed).toBe(true);
         expect(stopped.idleReason).toMatchObject({ status: "failed" });
-        expect(stopped.messages.some((m) => m.state === "draft")).toBe(false);
+        expect(stopped.draft).toBeUndefined();
         expect(stopped.pendingCalls).toEqual([]);
-        expect(stopped.tools[call.id].status).toBe("cancelled");
+        expect(stopped.tools[call.id]).toMatchObject({
+          status: "cancelled",
+          cancellation: "notStarted",
+        });
         let context;
         agent.spec.model.stream = (input) => {
           context = input;
@@ -2845,13 +2735,77 @@ describe("LocalSessionHost", () => {
         expect(JSON.stringify(context.messages)).toContain("tool-execution-record");
         const after = await session.snapshot();
         expect(after.agents[id].idleReason).toEqual({ status: "completed" });
-        expect(await store.loadSession(session.sessionId)).toEqual(durableSnapshot(after));
+        expect(await store.loadSession(session.sessionId)).toEqual(after);
         expect(backend.runBash).not.toHaveBeenCalled();
       } finally {
         await host.shutdown();
       }
     },
   );
+
+  it("commits an unavailable tool call and its rejection together before the assistant finishes", async () => {
+    const store = new MemorySessionStore();
+    const host = createHost(store);
+    const finish = deferred();
+    try {
+      const session = await host.createSession(localCreateInput);
+      const call = fauxToolCall("missing", {}, { id: "unknown-call" });
+      const response = fauxAssistantMessage([call], { stopReason: "toolUse" });
+      const deltas = [];
+      session.onDelta((delta) => deltas.push(delta));
+      const started = deferred();
+      session.runtime.agent.spec.model.stream = vi
+        .fn()
+        .mockImplementationOnce(() => ({
+          async *[Symbol.asyncIterator]() {
+            yield { type: "toolcall_start", contentIndex: 0, partial: response };
+            yield { type: "toolcall_end", contentIndex: 0, toolCall: call, partial: response };
+            started.resolve();
+            await finish.promise;
+          },
+          async result() {
+            return response;
+          },
+        }))
+        .mockImplementation(() => ({
+          async *[Symbol.asyncIterator]() {},
+          async result() {
+            return fauxAssistantMessage("done");
+          },
+        }));
+      await session.send({ mode: "steer", text: "use unavailable tool" });
+      await started.promise;
+      const admission = deltas.find((delta) =>
+        delta.events.some((event) => event.type === "tool.called"),
+      );
+      expect(admission.events).toMatchObject([
+        { type: "tool.called", call },
+        {
+          type: "tool.completed",
+          outcome: "blocked",
+          result: { toolCallId: call.id, isError: true },
+        },
+      ]);
+      const stored = await store.loadSession(session.sessionId);
+      expect(stored).toEqual(await session.snapshot());
+      expect(mainAgent(stored).pendingCalls).toMatchObject([
+        { call, started: false, result: { isError: true } },
+      ]);
+      finish.resolve();
+      await session.waitForActiveWork();
+      const after = mainAgent(await session.snapshot());
+      expect(after.idleReason).toEqual({ status: "completed" });
+      expect(after.tools[call.id].status).toBe("blocked");
+      expect(
+        currentEntries(after).filter(({ message }) => message.role === "toolResult"),
+      ).toMatchObject([
+        { id: after.tools[call.id].resultMessageId, message: admission.events[1].result },
+      ]);
+    } finally {
+      finish.resolve();
+      await host.shutdown();
+    }
+  });
 
   it("publishes later streamed tool calls as queued before they execute", async () => {
     const cwd = "/repo";
@@ -2887,10 +2841,15 @@ describe("LocalSessionHost", () => {
         { command: "second", timeout: 5000 },
         { id: "second-call" },
       );
-      const toolMessage = fauxAssistantMessage(
-        [{ type: "text", text: "running commands" }, firstCall, secondCall],
-        { stopReason: "toolUse" },
-      );
+      const preamble = {
+        type: "text",
+        text: "running commands",
+        textSignature: "message-id",
+        extra: { phase: "commentary" },
+      };
+      const toolMessage = fauxAssistantMessage([preamble, firstCall, secondCall], {
+        stopReason: "toolUse",
+      });
       const finalMessage = fauxAssistantMessage("done");
       const responses = [toolMessage, finalMessage];
 
@@ -2901,22 +2860,21 @@ describe("LocalSessionHost", () => {
             if (response !== toolMessage) {
               return;
             }
-            const firstPartial = {
-              ...toolMessage,
-              content: [toolMessage.content[0], firstCall],
-            };
+            const streamed = { ...structuredClone(preamble), text: "running" };
+            const firstPartial = { ...toolMessage, content: [streamed, firstCall] };
             yield {
               type: "text_delta",
               contentIndex: 0,
-              delta: "running commands",
+              delta: streamed.text,
               partial: firstPartial,
             };
             yield {
               type: "text_end",
               contentIndex: 0,
-              content: "running commands",
+              content: preamble.text,
               partial: firstPartial,
             };
+            streamed.extra.phase = "changed after text_end";
             yield { type: "toolcall_start", contentIndex: 1, partial: firstPartial };
             yield {
               type: "toolcall_end",
@@ -2947,7 +2905,7 @@ describe("LocalSessionHost", () => {
       const secondQueued = deferred();
       hostedSession.onDelta((delta) => {
         deltas.push(delta);
-        for (const change of delta.changes) {
+        for (const change of delta.events) {
           if (change.type === "tool.completed") buffered.resolve();
           if (change.type !== "tool.activity") continue;
           const event = change.activity;
@@ -2990,22 +2948,30 @@ describe("LocalSessionHost", () => {
         TOOL_UI_FACET_VERSION,
       );
       expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(after);
-      expect(await new FileSessionStore({ directory }).loadSession(after.sessionId)).toEqual(
-        durableSnapshot(after),
-      );
+      expect(await new FileSessionStore({ directory }).loadSession(after.sessionId)).toEqual(after);
       // Restart from the prefix written while the provider was still streaming.
       const name = `${Buffer.from(after.sessionId).toString("base64url")}.jsonl`;
       const lines = readFileSync(join(directory, name), "utf8").trimEnd().split("\n");
       expect(lines.join("\n").split("first-unique-output")).toHaveLength(2);
+      const completion = deltas
+        .flatMap((delta) => delta.events)
+        .find((event) => event.type === "assistant.completed");
+      expect(completion.content[0]).toEqual({ type: "reference", contentIndex: 0 });
       const gap = join(directory, "missing-event");
       mkdirSync(gap);
       writeFileSync(join(gap, name), `${lines.toSpliced(2, 1).join("\n")}\n`);
       await expect(
         new FileSessionStore({ directory: gap }).loadSession(after.sessionId),
       ).rejects.toThrow();
-      for (const boundary of ["tool.started", "tool.completed"]) {
+      for (const boundary of [
+        "tool.called",
+        "tool.started",
+        "tool.completed",
+        "assistant.completed",
+        "tool.recorded",
+      ]) {
         const index = lines.findIndex((line) =>
-          JSON.parse(line).changes?.some((c) => c.type === boundary),
+          JSON.parse(line).events?.some((c) => c.type === boundary),
         );
         expect(index).toBeGreaterThan(0);
         const crashed = join(directory, boundary);
@@ -3017,24 +2983,45 @@ describe("LocalSessionHost", () => {
         );
         try {
           const recovered = await (await restarted.observeSession(after.sessionId)).snapshot();
-          expect(mainAgent(recovered).idleReason).toEqual({ status: "interrupted" });
-          if (boundary === "tool.started")
-            expect(mainAgent(recovered).tools[firstCall.id].status).toBe("cancelled");
-          else {
-            expect(mainAgent(recovered).tools[firstCall.id].status).toBe("succeeded");
-            expect(mainAgent(recovered).tools[secondCall.id]).toMatchObject({
+          const agent = mainAgent(recovered);
+          expect(agent.idleReason).toEqual({ status: "interrupted" });
+          const assistant = currentEntries(agent).find(
+            ({ message }) => message.role === "assistant",
+          );
+          expect(assistant.message.content[0]).toEqual(preamble);
+          if (boundary === "tool.called" || boundary === "tool.started") {
+            expect(agent.tools[firstCall.id]).toMatchObject({
               status: "cancelled",
-              error: expect.stringContaining("before it started"),
+              cancellation: boundary === "tool.called" ? "notStarted" : "mayHaveRun",
             });
-            expect(mainAgent(recovered).messages.at(-1).message.content[0].text).toContain(
-              "<result-text>first",
+          } else if (boundary === "tool.completed") {
+            expect(agent.tools[firstCall.id].status).toBe("succeeded");
+            expect(agent.tools[secondCall.id]).toMatchObject({
+              status: "cancelled",
+              cancellation: "notStarted",
+            });
+            const recovery = currentEntries(agent).at(-1).message.content[0].text;
+            expect(recovery).toContain("first-unique-output");
+            expect(
+              [...recovery.matchAll(/tool-call-id="([^"]+)"/g)].map((match) => match[1]),
+            ).toEqual([firstCall.id, secondCall.id]);
+          } else {
+            const results = currentEntries(agent).filter(
+              (entry) => entry.message.role === "toolResult",
             );
+            expect(results.map((entry) => entry.message.toolCallId)).toEqual([
+              firstCall.id,
+              secondCall.id,
+            ]);
+            for (const { id, message } of results)
+              expect(agent.tools[message.toolCallId].resultMessageId).toBe(id);
+            expect(results[0].message.content[0].text).toContain("first-unique-output");
           }
           expect(mainAgent(recovered).pendingCalls).toEqual([]);
           expect(backend.runBash).toHaveBeenCalledTimes(2);
           expect(
             await new FileSessionStore({ directory: crashed }).loadSession(after.sessionId),
-          ).toEqual(durableSnapshot(recovered));
+          ).toEqual(recovered);
         } finally {
           await restarted.shutdown();
         }
@@ -3131,9 +3118,7 @@ describe("LocalSessionHost", () => {
         expect.objectContaining({ type: "tool_call_streaming", toolCallId: toolCall.id }),
       ]);
       expect(
-        mainAgent(streamingSnapshot)
-          .messages.find((message) => message.state === "draft")
-          ?.message.content.some((item) => item.type === "toolCall"),
+        mainAgent(streamingSnapshot).draft.message.content.some((item) => item.type === "toolCall"),
       ).toBe(false);
       expect(writeFile).not.toHaveBeenCalled();
       expect(JSON.stringify(deltas)).not.toContain(content);
@@ -3154,25 +3139,34 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("does not let delta listener failures fail hosted runtime events", async () => {
+  it("isolates the host and other observers from a delta listener that mutates and throws", async () => {
     const store = new MemorySessionStore();
     const host = createHost(store);
     const hostedSession = await host.createSession(localCreateInput);
     await hostedSession.snapshot();
 
     const deltas = [];
-    hostedSession.onDelta(() => {
+    hostedSession.onDelta(({ events }) => {
+      events[0].content[0].text = "mutated by observer";
       throw new Error("listener failed");
     });
     hostedSession.onDelta((delta) => deltas.push(delta));
 
-    await expect(
-      hostedSession.enqueueRuntimeEvent({
-        type: "assistant_start",
-        historyEntryId: "assistant-listener-safe",
-      }),
-    ).resolves.toBeUndefined();
+    const accepted = await hostedSession.send({ mode: "record", text: "listener-safe" });
     expect(deltas).toHaveLength(1);
+    expect(deltas[0].events).toMatchObject([
+      {
+        type: "input.accepted",
+        messageId: accepted.messageId,
+        mode: "record",
+        content: [{ type: "text", text: "listener-safe" }],
+      },
+      { type: "input.recorded", messageId: accepted.messageId },
+    ]);
+    expect(await store.loadSession(hostedSession.sessionId)).toEqual(
+      await hostedSession.snapshot(),
+    );
+    await host.shutdown();
   });
 
   it("keeps steering sent while the previous input is being moved into history", async () => {
@@ -3184,15 +3178,14 @@ describe("LocalSessionHost", () => {
       await hostedSession.snapshot();
       const persistenceReached = deferred();
       const releasePersistence = deferred();
-      const commitSessionSnapshot = store.commitSessionSnapshot.bind(store);
-      let paused = false;
-      store.commitSessionSnapshot = vi.fn(async (snapshot, options) => {
-        if (!paused && snapshotUserMessageCount(snapshot) === 2) {
-          paused = true;
+      const commitSessionBatch = store.commitSessionBatch.bind(store);
+      let recorded = 0;
+      store.commitSessionBatch = vi.fn(async (header, batch) => {
+        if (batch.events.some((event) => event.type === "input.recorded") && ++recorded === 2) {
           persistenceReached.resolve();
           await releasePersistence.promise;
         }
-        await commitSessionSnapshot(snapshot, options);
+        await commitSessionBatch(header, batch);
       });
       const modelGates = [deferred(), deferred(), deferred()];
       const modelStarts = [deferred(), deferred(), deferred()];
@@ -3228,8 +3221,8 @@ describe("LocalSessionHost", () => {
       const snapshot = await hostedSession.snapshot();
       expect(mainAgent(snapshot).pendingUserMessages.messages).toEqual([]);
       expect(
-        mainAgent(snapshot)
-          .messages.filter(({ message }) => message.role === "user")
+        currentEntries(mainAgent(snapshot))
+          .filter(({ message }) => message.role === "user")
           .slice(1)
           .map(({ id }) => id),
       ).toEqual([first.messageId, messageId]);
@@ -3330,7 +3323,6 @@ describe("LocalSessionHost", () => {
           runtime.spec.systemPrompt.startsWith(
             renderSubagentPrefixPrompt({
               sessionIds,
-              historyEnabled: true,
             }),
           ),
         ).toBe(true);
@@ -3360,7 +3352,11 @@ describe("LocalSessionHost", () => {
     const host = createHost(new MemorySessionStore());
     const hostedSession = await host.createSession(localCreateInput);
     const state = { ...createRunningSubagentState(), parentId: hostedSession.sessionId };
-    await hostedSession.recordSubagentEvent({ type: "subagent_spawned", state });
+    await hostedSession.recordSubagentEvent({
+      type: "subagent_spawned",
+      state,
+      config: createProtocolConfig({ settings: { notifications: false } }),
+    });
 
     await hostedSession.recordSubagentEvent({
       type: "subagent_activity",
@@ -3497,75 +3493,117 @@ describe("LocalSessionHost", () => {
     const host = createHost(store);
     const hostedSession = await host.createSession(localCreateInput);
     const persisted = await hostedSession.snapshot();
-    const commitSessionSnapshot = vi.spyOn(store, "commitSessionSnapshot");
+    const commitSessionBatch = vi.spyOn(store, "commitSessionBatch");
 
-    commitSessionSnapshot.mockRejectedValueOnce(new Error("configuration persistence failed"));
+    commitSessionBatch.mockRejectedValueOnce(new Error("configuration persistence failed"));
     await expect(hostedSession.setReasoning("high")).rejects.toThrow(
       "configuration persistence failed",
     );
 
-    expect(hostedSession.runtime.persona.settings.reasoning).toBe(persisted.settings.reasoning);
-    expect(await hostedSession.snapshot()).toEqual(persisted);
-    await expect(store.loadSession(hostedSession.sessionId)).resolves.toEqual(
-      durableSnapshot(persisted),
+    expect(hostedSession.runtime.persona.settings.reasoning).toBe(
+      mainAgent(persisted).settings.reasoning,
     );
+    expect(await hostedSession.snapshot()).toEqual(persisted);
+    await expect(store.loadSession(hostedSession.sessionId)).resolves.toEqual(persisted);
     await hostedSession.dispose();
     await host.shutdown();
   });
 
-  it("does not let a reasoning write replace streamed state at the same revision", async () => {
+  it("uses committed reasoning when a concurrent settings write fails before the model call", async () => {
+    const store = new MemorySessionStore();
+    const host = createHost(store);
+    const stream = vi.spyOn(ModelRuntime.prototype, "streamModel").mockImplementation(() => ({
+      async *[Symbol.asyncIterator]() {},
+      async result() {
+        return fauxAssistantMessage("done");
+      },
+    }));
+    try {
+      const session = await host.createSession({ ...localCreateInput, reasoning: "low" });
+      const commit = store.commitSessionBatch.bind(store);
+      vi.spyOn(store, "commitSessionBatch").mockImplementation(async (header, batch) => {
+        if (batch.events.some((event) => event.type === "settings.changed")) {
+          await new Promise((resolve) => setImmediate(resolve));
+          throw new Error("settings write failed");
+        }
+        await commit(header, batch);
+      });
+      let update;
+      session.onDelta(({ events }) => {
+        if (events.some((event) => event.type === "input.recorded")) {
+          update = session.setReasoning("high").catch((error) => error);
+        }
+      });
+      expect(await run(session, "task")).toEqual({ status: "completed" });
+      expect(await update).toEqual(new Error("settings write failed"));
+      expect(stream.mock.calls.map(([, , options]) => options.reasoning)).toEqual(["low"]);
+      expect(mainAgent(await session.snapshot()).settings.reasoning).toBe("low");
+    } finally {
+      stream.mockRestore();
+      await host.shutdown();
+    }
+  });
+
+  it("does not let a reasoning write overwrite a concurrent stream update", async () => {
     const store = new BlockingCommitStore();
     const host = createHost(store);
-    const hostedSession = await host.createSession(localCreateInput);
-    await hostedSession.snapshot();
-    const revisions = [];
-    hostedSession.onDelta((delta) => revisions.push([delta.fromRevision, delta.toRevision]));
-    Object.defineProperty(hostedSession.runtime, "isTurnRunning", {
-      configurable: true,
-      get: () => true,
+    const session = await host.createSession(localCreateInput);
+    const finish = deferred();
+    const started = deferred();
+    session.runtime.agent.spec.model.stream = () => ({
+      async *[Symbol.asyncIterator]() {
+        yield {
+          type: "text_delta",
+          contentIndex: 0,
+          delta: "hello",
+          partial: fauxAssistantMessage("hello"),
+        };
+        started.resolve();
+        await finish.promise;
+      },
+      async result() {
+        return fauxAssistantMessage("hello world");
+      },
     });
-
-    await hostedSession.enqueueRuntimeEvent({
-      type: "assistant_start",
-      historyEntryId: "assistant-reasoning-race",
-    });
-    await hostedSession.enqueueRuntimeEvent({
-      type: "assistant_partial",
-      historyEntryId: "assistant-reasoning-race",
-      snapshot: assistantPartial("hello"),
-    });
-
+    await session.send({ mode: "steer", text: "stream" });
+    await started.promise;
+    const before = await session.snapshot();
+    const deltas = [];
+    session.onDelta((delta) => deltas.push(delta));
     const gate = store.blockNextCommit();
-    const reasoningPromise = hostedSession.setReasoning("high");
-    await gate.started;
-
-    const partialPromise = hostedSession.enqueueRuntimeEvent({
-      type: "assistant_partial",
-      historyEntryId: "assistant-reasoning-race",
-      snapshot: assistantPartial("hello world"),
-    });
-    gate.release();
-
-    await expect(reasoningPromise).resolves.toEqual(
-      expect.objectContaining({
-        revision: 4,
-        settings: expect.objectContaining({ reasoning: "high" }),
-      }),
-    );
-    await partialPromise;
-    const snapshot = await hostedSession.snapshot();
-    expect(snapshot).toMatchObject({ revision: 5, settings: { reasoning: "high" } });
-    expect(mainAgent(snapshot).messages.at(-1)).toMatchObject({
-      id: "assistant-reasoning-race",
-      message: { content: [{ type: "text", text: "hello world" }] },
-    });
-    expect((await store.loadSession(hostedSession.sessionId)).settings.reasoning).toBe("high");
-    expect(revisions).toEqual([
-      [1, 2],
-      [2, 3],
-      [3, 4],
-      [4, 5],
-    ]);
+    try {
+      const update = session.setReasoning("high");
+      await gate.started;
+      const partial = session.enqueueRuntimeEvent({
+        type: "assistant_partial",
+        historyEntryId: mainAgent(before).draft.id,
+        snapshot: {
+          text: "hello world",
+          thinking: "",
+          toolCalls: [],
+          hasTextStarted: true,
+          hasAnyThinking: false,
+        },
+      });
+      gate.release();
+      const { revision } = await update;
+      await partial;
+      const snapshot = await session.snapshot();
+      expect(snapshot.revision).toBe(revision + 1);
+      expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(snapshot);
+      expect(mainAgent(snapshot)).toMatchObject({
+        settings: { reasoning: "high" },
+        draft: { message: { content: [{ type: "text", text: "hello world" }] } },
+      });
+      const stored = await store.loadSession(session.sessionId);
+      expect(stored.revision).toBe(revision);
+      expect(mainAgent(stored).settings.reasoning).toBe("high");
+      expect(mainAgent(stored).draft.message.content).toEqual([]);
+    } finally {
+      gate.release();
+      finish.resolve();
+      await host.shutdown();
+    }
   });
 
   it("preserves startup credentials through reload, persona changes, and ephemeral contexts", async () => {
@@ -3606,438 +3644,72 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("recovers a version 8 default-worker session and accepts nameless launches", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "tau-subagent-recovery-"));
-    const originalHost = createHost(new MemorySessionStore());
-    let recoveredHost;
-
-    try {
-      const originalSession = await originalHost.createSession(localCreateInput);
-      await originalSession.send({ mode: "record", text: "persisted request" });
-      const snapshot = await originalSession.snapshot();
-      await originalHost.shutdown();
-      const legacy = legacySessionSnapshot(snapshot);
-      legacy.bootstrap.prompt.subagentPrompts = {
-        default: legacy.bootstrap.prompt.subagentSystemPrompt,
-      };
-      delete legacy.bootstrap.prompt.subagentSystemPrompt;
-      legacy.catalog.prompts = [{ id: "old-prompt", description: "obsolete" }];
-      for (const persona of legacy.catalog.personas) {
-        persona.skills = "*";
-        persona.subagents = { default: { launchModels: persona.subagentLaunchModels } };
-        delete persona.subagentLaunchModels;
-      }
-      writeFileSync(
-        join(directory, `${Buffer.from(snapshot.sessionId).toString("base64url")}.json`),
-        JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 8, snapshot: legacy }),
-      );
-      recoveredHost = createHost(new FileSessionStore({ directory }));
-      const recovered = await recoveredHost.observeSession(snapshot.sessionId);
-      expect(recovered.runtime.promptComposition.subagentSystemPrompt).toBe(
-        snapshot.bootstrap.prompt.subagentSystemPrompt,
-      );
-      expect(mainAgent(await recovered.snapshot()).messages).toEqual(mainAgent(snapshot).messages);
-      for (const prompt of (await recovered.snapshot()).catalog.prompts) {
-        expect(prompt.label.length).toBeGreaterThan(0);
-        expect(prompt).not.toHaveProperty("description");
-      }
-      const spawn = mockSpawn(recovered.runtime.supervisor);
-      const tool = recovered.runtime.agent.spec.tools.get("code");
-      const result = await tool.execute(
-        {
-          type: "toolCall",
-          id: "spawn-call",
-          name: "spawn_agent",
-          arguments: {
-            timeout: 10_000,
-            code: 'import * as agents from "@tau/agents"; await agents.spawn("inspect the changes", { title: "independent task" });',
-          },
-        },
-        {
-          agentId: "main",
-          turnId: "turn-1",
-          signal: new AbortController().signal,
-          emitActivity: async () => {},
-        },
-      );
-      expect(result.outcome).toBe("succeeded");
-      expect(spawn).toHaveBeenCalledWith(
-        expect.objectContaining({
-          runtimeConfig: expect.objectContaining({
-            systemPrompt: snapshot.bootstrap.prompt.subagentSystemPrompt,
-          }),
-        }),
-      );
-      expect(spawn.mock.calls[0][0].runtimeConfig).not.toHaveProperty("name");
-    } finally {
-      await recoveredHost?.shutdown();
-      await originalHost.shutdown();
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  it("loads version 14 prompt context without recovering live-only workers", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "tau-nested-recovery-"));
-    const host = createHost(new MemorySessionStore());
-    let recoveredHost;
-    try {
-      const session = await host.createSession(localCreateInput);
-      await session.send({ mode: "record", text: "saved conversation" });
-      const snapshot = await session.snapshot();
-      await host.shutdown();
-      const legacy = legacySessionSnapshot(snapshot);
-      const agent = createRunningSubagentState("old-worker");
-      delete agent.parentId;
-      delete agent.depth;
-      legacy.agents = { [agent.id]: agent };
-      const prompt = legacy.bootstrap.prompt;
-      const basePrompt = prompt.subagentSystemPrompt;
-      prompt.subagentSystemPrompt = `<subagent-role>old role</subagent-role>\n\n${basePrompt}`;
-      writeFileSync(
-        join(directory, `${Buffer.from(snapshot.sessionId).toString("base64url")}.json`),
-        JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 14, snapshot: legacy }),
-      );
-      const store = new FileSessionStore({ directory });
-      const loaded = await store.loadSession(snapshot.sessionId);
-      expect(workerRuns(loaded)).toEqual([]);
-      expect(loaded.bootstrap.prompt.subagentSystemPrompt).toBeUndefined();
-      recoveredHost = createHost(store);
-      const recovered = await recoveredHost.observeSession(snapshot.sessionId);
-      expect(recovered.runtime.supervisor.list()).toEqual([]);
-      expect(workerRuns(await recovered.snapshot())).toEqual([]);
-      expect(recovered.runtime.promptComposition.subagentSystemPrompt).toBe(basePrompt);
-      expect(mainAgent(await recovered.snapshot()).messages).toEqual(mainAgent(snapshot).messages);
-    } finally {
-      await recoveredHost?.shutdown();
-      await host.shutdown();
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  it("keeps a subagent and its references when its saved conversation is missing", async () => {
+  it("keeps captured main and worker instructions on restart and refreshes only main on reload", async () => {
     const store = new MemorySessionStore();
-    const storedSnapshot = createStoredSnapshot({
-      sessionId: "stored-subagent",
-      revision: 4,
-      costTotal: 0.03,
-      agents: {
-        "agent-1": {
-          id: "agent-1",
-
-          title: "stale child",
-          parentId: "stored-subagent",
-          depth: 1,
-          availability: "idle",
-          model: {
-            provider: personas[0].model.provider,
-            id: personas[0].model.id,
-            reasoning: "medium",
-          },
-          workingDirectory: "/repo",
-          createdAt: 1,
-          run: {
-            revision: 1,
-            status: "succeeded",
-            startedAt: 1,
-            finishedAt: 2,
-            interruptRequested: false,
-            response: "stale response",
-          },
-          costTotal: 0.03,
-          usage: {
-            input: 1,
-            output: 1,
-            cacheRead: 0,
-            cacheWrite: 0,
-            contextWindowUsageTokens: 2,
-            contextWindow: personas[0].model.contextWindow,
-          },
-        },
-      },
-      facets: {
-        "agent-facet": {
-          id: "agent-facet",
-          subject: { type: "agent", id: "agent-1" },
-          kind: "test.agent",
-          version: 1,
-          data: {},
-        },
-        "session-facet": {
-          id: "session-facet",
-          subject: { type: "session" },
-          kind: "test.session",
-          version: 1,
-          data: {},
-        },
-      },
+    const environment = createTestExecutionEnvironment();
+    const load = environment.runtimeConfig;
+    const resolve = environment.resolveRuntimeContext;
+    let version = "initial";
+    const template = () => ({ ...personas[0], systemPrompt: `persona ${version}` });
+    environment.runtimeConfig = async () => ({ ...(await load()), personas: [template()] });
+    environment.resolveRuntimeContext = async (options) => {
+      const context = await resolve(options);
+      context.promptBootstrap.promptContext.projectContextBlock = `project ${version}`;
+      return context;
+    };
+    let host = createHostForEnvironment(store, environment, {
+      persona: template(),
+      includeAgentContext: true,
     });
-    storedSnapshot.agents["agent-1"].missingHistory = true;
-    await store.commitSessionSnapshot(storedSnapshot);
-
-    const host = createHost(store);
-    const recoveredSession = await host.observeSession(storedSnapshot.sessionId);
-    if (!recoveredSession) throw new Error("expected stored session to recover");
-
-    const persisted = await store.loadSession(storedSnapshot.sessionId);
-    const snapshot = await recoveredSession.snapshot();
-    expect(snapshot.unavailable["agent-1"]).toBeTruthy();
-    expect(persisted).toEqual(durableSnapshot(snapshot));
-    expect(mainAgent(persisted).facets).toEqual(mainAgent(storedSnapshot).facets);
-    expect(workerRun(persisted.agents["agent-1"]).run.response).toBe("stale response");
-    expect(recoveredSession.runtime.supervisor.getSnapshot("agent-1").run.response).toBe(
-      "stale response",
-    );
-    await host.shutdown();
-    const reopenedHost = createHost(store);
     try {
-      const reopened = await reopenedHost.observeSession(storedSnapshot.sessionId);
-      expect(mainAgent(await reopened.snapshot()).timeline).toEqual(mainAgent(persisted).timeline);
-    } finally {
-      await reopenedHost.shutdown();
-    }
-  });
-
-  it("lists and canonicalizes unversioned sessions before recovery returns", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "tau-legacy-session-"));
-    const storedSnapshot = createStoredSnapshot({
-      sessionId: "legacy-agent-state",
-      revision: 7,
-      historyEntries: [
-        {
-          id: "legacy-user",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: "persisted request" }],
-          },
-        },
-      ],
-    });
-    const {
-      agentState: _agentState,
-      operations: _operations,
-      timeline: _timeline,
-      ...legacySnapshot
-    } = legacySessionSnapshot(storedSnapshot);
-    legacySnapshot.timeline = mainAgent(storedSnapshot).timeline.items.flatMap((item) => {
-      if (item.type !== "message") return [];
-      const { sequence: _sequence, createdAt: _createdAt, ...messageItem } = item;
-      return [messageItem];
-    });
-    const path = join(
-      directory,
-      `${Buffer.from(storedSnapshot.sessionId, "utf8").toString("base64url")}.json`,
-    );
-    writeFileSync(path, JSON.stringify(legacySnapshot), "utf8");
-
-    const store = new FileSessionStore({ directory });
-    const host = createHost(store);
-    try {
-      await expect(host.listSessions()).resolves.toEqual([
-        expect.objectContaining({ sessionId: storedSnapshot.sessionId }),
-      ]);
-      const recoveredSession = await host.observeSession(storedSnapshot.sessionId);
-      if (!recoveredSession) throw new Error("expected stored session to recover");
-
-      const persisted = await new FileSessionStore({ directory }).loadSession(
-        storedSnapshot.sessionId,
-      );
-      expect(persisted.revision).toBe(8);
-      expect(mainAgent(persisted)).toMatchObject({
-        agentState: {
-          revision: storedSnapshot.revision,
-          modelContextKey: recoveredSession.runtime.snapshot().modelContextKey,
-        },
-        messages: expect.arrayContaining([
-          expect.objectContaining({ id: "legacy-user", modelVisible: true }),
-        ]),
+      const original = await host.createSession({
+        ...localCreateInput,
+        reasoning: "high",
+        autoCompactThresholdTokens: 50000,
       });
-      expect(mainAgent(persisted).agentState.modelContextKey).not.toBe(
-        LEGACY_SESSION_MODEL_CONTEXT_KEY,
+      await original.send({ mode: "record", text: "persisted prompt" });
+      const { id, agent } = spawnNative(original, "first task");
+      agent.spec.model.stream = () => ({
+        async *[Symbol.asyncIterator]() {},
+        async result() {
+          return fauxAssistantMessage("worker answer");
+        },
+      });
+      await original.runtime.supervisor.waitForIdle();
+      const stored = await original.snapshot();
+      const originalPrompt = agentSystemPrompt(mainAgent(stored).prompt);
+      expect(originalPrompt).toContain("persona initial");
+      expect(originalPrompt).toContain("project initial");
+      await host.shutdown();
+      version = "updated";
+      host = createHostForEnvironment(store, environment, {
+        persona: template(),
+        includeAgentContext: true,
+        now: Date.parse("2027-01-01T00:00:00.000Z"),
+      });
+      const session = await host.observeSession(stored.sessionId);
+      const worker = session.runtime.supervisor.records.get(id).runtime.agent;
+      expect(session.runtime.agent.spec.systemPrompt).toBe(originalPrompt);
+      expect(worker.spec.systemPrompt).toBe(agentSystemPrompt(stored.agents[id].prompt));
+      expect((await session.snapshot()).agents).toEqual(stored.agents);
+      await session.reload();
+      const after = await session.snapshot();
+      expect(session.runtime.agent.spec.systemPrompt).toContain("persona updated");
+      expect(session.runtime.agent.spec.systemPrompt).toContain("project updated");
+      expect(session.runtime.agent.spec.systemPrompt).toBe(
+        agentSystemPrompt(mainAgent(after).prompt),
       );
+      expect(mainAgent(after).settings).toEqual(mainAgent(stored).settings);
+      expect(mainAgent(after).windows).toEqual(mainAgent(stored).windows);
+      expect(after.agents[id]).toEqual(stored.agents[id]);
+      expect(worker.spec.systemPrompt).toBe(agentSystemPrompt(stored.agents[id].prompt));
+      expect(await store.loadSession(stored.sessionId)).toEqual(after);
     } finally {
       await host.shutdown();
-      rmSync(directory, { recursive: true, force: true });
     }
   });
 
-  it("repairs and persists dangling tool calls when recovering a stored session", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "tau-dangling-"));
-    const store = new FileSessionStore({ directory });
-    const toolCall = fauxToolCall("bash", { command: "pwd" }, { id: "dangling-tool" });
-    const finishedToolCall = fauxToolCall(
-      "bash",
-      { command: "printf done" },
-      { id: "finished-tool" },
-    );
-    // Saved after its assistant message but before its card was linked.
-    const savedToolCall = fauxToolCall("bash", { command: "ls" }, { id: "saved-tool" });
-    const storedSnapshot = createStoredSnapshot({
-      sessionId: "dangling-tool-session",
-      historyEntries: [
-        {
-          id: "user-1",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: "run pwd" }],
-          },
-        },
-        {
-          id: "assistant-1",
-          message: {
-            ...assistantMessageWithToolCalls([toolCall, finishedToolCall, savedToolCall]),
-            stopReason: "toolUse",
-          },
-        },
-        {
-          id: "saved-result",
-          message: {
-            role: "toolResult",
-            toolCallId: savedToolCall.id,
-            toolName: savedToolCall.name,
-            content: [{ type: "text", text: "README.md" }],
-            isError: false,
-            timestamp: 3,
-          },
-        },
-      ],
-      agentState: { revision: 3, modelContextKey: "stored-context" },
-      tools: {
-        [toolCall.id]: {
-          id: toolCall.id,
-          toolCallId: toolCall.id,
-          toolName: toolCall.name,
-          status: "running",
-          call: { messageId: "assistant-1", contentIndex: 0 },
-          startedAt: 1,
-          facetIds: [],
-        },
-        [finishedToolCall.id]: {
-          id: finishedToolCall.id,
-          toolCallId: finishedToolCall.id,
-          toolName: finishedToolCall.name,
-          status: "succeeded",
-          call: { messageId: "assistant-1", contentIndex: 1 },
-          startedAt: 1,
-          finishedAt: 2,
-          facetIds: [],
-        },
-        [savedToolCall.id]: {
-          id: savedToolCall.id,
-          toolCallId: savedToolCall.id,
-          toolName: savedToolCall.name,
-          status: "running",
-          call: { messageId: "assistant-1", contentIndex: 2 },
-          startedAt: 1,
-          facetIds: [],
-        },
-      },
-    });
-    const path = join(
-      directory,
-      `${Buffer.from(storedSnapshot.sessionId).toString("base64url")}.json`,
-    );
-    writeFileSync(
-      path,
-      JSON.stringify({
-        format: STORED_SESSION_DOCUMENT_FORMAT,
-        version: 19,
-        snapshot: legacySessionSnapshot(storedSnapshot),
-      }),
-    );
-    const recoveredHost = createHost(store);
-    try {
-      const recoveredSession = await recoveredHost.observeSession(storedSnapshot.sessionId);
-      if (!recoveredSession) throw new Error("expected stored session to recover");
-      const recoveredSnapshot = await recoveredSession.snapshot();
-
-      expect(mainAgent(recoveredSnapshot).messages.map((entry) => entry.message.role)).toEqual([
-        "system",
-        "user",
-        "assistant",
-        "toolResult",
-        "toolResult",
-        "toolResult",
-        "user",
-      ]);
-      expect(mainAgent(recoveredSnapshot).tools[savedToolCall.id]).toMatchObject({
-        status: "succeeded",
-        resultMessageId: "saved-result",
-        finishedAt: 3,
-      });
-      expect(mainAgent(recoveredSnapshot).tools[toolCall.id]).toMatchObject({
-        status: "cancelled",
-        resultMessageId: expect.any(String),
-        error: expect.stringContaining("unknown"),
-      });
-      expect(mainAgent(recoveredSnapshot).tools[finishedToolCall.id]).toMatchObject({
-        status: "succeeded",
-        resultMessageId: expect.any(String),
-        finishedAt: 2,
-      });
-      expect(mainAgent(recoveredSnapshot).tools[finishedToolCall.id]).not.toHaveProperty("error");
-      await expect(store.loadSession(storedSnapshot.sessionId)).resolves.toEqual(
-        durableSnapshot(recoveredSnapshot),
-      );
-      const contexts = [];
-      recoveredSession.runtime.agent.spec.model.stream = (context) => {
-        contexts.push(context);
-        return {
-          async *[Symbol.asyncIterator]() {},
-          async result() {
-            return {
-              ...assistantMessageWithToolCalls([]),
-              stopReason: "stop",
-              content: [{ type: "text", text: "continued safely" }],
-            };
-          },
-        };
-      };
-      await expect(run(recoveredSession, "continue")).resolves.toMatchObject({
-        status: "completed",
-      });
-      expect(contexts[0].messages.map((message) => message.role)).toEqual([
-        "user",
-        "assistant",
-        "toolResult",
-        "toolResult",
-        "toolResult",
-        "user",
-        "user",
-      ]);
-    } finally {
-      await recoveredHost.shutdown();
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  it("recovers stored sessions with their persisted prompt composition", async () => {
-    const store = new MemorySessionStore();
-    const originalHost = createHost(store);
-    const originalSession = await originalHost.createSession(localCreateInput);
-    await originalSession.runtime.commitUserText("persisted prompt");
-    const storedSnapshot = await originalSession.snapshot();
-
-    await originalHost.shutdown();
-    const recoveredHost = createHost(store, {
-      now: Date.parse("2027-01-01T00:00:00.000Z"),
-    });
-    const recoveredSession = await recoveredHost.observeSession(storedSnapshot.sessionId);
-
-    expect(recoveredSession).toBeDefined();
-    if (!recoveredSession) {
-      throw new Error("expected stored session to recover");
-    }
-    expect(recoveredSession.runtime.promptComposition).toEqual({
-      baseSystemPrompt: mainAgent(storedSnapshot).messages[0].message.content,
-      environmentTag: storedSnapshot.bootstrap.prompt.environmentTag,
-      subagentSystemPrompt: storedSnapshot.bootstrap.prompt.subagentSystemPrompt,
-    });
-    expect(recoveredSession.runtime.promptComposition.baseSystemPrompt).toContain(
-      "- Session started at: 2026-01-01T00:00:00.000Z",
-    );
-  });
-
-  it("restores agent revisions and usage checkpoints for first-turn auto-compaction", async () => {
+  it("restores the usage checkpoint for first-turn auto-compaction", async () => {
     const store = new MemorySessionStore();
     const persona = {
       ...personas[0],
@@ -4046,13 +3718,11 @@ describe("LocalSessionHost", () => {
     const originalHost = createHost(store, { persona, personas: [persona] });
     const originalSession = await originalHost.createSession(localCreateInput);
     const firstMessage = {
-      ...assistantMessageWithToolCalls([]),
+      ...fauxAssistantMessage("near the context limit"),
       api: persona.model.api,
       provider: persona.model.provider,
       model: persona.model.id,
-      stopReason: "stop",
       responseId: "",
-      content: [{ type: "text", text: "near the context limit" }],
       usage: {
         input: 89,
         output: 2,
@@ -4073,21 +3743,20 @@ describe("LocalSessionHost", () => {
       status: "completed",
     });
     const storedSnapshot = await originalSession.snapshot();
-    expect(mainAgent(storedSnapshot).agentState.revision).not.toBe(storedSnapshot.revision);
-    expect(mainAgent(storedSnapshot).agentState.usageCheckpoint).toMatchObject({ tokens: 91 });
+    expect(mainAgent(storedSnapshot).usageCheckpoint).toMatchObject({ tokens: 91 });
     expect(
-      mainAgent(storedSnapshot).messages.find(
-        (entry) => entry.id === mainAgent(storedSnapshot).agentState.usageCheckpoint.historyEntryId,
+      currentEntries(mainAgent(storedSnapshot)).find(
+        (entry) => entry.id === mainAgent(storedSnapshot).usageCheckpoint.historyEntryId,
       ),
-    ).toMatchObject({ state: "committed", modelVisible: true, message: { responseId: "" } });
+    ).toMatchObject({ message: { responseId: "" } });
     await originalHost.shutdown();
 
     const recoveredHost = createHost(store, { persona, personas: [persona] });
     const recoveredSession = await recoveredHost.observeSession(storedSnapshot.sessionId);
     if (!recoveredSession) throw new Error("expected stored session to recover");
     expect(recoveredSession.runtime.snapshot()).toMatchObject({
-      revision: mainAgent(storedSnapshot).agentState.revision,
-      usageCheckpoint: mainAgent(storedSnapshot).agentState.usageCheckpoint,
+      revision: storedSnapshot.revision,
+      usageCheckpoint: mainAgent(storedSnapshot).usageCheckpoint,
     });
     const summaryMessage = {
       ...firstMessage,
@@ -4137,11 +3806,11 @@ describe("LocalSessionHost", () => {
       await first.send({ mode: "record", text: "base" });
       const snapshot = await first.snapshot();
       await expect(secondHost.observeSession(first.sessionId)).rejects.toThrow();
-      expect(await store.loadSession(first.sessionId)).toEqual(durableSnapshot(snapshot));
+      expect(await store.loadSession(first.sessionId)).toEqual(snapshot);
       await firstHost.shutdown();
       const recovered = await secondHost.observeSession(first.sessionId);
       await recovered.send({ mode: "record", text: "continued" });
-      expect(mainAgent(await recovered.snapshot()).messages.at(-1).message.content).toEqual([
+      expect(currentEntries(mainAgent(await recovered.snapshot())).at(-1).message.content).toEqual([
         { type: "text", text: "continued" },
       ]);
     } finally {
@@ -4152,20 +3821,8 @@ describe("LocalSessionHost", () => {
 
   it("coalesces concurrent recovery of the same stored session into one live handle", async () => {
     const store = new MemorySessionStore();
-    const storedSnapshot = createStoredSnapshot({
-      sessionId: "concurrent-recovery",
-      revision: 3,
-      historyEntries: [
-        {
-          id: "entry-1",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: "recover once" }],
-          },
-        },
-      ],
-    });
-    await store.commitSessionSnapshot(storedSnapshot);
+    const sessionId = "concurrent-recovery";
+    await seedSession(store, sessionId);
 
     const restoreStarted = deferred();
     const restoreReleased = deferred();
@@ -4182,10 +3839,10 @@ describe("LocalSessionHost", () => {
       },
     });
 
-    const firstRecovery = host.observeSession(storedSnapshot.sessionId);
+    const firstRecovery = host.observeSession(sessionId);
     await restoreStarted.promise;
-    expect(await host.collectSession(storedSnapshot.sessionId)).toEqual({ disposed: false });
-    const secondRecovery = host.observeSession(storedSnapshot.sessionId);
+    expect(await host.collectSession(sessionId)).toEqual({ disposed: false });
+    const secondRecovery = host.observeSession(sessionId);
     restoreReleased.resolve();
 
     const [firstSession, secondSession] = await Promise.all([firstRecovery, secondRecovery]);
@@ -4193,19 +3850,15 @@ describe("LocalSessionHost", () => {
     expect(firstSession).toBeDefined();
     expect(secondSession).toBe(firstSession);
     expect(restore).toHaveBeenCalledTimes(1);
-    await expect(host.observeSession(storedSnapshot.sessionId)).resolves.toBe(firstSession);
+    await expect(host.observeSession(sessionId)).resolves.toBe(firstSession);
   });
 
   it.each([false, true])(
     "remembers failed recovery cleanup with a handle: %s",
     async (hasHandle) => {
       const store = new MemorySessionStore();
-      const storedSnapshot = createStoredSnapshot({
-        sessionId: "failed-recovery-cleanup",
-        revision: 1,
-        historyEntries: [],
-      });
-      await store.commitSessionSnapshot(storedSnapshot);
+      const sessionId = "failed-recovery-cleanup";
+      await seedSession(store, sessionId);
       const environment = createTestExecutionEnvironment();
       environment.dispose = async () => {
         throw new Error("disposal failed");
@@ -4230,29 +3883,17 @@ describe("LocalSessionHost", () => {
           throw new Error("context failed");
         };
       }
-      await expect(host.observeSession(storedSnapshot.sessionId)).rejects.toThrow();
-      await expect(host.collectSession(storedSnapshot.sessionId)).rejects.toThrow();
-      await expect(host.collectSession(storedSnapshot.sessionId)).rejects.toThrow();
+      await expect(host.observeSession(sessionId)).rejects.toThrow();
+      await expect(host.collectSession(sessionId)).rejects.toThrow();
+      await expect(host.collectSession(sessionId)).rejects.toThrow();
       await expect(host.shutdown()).rejects.toThrow();
     },
   );
 
   it("does not create a recovered live session after shutdown starts", async () => {
     const store = new MemorySessionStore();
-    const storedSnapshot = createStoredSnapshot({
-      sessionId: "shutdown-recovery",
-      revision: 3,
-      historyEntries: [
-        {
-          id: "entry-1",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: "shutdown race" }],
-          },
-        },
-      ],
-    });
-    await store.commitSessionSnapshot(storedSnapshot);
+    const sessionId = "shutdown-recovery";
+    await seedSession(store, sessionId);
 
     let restoredEnvironment;
     const restoreStarted = deferred();
@@ -4272,7 +3913,7 @@ describe("LocalSessionHost", () => {
       },
     });
 
-    const recovery = host.observeSession(storedSnapshot.sessionId);
+    const recovery = host.observeSession(sessionId);
     await restoreStarted.promise;
     const shutdown = host.shutdown();
     restoreReleased.resolve();
@@ -4289,7 +3930,7 @@ describe("LocalSessionHost", () => {
   it("retries runtime setup after the last reader disconnects", async () => {
     const store = new MemorySessionStore();
     const sessionId = "failed-recovery";
-    await store.commitSessionSnapshot(createStoredSnapshot({ sessionId }));
+    await seedSession(store, sessionId);
     const broken = createTestExecutionEnvironment();
     vi.spyOn(broken, "inspectSession").mockRejectedValue(new Error("missing directory"));
     const dispose = vi.spyOn(broken, "dispose");
@@ -4547,22 +4188,23 @@ describe("LocalSessionHost", () => {
         observed = applySessionProtocolDelta(observed, delta);
         for (const agent of Object.values(observed.agents))
           for (const input of agent.pendingUserMessages.messages)
-            if (agent.messages.some((m) => m.id === input.id)) overlaps.push(input.id);
+            if (allEntries(agent).some((m) => m.id === input.id)) overlaps.push(input.id);
       });
       const supervisor = session.runtime.supervisor;
       function launch(name) {
         const { id, agent } = spawnNative(session, `task ${name}`);
+        const reply = fauxAssistantMessage([
+          { type: "text", text: `reply ${name}` },
+          { type: "text", text: "!" },
+        ]);
         agent.spec.model.stream = () => ({
           async *[Symbol.asyncIterator]() {
             if (name === "A") await gate.promise;
-            yield { type: "text_end", contentIndex: 0, content: `reply ${name}` };
-            yield { type: "text_end", contentIndex: 1, content: "!" };
+            for (const [contentIndex, block] of reply.content.entries())
+              yield { type: "text_end", contentIndex, content: block.text, partial: reply };
           },
           async result() {
-            return fauxAssistantMessage([
-              { type: "text", text: `reply ${name}` },
-              { type: "text", text: "!" },
-            ]);
+            return reply;
           },
         });
         return id;
@@ -4589,7 +4231,7 @@ describe("LocalSessionHost", () => {
       for (const name of ["A", "B"]) expect(log.split(`reply ${name}`)).toHaveLength(2);
       expect(observed).toEqual(await session.snapshot());
       expect(await new FileSessionStore({ directory }).loadSession(session.sessionId)).toEqual(
-        durableSnapshot(observed),
+        observed,
       );
       await host.shutdown();
       const reopenedStore = new FileSessionStore({ directory });
@@ -4622,35 +4264,15 @@ describe("LocalSessionHost", () => {
       const session = await host.createSession(localCreateInput);
       await session.send({ mode: "record", text: "delegate" });
       const supervisor = session.runtime.supervisor;
-      const child = supervisor.spawn({
-        parentId: supervisor.mainAgentId,
-        notifyOnCompletion: false,
-        launchEpoch: supervisor.prepareSpawn(supervisor.mainAgentId),
-        runtimeConfig: {
-          kind: "native",
-          systemPrompt: "child system",
-          autoCompactThresholdTokens: 80000,
-          workingDirectory: "/repo",
-          model: personas[0].model,
-          settings: {},
-        },
-        prompt: "task",
-        title: "child",
-        config: {},
-        backend: createLocalToolExecutionBackend(),
-        jobs: session.runtime.jobs,
-        history: {},
-        mcp: new McpManager(),
-        agents: { persona: personas[0] },
-      });
-      const agent = supervisor.records.get(child.id).runtime.agent;
+      const child = spawnNative(session, "task");
+      const { agent } = child;
       agent.spec.model.stream = () => ({
         async *[Symbol.asyncIterator]() {
           await gate.promise;
           yield* [];
         },
         async result() {
-          const message = fauxAssistantMessage("done");
+          const message = structuredClone(fauxAssistantMessage("done"));
           message.usage.cost.input = message.usage.cost.total = 0.01;
           return message;
         },
@@ -4694,27 +4316,8 @@ describe("LocalSessionHost", () => {
       const parent = await host.createSession(localCreateInput);
       await parent.send({ mode: "record", text: "delegate work" });
       const supervisor = parent.runtime.supervisor;
-      const child = supervisor.spawn({
-        parentId: supervisor.mainAgentId,
-        launchEpoch: supervisor.prepareSpawn(supervisor.mainAgentId),
-        runtimeConfig: {
-          kind: "native",
-          systemPrompt: "child system",
-          autoCompactThresholdTokens: 80000,
-          workingDirectory: "/repo/child",
-          model: personas[0].model,
-          settings: { reasoning: "medium" },
-        },
-        prompt: "first task",
-        title: "child task",
-        config: {},
-        backend: createLocalToolExecutionBackend(),
-        jobs: parent.runtime.jobs,
-        history: {},
-        mcp: new McpManager(),
-        agents: { persona: personas[0] },
-      });
-      const agent = supervisor.records.get(child.id).runtime.agent;
+      const child = spawnNative(parent, "first task", "/repo/child");
+      const { agent } = child;
       const replies = ["first answer", "steered answer", "follow-up answer"];
       agent.spec.model.stream = () => ({
         async *[Symbol.asyncIterator]() {
@@ -4726,10 +4329,10 @@ describe("LocalSessionHost", () => {
         },
       });
       await vi.waitFor(() => expect(agent.status).toBe("running"));
-      supervisor.sendInput({ id: child.id, mode: "steer", prompt: "change focus" });
+      await supervisor.sendInput({ id: child.id, mode: "steer", prompt: "change focus" });
       gate.resolve();
       await supervisor.waitForAgents([child.id]);
-      supervisor.sendInput({ id: child.id, mode: "queue", prompt: "follow up" });
+      await supervisor.sendInput({ id: child.id, mode: "queue", prompt: "follow up" });
       await supervisor.waitForAgents([child.id]);
       const transcript = await history.query().read({ sessionId: child.id, limit: 100 });
       expect(transcript.session).toMatchObject({
@@ -4741,7 +4344,7 @@ describe("LocalSessionHost", () => {
         transcript.entries
           .filter((entry) => entry.type === "user")
           .map((entry) =>
-            stripTauUserDisplayText(entry.content.map((block) => block.text).join("\n")),
+            getTauUserDisplayText(entry.content.map((block) => block.text).join("\n")),
           ),
       ).toEqual(["first task", "change focus", "follow up"]);
       expect(
@@ -5030,11 +4633,23 @@ describe("LocalSessionHost", () => {
     );
   });
 
-  it("disposes every live execution environment when shutdown snapshotting fails", async () => {
+  it("disposes the environment without exposing a session when initialization fails", async () => {
     const store = new MemorySessionStore();
-    store.commitSessionSnapshot = vi.fn(async () => {
-      throw new Error("commit failed");
-    });
+    vi.spyOn(store, "commitSessionBatch").mockRejectedValueOnce(new Error("commit failed"));
+    const environment = createTestExecutionEnvironment();
+    const dispose = vi.spyOn(environment, "dispose");
+    const host = createHostForEnvironment(store, environment);
+    try {
+      await expect(host.createSession(localCreateInput)).rejects.toThrow("commit failed");
+      expect(dispose).toHaveBeenCalledOnce();
+      expect(await host.listSessions()).toEqual([]);
+    } finally {
+      await host.shutdown();
+    }
+  });
+
+  it("disposes every live execution environment when a shutdown snapshot fails", async () => {
+    const store = new MemorySessionStore();
     const firstEnvironment = createTestExecutionEnvironment();
     const secondEnvironment = createTestExecutionEnvironment();
     firstEnvironment.dispose = vi.fn(async () => {});
@@ -5050,7 +4665,8 @@ describe("LocalSessionHost", () => {
       },
     });
 
-    await host.createSession(localCreateInput);
+    const first = await host.createSession(localCreateInput);
+    vi.spyOn(first, "snapshot").mockRejectedValueOnce(new Error("snapshot failed"));
     await host.createSession(localCreateInput);
 
     await expect(host.shutdown()).rejects.toThrow("failed to shut down local session host");
@@ -5061,204 +4677,90 @@ describe("LocalSessionHost", () => {
   it("moves pending messages into history on recovery without an automatic wake", async () => {
     const store = new MemorySessionStore();
     const host = createHost(store);
-    const pending = [
-      { id: "steer", mode: "steer", text: "first" },
-      { id: "queue", mode: "queue", text: "later" },
-    ];
-    const initial = createStoredSnapshot({
-      sessionId: "stored-running",
-      revision: 4,
-      lifecycle: "running",
-      pendingUserMessages: { revision: 1, messages: pending },
-      clientKeys: { job: "queue" },
-    });
-    await store.commitSessionSnapshot(initial);
-    const recovered = await host.observeSession(initial.sessionId);
+    const sessionId = "stored-running";
+    await seedSession(store, sessionId, [
+      {
+        type: "input.accepted",
+        messageId: "queue",
+        mode: "queue",
+        clientKey: "job",
+        content: [{ type: "text", text: "later" }],
+      },
+      { type: "agent.started" },
+      {
+        type: "input.accepted",
+        messageId: "steer",
+        mode: "steer",
+        content: [{ type: "text", text: "first" }],
+      },
+    ]);
+    const recovered = await host.observeSession(sessionId);
     const snapshot = await recovered.snapshot();
     expect(mainAgent(snapshot)).toMatchObject({
       lifecycle: "idle",
       idleReason: { status: "interrupted" },
       pendingUserMessages: { messages: [] },
     });
-    expect(
-      mainAgent(snapshot)
-        .messages.slice(1)
-        .map(({ id }) => id),
-    ).toEqual(["steer", "queue"]);
+    expect(currentEntries(mainAgent(snapshot)).map(({ id }) => id)).toEqual(["steer", "queue"]);
     expect(await recovered.send({ mode: "queue", text: "again", clientKey: "job" })).toEqual({
       messageId: "queue",
     });
     recovered.runtime.notifications.add("late notification");
     await new Promise((resolve) => setImmediate(resolve));
     expect(await recovered.snapshot()).toEqual(snapshot);
-    expect(await store.loadSession(initial.sessionId)).toEqual(durableSnapshot(snapshot));
+    expect(await store.loadSession(sessionId)).toEqual(snapshot);
     await host.shutdown();
   });
 
-  it("recovers stale draft assistants and streaming tool placement when history is unavailable", async () => {
+  it("recovers completed draft blocks and records a single history failure notice", async () => {
     const store = new MemorySessionStore();
-    const storedSnapshot = createStoredSnapshot({
-      sessionId: "stored-draft",
-      revision: 4,
-      lifecycle: "running",
-      messages: [
-        {
-          id: "system",
-          state: "committed",
-          modelVisible: true,
-          message: { role: "system", content: "system prompt", timestamp: 0 },
-        },
-        {
-          id: "assistant-draft",
-          state: "draft",
-          modelVisible: false,
-          message: {
-            role: "assistant",
-            content: [{ type: "text", text: "streamed before shutdown" }],
-            timestamp: 10,
-          },
-        },
-      ],
-      timeline: [
-        {
-          type: "message",
-          id: "timeline-assistant-draft",
-          messageId: "assistant-draft",
-        },
-      ],
-      tools: {
-        "streaming-tool": {
-          id: "streaming-tool",
-          toolCallId: "streaming-tool",
-          toolName: "write",
-          status: "streaming",
-          origin: { messageId: "assistant-draft", contentIndex: 1 },
-          facetIds: ["tool-ui-streaming-tool"],
-        },
+    const id = "stored-draft";
+    const messageId = "assistant-draft";
+    await seedSession(store, id, [
+      { type: "agent.started" },
+      { type: "assistant.started", messageId },
+      {
+        type: "assistant.textCompleted",
+        messageId,
+        contentIndex: 0,
+        block: { type: "text", text: "completed before shutdown" },
       },
-      facets: {
-        "tool-ui-streaming-tool": {
-          id: "tool-ui-streaming-tool",
-          subject: { type: "tool", id: "streaming-tool" },
-          kind: "tau.tool-ui-events",
-          version: 1,
-          data: {
-            events: [
-              {
-                type: "tool_call_streaming",
-                toolCallId: "streaming-tool",
-                toolName: "write",
-                presentation: buildToolRunPresentation({ toolName: "write", subject: "write" }),
-              },
-            ],
-          },
-        },
-      },
-    });
-    await store.commitSessionSnapshot(storedSnapshot);
+    ]);
     const host = createHost(store, {
       history: new HistoryManager(new LocalHistoryStore(":memory:"), { maxPendingBytes: 0 }),
     });
-
-    const recoveredSession = await host.observeSession("stored-draft");
-
-    expect(recoveredSession).toBeDefined();
-    if (!recoveredSession) {
-      throw new Error("expected stored session to recover");
-    }
-    const snapshot = await recoveredSession.snapshot();
-    expect(mainAgent(snapshot).lifecycle).toBe("idle");
-    expect(mainAgent(snapshot).tools).toEqual({});
-    expect(mainAgent(snapshot).facets).toEqual({});
-    expect(mainAgent(snapshot).timeline).toMatchObject({
-      sequence: 2,
-      items: [expect.objectContaining({ type: "message", sequence: 1 })],
-    });
-    await recoveredSession.send({ mode: "record", text: "continue after recovery" });
-    expect(mainAgent(await recoveredSession.snapshot()).timeline.items).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ type: "notice", id: "notice-history-unavailable" }),
-      ]),
-    );
-    expect(mainAgent(snapshot).timeline.items.some((item) => item.type === "tool")).toBe(false);
-    expect(mainAgent(snapshot).messages).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: "assistant-draft",
-          state: "interrupted",
-          modelVisible: true,
-          message: expect.objectContaining({
-            role: "assistant",
-            content: [{ type: "text", text: "streamed before shutdown" }],
-            stopReason: "aborted",
-          }),
-        }),
-      ]),
-    );
-    expect(recoveredSession.runtime.historyEntries).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: "assistant-draft",
-          message: expect.objectContaining({ stopReason: "aborted" }),
-        }),
-      ]),
-    );
+    const session = await host.observeSession(id);
+    const agent = mainAgent(await session.snapshot());
+    expect(agent.lifecycle).toBe("idle");
+    expect(agent.draft).toBeUndefined();
+    expect(currentEntries(agent)).toMatchObject([
+      {
+        id: messageId,
+        message: {
+          role: "assistant",
+          stopReason: "aborted",
+          content: [{ type: "text", text: "completed before shutdown" }],
+        },
+      },
+    ]);
+    expect(session.runtime.rawHistoryEntries).toEqual(currentEntries(agent));
+    await session.send({ mode: "record", text: "continue after recovery" });
+    await session.send({ mode: "record", text: "another input" });
+    const after = await session.snapshot();
+    const notices = mainAgent(after).timeline.items.filter((item) => item.type === "notice");
+    expect(notices).toMatchObject([{ notice: { kind: "historyUnavailable" } }]);
+    expect(await store.loadSession(id)).toEqual(after);
     await expect(host.shutdown()).rejects.toThrow();
-  });
-
-  it("preserves model-visible messages that are hidden from the default timeline", async () => {
-    const store = new MemorySessionStore();
-    const host = createHost(store);
-    await store.commitSessionSnapshot(
-      createStoredSnapshot({
-        sessionId: "hidden-message",
-        historyEntries: [
-          {
-            id: "model-only-1",
-            message: {
-              role: "user",
-              content: [{ type: "text", text: "model-only context" }],
-            },
-          },
-        ],
-        timeline: [],
-      }),
-    );
-
-    const recoveredSession = await host.observeSession("hidden-message");
-
-    expect(recoveredSession).toBeDefined();
-    if (!recoveredSession) {
-      throw new Error("expected stored session to recover");
-    }
-    const snapshot = await recoveredSession.snapshot();
-    expect(mainAgent(snapshot).messages).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: "model-only-1",
-          modelVisible: true,
-          message: expect.objectContaining({ role: "user" }),
-        }),
-      ]),
-    );
-    expect(mainAgent(snapshot).timeline).toEqual({ sequence: 0, items: [] });
   });
 
   it("recovers local sessions with their persisted execution home", async () => {
     const store = new MemorySessionStore();
     const host = createHost(store);
-    await store.commitSessionSnapshot(
-      createStoredSnapshot({
-        sessionId: "stored-home",
-        revision: 1,
-        executionEnvironment: {
-          kind: "local",
-          cwd: "/repo",
-          home: "/stored/home",
-        },
-        historyEntries: [],
-      }),
-    );
+    await seedSession(store, "stored-home", [], {
+      kind: "local",
+      cwd: "/repo",
+      home: "/stored/home",
+    });
 
     const recoveredSession = await host.observeSession("stored-home");
 
@@ -5282,26 +4784,35 @@ describe("LocalSessionHost", () => {
     const store = new MemorySessionStore();
     const sessionId = "unsupported-env";
     const input = { id: "pending", text: "save this request", mode: "queue" };
-    await store.commitSessionSnapshot(
-      createStoredSnapshot({
-        sessionId,
-        executionEnvironment: {
-          kind: "fly-sprite",
-          spriteName: "sprite-1",
-          cwd: "/repo",
-          home: "/home/sprite",
+    await seedSession(
+      store,
+      sessionId,
+      [
+        {
+          type: "input.accepted",
+          messageId: input.id,
+          mode: input.mode,
+          clientKey: "task",
+          content: [{ type: "text", text: input.text }],
         },
-        lifecycle: "running",
-        clientKeys: { task: input.id },
-        pendingUserMessages: { revision: 1, messages: [input] },
-        agents: {
-          child: {
-            ...createRunningSubagentState("child"),
-            parentId: sessionId,
-            pendingInput: [{ id: "child-input", mode: "steer", text: "child task" }],
-          },
+        { type: "agent.started" },
+        {
+          type: "agent.created",
+          agentId: "child",
+          parentId: sessionId,
+          title: "child",
+          config: createProtocolConfig({ settings: { notifications: false } }),
         },
-      }),
+        {
+          type: "input.accepted",
+          agentId: "child",
+          messageId: "child-input",
+          mode: "steer",
+          content: [{ type: "text", text: "child task" }],
+        },
+        { type: "agent.started", agentId: "child" },
+      ],
+      { kind: "fly-sprite", spriteName: "sprite-1", cwd: "/repo", home: "/home/sprite" },
     );
     const resolver = new CompositeExecutionEnvironmentResolver({});
     const restore = vi.spyOn(resolver, "restore");
@@ -5309,7 +4820,7 @@ describe("LocalSessionHost", () => {
     try {
       await expect(host.listSessions()).resolves.toEqual([{ sessionId, lifecycle: "idle" }]);
       const failure = new Error("recovery write failed");
-      vi.spyOn(store, "commitSessionSnapshot").mockRejectedValueOnce(failure);
+      vi.spyOn(store, "commitSessionBatch").mockRejectedValueOnce(failure);
       await expect(host.observeSession(sessionId)).rejects.toBe(failure);
       expect(restore).not.toHaveBeenCalled();
 
@@ -5318,18 +4829,21 @@ describe("LocalSessionHost", () => {
       const agent = snapshot.agents[sessionId];
       expect(agent.lifecycle).toBe("idle");
       expect(agent.pendingUserMessages.messages).toEqual([]);
-      expect(agent.messages.at(-1).id).toBe(input.id);
+      expect(currentEntries(agent).at(-1).id).toBe(input.id);
       expect(snapshot.unavailable[sessionId]).toBeTruthy();
       expect(snapshot.unavailable.child).toBeTruthy();
-      expect(snapshot.agents.child.messages.at(-1).id).toBe("child-input");
-      expect(snapshot.catalog.personas).toEqual([]);
+      expect(currentEntries(snapshot.agents.child).at(-1).id).toBe("child-input");
       await expect(
         reader.send({ mode: "queue", text: input.text, clientKey: "task" }),
       ).resolves.toEqual({ messageId: input.id });
       await expect(reader.retry()).rejects.toThrow();
       const saved = await store.loadSession(sessionId);
       expect(saved.unavailable).toEqual({});
-      expect(saved.agents[sessionId]).toEqual(agent);
+      expect(snapshot).toEqual({
+        ...saved,
+        revision: saved.revision + 1,
+        unavailable: snapshot.unavailable,
+      });
     } finally {
       await host.shutdown();
     }
@@ -5348,6 +4862,11 @@ describe("session-owned MCP tools", () => {
       forbidden: { type: "stdio", command: "must-not-run", env: { SECRET: "private-secret" } },
     };
     const store = new MemorySessionStore();
+    const load = environment.runtimeConfig;
+    environment.runtimeConfig = async () => ({
+      ...(await load()),
+      config: toSessionConfig({ mcpServers: servers }),
+    });
     const host = createHostForEnvironment(store, environment, { config: { mcpServers: servers } });
     try {
       const session = await host.createSession({
@@ -5369,19 +4888,20 @@ describe("session-owned MCP tools", () => {
       );
       expect(result.outcome).toBe("succeeded");
       expect(JSON.stringify(result)).toContain("undefined");
-      const mcp = spawn.mock.calls[0][0].mcp;
+      const mcp = spawn.mock.calls[0][0].mcp();
       expect(mcp.available).toBe(false);
       await expect(
         mcp.callTool("forbidden", "echo", {}, new AbortController().signal),
       ).rejects.toThrow();
       expect((await session.snapshot()).catalog.mcp).toEqual({
         status: "unavailable",
-        reason: "remote-execution",
+        reason: "remoteExecution",
       });
       await session.reload();
+      expect(session.runtime.mcp.listServers()).toEqual([]);
       expect((await session.snapshot()).catalog.mcp).toEqual({
         status: "unavailable",
-        reason: "remote-execution",
+        reason: "remoteExecution",
       });
       expect(JSON.stringify(await session.snapshot())).not.toContain("SECRET");
       await host.shutdown();
@@ -5392,11 +4912,118 @@ describe("session-owned MCP tools", () => {
         const recovered = await recoveredHost.observeSession(session.sessionId);
         expect((await recovered.snapshot()).catalog.mcp).toEqual({
           status: "unavailable",
-          reason: "remote-execution",
+          reason: "remoteExecution",
         });
         expect(recovered.runtime.mcp.available).toBe(false);
       } finally {
         await recoveredHost.shutdown();
+      }
+    } finally {
+      await host.shutdown();
+    }
+  });
+
+  it("keeps MCP usable on a failed reload and switches existing workers and threads on success", async () => {
+    const store = new MemorySessionStore();
+    const environment = createTestExecutionEnvironment();
+    const server = {
+      type: "stdio",
+      command: process.execPath,
+      args: [fileURLToPath(new URL("./fixtures/mcp_server.js", import.meta.url))],
+      env: { SERVICE_TOKEN: "private-server-token" },
+    };
+    const load = environment.runtimeConfig;
+    environment.runtimeConfig = async () => ({
+      ...(await load()),
+      config: toSessionConfig({ mcpServers: { replacement: server } }),
+    });
+    const host = createHostForEnvironment(store, environment, {
+      config: { mcpServers: { original: server } },
+    });
+    try {
+      const session = await host.createSession(localCreateInput);
+      const { id, agent } = spawnNative(session, "worker");
+      agent.spec.model.stream = () => ({
+        async *[Symbol.asyncIterator]() {},
+        async result() {
+          return fauxAssistantMessage("done");
+        },
+      });
+      await session.runtime.supervisor.waitForIdle();
+      const { contextId } = await session.createEphemeralContext({ instructions: "review" });
+      const thread = await session.ephemeralAgentSessions
+        .get(contextId)
+        .getOrCreateThread("initial");
+      const original = session.runtime.mcp;
+      const echo = async (manager, name) =>
+        (await manager.callTool(name, "echo", { message: "hello" }, new AbortController().signal))
+          .structuredContent.pid;
+      const pid = await echo(original, "original");
+      const before = await session.snapshot();
+      const deltas = [];
+      session.onDelta((delta) => deltas.push(delta));
+      const commit = store.commitSessionBatch.bind(store);
+      const close = vi.spyOn(McpManager.prototype, "close");
+      try {
+        const write = vi
+          .spyOn(store, "commitSessionBatch")
+          .mockImplementation(async (header, batch) => {
+            if (batch.events.some((event) => event.type === "catalog.changed")) {
+              expect(session.runtime.mcp).toBe(original);
+              throw new Error("catalog write failed");
+            }
+            await commit(header, batch);
+          });
+        await expect(session.reload()).rejects.toThrow("catalog write failed");
+        write.mockRestore();
+        expect(close).toHaveBeenCalledOnce();
+        expect(close.mock.contexts[0]).not.toBe(original);
+      } finally {
+        close.mockRestore();
+      }
+      expect(session.runtime.mcp).toBe(original);
+      expect(await echo(session.runtime.mcp, "original")).toBe(pid);
+      const rolledBack = await session.snapshot();
+      expect(rolledBack.catalog).toEqual(before.catalog);
+      expect(session.runtime.agentConfig.prompt).toEqual(mainAgent(before).prompt);
+      expect(session.runtime.agent.spec.systemPrompt).toBe(
+        agentSystemPrompt(mainAgent(before).prompt),
+      );
+      expect(deltas.flatMap((delta) => delta.events.map((event) => event.type))).toEqual([
+        "operation.started",
+        "operation.finished",
+      ]);
+      expect(await store.loadSession(session.sessionId)).toEqual(rolledBack);
+
+      await session.reload();
+      const after = await session.snapshot();
+      expect(after.catalog.mcp).toEqual({ status: "available", servers: ["replacement"] });
+      expect(mainAgent(after).prompt.environment).toContain("replacement");
+      expect(after.agents[id]).toEqual(before.agents[id]);
+      expect(() => process.kill(pid, 0)).toThrow();
+      expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(after);
+      expect(await store.loadSession(session.sessionId)).toEqual(after);
+      expect(JSON.stringify(after)).not.toContain("private-server-token");
+      const replacementPid = await echo(session.runtime.mcp, "replacement");
+      for (const runtime of [agent, thread.runtime]) {
+        const result = await runtime.spec.tools.get("code").execute(
+          fauxToolCall("code", {
+            timeout: 10000,
+            code: `import {callTool} from "@tau/mcp";
+            import {printText} from "@tau/core";
+            printText(String((await callTool("replacement", "echo", {message:"hello"})).structuredContent.pid));`,
+          }),
+          {
+            agentId: runtime.agentIdValue,
+            turnId: "turn",
+            signal: new AbortController().signal,
+            emitActivity: async () => {},
+          },
+        );
+        expect(result).toMatchObject({
+          outcome: "succeeded",
+          content: [{ type: "text", text: String(replacementPid) }],
+        });
       }
     } finally {
       await host.shutdown();
@@ -5435,7 +5062,7 @@ describe("session-owned MCP tools", () => {
       );
       expect(spawned.outcome).toBe("succeeded");
       const launch = spawn.mock.calls[0][0];
-      expect(launch.mcp.listServers()).toEqual([{ name: "host" }]);
+      expect(launch.mcp().listServers()).toEqual([{ name: "host" }]);
       spawn.mockRestore();
       let projected = await session.snapshot();
       session.onDelta((delta) => {
@@ -5487,13 +5114,13 @@ describe("session-owned MCP tools", () => {
         toolName: "code",
         status: "succeeded",
       });
-      const toolResult = mainAgent(snapshot).messages.find(
+      const toolResult = currentEntries(mainAgent(snapshot)).find(
         (entry) => entry.message.role === "toolResult" && entry.message.toolCallId === call.id,
       );
       expect(toolResult.message.content[1]).toEqual(createProtocolImage());
       expect(toolResult.message.content[2]).toEqual({ type: "text", text: "after screenshot" });
-      expect(mainAgent(await store.loadSession(session.sessionId)).messages).toEqual(
-        mainAgent(durableSnapshot(snapshot)).messages,
+      expect(currentEntries(mainAgent(await store.loadSession(session.sessionId)))).toEqual(
+        currentEntries(mainAgent(snapshot)),
       );
       expect(JSON.stringify(mainAgent(snapshot).tools[call.id])).not.toContain(
         createProtocolImage().data,

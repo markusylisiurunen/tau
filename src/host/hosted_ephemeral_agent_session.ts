@@ -17,9 +17,8 @@ import type { SessionRuntimeSettings } from "../core/config/index.js";
 import type { HistoryQuery } from "../core/history/types.js";
 import type { McpManager } from "../core/mcp/manager.js";
 import { resolveAgentModel } from "../core/runtime/agent_model.js";
-import type { ChatRuntimePromptContext } from "../core/runtime/chat_runtime.js";
 import { createDefaultCoreDeps } from "../core/runtime/deps.js";
-import { composeSessionPrompts } from "../core/runtime/session_prompt_composer.js";
+import { composeAgentInstructions } from "../core/runtime/session_prompt_composer.js";
 import { Transcript } from "../core/session/transcript.js";
 import type { AgentJobRegistry, AgentJobs } from "../core/tools/agent_jobs.js";
 import { ToolCatalog } from "../core/tools/catalog.js";
@@ -38,10 +37,12 @@ import {
   getToolResultFirstLine,
 } from "../core/utils/subagent_utils.js";
 import type { ExecutionEnvironment } from "../execution/execution_environment.js";
-import type {
-  SessionProtocolEphemeralAgentThreadUpdateEvent,
-  SessionProtocolEphemeralSubmitParams,
-  SessionProtocolEphemeralSubmitResult,
+import {
+  agentSystemPrompt,
+  type SessionProtocolEphemeralAgentThreadUpdateEvent,
+  type SessionProtocolEphemeralSubmitParams,
+  type SessionProtocolEphemeralSubmitResult,
+  type SessionProtocolPrompt,
 } from "../protocol/session_protocol.js";
 import { EphemeralThreadBusyError } from "./session_host.js";
 
@@ -68,17 +69,16 @@ type EphemeralAgentThreadForkSource = {
 };
 
 export type HostedEphemeralAgentSessionOptions = {
-  promptContext: ChatRuntimePromptContext;
+  cwd: string;
+  prompt: Pick<SessionProtocolPrompt, "shared" | "environment">;
   jobs: AgentJobRegistry;
   contextId: string;
-  sessionId: string;
-  sessionStartedAt: number;
   persona: Persona;
   config: SessionRuntimeSettings;
   executionEnvironment: ExecutionEnvironment;
   instructions: string;
   history: HistoryQuery;
-  mcp: McpManager;
+  mcp: () => McpManager;
   reasoning: ReasoningEffort;
   emitUpdate: (
     threadId: string,
@@ -98,32 +98,27 @@ export class HostedEphemeralAgentSession {
   ) {}
 
   static create(options: HostedEphemeralAgentSessionOptions): HostedEphemeralAgentSession {
-    const { promptContext } = options;
-    const composition = composeSessionPrompts({
-      persona: options.persona,
-      capabilities: ephemeralCapabilities(options.config),
-      sessionId: options.sessionId,
-      cwd: promptContext.cwd,
-      repoRoot: promptContext.repoRoot,
-      repository: promptContext.repository,
-      sessionStartedAt: new Date(options.sessionStartedAt).toISOString(),
-      platform: promptContext.platform,
-      skillsBlock: promptContext.skillsBlock,
-      projectContextBlock: promptContext.projectContextBlock,
-      mcpServers: options.mcp.listServers(),
+    const prompt = agentSystemPrompt({
+      identity: "",
+      ...options.prompt,
+      agent: composeAgentInstructions(options.persona, ephemeralCapabilities(options.config)),
     });
-    const systemPrompt = [composition.baseSystemPrompt, options.instructions].join("\n\n");
+    const systemPrompt = [prompt, options.instructions].join("\n\n");
     const spec = createAgentSpec({
       autoCompactThresholdTokens: options.persona.autoCompactThresholdTokens ?? null,
       ...resolveAgentModel(
         createEphemeralPersona(options.persona, systemPrompt, options.reasoning),
         options.config,
-        { includeModelNotice: false, deps: createDefaultCoreDeps() },
+        { deps: createDefaultCoreDeps() },
       ),
       systemPrompt,
       tools: new ToolRegistry([]),
     });
     return new HostedEphemeralAgentSession(options, spec);
+  }
+
+  get running(): boolean {
+    return this.activeThreadIds.size > 0;
   }
 
   async submitThreadMessage(
@@ -197,14 +192,13 @@ export class HostedEphemeralAgentSession {
     const spec = forkFrom?.spec ?? this.spec;
     const transcript = forkFrom?.transcript ?? new Transcript();
     return new EphemeralAgentThread({
-      threadId,
       transcript,
       jobs,
       spec: {
         ...spec,
         tools: ToolCatalog.createSubagentRegistry({
           backend: this.options.executionEnvironment.getToolExecutionBackend(),
-          cwd: this.options.promptContext.cwd,
+          cwd: this.options.cwd,
           config: this.options.config,
           bashJobs: jobs.bashJobs,
           codeJobs: jobs.codeJobs,
@@ -229,7 +223,6 @@ export class HostedEphemeralAgentSession {
 
 type EphemeralAgentThreadOptions = {
   transcript: Transcript;
-  threadId: string;
   jobs: AgentJobs;
   spec: AgentSpec;
   deps: ReturnType<typeof createDefaultCoreDeps>;
@@ -265,7 +258,7 @@ class EphemeralAgentThread {
     const state = options.forkFrom
       ? {
           ...options.forkFrom.state,
-          agentId: `ephemeral-${options.threadId}-${randomUUID()}`,
+          agentId: randomUUID(),
         }
       : undefined;
     this.runtime = new AgentRuntime({

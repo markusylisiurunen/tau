@@ -3,7 +3,6 @@ import type {
   SessionProtocolClientToolCallMessage,
   SessionProtocolClientToolCancelMessage,
   SessionProtocolCreateParams,
-  SessionProtocolDeltaCause,
   SessionProtocolDeltaMessage,
   SessionProtocolInitializeParams,
   SessionProtocolPersonaOverrides,
@@ -34,6 +33,7 @@ import type {
   TauSdkEphemeralListener,
   TauSdkInitializeParams,
   TauSdkSession,
+  TauSdkSessionChange,
   TauSdkSessionClient,
   TauSdkSessionExecOptions,
   TauSdkSessionIdleReason,
@@ -495,10 +495,9 @@ class TauSdkSessionImpl implements TauSdkSession {
     }
   }
 
-  private publish(state: SessionProtocolSnapshot, cause: SessionProtocolDeltaCause): void {
-    const previous = this.current;
+  private publish(state: SessionProtocolSnapshot, change: TauSdkSessionChange): void {
     this.current = state;
-    notifyListeners(this.listeners, state, { previous, cause });
+    notifyListeners(this.listeners, state, change);
   }
 
   private handleDelta(delta: SessionProtocolDeltaMessage): void {
@@ -508,7 +507,11 @@ class TauSdkSessionImpl implements TauSdkSession {
     }
     if (delta.toRevision <= this.current.revision) return;
     try {
-      this.publish(applySessionProtocolDelta(this.current, delta), delta.cause);
+      this.publish(applySessionProtocolDelta(this.current, delta), {
+        type: "events",
+        previous: this.current,
+        events: delta.events,
+      });
     } catch {
       this.pending = [];
       this.synchronizing = this.resynchronize(delta.toRevision).catch((error) =>
@@ -541,7 +544,7 @@ class TauSdkSessionImpl implements TauSdkSession {
       if (state.revision < minimumRevision) continue;
       this.pending = undefined;
       this.synchronizing = undefined;
-      this.publish(state, { type: "resync" });
+      this.publish(state, { type: "resync", previous: this.current });
       return;
     }
   }

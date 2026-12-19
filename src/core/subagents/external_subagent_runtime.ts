@@ -286,12 +286,12 @@ export abstract class ExternalSubagentRuntime<
             ? {
                 status: "failed",
                 failure: {
-                  kind: "provider-error",
+                  kind: "providerError",
                   message: completion.result.response,
                   stopReason: "error",
                 },
               }
-            : { status: "succeeded", response: completion.result.response };
+            : { status: "succeeded" };
     } catch (error) {
       outcome = runtimeFailure(error);
     } finally {
@@ -422,8 +422,8 @@ export abstract class ExternalSubagentRuntime<
         return;
       case "session":
         if (this.sessionId !== event.id) {
-          this.sessionId = event.id;
           await this.emitRuntimeEvent({ type: "external_session", id: event.id });
+          this.sessionId = event.id;
         }
         return;
       case "history":

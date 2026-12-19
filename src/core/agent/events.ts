@@ -1,16 +1,17 @@
 import type {
   AssistantMessage,
+  SystemMessage,
+  TextContent,
   ToolCall,
   ToolResultMessage,
   UserMessage,
 } from "@earendil-works/pi-ai";
-import type { IntermediateSystemMessage } from "../../protocol/system_message.js";
 import type { AssistantPartialSnapshot } from "../session/message_accumulator.js";
 import type { ToolActivity } from "../tools/activity.js";
 import type { ToolExecutionOutcome } from "../tools/registry.js";
 import type { ReasoningEffort } from "../types.js";
 
-import type { AgentUsageCheckpoint, HistoryEntry } from "./agent_runtime.js";
+import type { AgentUsageCheckpoint } from "./agent_runtime.js";
 
 export type AgentRunOutcome = "completed" | "interrupted" | "blocked" | "failed";
 
@@ -18,30 +19,29 @@ export type AgentRunFailure =
   | { reason: "model-subturn-limit"; message: string }
   | { reason: "auto-compaction-failed"; message: string };
 
+export type TextUserMessage = UserMessage & { content: TextContent[] };
+
 export type AgentCompactionResult = {
-  summary: HistoryEntry;
+  summary: { id: string; message: TextUserMessage };
   through: string;
 };
 
-export type AgentFeedback =
-  | {
-      tone: "default" | "error";
-      title: string;
-      presentation: "footer";
-      durationMs: number;
-    }
-  | {
-      tone: "default" | "error";
-      title: string;
-      content?: string[];
-      presentation: "transcript";
-    };
+export type AgentFeedback = {
+  tone: "default" | "error";
+  title: string;
+  presentation: "footer";
+  durationMs: number;
+};
 
 export type CompletedToolRun = {
   activity?: ToolActivity;
   message: ToolResultMessage;
-  outcome: ToolExecutionOutcome["outcome"];
-};
+} & (
+  | { outcome: Exclude<ToolExecutionOutcome["outcome"], "cancelled"> }
+  | { outcome: "cancelled"; cancellation: "notStarted" | "mayHaveRun" }
+);
+
+export type BlockedToolRun = CompletedToolRun & { outcome: "blocked"; activity: ToolActivity };
 
 export type AgentContext = {
   revision: number;
@@ -55,18 +55,28 @@ export type AgentEvent =
       type: "user_message";
       clientKey?: string;
       historyEntryId: string;
-      message: UserMessage;
-    } & (
-        | { origin: "input" | "steering" }
-        | { origin: "notification"; notificationTitles: string[]; omittedNotifications: number }
-      ))
+      text: string;
+      message: TextUserMessage;
+    })
+  | (AgentContext & {
+      type: "notification_message";
+      historyEntryId: string;
+      message: TextUserMessage;
+      notificationTitles: string[];
+      omittedNotifications: number;
+    })
   | (AgentContext & {
       type: "system_message";
       historyEntryId: string;
-      message: IntermediateSystemMessage;
+      message: SystemMessage;
     })
-  | { type: "assistant_start"; historyEntryId: string }
-  | { type: "assistant_text_completed"; historyEntryId: string; contentIndex: number; text: string }
+  | { type: "assistant_start"; historyEntryId: string; modelContextKey: string }
+  | {
+      type: "assistant_text_completed";
+      historyEntryId: string;
+      contentIndex: number;
+      block: TextContent;
+    }
   | {
       type: "assistant_partial";
       historyEntryId: string;
@@ -91,6 +101,7 @@ export type AgentEvent =
       historyEntryId: string;
       toolCall: ToolCall;
       contentIndex: number;
+      blocked?: BlockedToolRun;
     }
   | ({ type: "tool_result_buffered"; historyEntryId: string } & CompletedToolRun)
   | { type: "tool_activity"; activity: ToolActivity }
@@ -98,13 +109,6 @@ export type AgentEvent =
       type: "tool_run_queued";
       toolCallId: string;
       toolName: string;
-      timestamp: number;
-    }
-  | {
-      type: "tool_run_blocked";
-      toolCallId: string;
-      toolName: string;
-      reason: string;
       timestamp: number;
     }
   | {

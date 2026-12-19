@@ -2,29 +2,28 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { z } from "zod";
 import type {
   SessionProtocolCompactResult,
   SessionProtocolCreateParams,
   SessionProtocolExecResult,
-  SessionProtocolFacet,
   SessionProtocolIdleReason,
   SessionProtocolMessage,
+  SessionProtocolNativeAgent,
   SessionProtocolPersonaOverrides,
   SessionProtocolReasoningEffort,
   SessionProtocolSettingsUpdateResult,
   SessionProtocolSnapshot,
   SessionProtocolTimelineNotice,
 } from "../../protocol/session_protocol.js";
-import { mainAgent } from "../../protocol/session_protocol.js";
+import { allEntries, mainAgent } from "../../protocol/session_protocol.js";
 import type { TauSdkClientTool, TauSdkSession } from "../../sdk/types.js";
 import { TauSessionProtocolResponseError } from "../../transport/errors.js";
 import type { TelegramDirectoryProjectConfig, TelegramProjectConfig } from "../config/schema.js";
 import type { AutoCompactDefaults } from "../session/auto_compaction_threshold.js";
 import { extractAssistantText } from "../utils/messages.js";
 import { buildRepositoryAttribute, normalizeRepositoryReference } from "../utils/repository.js";
-import { formatTauUserText } from "../utils/user_metadata.js";
+import { formatTauUserText } from "../utils/user_text.js";
 import { storeTelegramAttachment } from "./attachments.js";
 import {
   cleanupWorkspacePath as cleanupWorkspacePathOnDisk,
@@ -342,7 +341,7 @@ type SessionEntry = {
   workspaceCleanupPromise?: Promise<void>;
   emittedToolEvents: Set<string>;
   emittedAssistantMessageIds: Set<string>;
-  emittedNoticeIds: Set<string>;
+  emittedNoticeKinds: Set<SessionProtocolTimelineNotice["kind"]>;
   finalAssistantResponse?: { messageId: string; text: string };
   turnSequenceUnsuccessful: boolean;
   pendingClientKeys: Set<string>;
@@ -432,7 +431,7 @@ function shouldDeliverTelegramTimelineNotice(
 }
 
 function formatTelegramTimelineNotice(notice: SessionProtocolTimelineNotice): string {
-  const title = notice.presentation.title.trim();
+  const title = notice.title.trim();
   const sentence = `${title.charAt(0).toLocaleUpperCase()}${title.slice(1)}`;
   return /[.!?]$/.test(sentence) ? sentence : `${sentence}.`;
 }
@@ -616,7 +615,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
       cancelRequested: false,
       emittedToolEvents: new Set(),
       emittedAssistantMessageIds: new Set(),
-      emittedNoticeIds: new Set(),
+      emittedNoticeKinds: new Set(),
       turnSequenceUnsuccessful: false,
       pendingClientKeys: new Set(),
       pendingTurnNotifications: new Map(),
@@ -798,12 +797,10 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     };
     const session = requireIdleSession();
     const prompt = await session.resolvePrompt(promptId);
-    const snapshot = session.state;
+    const agent = mainAgent(session.state);
     if (
-      mainAgent(snapshot).lifecycle !== "idle" ||
-      Object.values(mainAgent(snapshot).operations).some(
-        (operation) => operation.status === "running",
-      )
+      agent.lifecycle !== "idle" ||
+      Object.values(agent.operations).some((operation) => operation.status === "running")
     ) {
       throw new TelegramSessionManagerError(
         "busy",
@@ -934,7 +931,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
         cancelRequested: false,
         emittedToolEvents: new Set(),
         emittedAssistantMessageIds: new Set(),
-        emittedNoticeIds: new Set(),
+        emittedNoticeKinds: new Set(),
         turnSequenceUnsuccessful: false,
         pendingClientKeys: new Set(activeTurnIds),
         pendingTurnNotifications: new Map(
@@ -1328,10 +1325,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
       throw new TelegramSessionManagerError("busy", "session is running");
     }
 
-    if (entry.record.state !== "running") {
-      entry.finalAssistantResponse = undefined;
-      entry.turnSequenceUnsuccessful = false;
-    }
+    if (entry.record.state !== "running") this.resetResponse(entry);
     this.setState(entry, "running");
     this.log(entry, "info", mode === "steer" ? "steering message" : "submitting message", {
       source,
@@ -1841,16 +1835,13 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     snapshot: SessionProtocolSnapshot,
     recovering: boolean,
   ): void {
-    this.initializeSnapshotMessageDeliveryState(entry, snapshot);
-    for (const facet of Object.values(mainAgent(snapshot).facets)) {
-      this.handleFacetProgress(entry, facet, true);
+    const agent = mainAgent(snapshot);
+    for (const { id, message } of allEntries(agent)) {
+      if (message.role === "assistant") entry.emittedAssistantMessageIds.add(id);
     }
-    if (recovering) {
-      for (const item of mainAgent(snapshot).timeline.items) {
-        if (item.type === "notice") entry.emittedNoticeIds.add(item.id);
-      }
-    } else {
-      this.handleSnapshotNotices(entry, snapshot);
+    this.handleSnapshotFacets(entry, agent, true);
+    for (const item of agent.timeline.items) {
+      if (item.type === "notice") this.handleNotice(entry, item.notice, recovering);
     }
     let accepted = false;
     for (const key of entry.pendingClientKeys) {
@@ -1859,33 +1850,44 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     }
     const wasRunning = entry.record.state === "running" && entry.pendingClientKeys.size === 0;
     entry.pendingClientKeys.clear();
-    if (mainAgent(snapshot).lifecycle === "idle" && (accepted || wasRunning)) {
-      this.handleIdle(entry, mainAgent(snapshot).idleReason, snapshot.revision);
+    if (agent.lifecycle === "idle" && (accepted || wasRunning)) {
+      this.handleIdle(entry, agent.idleReason, snapshot.revision);
     } else {
-      this.setState(
-        entry,
-        mainAgent(snapshot).lifecycle === "running" ? "running" : "waiting-input",
-      );
+      this.setState(entry, agent.lifecycle === "running" ? "running" : "waiting-input");
     }
     entry.unsubscribeClientEvents = session.subscribe(
       (state, change) => {
         if (!change || entry.cancelRequested) return;
-        const previous = mainAgent(change.previous);
         const current = mainAgent(state);
-        if (current.timeline.items !== previous.timeline.items)
-          this.handleSnapshotNotices(entry, state);
-        if (current.messages !== previous.messages) {
-          for (const [index, message] of current.messages.entries()) {
-            if (message !== previous.messages[index])
-              this.handleAssistantMessageProgress(entry, message);
+        if (change.type === "resync") {
+          this.handleResync(entry, mainAgent(change.previous), current, state.revision);
+          return;
+        }
+        for (const event of change.events) {
+          if (!("agentId" in event) || event.agentId !== current.id) continue;
+          switch (event.type) {
+            case "agent.started":
+              this.resetResponse(entry);
+              this.setState(entry, "running");
+              break;
+            case "agent.idle":
+              this.handleIdle(entry, event.reason, state.revision);
+              break;
+            case "notice.recorded":
+              this.handleNotice(entry, event);
+              break;
+            case "assistant.completed": {
+              const message = allEntries(current).findLast((item) => item.id === event.messageId);
+              if (message) this.handleAssistantMessageProgress(entry, message);
+              break;
+            }
+            case "tool.previewed":
+            case "tool.activity":
+            case "tool.completed":
+              if (event.activity) this.handleToolProgress(entry, event.activity);
+              break;
           }
         }
-        if (current.facets !== previous.facets) {
-          for (const facet of Object.values(current.facets)) {
-            if (facet !== previous.facets[facet.id]) this.handleFacetProgress(entry, facet);
-          }
-        }
-        this.updateLifecycle(entry, change.previous, state);
       },
       (error) => {
         if (entry.cancelRequested) return;
@@ -1896,58 +1898,41 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     );
   }
 
-  private updateLifecycle(
-    entry: SessionEntry,
-    previous: SessionProtocolSnapshot,
-    snapshot: SessionProtocolSnapshot,
-  ): void {
-    if (mainAgent(snapshot).lifecycle === "running") {
-      if (mainAgent(previous).lifecycle === "running") return;
-      entry.turnSequenceUnsuccessful = false;
-      entry.finalAssistantResponse = undefined;
-      this.setState(entry, "running");
-      return;
-    }
-    // A lost send response can hide both transitions of a short run.
-    if (
-      mainAgent(previous).lifecycle === "running" ||
-      [...entry.pendingClientKeys].some(
-        (key) =>
-          Object.hasOwn(snapshot.clientKeys, key) && !Object.hasOwn(previous.clientKeys, key),
-      )
-    ) {
-      this.handleIdle(entry, mainAgent(snapshot).idleReason, snapshot.revision);
-    }
+  private resetResponse(entry: SessionEntry): void {
+    entry.turnSequenceUnsuccessful = false;
+    entry.finalAssistantResponse = undefined;
   }
 
-  private initializeSnapshotMessageDeliveryState(
+  private handleResync(
     entry: SessionEntry,
-    snapshot: SessionProtocolSnapshot,
+    previous: SessionProtocolNativeAgent,
+    current: SessionProtocolNativeAgent,
+    revision: number,
   ): void {
-    for (const message of mainAgent(snapshot).messages) {
-      if (message.state === "committed" && isAssistantMessage(message.message)) {
-        entry.emittedAssistantMessageIds.add(message.id);
-      }
+    // A resync can span a whole execution, even when both snapshots are idle.
+    const started = current.execution?.revision !== previous.execution?.revision;
+    if (started) this.resetResponse(entry);
+    if (current.lifecycle === "running") this.setState(entry, "running");
+    this.handleSnapshotFacets(entry, current, false);
+    for (const item of current.timeline.items) {
+      if (item.type === "notice") this.handleNotice(entry, item.notice);
     }
-  }
-
-  private handleSnapshotNotices(entry: SessionEntry, snapshot: SessionProtocolSnapshot): void {
-    for (const item of mainAgent(snapshot).timeline.items) {
-      if (item.type === "notice") {
-        this.handleNotice(entry, item.id, item.notice);
-      }
+    for (const message of allEntries(current)) this.handleAssistantMessageProgress(entry, message);
+    if (current.lifecycle === "idle" && (started || previous.lifecycle === "running")) {
+      this.handleIdle(entry, current.idleReason, revision);
     }
   }
 
   private handleNotice(
     entry: SessionEntry,
-    id: string,
     notice: SessionProtocolTimelineNotice,
+    historical = false,
   ): void {
-    if (!shouldDeliverTelegramTimelineNotice(notice) || entry.emittedNoticeIds.has(id)) {
+    if (!shouldDeliverTelegramTimelineNotice(notice) || entry.emittedNoticeKinds.has(notice.kind)) {
       return;
     }
-    entry.emittedNoticeIds.add(id);
+    entry.emittedNoticeKinds.add(notice.kind);
+    if (historical) return;
     this.emit({
       type: "session-notice",
       sessionId: entry.record.id,
@@ -1963,8 +1948,8 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     message: SessionProtocolMessage,
   ): void {
     if (
-      message.state !== "committed" ||
-      !isAssistantMessage(message.message) ||
+      message.message.role !== "assistant" ||
+      message.message.stopReason === "aborted" ||
       entry.emittedAssistantMessageIds.has(message.id)
     ) {
       return;
@@ -1986,46 +1971,38 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     }
   }
 
-  private handleFacetProgress(
+  private handleSnapshotFacets(
     entry: SessionEntry,
-    facet: SessionProtocolFacet,
-    historical = false,
+    agent: SessionProtocolNativeAgent,
+    historical: boolean,
   ): void {
-    if (facet.kind !== "tau.tool-ui-events" || !Array.isArray(facet.data.events)) {
-      return;
+    for (const facet of Object.values(agent.facets)) {
+      if (facet.kind !== "tau.tool-ui-events" || !Array.isArray(facet.data.events)) continue;
+      for (const event of facet.data.events) this.handleToolProgress(entry, event, historical);
     }
-    for (const event of facet.data.events) {
-      if (!isToolUiEvent(event)) continue;
-      const key = `${event.type}:${event.toolCallId}`;
-      if (entry.emittedToolEvents.has(key)) continue;
-      entry.emittedToolEvents.add(key);
-      if (historical) continue;
-      switch (event.type) {
-        case "bash_started":
-          if (typeof event.command === "string") {
-            this.emitProgress(entry, {
-              type: "bash-command",
-              command: event.command,
-            });
-          }
-          break;
-        case "edit_success":
-          if (typeof event.path === "string") {
-            this.emitProgress(entry, {
-              type: "edited-file",
-              path: event.path,
-            });
-          }
-          break;
-        case "write_success":
-          if (typeof event.path === "string") {
-            this.emitProgress(entry, {
-              type: "wrote-file",
-              path: event.path,
-            });
-          }
-          break;
-      }
+  }
+
+  private handleToolProgress(entry: SessionEntry, event: unknown, historical = false): void {
+    if (!isToolUiEvent(event)) return;
+    const key = `${event.type}:${event.toolCallId}`;
+    if (entry.emittedToolEvents.has(key)) return;
+    entry.emittedToolEvents.add(key);
+    if (historical) return;
+    switch (event.type) {
+      case "bash_started":
+        if (typeof event.command === "string") {
+          this.emitProgress(entry, { type: "bash-command", command: event.command });
+        }
+        break;
+      case "edit_success":
+      case "write_success":
+        if (typeof event.path === "string") {
+          this.emitProgress(entry, {
+            type: event.type === "edit_success" ? "edited-file" : "wrote-file",
+            path: event.path,
+          });
+        }
+        break;
     }
   }
 
@@ -2068,17 +2045,6 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
   private toRecord(entry: SessionEntry): TelegramSessionRecord {
     return { ...entry.record };
   }
-}
-
-function isAssistantMessage(message: unknown): message is AssistantMessage {
-  return (
-    typeof message === "object" &&
-    message !== null &&
-    "role" in message &&
-    message.role === "assistant" &&
-    "usage" in message &&
-    "stopReason" in message
-  );
 }
 
 function isToolUiEvent(value: unknown): value is {

@@ -7,15 +7,7 @@ import {
   resolveRuntimePromptBootstrap,
 } from "../dist/core/runtime/runtime_bootstrap.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
-import {
-  formatTauUserText,
-  getCompactionMetadataFromMessage,
-  prependTauUserMetadata,
-  stripTauUserDisplayText,
-  stripTauUserMetadata,
-  stripTauUserMetadataFromMessage,
-  TAU_USER_METADATA_PREFIX,
-} from "../dist/core/utils/user_metadata.js";
+import { formatTauUserText, getTauUserDisplayText } from "../dist/core/utils/user_text.js";
 
 describe("runtime prompt bootstrap", () => {
   it("keeps ancestor AGENTS files when resolving prompt context through a command", async () => {
@@ -138,62 +130,20 @@ describe("runtime prompt bootstrap", () => {
   });
 });
 
-describe("compaction context message", () => {
-  it("round-trips tau user metadata", () => {
-    const visibleText = "## Goal\nShip feature";
-    const text = prependTauUserMetadata(visibleText, [
-      {
-        type: "compaction",
-        version: 1,
-        summary: "## Goal\nShip feature",
-      },
-    ]);
-    const message = {
-      role: "user",
-      content: [{ type: "text", text }],
-      timestamp: 0,
-    };
-
-    expect(text.startsWith(TAU_USER_METADATA_PREFIX)).toBe(true);
-    expect(stripTauUserMetadata(text)).toBe(visibleText);
-    expect(stripTauUserDisplayText(text)).toBe(visibleText);
-    expect(stripTauUserMetadataFromMessage(message).content[0].text).toBe(visibleText);
-    expect(getCompactionMetadataFromMessage(message)).toEqual({
-      type: "compaction",
-      version: 1,
-      summary: "## Goal\nShip feature",
-    });
-  });
-
+describe("user messages", () => {
   it("strips strict leading hidden system blocks only from display text", () => {
     const text = formatTauUserText({
       text: "\nvisible",
       hiddenSystemMessages: ["notice one", "notice two"],
     });
 
-    expect(stripTauUserMetadata(text)).toBe(
-      "<system>notice one</system>\n<system>notice two</system>\n\nvisible",
-    );
-    expect(stripTauUserDisplayText(text)).toBe("\nvisible");
-    expect(stripTauUserDisplayText("<system>notice</system>visible")).toBe(
+    expect(text).toBe("<system>notice one</system>\n<system>notice two</system>\n\nvisible");
+    expect(getTauUserDisplayText(text)).toBe("\nvisible");
+    expect(getTauUserDisplayText("<system>notice</system>visible")).toBe(
       "<system>notice</system>visible",
     );
-    expect(stripTauUserDisplayText("prefix <system>notice</system>\nvisible")).toBe(
+    expect(getTauUserDisplayText("prefix <system>notice</system>\nvisible")).toBe(
       "prefix <system>notice</system>\nvisible",
     );
-  });
-
-  it("fails fast for invalid tau user metadata", () => {
-    expect(() =>
-      stripTauUserMetadata(`${TAU_USER_METADATA_PREFIX}not-base64\u001evisible`),
-    ).toThrow("invalid tau user metadata");
-
-    const encoded = Buffer.from(
-      JSON.stringify([{ type: "compaction", version: 2, summary: "summary" }]),
-      "utf8",
-    ).toString("base64url");
-    expect(() =>
-      stripTauUserMetadata(`${TAU_USER_METADATA_PREFIX}${encoded}\u001evisible`),
-    ).toThrow("invalid tau user metadata: unsupported compaction metadata version");
   });
 });

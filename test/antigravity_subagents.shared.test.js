@@ -19,6 +19,7 @@ import {
   createSessionProtocolDeltaMessage,
   parseSessionProtocolOutgoingLine,
 } from "../dist/protocol/session_protocol.js";
+import { savedWorker } from "./helpers/saved_worker.js";
 
 function writeFakeAgy(directory, mode = "normal") {
   const logPath = join(directory, "acp-log.json");
@@ -312,6 +313,7 @@ describe("Antigravity ACP runner and runtime", () => {
         },
         prompt: "first task",
         title: "agy worker",
+        personaId: personas[0].id,
         config: {},
         backend,
       });
@@ -319,7 +321,7 @@ describe("Antigravity ACP runner and runtime", () => {
       expect(waited[0].status).toBe("idle");
       expect(waited[0].reason).toBe("completed");
       const finished = events.findLast((e) => e.type === "subagent_finished");
-      expect(finished.state.run.response).toBe("reply: first task");
+      expect(historyEvents.some((entry) => entry.content === "reply: first task")).toBe(true);
 
       const log = JSON.parse(readFileSync(logPath, "utf8"));
       expect(log.envHasGeminiKey).toBe(false);
@@ -355,7 +357,8 @@ describe("Antigravity ACP runner and runtime", () => {
         onCompletion: vi.fn(),
       });
       const agents = { persona: personas[0], modelResolver: resolveModel, backend };
-      await restoredSupervisor.restore(agents, [finished.state], {
+      await restoredSupervisor.restore(agents, [savedWorker(events, spawned.id)], {
+        resolveRestoredModel: resolveModel,
         notifyOnCompletion: true,
       });
       expect(restoredSupervisor.getSnapshot(spawned.id).externalSessionId).toBe(
@@ -375,7 +378,7 @@ describe("Antigravity ACP runner and runtime", () => {
       await restoredSupervisor.sendInput({ id: spawned.id, prompt: "follow up", mode: "queue" });
       await restoredSupervisor.waitForAgents([spawned.id]);
       const secondFinished = restoredEvents.findLast((e) => e.type === "subagent_finished");
-      expect(secondFinished.state.run.response).toBe("reply: follow up");
+      expect(secondFinished.state.run).toMatchObject({ status: "succeeded", revision: 2 });
       const resumeLog = JSON.parse(readFileSync(logPath, "utf8"));
       expect(resumeLog.calls.some((c) => c.method === "session/resume")).toBe(true);
     } finally {
@@ -409,7 +412,6 @@ describe("Antigravity ACP runner and runtime", () => {
       const settlement = await promise;
       expect(settlement.outcome).toEqual({
         status: "succeeded",
-        response: "steered: redirect work",
       });
       expect(settlement.unconsumed).toEqual([]);
 
@@ -431,7 +433,7 @@ describe("Antigravity ACP runner and runtime", () => {
       await setTimeout(120);
       runtime2.steer("deferred steer");
       const settlement2 = await promise2;
-      expect(settlement2.outcome).toEqual({ status: "succeeded", response: "first done" });
+      expect(settlement2.outcome).toEqual({ status: "succeeded" });
       expect(settlement2.unconsumed).toEqual(["deferred steer"]);
 
       // An ambiguous crash after steering fails without requeuing the steer.
@@ -478,7 +480,7 @@ describe("Antigravity ACP runner and runtime", () => {
       await setTimeout(120);
       runtime4.steer("p2");
       const settlement4 = await promise4;
-      expect(settlement4.outcome).toEqual({ status: "succeeded", response: "steered: p2" });
+      expect(settlement4.outcome).toEqual({ status: "succeeded" });
       expect(flushHistory).toEqual([
         "user:p1",
         "assistant:before steer",
@@ -510,7 +512,7 @@ describe("Antigravity ACP runner and runtime", () => {
       await setTimeout(120);
       runtime5.steer("p2");
       const settlement5 = await promise5;
-      expect(settlement5.outcome).toEqual({ status: "succeeded", response: "steered: p2" });
+      expect(settlement5.outcome).toEqual({ status: "succeeded" });
       expect(singleChunkHistory).toEqual([
         "user:p1",
         "assistant:before steer",
@@ -754,7 +756,7 @@ describe("Antigravity ACP runner and runtime", () => {
         now: () => 1,
       });
       const noCtxRes = await resumedRuntime.submit("follow up");
-      expect(noCtxRes.outcome).toEqual({ status: "succeeded", response: "ok" });
+      expect(noCtxRes.outcome).toEqual({ status: "succeeded" });
       expect(usageEvents.at(-1).contextTokens).toBe(5000);
       expect(usageEvents.at(-1).contextWindow).toBe(1048576);
     } finally {
@@ -810,28 +812,17 @@ describe("Antigravity ACP runner and runtime", () => {
       sessionId: "sess-1",
       fromRevision: 1,
       toRevision: 2,
-      cause: { type: "agent-run" },
-      changes: [
+      events: [
         {
-          type: "agent.usage",
+          type: "externalAgent.sessionBound",
           agentId: "sub-1",
+          timestamp: 100,
           externalSessionId: "f394bb70-07c3-4d70-936b-d670ba2e766d",
-          costTotal: 0,
-          usage: {
-            input: 1,
-            output: 1,
-            cacheRead: 0,
-            cacheWrite: 0,
-            contextWindowUsageTokens: 2,
-            contextWindow: 1048576,
-          },
         },
       ],
     });
     const parsed = parseSessionProtocolOutgoingLine(JSON.stringify(message));
     expect(parsed.ok).toBe(true);
-    expect(parsed.message.changes[0].externalSessionId).toBe(
-      "f394bb70-07c3-4d70-936b-d670ba2e766d",
-    );
+    expect(parsed.message.events[0].externalSessionId).toBe("f394bb70-07c3-4d70-936b-d670ba2e766d");
   });
 });

@@ -207,13 +207,17 @@ describe("resolveSessionBootstrap", () => {
     }
   });
 
-  it("ignores explicit persona requests while recovering", async () => {
+  it("reopens a captured persona even with no templates and an invalid startup request", async () => {
     const fx = createFixture();
     try {
       const { project } = writeConflictingProjects(fx);
       const defaults = await bootstrap(fx, project);
       const stored = defaults.personas.find((persona) => persona.id !== defaults.persona.id);
       const recovered = await bootstrap(fx, project, {
+        runtime: {
+          ...(await loadRuntimeConfig(project, fx.deps(project), loadModelResolver())),
+          personas: [],
+        },
         recoveredPersona: stored,
         personaRequest: {
           selection: { personaId: "missing-persona", autoCompactThresholdTokens: 50_000 },

@@ -1,16 +1,10 @@
 import {
-  applySessionProtocolDelta,
   mainAgent,
+  type SessionProtocolBatch,
+  type SessionProtocolHeader,
   type SessionProtocolSnapshot,
 } from "../protocol/session_protocol.js";
-import {
-  assertExpectedSessionRevision,
-  durableSnapshot,
-  type SessionHeader,
-  type SessionStore,
-  type SessionStoreCommitOptions,
-  validateSessionStoreSnapshot,
-} from "./session_store.js";
+import { prepareSessionCommit, type SessionHeader, type SessionStore } from "./session_store.js";
 
 export class MemorySessionStore implements SessionStore {
   private readonly snapshots = new Map<string, SessionProtocolSnapshot>();
@@ -24,19 +18,12 @@ export class MemorySessionStore implements SessionStore {
     };
   }
 
-  async commitSessionSnapshot(
-    snapshot: SessionProtocolSnapshot,
-    options: SessionStoreCommitOptions = {},
+  async commitSessionBatch(
+    header: SessionProtocolHeader,
+    batch: SessionProtocolBatch,
   ): Promise<void> {
-    const previous = this.snapshots.get(snapshot.sessionId);
-    assertExpectedSessionRevision(snapshot.sessionId, options.expectedRevision, previous);
-    if (options.event && (!previous || options.event.toRevision !== snapshot.revision))
-      throw new Error("session event does not match stored state");
-    const next =
-      previous && options.event
-        ? applySessionProtocolDelta(previous, options.event)
-        : durableSnapshot(validateSessionStoreSnapshot(snapshot));
-    this.snapshots.set(snapshot.sessionId, next);
+    const { snapshot } = prepareSessionCommit(header, batch, this.snapshots.get(header.sessionId));
+    this.snapshots.set(header.sessionId, snapshot);
   }
 
   async loadSession(sessionId: string): Promise<SessionProtocolSnapshot | undefined> {

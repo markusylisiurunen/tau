@@ -5,7 +5,6 @@ import { getUsageTotals } from "../usage/logs.js";
 import {
   type AntigravityEvent,
   type AntigravityResult,
-  type AntigravityTokenUsage,
   antigravityEventSchema,
   antigravityInputSchema,
   antigravityReadInputSchema,
@@ -20,7 +19,6 @@ import type { AntigravitySubagentConfig } from "./types.js";
 /** What a reopened worker needs to resume its Antigravity session and keep counting usage. */
 export type AntigravityRestore = {
   sessionId: string;
-  usage: AntigravityTokenUsage;
   contextTokens: number;
   contextSize: number;
 };
@@ -33,7 +31,6 @@ export class AntigravityRuntime extends ExternalSubagentRuntime<
   ExternalProviderEvent<AntigravityEvent>,
   AntigravityResult
 > {
-  private usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   private contextTokens = 0;
   private contextSize = 0;
 
@@ -79,68 +76,36 @@ export class AntigravityRuntime extends ExternalSubagentRuntime<
       isResult: (event): event is AntigravityResult => event.type === "result",
     });
     if (options.restored) {
-      this.usage = { ...options.restored.usage };
       this.contextTokens = options.restored.contextTokens;
       this.contextSize = options.restored.contextSize;
     }
   }
 
   protected async onProviderEvent(event: ExternalProviderEvent<AntigravityEvent>): Promise<void> {
-    if (event.type === "usage") {
-      const usage = getUsageTotals(event.usage);
-      this.usage = {
-        input: this.usage.input + usage.input,
-        output: this.usage.output + usage.output,
-        cacheRead: this.usage.cacheRead + usage.cacheRead,
-        cacheWrite: this.usage.cacheWrite + usage.cacheWrite,
-      };
-      if (event.contextWindowUsageTokens !== undefined) {
-        this.contextTokens = event.contextWindowUsageTokens;
-      }
-      if (event.contextWindow !== undefined && event.contextWindow > 0) {
-        this.contextSize = event.contextWindow;
-      }
-      await this.emitRuntimeEvent({
-        type: "usage",
-        entry: {
-          timestamp: this.now(),
-          provider: this.model.provider,
-          model: this.model.id,
-          api: "antigravity-acp",
-          reasoningEffort: this.model.reasoning,
-          usage,
-          cost: { total: 0 },
-        },
-        contextTokens: this.contextTokens,
-        contextWindow: this.contextSize,
-      });
-    } else if (event.type === "result") {
-      const nextContextTokens =
-        event.contextWindowUsageTokens !== undefined
-          ? event.contextWindowUsageTokens
-          : this.contextTokens;
-      const nextContextSize =
-        event.contextWindow !== undefined && event.contextWindow > 0
-          ? event.contextWindow
-          : this.contextSize;
-      if (nextContextTokens !== this.contextTokens || nextContextSize !== this.contextSize) {
-        this.contextTokens = nextContextTokens;
-        this.contextSize = nextContextSize;
-        await this.emitRuntimeEvent({
-          type: "usage",
-          entry: {
-            timestamp: this.now(),
-            provider: this.model.provider,
-            model: this.model.id,
-            api: "antigravity-acp",
-            reasoningEffort: this.model.reasoning,
-            usage: getUsageTotals({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }),
-            cost: { total: 0 },
-          },
-          contextTokens: this.contextTokens,
-          contextWindow: this.contextSize,
-        });
-      }
-    }
+    if (event.type !== "usage" && event.type !== "result") return;
+    const contextTokens = event.contextWindowUsageTokens ?? this.contextTokens;
+    const contextWindow = event.contextWindow || this.contextSize;
+    if (
+      event.type === "result" &&
+      contextTokens === this.contextTokens &&
+      contextWindow === this.contextSize
+    )
+      return;
+    await this.emitRuntimeEvent({
+      type: "usage",
+      entry: {
+        timestamp: this.now(),
+        provider: this.model.provider,
+        model: this.model.id,
+        api: "antigravity-acp",
+        reasoningEffort: this.model.reasoning,
+        usage: getUsageTotals(event.type === "usage" ? event.usage : undefined),
+        cost: { total: 0 },
+      },
+      contextTokens,
+      contextWindow,
+    });
+    this.contextTokens = contextTokens;
+    this.contextSize = contextWindow;
   }
 }

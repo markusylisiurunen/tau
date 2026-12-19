@@ -70,7 +70,6 @@ export function createTranscriptPackage(transcript: () => Transcript) {
           entries,
           hasEarlier: start > 0,
           hasLater: start + items.length < log.items.length,
-          incomplete: log.incomplete,
         };
       }),
       get: method(

@@ -10,6 +10,7 @@ export class NativeHistoryAdapter {
   translate(event: AgentEvent): HistoryRecordEvent[] {
     switch (event.type) {
       case "user_message":
+      case "notification_message":
         return [{ type: "message", entry: userHistoryEntry(event.historyEntryId, event.message) }];
       case "system_message":
         return [
@@ -34,12 +35,11 @@ export class NativeHistoryAdapter {
             (entry): HistoryRecordEvent => ({ type: "message", entry }),
           ),
         ];
+      case "tool_call_admitted":
+        if (event.blocked) this.outcomes.set(event.toolCall.id, event.blocked.outcome);
+        return [];
       case "tool_run_finished":
-      case "tool_run_blocked":
-        this.outcomes.set(
-          event.toolCallId,
-          event.type === "tool_run_blocked" ? "blocked" : event.outcome,
-        );
+        this.outcomes.set(event.toolCallId, event.outcome);
         return [];
       case "tool_result":
       case "tool_recovery":

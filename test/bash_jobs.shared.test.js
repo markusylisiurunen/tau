@@ -74,6 +74,29 @@ it("rejects background launch timeouts and explains unknown job recovery", async
   }
 });
 
+it("propagates the turn's abort reason when interrupted during background launch", async () => {
+  const turn = new AbortController();
+  const jobs = new BashJobRegistry();
+  const reason = new Error("interrupted");
+  const backend = {
+    async runBash(_command, { signal }) {
+      turn.abort(reason);
+      return { exitCode: null, aborted: signal.aborted, closeSignal: "SIGTERM", truncated: false };
+    },
+  };
+  try {
+    const bash = createBashToolDefinition(backend, process.cwd(), jobs);
+    const launch = bash.execute(
+      { id: "launch", name: "bash", arguments: { command: "server", background: true } },
+      context(turn.signal),
+    );
+    await expect(launch).rejects.toBe(reason);
+    expect(jobs.read()).toMatchObject([{ status: "stopped" }]);
+  } finally {
+    await jobs.dispose();
+  }
+});
+
 it("survives turn cancellation, waits without killing, and stops independently", async () => {
   vi.useFakeTimers();
   const backend = createPendingBackend();

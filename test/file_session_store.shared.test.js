@@ -1,60 +1,30 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, appendFile, chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  access,
+  appendFile,
+  chmod,
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { splitTauUserText } from "../dist/core/utils/user_metadata.js";
-import { mainAgent } from "../dist/protocol/session_protocol.js";
+import { describe, expect, it, vi } from "vitest";
+import { applySessionBatch, durableSessionBatch } from "../dist/protocol/session_protocol.js";
 import { FileSessionStore } from "../dist/store/file_session_store.js";
+import { SessionStoreConflictError } from "../dist/store/session_store.js";
 import {
-  LEGACY_SESSION_MODEL_CONTEXT_KEY,
-  STORED_SESSION_DOCUMENT_FORMAT,
-  STORED_SESSION_DOCUMENT_VERSION,
-} from "../dist/store/session_snapshot_migrations.js";
-import { durableSnapshot, SessionStoreConflictError } from "../dist/store/session_store.js";
-import {
-  createProtocolSnapshot,
-  legacySessionSnapshot,
+  createProtocolConfig,
+  createProtocolSession,
 } from "./helpers/session_protocol_fixtures.js";
 
-function createSnapshot(sessionId, text, revision = 1) {
-  const message = {
-    role: "user",
-    content: [{ type: "text", text }],
-  };
-
-  return createProtocolSnapshot({
-    sessionId,
-    revision,
-    historyEntries: [{ id: "entry-1", message }],
-  });
-}
-
-function createVersionFiveSnapshot(snapshot) {
-  const legacy = legacySessionSnapshot(snapshot);
-  legacy.timeline = legacy.timeline.items.flatMap((item) => {
-    if (item.type !== "message") return [];
-    const { sequence: _sequence, createdAt: _createdAt, ...messageItem } = item;
-    return [messageItem];
-  });
-  delete legacy.operations;
-  legacy.agentState.contextEpoch = legacy.agentState.modelContextKey;
-  delete legacy.agentState.modelContextKey;
-  if (legacy.agentState.usageCheckpoint) {
-    legacy.agentState.usageCheckpoint.contextEpoch =
-      legacy.agentState.usageCheckpoint.modelContextKey;
-    delete legacy.agentState.usageCheckpoint.modelContextKey;
-  }
-  return legacy;
-}
-
 async function withTempStore(test) {
-  const directory = join(
-    tmpdir(),
-    `tau-file-session-store-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-  );
-
+  const directory = await mkdtemp(join(tmpdir(), "tau-file-session-store-"));
   try {
     await test(new FileSessionStore({ directory }), directory);
   } finally {
@@ -62,23 +32,227 @@ async function withTempStore(test) {
   }
 }
 
+function logPath(directory, sessionId) {
+  return join(directory, `${Buffer.from(sessionId).toString("base64url")}.jsonl`);
+}
+
+function startBatch(agentId) {
+  return {
+    fromRevision: 1,
+    toRevision: 2,
+    events: [{ type: "agent.started", agentId, timestamp: 1 }],
+  };
+}
+
 describe("FileSessionStore", () => {
-  it("discards an unterminated tail on exclusive open but rejects corrupt complete records", async () => {
+  it("appends one durable batch per line and replays the same worker state across live revisions", async () => {
     await withTempStore(async (store, directory) => {
-      const path = join(directory, "c2Vzc2lvbi0x.jsonl");
-      const id = "session-1";
-      const snapshot = createSnapshot(id, "parent");
-      await store.commitSessionSnapshot(snapshot);
-      await appendFile(path, '{"type":"session",');
-      const release = await store.acquireSession(id);
+      const { header, batch, snapshot } = createProtocolSession({ sessionId: "session/one" });
+      const sessionId = header.sessionId;
+      const path = logPath(directory, sessionId);
+      const agentId = "worker";
+      const messageId = "task";
+      const started = {
+        fromRevision: 1,
+        toRevision: 2,
+        events: [
+          {
+            type: "agent.created",
+            agentId,
+            parentId: sessionId,
+            title: "review",
+            timestamp: 1,
+            config: createProtocolConfig({ settings: { notifications: false } }),
+          },
+          {
+            type: "input.accepted",
+            agentId,
+            messageId,
+            timestamp: 1,
+            mode: "queue",
+            content: [{ type: "text", text: "check π" }],
+          },
+          { type: "agent.started", agentId, timestamp: 1 },
+        ],
+      };
+      const live = {
+        fromRevision: 2,
+        toRevision: 3,
+        events: [{ type: "agent.availabilityChanged", agentId, reason: "offline", timestamp: 2 }],
+      };
+      const recorded = {
+        fromRevision: 3,
+        toRevision: 4,
+        events: [
+          { type: "agent.availabilityChanged", agentId, reason: null, timestamp: 3 },
+          { type: "input.recorded", agentId, messageId, timestamp: 3 },
+        ],
+      };
+      const expected = [started, live, recorded].reduce(applySessionBatch, snapshot);
+      const release = await store.acquireSession(sessionId);
       try {
-        expect(await store.loadSession(id)).toEqual(durableSnapshot(snapshot));
-        expect((await readFile(path, "utf8")).endsWith("\n")).toBe(true);
+        const supplied = structuredClone(batch);
+        supplied.events[1].config.model.headers = { Authorization: "private" };
+        await store.commitSessionBatch(snapshot, supplied);
+        const initial = await readFile(path, "utf8");
+        expect(initial.trimEnd().split("\n").map(JSON.parse)).toEqual([
+          { format: "tau-session-log", version: 4, ...header },
+          batch,
+        ]);
+        await store.commitSessionBatch(header, started);
+        expect(durableSessionBatch(live, 2)).toBeUndefined();
+        await store.commitSessionBatch(header, durableSessionBatch(recorded, 2));
+        expect(await store.loadSession(sessionId)).toEqual(expected);
+        const text = await readFile(path, "utf8");
+        expect(text.startsWith(initial)).toBe(true);
+        expect(text.slice(initial.length).trimEnd().split("\n").map(JSON.parse)).toEqual([
+          started,
+          { fromRevision: 2, toRevision: 4, events: [recorded.events[1]] },
+        ]);
       } finally {
         await release();
       }
-      await appendFile(path, '{"type":"broken"}\n');
-      await expect(store.loadSession(id)).rejects.toThrow();
+      expect(await new FileSessionStore({ directory }).loadSession(sessionId)).toEqual(expected);
+    });
+  });
+
+  it("leaves incompatible logs, snapshots and worker files untouched and out of listings", async () => {
+    await withTempStore(async (store, directory) => {
+      const old = join(directory, "b2xk.json");
+      const worker = join(`${old}.subagents`, "Y2hpbGQ.json");
+      await mkdir(`${old}.subagents`);
+      await writeFile(old, "old snapshot");
+      await writeFile(worker, "old worker");
+      const { header, batch } = createProtocolSession();
+      await store.commitSessionBatch(header, batch);
+      for (const version of [3, 5]) {
+        const incompatible = createProtocolSession({ sessionId: `version-${version}` });
+        const path = logPath(directory, incompatible.header.sessionId);
+        const raw = `${JSON.stringify({ format: "tau-session-log", version, ...incompatible.header })}\n{`;
+        await writeFile(path, raw);
+        await chmod(path, 0o644);
+        await expect(store.loadSession(incompatible.header.sessionId)).rejects.toThrow();
+        await expect(
+          store.commitSessionBatch(incompatible.header, incompatible.batch),
+        ).rejects.toThrow();
+        expect((await stat(path)).mode & 0o777).toBe(0o644);
+        expect(await readFile(path, "utf8")).toBe(raw);
+      }
+      expect(await store.loadSession("old")).toBeUndefined();
+      expect(await store.listSessionHeaders()).toEqual([{ ...header, lifecycle: "idle" }]);
+      expect(await readFile(old, "utf8")).toBe("old snapshot");
+      expect(await readFile(worker, "utf8")).toBe("old worker");
+    });
+  });
+
+  it("repairs only a torn tail and only when no other store holds the lease", async () => {
+    await withTempStore(async (store, directory) => {
+      const { header, batch, snapshot } = createProtocolSession();
+      const path = logPath(directory, header.sessionId);
+      await store.commitSessionBatch(header, batch);
+      const before = await readFile(path);
+      const torn = Buffer.from([0x7b, 0xe2, 0x82]);
+      await appendFile(path, torn);
+      const release = await store.acquireSession(header.sessionId);
+      try {
+        const reader = new FileSessionStore({ directory });
+        expect(await reader.loadSession(header.sessionId)).toEqual(snapshot);
+        expect(await readFile(path)).toEqual(Buffer.concat([before, torn]));
+        await expect(
+          reader.commitSessionBatch(header, startBatch(header.sessionId)),
+        ).rejects.toThrow();
+        expect(await store.loadSession(header.sessionId)).toEqual(snapshot);
+        expect(await readFile(path)).toEqual(before);
+      } finally {
+        await release();
+      }
+    });
+  });
+
+  it("rejects malformed, live or discontinuous records without truncating them", async () => {
+    await withTempStore(async (store, directory) => {
+      const { header, batch } = createProtocolSession();
+      const path = logPath(directory, header.sessionId);
+      await store.commitSessionBatch(header, batch);
+      const before = await readFile(path, "utf8");
+      const started = startBatch(header.sessionId);
+      const live = {
+        type: "agent.availabilityChanged",
+        agentId: header.sessionId,
+        reason: "offline",
+        timestamp: 2,
+      };
+      for (const tail of [
+        "{",
+        JSON.stringify({ ...started, fromRevision: 2, toRevision: 3 }),
+        JSON.stringify({ ...started, events: [live] }),
+      ]) {
+        const data = `${before}${tail}\n`;
+        await writeFile(path, data);
+        await expect(store.loadSession(header.sessionId)).rejects.toThrow();
+        expect(await readFile(path, "utf8")).toBe(data);
+      }
+      const wrongId = "other";
+      await writeFile(logPath(directory, wrongId), before);
+      await expect(store.loadSession(wrongId)).rejects.toThrow();
+    });
+  });
+
+  it("rejects invalid initialization and conflicting writes under the file lock", async () => {
+    await withTempStore(async (store, directory) => {
+      const { header, batch, snapshot } = createProtocolSession();
+      await expect(
+        store.commitSessionBatch(header, { ...batch, events: batch.events.slice(0, 1) }),
+      ).rejects.toThrow();
+      expect(await store.listSessionHeaders()).toEqual([]);
+      await store.commitSessionBatch(header, batch);
+      const started = startBatch(header.sessionId);
+      const outcomes = await Promise.allSettled([
+        store.commitSessionBatch(header, started),
+        new FileSessionStore({ directory }).commitSessionBatch(header, started),
+      ]);
+      expect(outcomes.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+      expect(outcomes.find(({ status }) => status === "rejected").reason).toBeInstanceOf(
+        SessionStoreConflictError,
+      );
+      expect(await store.loadSession(header.sessionId)).toEqual(
+        applySessionBatch(snapshot, started),
+      );
+    });
+  });
+
+  it("rolls back a partial append before allowing a retry", async () => {
+    await withTempStore(async (store, directory) => {
+      const { header, batch, snapshot } = createProtocolSession();
+      const path = logPath(directory, header.sessionId);
+      const started = startBatch(header.sessionId);
+      const release = await store.acquireSession(header.sessionId);
+      try {
+        await store.commitSessionBatch(header, batch);
+        const initial = await readFile(path);
+        const handle = await open(path, "r");
+        await handle.close();
+        const failure = new Error("partial write");
+        const write = vi
+          .spyOn(Object.getPrototypeOf(handle), "writeFile")
+          .mockImplementationOnce(async function () {
+            await this.write("{partial");
+            throw failure;
+          });
+        try {
+          await expect(store.commitSessionBatch(header, started)).rejects.toBe(failure);
+        } finally {
+          write.mockRestore();
+        }
+        expect(await readFile(path)).toEqual(initial);
+        expect(await store.loadSession(header.sessionId)).toEqual(snapshot);
+        await store.commitSessionBatch(header, started);
+      } finally {
+        await release();
+      }
+      expect(await store.loadSession(header.sessionId)).toEqual(
+        applySessionBatch(snapshot, started),
+      );
     });
   });
 
@@ -124,639 +298,9 @@ describe("FileSessionStore", () => {
     });
   });
 
-  it.each([true, false])(
-    "preserves compacted goal history and unrelated metadata from version 10 (marker: %s)",
-    async (withMarker) => {
-      await withTempStore(async (store, directory) => {
-        const summary = "The earlier objective was shipped using update_goal.";
-        const metadata = [
-          { type: "compaction", version: 1, summary },
-          ...(withMarker ? [{ type: "goal-turn", version: 1 }] : []),
-        ];
-        const encoded = Buffer.from(JSON.stringify(metadata)).toString("base64url");
-        const text = `\u001eTAU_METADATA_V1:${encoded}\u001e${summary}`;
-        const snapshot = createSnapshot("old-compacted-goal", text);
-        snapshot.goal = null;
-        await mkdir(directory, { recursive: true });
-        await writeFile(
-          join(directory, `${Buffer.from(snapshot.sessionId).toString("base64url")}.json`),
-          JSON.stringify({
-            format: STORED_SESSION_DOCUMENT_FORMAT,
-            version: 10,
-            snapshot: legacySessionSnapshot(snapshot),
-          }),
-        );
-        const loaded = await store.loadSession(snapshot.sessionId);
-        expect(loaded).not.toHaveProperty("goal");
-        const entry = mainAgent(loaded).messages.find((message) => message.id === "entry-1");
-        const projected = splitTauUserText(entry.message.content[0].text);
-        expect(projected.metadata).toEqual([{ type: "compaction", version: 1, summary }]);
-        expect(projected.modelText).toBe(summary);
-        const retirement = mainAgent(loaded).messages.at(-1).message;
-        expect(retirement.role).toBe("user");
-        const instruction = splitTauUserText(retirement.content);
-        expect(instruction.hiddenSystemBlocks).toHaveLength(1);
-        expect(instruction.displayText).toBe("");
-        expect(mainAgent(loaded).messages).toHaveLength(
-          mainAgent(durableSnapshot(snapshot)).messages.length + 1,
-        );
-        expect(mainAgent(loaded).timeline).toEqual(mainAgent(snapshot).timeline);
-      });
-    },
-  );
-
-  it("normalizes obsolete Fly selection and presentation metadata from version 9", async () => {
-    await withTempStore(async (store, directory) => {
-      await mkdir(directory, { recursive: true });
-      const snapshot = createSnapshot("legacy-fly", "recoverable text");
-      snapshot.executionEnvironment = {
-        kind: "fly-sprite",
-        apiId: "old-api",
-        spriteName: "existing",
-        cwd: "/repo",
-        home: "/home/sprite",
-      };
-      delete snapshot.catalog.mcpServers;
-      snapshot.catalog.prompts = [{ id: "review", description: "old description" }];
-      for (const persona of snapshot.catalog.personas) persona.skills = ["old-selection"];
-      await writeFile(
-        join(directory, `${Buffer.from(snapshot.sessionId).toString("base64url")}.json`),
-        JSON.stringify({
-          format: STORED_SESSION_DOCUMENT_FORMAT,
-          version: 9,
-          snapshot: legacySessionSnapshot(snapshot),
-        }),
-      );
-      const loaded = await store.loadSession(snapshot.sessionId);
-      expect(mainAgent(loaded).messages).toEqual(mainAgent(durableSnapshot(snapshot)).messages);
-      expect(loaded.executionEnvironment).toEqual({
-        kind: "fly-sprite",
-        spriteName: "existing",
-        cwd: "/repo",
-        home: "/home/sprite",
-      });
-      expect(loaded.catalog.prompts).toEqual([]);
-      expect(loaded.catalog.speechVocabulary).toEqual([]);
-      expect(loaded.catalog.personas).toEqual([]);
-    });
-  });
-
-  it("persists, loads, and lists snapshots", async () => {
-    await withTempStore(async (store) => {
-      await expect(
-        store.commitSessionSnapshot(createSnapshot("session/one", "hello")),
-      ).resolves.toBeUndefined();
-      await expect(
-        store.commitSessionSnapshot(createSnapshot("session-two", "hi", 2)),
-      ).resolves.toBeUndefined();
-
-      await expect(store.loadSession("session/one")).resolves.toEqual(
-        durableSnapshot(createSnapshot("session/one", "hello")),
-      );
-      await expect(store.listSessionHeaders()).resolves.toEqual([
-        expect.objectContaining({ sessionId: "session-two" }),
-        expect.objectContaining({ sessionId: "session/one" }),
-      ]);
-
-      await expect(store.loadSession("session-two")).resolves.toEqual(
-        durableSnapshot(createSnapshot("session-two", "hi", 2)),
-      );
-    });
-  });
-
-  it("drops stored persona tool selections without changing conversation messages", async () => {
-    await withTempStore(async (store, directory) => {
-      const snapshot = createSnapshot("session-1", "retained conversation");
-      snapshot.catalog.personas[0].tools = [
-        "bash",
-        "spawn_agent",
-        "list_agents",
-        "wait_for_agents",
-      ];
-      await mkdir(directory, { recursive: true });
-      await writeFile(
-        join(directory, "c2Vzc2lvbi0x.json"),
-        JSON.stringify({
-          format: STORED_SESSION_DOCUMENT_FORMAT,
-          version: 12,
-          snapshot: legacySessionSnapshot(snapshot),
-        }),
-      );
-      const loaded = await store.loadSession("session-1");
-      expect(loaded.catalog.personas).toEqual([]);
-      expect(mainAgent(loaded).messages).toEqual(mainAgent(durableSnapshot(snapshot)).messages);
-    });
-  });
-
-  it("loads version 2 sessions", async () => {
-    await withTempStore(async (store, directory) => {
-      const snapshot = createSnapshot("session-1", "hello");
-      const versionTwoSnapshot = createVersionFiveSnapshot(snapshot);
-      await mkdir(directory, { recursive: true });
-      await writeFile(
-        join(directory, "c2Vzc2lvbi0x.json"),
-        JSON.stringify({
-          format: STORED_SESSION_DOCUMENT_FORMAT,
-          version: 2,
-          snapshot: versionTwoSnapshot,
-        }),
-        "utf8",
-      );
-
-      await expect(store.loadSession("session-1")).resolves.toEqual(durableSnapshot(snapshot));
-    });
-  });
-
-  it("migrates unversioned snapshots and removes legacy pruning presentation", async () => {
-    await withTempStore(async (store, directory) => {
-      const toolCall = {
-        type: "toolCall",
-        id: "tool-1",
-        name: "bash",
-        arguments: { command: "pwd" },
-      };
-      const current = createProtocolSnapshot({
-        sessionId: "session-1",
-        revision: 7,
-        historyEntries: [
-          {
-            id: "assistant-1",
-            message: {
-              role: "assistant",
-              api: "openai-responses",
-              provider: "openai",
-              model: "gpt-5.5",
-              stopReason: "toolUse",
-              content: [toolCall],
-            },
-          },
-        ],
-        timeline: [
-          { type: "message", id: "timeline-assistant-1", messageId: "assistant-1" },
-          {
-            type: "operation",
-            id: "operation-prune",
-            operation: { kind: "prune", status: "succeeded", startedAt: 1, finishedAt: 2 },
-          },
-        ],
-        tools: {
-          "tool-1": {
-            id: "tool-1",
-            toolCallId: "tool-1",
-            toolName: "bash",
-            call: { messageId: "assistant-1", contentIndex: 0 },
-            status: "queued",
-            facetIds: ["tool-ui-tool-1"],
-          },
-        },
-        facets: {
-          "tool-ui-tool-1": {
-            id: "tool-ui-tool-1",
-            subject: { type: "tool", id: "tool-1" },
-            kind: "tau.tool-ui-events",
-            version: 1,
-            data: {
-              events: [{ type: "tool_pruned", toolCallId: "tool-1", content: "pruned" }],
-            },
-          },
-          "operation-prune-facet": {
-            id: "operation-prune-facet",
-            subject: { type: "operation", id: "operation-prune" },
-            kind: "tau.operation",
-            version: 1,
-            data: {},
-          },
-        },
-      });
-      const {
-        agentState: _agentState,
-        costTotal: _costTotal,
-        operations: _operations,
-        ...legacy
-      } = legacySessionSnapshot(current);
-      legacy.timeline = [
-        { type: "message", id: "timeline-assistant-1", messageId: "assistant-1" },
-        {
-          type: "operation",
-          id: "operation-prune",
-          operation: { kind: "prune", status: "succeeded", startedAt: 1, finishedAt: 2 },
-        },
-      ];
-      await mkdir(directory, { recursive: true });
-      await writeFile(join(directory, "c2Vzc2lvbi0x.json"), JSON.stringify(legacy), "utf8");
-
-      const agent = mainAgent(await store.loadSession("session-1"));
-      expect(agent.agentState).toEqual({
-        revision: current.revision + 2,
-        modelContextKey: LEGACY_SESSION_MODEL_CONTEXT_KEY,
-      });
-      expect(agent.messages[0]).toEqual(mainAgent(current).messages[1]);
-      expect(agent.timeline).toEqual({
-        sequence: 2,
-        items: mainAgent(current).timeline.items.filter((item) => item.type !== "operation"),
-      });
-      expect(agent.operations).toEqual({});
-      expect(agent.tools["tool-1"]).toMatchObject({ facetIds: [], status: "cancelled" });
-      expect(agent.facets).toEqual({});
-    });
-  });
-
-  it("migrates version 5 array timelines and legacy notices", async () => {
-    await withTempStore(async (store, directory) => {
-      const snapshot = createSnapshot("session-1", "hello");
-      const expected = {
-        ...mainAgent(durableSnapshot(snapshot)),
-        timeline: {
-          sequence: 2,
-          items: [
-            ...mainAgent(snapshot).timeline.items,
-            {
-              type: "notice",
-              id: "legacy-notice",
-              sequence: 2,
-              createdAt: 2,
-              notice: {
-                kind: "tau.recovered.notice",
-                version: 1,
-                severity: "warn",
-                subject: { type: "session" },
-                presentation: {
-                  title: "history unavailable",
-                  content: ["the session will continue"],
-                },
-                data: {},
-              },
-            },
-          ],
-        },
-      };
-      const legacy = createVersionFiveSnapshot(snapshot);
-      legacy.timeline.push({
-        type: "notice",
-        id: "legacy-notice",
-        notice: {
-          severity: "warn",
-          text: "history unavailable\nthe session will continue",
-          timestamp: 2,
-        },
-      });
-      await mkdir(directory, { recursive: true });
-      await writeFile(
-        join(directory, "c2Vzc2lvbi0x.json"),
-        JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 5, snapshot: legacy }),
-        "utf8",
-      );
-
-      expect(mainAgent(await store.loadSession("session-1"))).toEqual(expected);
-    });
-  });
-
-  it("migrates persisted blocked turn outcomes to ordered notices", async () => {
-    await withTempStore(async (store, directory) => {
-      const snapshot = createSnapshot("session-1", "hello");
-      const legacy = createVersionFiveSnapshot(snapshot);
-      legacy.messages.find((message) => message.id === "entry-1").turn = {
-        status: "blocked",
-        reason: "auto-compaction-failed",
-        message: "summary unavailable",
-      };
-      await mkdir(directory, { recursive: true });
-      await writeFile(
-        join(directory, "c2Vzc2lvbi0x.json"),
-        JSON.stringify({
-          format: STORED_SESSION_DOCUMENT_FORMAT,
-          version: 5,
-          snapshot: legacy,
-        }),
-        "utf8",
-      );
-
-      expect(mainAgent(await store.loadSession("session-1"))).toEqual({
-        ...mainAgent(durableSnapshot(snapshot)),
-        idleReason: { status: "blocked", message: "summary unavailable" },
-        timeline: {
-          sequence: 2,
-          items: [
-            ...mainAgent(snapshot).timeline.items,
-            {
-              type: "notice",
-              id: "recovered-turn-blocked-entry-1",
-              sequence: 2,
-              createdAt: 0,
-              notice: {
-                kind: "tau.turn.blocked",
-                version: 1,
-                severity: "error",
-                subject: { type: "message", id: "entry-1" },
-                presentation: {
-                  title: "turn blocked",
-                  content: ["summary unavailable"],
-                },
-                data: { reason: "auto-compaction-failed" },
-              },
-            },
-          ],
-        },
-      });
-    });
-  });
-
-  it("does not duplicate persisted failures represented by an assistant error", async () => {
-    await withTempStore(async (store, directory) => {
-      const snapshot = createProtocolSnapshot({
-        sessionId: "session-1",
-        historyEntries: [
-          {
-            id: "entry-1",
-            message: { role: "user", content: [{ type: "text", text: "hello" }] },
-          },
-          {
-            id: "entry-2",
-            message: {
-              role: "assistant",
-              content: [],
-              provider: "openai",
-              model: "gpt-5.5",
-              stopReason: "error",
-              errorMessage: "provider unavailable",
-            },
-          },
-        ],
-      });
-      const legacy = createVersionFiveSnapshot(snapshot);
-      legacy.messages.find((message) => message.id === "entry-1").turn = {
-        status: "failed",
-        stopReason: "error",
-        errorMessage: "provider unavailable",
-      };
-      await mkdir(directory, { recursive: true });
-      await writeFile(
-        join(directory, "c2Vzc2lvbi0x.json"),
-        JSON.stringify({
-          format: STORED_SESSION_DOCUMENT_FORMAT,
-          version: 5,
-          snapshot: legacy,
-        }),
-        "utf8",
-      );
-
-      mainAgent(snapshot).idleReason = { status: "failed", message: "provider unavailable" };
-      await expect(store.loadSession("session-1")).resolves.toEqual(durableSnapshot(snapshot));
-    });
-  });
-
-  it("drops subagents saved before they could be reopened, keeping session history", async () => {
-    await withTempStore(async (store, directory) => {
-      const snapshot = createSnapshot("session-1", "hello");
-      const legacy = legacySessionSnapshot(snapshot);
-      legacy.agents.child = {};
-      legacy.facets.child = { subject: { type: "agent", id: "child" } };
-      await mkdir(directory, { recursive: true });
-      await writeFile(
-        join(directory, "c2Vzc2lvbi0x.json"),
-        JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 17, snapshot: legacy }),
-      );
-      await expect(store.loadSession("session-1")).resolves.toEqual(durableSnapshot(snapshot));
-    });
-  });
-
-  it("converts an older session without obsolete continuations or unreadable workers", async () => {
-    await withTempStore(async (store, directory) => {
-      const continuation = (id) => ({
-        id,
-        message: {
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text: `\u001eTAU_METADATA_V1:${Buffer.from(
-                JSON.stringify([{ type: "auto-compaction-continuation", version: 1 }]),
-              ).toString("base64url")}\u001e`,
-            },
-          ],
-          timestamp: 2,
-        },
-      });
-      const agent = (id) => ({
-        id,
-        parentId: "main",
-        depth: 1,
-        title: id,
-        model: { provider: "openai", id: "gpt", reasoning: "medium" },
-        workingDirectory: "/tmp/project",
-        availability: "idle",
-        createdAt: 1,
-        run: {
-          revision: 1,
-          status: "succeeded",
-          startedAt: 1,
-          finishedAt: 2,
-          interruptRequested: false,
-          response: "done",
-        },
-        costTotal: 0,
-        usage: {
-          input: 1,
-          output: 1,
-          cacheRead: 0,
-          cacheWrite: 0,
-          contextWindowUsageTokens: 2,
-          contextWindow: 200_000,
-        },
-      });
-      const legacy = legacySessionSnapshot(createSnapshot("session-1", "hello"));
-      legacy.agents = { child: agent("child"), broken: agent("broken") };
-      legacy.messages.push({
-        ...continuation("continuation"),
-        state: "committed",
-        modelVisible: true,
-      });
-      const child = {
-        agentId: "child",
-        revision: 2,
-        modelContextKey: "openai/gpt:medium",
-        historyEntries: [
-          { id: "task", message: { role: "user", content: "task", timestamp: 1 } },
-          continuation("child-continuation"),
-        ],
-      };
-      const subagents = join(directory, "c2Vzc2lvbi0x.json.subagents");
-      await mkdir(subagents, { recursive: true });
-      await writeFile(
-        join(directory, "c2Vzc2lvbi0x.json"),
-        JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 19, snapshot: legacy }),
-      );
-      await writeFile(
-        join(subagents, "Y2hpbGQ.json"),
-        JSON.stringify({ version: 1, state: child }),
-      );
-      await writeFile(join(subagents, "YnJva2Vu.json"), "{");
-
-      const loaded = await store.loadSession("session-1");
-      expect(mainAgent(loaded).messages.map((entry) => entry.id)).toEqual(["entry-1"]);
-      expect(loaded.agents.child).toMatchObject({
-        parentId: loaded.sessionId,
-        agentState: { revision: 2, modelContextKey: child.modelContextKey },
-        messages: [{ ...child.historyEntries[0], state: "committed", modelVisible: true }],
-      });
-      expect(loaded.agents.broken.missingHistory).toBe(true);
-      await expect(readFile(join(subagents, "YnJva2Vu.json"), "utf8")).resolves.toBe("{");
-      await expect(access(join(subagents, "Y2hpbGQ.json"))).rejects.toThrow();
-    });
-  });
-
-  it("migrates v18 claudeCodeSessionId on saved subagents to externalSessionId", async () => {
-    await withTempStore(async (store, directory) => {
-      const sessionId = "11111111-2222-4333-8444-555555555555";
-      const baseAgent = {
-        id: "agent-1",
-        parentId: "main",
-        depth: 1,
-        title: "claude worker",
-        model: { provider: "claude-code", id: "claude-opus-5-5", reasoning: "medium" },
-        workingDirectory: "/tmp/project",
-        availability: "idle",
-        createdAt: 1,
-        run: {
-          revision: 1,
-          status: "succeeded",
-          startedAt: 1,
-          finishedAt: 2,
-          interruptRequested: false,
-          response: "done",
-        },
-        costTotal: 0,
-        usage: {
-          input: 10,
-          output: 5,
-          cacheRead: 0,
-          cacheWrite: 0,
-          contextWindowUsageTokens: 15,
-          contextWindow: 200_000,
-        },
-      };
-      const legacy = legacySessionSnapshot(createSnapshot("session-1", "hello"));
-      legacy.agents["agent-1"] = {
-        ...baseAgent,
-        originHistoryEntryId: "entry-1",
-        claudeCodeSessionId: sessionId,
-      };
-      await mkdir(directory, { recursive: true });
-      await writeFile(
-        join(directory, "c2Vzc2lvbi0x.json"),
-        JSON.stringify({ format: STORED_SESSION_DOCUMENT_FORMAT, version: 18, snapshot: legacy }),
-      );
-      const loaded = await store.loadSession("session-1");
-      expect(loaded.agents["agent-1"].worker.externalSessionId).toBe(sessionId);
-    });
-  });
-
-  it("rejects noncanonical current-version snapshots", async () => {
-    await withTempStore(async (store, directory) => {
-      const legacy = createVersionFiveSnapshot(createSnapshot("session-1", "hello"));
-      await mkdir(directory, { recursive: true });
-      await writeFile(
-        join(directory, "c2Vzc2lvbi0x.json"),
-        JSON.stringify({
-          format: STORED_SESSION_DOCUMENT_FORMAT,
-          version: STORED_SESSION_DOCUMENT_VERSION,
-          snapshot: legacy,
-        }),
-        "utf8",
-      );
-
-      await expect(store.loadSession("session-1")).rejects.toThrow(
-        "stored session snapshot is invalid: session-1",
-      );
-    });
-  });
-
-  it("rejects stored sessions written by a newer storage version", async () => {
-    await withTempStore(async (store, directory) => {
-      await mkdir(directory, { recursive: true });
-      await writeFile(
-        join(directory, "c2Vzc2lvbi0x.json"),
-        JSON.stringify({
-          format: STORED_SESSION_DOCUMENT_FORMAT,
-          version: STORED_SESSION_DOCUMENT_VERSION + 1,
-          snapshot: createSnapshot("session-1", "future"),
-        }),
-        "utf8",
-      );
-
-      await expect(store.loadSession("session-1")).rejects.toThrow(
-        "stored session was created by a newer Tau version",
-      );
-    });
-  });
-
-  it("rejects corrupt stored snapshots", async () => {
-    await withTempStore(async (store, directory) => {
-      await mkdir(directory, { recursive: true });
-      await writeFile(join(directory, "c2Vzc2lvbi0x.json"), "{bad-json", "utf8");
-
-      await expect(store.loadSession("session-1")).rejects.toThrow(
-        "stored session snapshot is not valid JSON: session-1",
-      );
-    });
-  });
-
-  it("rejects stored snapshots under the wrong session id", async () => {
-    await withTempStore(async (store, directory) => {
-      await mkdir(directory, { recursive: true });
-      await writeFile(
-        join(directory, "c2Vzc2lvbi0x.json"),
-        JSON.stringify({
-          format: STORED_SESSION_DOCUMENT_FORMAT,
-          version: STORED_SESSION_DOCUMENT_VERSION,
-          snapshot: createSnapshot("session-2", "wrong"),
-        }),
-        "utf8",
-      );
-
-      await expect(store.loadSession("session-1")).rejects.toThrow(
-        "stored session snapshot id mismatch: session-1",
-      );
-    });
-  });
-
-  it("rejects invalid snapshots before committing them", async () => {
-    await withTempStore(async (store) => {
-      await expect(
-        store.commitSessionSnapshot({
-          ...createSnapshot("session-1", "entry"),
-          settings: "invalid",
-        }),
-      ).rejects.toThrow("session snapshot is invalid");
-
-      await expect(store.loadSession("session-1")).resolves.toBeUndefined();
-      await expect(store.listSessionHeaders()).resolves.toEqual([]);
-    });
-  });
-
-  it("rejects stale expected revisions under the session file lock", async () => {
-    await withTempStore(async (store) => {
-      await store.commitSessionSnapshot(createSnapshot("session-1", "hello", 1), {
-        expectedRevision: 0,
-      });
-      await store.commitSessionSnapshot(createSnapshot("session-1", "updated", 2), {
-        expectedRevision: 1,
-      });
-
-      await expect(
-        store.commitSessionSnapshot(createSnapshot("session-1", "stale", 3), {
-          expectedRevision: 1,
-        }),
-      ).rejects.toBeInstanceOf(SessionStoreConflictError);
-      await expect(store.loadSession("session-1")).resolves.toEqual(
-        durableSnapshot(createSnapshot("session-1", "updated", 2)),
-      );
-    });
-  });
-
   it("recovers a lock owned by a process that no longer exists", async () => {
     await withTempStore(async (store, directory) => {
-      const lockPath = join(directory, "c2Vzc2lvbi0x.json.lock");
+      const lockPath = join(directory, "c2Vzc2lvbi0x.jsonl.lock");
       await mkdir(lockPath, { recursive: true });
       await writeFile(
         join(lockPath, "owner.json"),
@@ -769,19 +313,16 @@ describe("FileSessionStore", () => {
         "utf8",
       );
 
-      await expect(
-        store.commitSessionSnapshot(createSnapshot("session-1", "recovered")),
-      ).resolves.toBeUndefined();
+      const { header, batch, snapshot } = createProtocolSession();
+      await store.commitSessionBatch(header, batch);
       await expect(access(lockPath)).rejects.toMatchObject({ code: "ENOENT" });
-      await expect(store.loadSession("session-1")).resolves.toEqual(
-        durableSnapshot(createSnapshot("session-1", "recovered")),
-      );
+      expect(await store.loadSession(header.sessionId)).toEqual(snapshot);
     });
   });
 
   it("recovers a session lease whose PID belongs to a different process", async () => {
     await withTempStore(async (store, directory) => {
-      const leasePath = join(directory, "c2Vzc2lvbi0x.json.lease");
+      const leasePath = join(directory, "c2Vzc2lvbi0x.jsonl.lease");
       await mkdir(leasePath, { recursive: true });
       await writeFile(
         join(leasePath, "owner.json"),
@@ -799,49 +340,36 @@ describe("FileSessionStore", () => {
     });
   });
 
-  it("uses owner-only permissions for snapshot directories and files", async () => {
+  it("uses owner-only permissions for directories and logs", async () => {
     await withTempStore(async (store, directory) => {
+      const { header, batch } = createProtocolSession();
+      const path = logPath(directory, header.sessionId);
       const previousUmask = process.umask(0o777);
       try {
-        await store.commitSessionSnapshot(createSnapshot("session-1", "private"));
+        await store.commitSessionBatch(header, batch);
       } finally {
         process.umask(previousUmask);
       }
-
       expect((await stat(directory)).mode & 0o777).toBe(0o700);
-      expect((await stat(join(directory, "c2Vzc2lvbi0x.jsonl"))).mode & 0o777).toBe(0o600);
-
+      expect((await stat(path)).mode & 0o777).toBe(0o600);
       await chmod(directory, 0o755);
-      await chmod(join(directory, "c2Vzc2lvbi0x.jsonl"), 0o644);
-      await store.loadSession("session-1");
-
+      await chmod(path, 0o644);
+      await store.loadSession(header.sessionId);
       expect((await stat(directory)).mode & 0o777).toBe(0o700);
-      expect((await stat(join(directory, "c2Vzc2lvbi0x.jsonl"))).mode & 0o777).toBe(0o600);
+      expect((await stat(path)).mode & 0o777).toBe(0o600);
     });
   });
 
-  it("cleans store-owned snapshot temporaries on startup and commit", async () => {
-    await withTempStore(async (_store, directory) => {
-      await mkdir(directory, { recursive: true });
-      const startupTemp = join(
-        directory,
-        "c2Vzc2lvbi0x.json.100.100.00000000-0000-4000-8000-000000000001.tmp",
-      );
-      await writeFile(startupTemp, "stale", { mode: 0o600 });
-
-      const store = new FileSessionStore({ directory });
+  it("cleans abandoned log temporaries on startup and before commit", async () => {
+    await withTempStore(async (store, directory) => {
+      const { header, batch } = createProtocolSession();
+      const path = `${logPath(directory, header.sessionId)}.00000000-0000-4000-8000-000000000001.tmp`;
+      await writeFile(path, "stale");
       await store.listSessionHeaders();
-      await expect(access(startupTemp)).rejects.toMatchObject({ code: "ENOENT" });
-
-      await store.commitSessionSnapshot(createSnapshot("session-1", "private"));
-      const commitTemp = join(
-        directory,
-        "c2Vzc2lvbi0x.json.100.200.00000000-0000-4000-8000-000000000002.tmp",
-      );
-      await writeFile(commitTemp, "stale", { mode: 0o600 });
-
-      await store.commitSessionSnapshot(createSnapshot("session-1", "updated", 2));
-      await expect(access(commitTemp)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(access(path)).rejects.toMatchObject({ code: "ENOENT" });
+      await writeFile(path, "stale");
+      await store.commitSessionBatch(header, batch);
+      await expect(access(path)).rejects.toMatchObject({ code: "ENOENT" });
     });
   });
 });

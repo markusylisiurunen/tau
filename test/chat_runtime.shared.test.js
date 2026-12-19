@@ -46,6 +46,7 @@ function createRuntime(overrides = {}) {
     sessionId: "session-1",
     createdAt: Date.parse("2026-01-01T00:00:00.000Z"),
     persona: createPersona(),
+    notifications: true,
     backend: createLocalToolExecutionBackend(),
     modelResolver: resolveModel,
     promptContext: createPromptContext(),
@@ -65,6 +66,48 @@ function createRuntime(overrides = {}) {
 }
 
 describe("ChatRuntime", () => {
+  it("keeps captured instructions and policy through reopen, reasoning changes and rollback", () => {
+    const model = { ...resolveModel("openai", "gpt-5.4"), headers: { authorization: "private" } };
+    const first = createRuntime({
+      persona: createPersona({
+        model,
+        settings: { reasoning: "low", serviceTier: "priority", interleavedThinking: false },
+        autoCompactThresholdTokens: 70000,
+      }),
+      promptContext: createPromptContext({ projectContextBlock: "captured instructions" }),
+      config: { modelSystemNotices: { "openai/gpt-5.4": "captured notice" } },
+    });
+    first.setAutoCompactThreshold(60000);
+    const config = first.agentConfig;
+    const systemPrompt = first.agent.spec.systemPrompt;
+    first.dispose();
+    expect(config.model).not.toHaveProperty("headers");
+    const restored = createRuntime({
+      restored: { ...config, windows: [{ entries: [] }], id: "session-1" },
+      persona: createPersona({ id: "another", systemPrompt: "different persona" }),
+      autoCompactDefaults: { thresholdTokens: 40000 },
+      promptContext: createPromptContext({ projectContextBlock: "changed instructions" }),
+      config: { modelSystemNotices: { "openai/gpt-5.4": "new notice" } },
+    });
+    try {
+      expect(restored.agentConfig).toEqual(config);
+      restored.setReasoning("high");
+      expect(restored.agentConfig).toEqual({
+        ...config,
+        settings: { ...config.settings, reasoning: "high" },
+      });
+      expect(restored.agent.spec.systemPrompt).toBe(systemPrompt);
+      expect(restored.agent.spec.modelNotice).toBe("captured notice");
+      restored.setAutoCompactThreshold(null);
+      expect(restored.agent.spec.autoCompactThresholdTokens).toBe(70000);
+      restored.setPersona(createPersona({ id: "different" }));
+      restored.restoreConfiguration(config);
+      expect(restored.agentConfig).toEqual(config);
+    } finally {
+      restored.dispose();
+    }
+  });
+
   it("resolves persona defaults separately from session overrides and captures launch budgets", async () => {
     const runtime = createRuntime({
       persona: createPersona({ autoCompactThresholdTokens: 200000 }),
@@ -94,9 +137,9 @@ describe("ChatRuntime", () => {
           emitActivity: async () => {},
         },
       );
-      expect(spawn.mock.calls[0][0].runtimeConfig.autoCompactThresholdTokens).toBe(
-        Math.min(120000, runtime.persona.model.contextWindow - 16384),
-      );
+      expect(
+        spawn.mock.calls[0][0].runtimeConfig.settings.effectiveAutoCompactThresholdTokens,
+      ).toBe(Math.min(120000, runtime.persona.model.contextWindow - 16384));
       runtime.setPersona(createPersona({ autoCompactThresholdTokens: 80000 }));
       expect(runtime.agent.spec.autoCompactThresholdTokens).toBe(60000);
       runtime.setAutoCompactThreshold(null);

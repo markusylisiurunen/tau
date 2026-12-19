@@ -6,6 +6,7 @@ import {
   DiffReviewProtocolClient,
   parseDiffToolLaunchEnvironment,
 } from "../diff_tool/protocol_client.js";
+import { mainAgent } from "../protocol/session_protocol.js";
 import {
   createSdkDiffSnapshotDeps,
   createSdkToolExecutionBackend,
@@ -96,7 +97,7 @@ export async function startTauSdkDiffReview(
   });
   const bridge = new DiffReviewBridge({
     snapshot,
-    contextWindow: sessionSnapshot.bootstrap.model.contextWindow,
+    contextWindow: mainAgent(sessionSnapshot).model.contextWindow,
     submitThreadMessage: (submitOptions) =>
       options.session.submitEphemeralThread({
         contextId: ephemeral.contextId,

@@ -1,42 +1,46 @@
 import { randomUUID } from "node:crypto";
-import { chmod, type FileHandle, open, rename, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { chmod, type FileHandle, link, open, rm, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import {
-  applySessionProtocolDelta,
-  createSessionProtocolDeltaMessage,
-  type SessionProtocolDeltaMessage,
-  type SessionProtocolSnapshot as Snapshot,
-  sessionSnapshotFields,
+  applySessionBatch,
+  type SessionProtocolBatch,
+  type SessionProtocolHeader,
+  type SessionProtocolSnapshot,
+  sessionProtocolSnapshotSchema,
+  storedSessionBatchSchema,
 } from "../protocol/session_protocol.js";
-import {
-  durableSnapshot,
-  unboundEnvironment,
-  validateSessionStoreSnapshot,
-} from "./session_store.js";
+import { prepareSessionCommit, sessionHeaderSchema } from "./session_store.js";
 
-const header = z.strictObject({
-  format: z.literal("tau-session-log"),
-  version: z.literal(3),
-  sessionId: z.string().min(1),
-  executionEnvironment: sessionSnapshotFields.executionEnvironment,
+const format = "tau-session-log";
+const version = 4;
+const logHeaderSchema = sessionHeaderSchema.extend({
+  format: z.literal(format),
+  version: z.literal(version),
 });
+
+function parseHeader(value: unknown, sessionId: string): SessionProtocolHeader {
+  const header = logHeaderSchema.parse(value);
+  if (header.sessionId !== sessionId) throw new Error(`session log id mismatch: ${sessionId}`);
+  return { sessionId, executionEnvironment: header.executionEnvironment };
+}
 
 export async function readSessionHeader(path: string, sessionId: string) {
   const file = await open(path, "r");
   try {
     for await (const line of file.readLines()) {
-      const value = header.parse(JSON.parse(line));
-      if (value.sessionId !== sessionId) throw new Error("session id mismatch");
-      return { executionEnvironment: value.executionEnvironment, lifecycle: "idle" as const };
+      const raw = JSON.parse(line);
+      if (raw?.format !== format || raw.version !== version) return undefined;
+      return { ...parseHeader(raw, sessionId), lifecycle: "idle" as const };
     }
-    throw new Error("missing session log header");
+    throw new Error(`missing session log header: ${sessionId}`);
   } finally {
     await file.close();
   }
 }
 
 export class SessionLog {
-  snapshot?: Snapshot;
+  snapshot?: SessionProtocolSnapshot;
   private length = 0;
   constructor(
     readonly sessionId: string,
@@ -46,42 +50,45 @@ export class SessionLog {
   async scan(file: FileHandle, repair: boolean) {
     const bytes = await file.readFile();
     const decoder = new TextDecoder("utf-8", { fatal: true });
-    while (this.length < bytes.length) {
-      const end = bytes.indexOf(10, this.length);
-      if (end === -1) {
-        if (repair) await file.truncate(this.length);
-        break;
-      }
-      const raw = JSON.parse(decoder.decode(bytes.subarray(this.length, end)));
-      if (this.length === 0) {
-        if (header.parse(raw).sessionId !== this.sessionId) throw new Error("session id mismatch");
-      } else if (!this.snapshot) {
-        if (raw.type !== "session.created" || raw.sessionId !== this.sessionId)
-          throw new Error("invalid initial session state");
-        this.snapshot = validateSessionStoreSnapshot({ ...raw, ...unboundEnvironment(raw.model) });
-      } else {
-        const event = createSessionProtocolDeltaMessage({ ...raw, sessionId: this.sessionId });
-        this.snapshot = applySessionProtocolDelta(this.snapshot, event);
-      }
-      this.length = end + 1;
+    let state: SessionProtocolHeader | SessionProtocolSnapshot | undefined;
+    let offset = 0;
+    while (offset < bytes.length) {
+      const end = bytes.indexOf(10, offset);
+      if (end === -1) break;
+      const raw = JSON.parse(decoder.decode(bytes.subarray(offset, end)));
+      state = state
+        ? applySessionBatch(state, storedSessionBatchSchema.parse(raw))
+        : parseHeader(raw, this.sessionId);
+      offset = end + 1;
     }
-    if (!this.snapshot) throw new Error("missing initial session state");
-    validateSessionStoreSnapshot(this.snapshot);
+    if (!state || !("revision" in state)) throw new Error("missing initial session batch");
+    sessionProtocolSnapshotSchema.parse(state);
+    if (repair && offset < bytes.length) await file.truncate(offset);
+    this.snapshot = state;
+    this.length = offset;
   }
 
-  async commit(next: Snapshot, event?: SessionProtocolDeltaMessage) {
-    if (this.snapshot && next.revision <= this.snapshot.revision)
-      throw new Error("session revision did not advance");
-    if (!event) return this.initialize(next);
-    if (!this.snapshot || event.sessionId !== this.sessionId || event.toRevision !== next.revision)
-      throw new Error("session event does not match stored state");
-    const stored = applySessionProtocolDelta(this.snapshot, event);
-    const { fromRevision, toRevision, cause, changes } = event;
-    const bytes = Buffer.from(`${JSON.stringify({ fromRevision, toRevision, cause, changes })}\n`);
-    const file = await open(this.path, "a");
+  async commit(header: SessionProtocolHeader, batch: SessionProtocolBatch) {
+    const { snapshot, line } = prepareSessionCommit(header, batch, this.snapshot);
+    if (this.snapshot) {
+      await this.append(line);
+      this.length += Buffer.byteLength(line);
+    } else {
+      const { sessionId, executionEnvironment } = snapshot;
+      const first = { format, version, sessionId, executionEnvironment };
+      const data = `${JSON.stringify(first)}\n${line}`;
+      await this.initialize(data);
+      this.length = Buffer.byteLength(data);
+    }
+    this.snapshot = snapshot;
+  }
+
+  private async append(line: string) {
+    const file = await open(this.path, constants.O_WRONLY | constants.O_APPEND);
     try {
+      if ((await file.stat()).size !== this.length) throw new Error("session log length changed");
       try {
-        await file.writeFile(bytes);
+        await file.writeFile(line);
       } catch (error) {
         await file.truncate(this.length);
         throw error;
@@ -89,28 +96,15 @@ export class SessionLog {
     } finally {
       await file.close();
     }
-    this.length += bytes.length;
-    this.snapshot = stored;
   }
 
-  async initialize(snapshot: Snapshot) {
-    const next = durableSnapshot(snapshot);
-    const path = `${this.path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
-    const first = header.parse({
-      format: "tau-session-log",
-      version: 3,
-      sessionId: this.sessionId,
-      executionEnvironment: next.executionEnvironment,
-    });
-    const { catalog: _, unavailable: __, bootstrap, ...state } = next;
-    const initial = { type: "session.created", ...state, model: bootstrap.model };
-    const data = `${JSON.stringify(first)}\n${JSON.stringify(initial)}\n`;
+  private async initialize(data: string) {
+    const path = `${this.path}.${randomUUID()}.tmp`;
     try {
       await writeFile(path, data, { flag: "wx", mode: 0o600 });
       await chmod(path, 0o600);
-      await rename(path, this.path);
-      this.length = Buffer.byteLength(data);
-      this.snapshot = next;
+      // Publish both lines atomically without replacing a log that appeared after open.
+      await link(path, this.path);
     } finally {
       await rm(path, { force: true });
     }

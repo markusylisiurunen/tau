@@ -426,7 +426,12 @@ export type SessionProtocolListResult = {
   sessions: SessionProtocolSessionSummary[];
 };
 
-export type SessionProtocolMessage = { id: string; message: Message };
+export type SessionProtocolMessage = {
+  id: string;
+  message: Message;
+  /** Results behind a recovery instruction. They are not separate model messages. */
+  recoveredResults?: ToolResultMessage[];
+};
 export type SessionProtocolWindow = { entries: SessionProtocolMessage[] };
 
 export type SessionProtocolDraft = {
@@ -2129,7 +2134,11 @@ const sessionProtocolIdleReasonSchema = z.discriminatedUnion("status", [
     details: failureDetailsSchema.optional(),
   }),
 ]);
-const sessionProtocolMessageSchema = z.strictObject({ id: messageId, message: modelMessageSchema });
+const sessionProtocolMessageSchema = z.strictObject({
+  id: messageId,
+  message: modelMessageSchema,
+  recoveredResults: z.array(modelToolResultMessageSchema).min(1).optional(),
+});
 const draftSchema = z.strictObject({
   id: messageId,
   modelContextKey: nonEmptyStringSchema,
@@ -2423,11 +2432,38 @@ export const sessionProtocolSnapshotSchema: z.ZodType<SessionProtocolSnapshot> =
       }
       if (agent.runtime !== "native") continue;
       const messages = new Map<string, SessionProtocolMessage | SessionProtocolDraft>();
-      const entries: (SessionProtocolMessage | SessionProtocolDraft)[] = allEntries(agent);
-      if (agent.draft) entries.push(agent.draft);
-      for (const entry of entries) {
+      const entries = allEntries(agent);
+      const recovered = new Set<string>();
+      for (const [index, entry] of entries.entries()) {
         if (messages.has(entry.id)) issue("windows", `duplicate message id '${entry.id}'`);
         messages.set(entry.id, entry);
+        if (!entry.recoveredResults) continue;
+        const previous = entries[index - 1];
+        if (
+          entry.message.role !== "user" ||
+          previous?.message.role !== "assistant" ||
+          (previous.message.stopReason !== "aborted" && previous.message.stopReason !== "error")
+        )
+          issue("windows", `invalid recovery message '${entry.id}'`);
+        for (const { toolCallId, toolName } of entry.recoveredResults) {
+          const tool = agent.tools[toolCallId];
+          if (
+            recovered.has(toolCallId) ||
+            !Object.hasOwn(agent.tools, toolCallId) ||
+            !tool ||
+            tool.status === "streaming" ||
+            tool.call.messageId !== previous?.id ||
+            tool.toolName !== toolName ||
+            tool.resultMessageId !== undefined
+          )
+            issue("windows", `invalid recovery result for '${toolCallId}'`);
+          recovered.add(toolCallId);
+        }
+      }
+      if (agent.draft) {
+        if (messages.has(agent.draft.id))
+          issue("draft", `duplicate message id '${agent.draft.id}'`);
+        messages.set(agent.draft.id, agent.draft);
       }
       for (const input of agent.pendingUserMessages.messages) {
         if (messages.has(input.id))
@@ -2533,6 +2569,8 @@ export const sessionProtocolSnapshotSchema: z.ZodType<SessionProtocolSnapshot> =
           issue("tools", `tool '${key}' does not match its assistant block`);
         if ((tool.status === "queued" || tool.status === "running") && !calls.has(key))
           issue("tools", `tool '${key}' has no pending call`);
+        if ((tool.resultMessageId === undefined && !calls.has(key)) !== recovered.has(key))
+          issue("tools", `inconsistent recovery result for '${key}'`);
         if ((tool.status === "cancelled") !== (tool.cancellation !== undefined))
           issue("tools", `invalid cancellation for '${key}'`);
         if (tool.resultMessageId !== undefined) {

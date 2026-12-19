@@ -608,11 +608,7 @@ export class LocalSessionHost implements TauSessionHost {
       do {
         await session.runtime.jobs.waitForIdle();
         await session.runtime.supervisor.waitForIdle();
-        await session.waitForActiveWork().catch(() => undefined);
-        if (this.shuttingDown || session.isDisposed || this.isHeld(session)) return;
-        if (session.hasActiveWork) continue;
-
-        await session.snapshot();
+        await session.waitForActiveWork();
         if (this.shuttingDown || session.isDisposed || this.isHeld(session)) return;
       } while (session.hasActiveWork);
     }
@@ -624,7 +620,7 @@ export class LocalSessionHost implements TauSessionHost {
   async listSessions(): Promise<SessionProtocolSessionSummary[]> {
     this.assertHostActive();
     for (const session of this.sessions.values()) {
-      if (session instanceof LocalHostedSessionHandle) await session.snapshot();
+      if (session instanceof LocalHostedSessionHandle) await session.waitForMutations();
     }
     const snapshots = await this.store.listSessionHeaders();
     return snapshots.map(({ sessionId, lifecycle }) => ({
@@ -824,7 +820,10 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     },
     recover: () => this.recoverExecution(this.sessionId),
     idle: (reason) => this.setIdle(reason),
-    failure: (error) => this.invalidateProjection(error),
+    failure: (error) =>
+      this.enqueueMutation(() =>
+        this.markUnavailable(this.sessionId, formatErrorDiagnostic(error)),
+      ).catch((cause) => this.invalidateProjection(cause)),
   });
   private maintenance?: AbortController;
   private disposePromise?: Promise<void>;
@@ -861,7 +860,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
 
   get hasActiveWork(): boolean {
     return (
-      this.isRunning ||
+      this.scheduler.running ||
       this.activeWorkPromises.size > 0 ||
       this.runtime.isTurnRunning ||
       this.runtime.jobs.hasRunning ||
@@ -873,8 +872,14 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     return this.committedSnapshot.agents[this.sessionId]!.lifecycle === "running";
   }
 
+  private assertExecutionAvailable(): void {
+    const reason = this.committedSnapshot.unavailable[this.sessionId];
+    if (this.isRunning && reason) throw new SessionRuntimeNotLoadedError(reason);
+  }
+
   private assertIdle(): void {
     this.assertActive();
+    this.assertExecutionAvailable();
     if (this.isRunning || this.runtime.isTurnRunning || this.maintenance)
       throw new SessionBusyError("session is busy");
   }
@@ -995,6 +1000,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         if (clientKey !== undefined && Object.hasOwn(clientKeys, clientKey)) {
           return { messageId: clientKeys[clientKey]! };
         }
+        this.assertExecutionAvailable();
         if (this.maintenance) throw new SessionBusyError("session is compacting");
         if (this.scheduler.stopping) throw new SessionBusyError("session is stopping");
         if (mode !== "record") this.assertSelectionAvailable();
@@ -1046,7 +1052,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     this.assertActive();
     return await this.admit(async () => {
       if (this.maintenance) return { interrupted: this.stopMain(), cancelled: [] };
-      const interrupted = this.isRunning;
+      const interrupted = this.scheduler.running;
       return { interrupted, cancelled: await this.scheduler.cancel(true) };
     });
   }
@@ -1077,8 +1083,11 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       await Promise.allSettled([...this.activeWorkPromises]);
       await this.scheduler.waitForIdle();
     } while (this.activeWorkPromises.size);
-    await this.mutationQueue;
-    this.assertProjectionValid();
+    await this.waitForMutations();
+  }
+
+  waitForMutations(): Promise<void> {
+    return this.mutationQueue;
   }
 
   async exec(
@@ -2059,9 +2068,21 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     await this.commitEvents(events);
   }
 
+  private markUnavailable(agentId: string, diagnostic: string): Promise<void> {
+    return this.commitEvents([
+      {
+        type: "agent.availabilityChanged",
+        agentId,
+        timestamp: Date.now(),
+        reason: `failed to save agent state. reopen the session to recover: ${diagnostic}`,
+      },
+    ]);
+  }
+
   private async applySubagentEvent(event: SubagentEvent) {
     const agent = event.state;
     const agentId = agent.id;
+    if (event.type === "subagent_unavailable") return this.markUnavailable(agentId, event.reason);
     if (event.type === "subagent_event") return this.recordRuntimeEvent(agentId, event.event);
     if (event.type === "subagent_activity") {
       const current = this.subagentActivitiesByAgent.get(agent.id);

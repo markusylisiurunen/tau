@@ -16,7 +16,13 @@ export function applyMemoryEvent(
   } else {
     historyEntries = [
       ...entries,
-      { id: event.historyEntryId, message: structuredClone(event.message) },
+      {
+        id: event.historyEntryId,
+        message: structuredClone(event.message),
+        ...(event.type === "tool_recovery"
+          ? { recoveredResults: structuredClone(event.toolResults) }
+          : {}),
+      },
     ];
   }
   return {

@@ -1,4 +1,4 @@
-import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { buildToolRecoveryUserMessage } from "../core/agent/tool_recovery.js";
 import { isModelMessage } from "../core/session/transcript.js";
 import {
@@ -489,8 +489,20 @@ function applyAgentEvent(session: Session, agent: Agent, event: AgentEvent) {
     }
     case "toolRecovery.recorded": {
       const { messageId, toolCallIds, errorMessage, continueOriginalRequest } = event;
-      if (agent.draft || toolCallIds.length !== agent.pendingCalls.length)
+      const previous = currentEntries(agent).at(-1);
+      if (
+        agent.draft ||
+        toolCallIds.length !== agent.pendingCalls.length ||
+        previous?.message.role !== "assistant" ||
+        isModelMessage(previous.message) ||
+        previous.id !== agent.pendingCalls[0]?.messageId
+      )
         throw new Error("incomplete tool recovery");
+      const toolResults = agent.pendingCalls.map((p, index) => {
+        if (!p.result || p.call.id !== toolCallIds[index])
+          throw new Error("missing or out-of-order recovery result");
+        return p.result;
+      });
       appendMessage(
         agent,
         messageId,
@@ -499,12 +511,9 @@ function applyAgentEvent(session: Session, agent: Agent, event: AgentEvent) {
           errorMessage,
           continueOriginalRequest,
           toolCalls: agent.pendingCalls.map((p) => p.call),
-          toolResults: agent.pendingCalls.map((p, index) => {
-            if (!p.result || p.call.id !== toolCallIds[index])
-              throw new Error("missing or out-of-order recovery result");
-            return p.result;
-          }),
+          toolResults,
         }),
+        toolResults,
       );
       agent.pendingCalls = [];
       return;
@@ -590,9 +599,15 @@ function assertUnusedId(agent: Agent, id: string) {
     throw new Error(`duplicate message '${id}'`);
 }
 
-function appendMessage(agent: NativeAgent, id: string, message: Message) {
+function appendMessage(
+  agent: NativeAgent,
+  id: string,
+  message: Message,
+  recoveredResults?: ToolResultMessage[],
+) {
   assertUnusedId(agent, id);
-  agent.windows = agent.windows.with(-1, { entries: [...currentEntries(agent), { id, message }] });
+  const entry = { id, message, ...(recoveredResults ? { recoveredResults } : {}) };
+  agent.windows = agent.windows.with(-1, { entries: [...currentEntries(agent), entry] });
 }
 
 function requireDraft(agent: NativeAgent, id: string) {

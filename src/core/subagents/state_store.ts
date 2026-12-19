@@ -28,6 +28,7 @@ export function createMemorySubagentStateStore(): SubagentStateStore {
     return log;
   }
   function record(id: string, event: AgentEvent) {
+    transcript(id).observeTool(event);
     if (!("revision" in event)) return;
     const state = applyMemoryEvent(id, states.get(id), event);
     states.set(id, state);

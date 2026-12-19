@@ -1,6 +1,6 @@
 # @tau/agents
 
-Start and steer workers and read what they did. You can manage the workers you started and the workers they started. Follow the delegation policy in your instructions. Workers keep running when a program ends or is cancelled.
+Start and steer workers, check their status, and read their replies. You can manage the workers you started and the workers they started. Follow the delegation policy in your instructions. Workers keep running when a program ends or is cancelled.
 
 ```js
 import { spawn } from "@tau/agents";
@@ -41,13 +41,6 @@ function interrupt(
 ): Promise<Worker>;
 function waitUntilIdle(id: string): Promise<Worker>;
 function readResponse(id: string): Promise<string>;
-function trace(id: string, options?: TraceOptions): Promise<TracePage>;
-function readText(id: string, ref: string): Promise<string>;
-function readContent(
-  id: string,
-  ref: string,
-  options?: { cursor?: string },
-): Promise<ContentPage>;
 function setCompletionNotification(
   id: string,
   enabled: boolean,
@@ -89,39 +82,6 @@ type Worker = {
       error: { code: string; message: string };
     }
 );
-
-type TraceOptions = {
-  kinds?: Array<"input" | "assistant" | "tool_call" | "tool_result">;
-  toolName?: string;
-  limit?: number; // 1–50, default 20
-  cursor?: string;
-};
-type TracePage = { entries: TraceEntry[]; nextCursor?: string };
-type TraceEntry =
-  | { kind: "input"; content: TraceContent }
-  | { kind: "assistant"; content: TraceContent }
-  | {
-      kind: "tool_call";
-      callId: string;
-      toolName: string;
-      arguments: TraceContent;
-    }
-  | {
-      kind: "tool_result";
-      callId: string;
-      toolName: string;
-      outcome: "succeeded" | "failed";
-      content: TraceContent;
-    };
-type TraceContent =
-  | { kind: "inline"; blocks: ContentBlock[] }
-  | { kind: "reference"; ref: string; bytes: number };
-type ContentBlock =
-  | { type: "text"; text: string }
-  | { type: "json"; value: JsonValue }
-  | { type: "image"; mimeType: string; data: string }
-  | { type: "unavailable"; reason: string };
-type ContentPage = { blocks: ContentBlock[]; nextCursor?: string };
 ```
 
 ## Workers
@@ -134,13 +94,13 @@ When your instructions list completion notifications as unavailable, `notifyOnCo
 
 `waitUntilIdle` returns once the worker has no active turn or pending input, also after a failed or interrupted turn. It does not wait for the worker's descendants or jobs, and cancelling the wait leaves the worker running.
 
-Workers come back idle after a restart. A turn cut short ends as interrupted. Native workers keep pending input as conversation history without acting on it. You can still read their saved messages with `trace` even if they cannot run.
+Workers come back idle after a restart. A turn cut short ends as interrupted. Native workers keep pending input as conversation history without acting on it.
 
-## Responses and traces
+## Replies and transcripts
 
-`readResponse` reads the latest reply from the worker’s conversation. It fails if the latest turn did not complete normally or the reply is unavailable. A completed turn can still report that the task failed.
+`read(id)` gives you status and pending input counts. `readResponse(id)` returns the full reply only if the latest turn completed normally and has a reply. A completed turn can still report that the task failed.
 
-`trace` reads the worker's conversation: the messages it received, its replies, and its tool calls and results. It returns the newest matching entries, and `nextCursor` pages back through older ones. Small content is inline. Larger content has a `ref`: read its text with `readText`, or page through it with `readContent`, joining text blocks in order. A native worker’s trace includes earlier messages even after it compacts its context. Pending input and status are in `read`, not in the trace.
+To inspect messages and tool results, even after a failed or interrupted turn, use `read({ agentId: id })` from `@tau/transcript`. Native workers’ saved conversations stay readable even if they can no longer run.
 
 ## Errors
 
@@ -148,6 +108,5 @@ Workers come back idle after a restart. A turn cut short ends as interrupted. Na
 | --- | --- |
 | `unknown_agent` | The ID is not a worker you can manage. |
 | `operation_failed` | The request cannot be done now, such as a full capacity, a stopping worker, a model you may not use, or a turn that did not complete. |
-| `expired_content` | The content is no longer available or not complete. |
-| `invalid_cursor` | The cursor does not belong to this query. |
+| `expired_content` | No reply is available for the latest turn. |
 | `unavailable` | The worker cannot run, or you lack the capability to manage workers or request completion notifications. |

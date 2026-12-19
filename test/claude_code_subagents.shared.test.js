@@ -5,13 +5,13 @@ import { personas } from "../dist/core/personas.js";
 import { AgentSupervisor } from "../dist/core/subagents/agent_supervisor.js";
 import { claudeCodeOptions } from "../dist/core/subagents/claude_code_runner.js";
 import { ClaudeCodeRuntime } from "../dist/core/subagents/claude_code_runtime.js";
-import { parseSubagentLaunchModel } from "../dist/core/subagents/launch_model.js";
-import { createMemorySubagentStateStore } from "../dist/core/subagents/state_store.js";
 import {
-  answerTraceRequest,
   boundedHistoryText,
   boundedHistoryValue,
-} from "../dist/core/subagents/trace.js";
+  externalTranscriptAnswer,
+} from "../dist/core/subagents/external_transcript.js";
+import { parseSubagentLaunchModel } from "../dist/core/subagents/launch_model.js";
+import { createMemorySubagentStateStore } from "../dist/core/subagents/state_store.js";
 import { savedWorker } from "./helpers/saved_worker.js";
 
 const sessionId = "ce4518fa-4b3f-44ef-a1a3-2f7edc024b8d";
@@ -58,8 +58,7 @@ function fixture(run, { conversation = [], onEvent } = {}) {
       const { entry, input } = JSON.parse(options.stdin);
       if (entry === "readClaudeCodeConversation") {
         reads.push(input);
-        const answer = answerTraceRequest(conversation, input.request);
-        emit(options, { type: "trace_answer", ...(answer === undefined ? {} : { answer }) });
+        emit(options, externalTranscriptAnswer(conversation, input.request));
         return ok;
       }
       calls.push({ input, options, script, args });
@@ -317,8 +316,8 @@ describe("Claude Code supervised lifecycle", () => {
     first.supervisor.dispose();
 
     const conversation = [
-      { key: "u1", kind: "input", content: [{ type: "text", text: "first task" }] },
-      { key: "a1", kind: "assistant", content: [{ type: "text", text: "first answer" }] },
+      { id: "u1", role: "user", content: [{ type: "text", text: "first task" }] },
+      { id: "a1", role: "assistant", content: [{ type: "text", text: "first answer" }] },
     ];
     // Claude Code reports totals for the whole resumed session.
     const reopened = fixture(

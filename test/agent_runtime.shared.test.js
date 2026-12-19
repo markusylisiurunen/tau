@@ -139,8 +139,13 @@ function pendingInput(text) {
   const messages = [{ historyEntryId: "initial", text }];
   return {
     messages,
-    peek: () => messages,
-    take: async () => messages.splice(0),
+    peek: () => messages.slice(),
+    reserve: async (expected) => {
+      if (messages.length !== expected.length || messages.some((m, i) => m !== expected[i]))
+        return false;
+      messages.length = 0;
+      return true;
+    },
   };
 }
 
@@ -1091,7 +1096,7 @@ describe("AgentRuntime", () => {
   });
 
   it("budgets for incoming text and takes all input after compaction", async () => {
-    const { runtime, persona, events } = createRuntime();
+    const { runtime, persona, events } = createRuntime({ maxModelSubturns: 1 });
     const gate = deferred();
     const started = deferred();
     const stream = setStreams(runtime, [
@@ -1419,7 +1424,7 @@ describe("AgentRuntime", () => {
       finalMessage: error,
     });
     expect(inputs.messages).toHaveLength(1);
-    const [{ historyEntryId, text }] = await inputs.take();
+    const [{ historyEntryId, text }] = inputs.messages.splice(0);
     await runtime.commitUserText(text, { historyEntryId });
     await runtime.runTurn({ retry: true, pendingInput: inputs });
     expect(stream.mock.calls[1][0].messages.map((m) => m.content[0].text)).toEqual([

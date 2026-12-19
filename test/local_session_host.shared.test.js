@@ -718,6 +718,122 @@ describe("LocalSessionHost", () => {
     }
   });
 
+  it("rejects current and future waits only for the session whose idle writes never commit", async () => {
+    const store = new MemorySessionStore();
+    const host = createHost(store);
+    const session = await host.createSession(localCreateInput);
+    const { sessionId } = session;
+    const client = await createTauSdkClientFromTransport(
+      new InProcessSessionProtocolTransport({ host }),
+    );
+    const observed = await client.sessions.observe(sessionId);
+    const other = await client.sessions.create(localCreateInput);
+    const writing = deferred();
+    const release = deferred();
+    const commit = store.commitSessionBatch.bind(store);
+    const writes = vi
+      .spyOn(store, "commitSessionBatch")
+      .mockImplementation(async (header, batch) => {
+        if (
+          header.sessionId === sessionId &&
+          batch.events.some((event) => event.type === "agent.idle")
+        ) {
+          writing.resolve();
+          await release.promise;
+          throw new Error("idle write failed");
+        }
+        return commit(header, batch);
+      });
+    session.runtime.agent.spec.model.stream = () => ({
+      async *[Symbol.asyncIterator]() {},
+      async result() {
+        return fauxAssistantMessage("done");
+      },
+    });
+    try {
+      const accepted = await observed.send("task", { clientKey: "original" });
+      await writing.promise;
+      const waiting = expect(observed.waitForIdle()).rejects.toThrow();
+      const queued = expect(observed.send("next")).rejects.toThrow();
+      release.resolve();
+      await Promise.all([waiting, queued]);
+      await expect(observed.waitForIdle()).rejects.toThrow();
+      expect(observed.state.unavailable[sessionId]).toBeTruthy();
+      expect(observed.state).toEqual(await session.snapshot());
+      expect(mainAgent(observed.state).lifecycle).toBe("running");
+      const saved = await store.loadSession(sessionId);
+      expect(mainAgent(saved)).toEqual(mainAgent(observed.state));
+      expect(saved.unavailable).toEqual({});
+      writes.mockRestore();
+      expect(await observed.send("task", { clientKey: "original" })).toEqual(accepted);
+      await expect(observed.send("next", { mode: "record" })).rejects.toThrow();
+      await other.send("still usable", { mode: "record" });
+      expect(await other.waitForIdle()).toBeNull();
+      await observed.unobserve();
+      host.releaseSession(session);
+      expect(await client.sessions.collect(sessionId)).toEqual({ disposed: true });
+      const recovered = await client.sessions.observe(sessionId);
+      expect(await recovered.waitForIdle()).toMatchObject({ status: "interrupted" });
+      await recovered.send("after recovery", { mode: "record" });
+    } finally {
+      release.resolve();
+      await client.close();
+      await host.shutdown();
+    }
+  });
+
+  it("isolates a worker that cannot finish and keeps its committed conversation readable", async () => {
+    const store = new MemorySessionStore();
+    const host = createHost(store);
+    const session = await host.createSession(localCreateInput);
+    const supervisor = session.runtime.supervisor;
+    const commit = store.commitSessionBatch.bind(store);
+    const { id, agent } = spawnNative(session, "task");
+    const writes = vi
+      .spyOn(store, "commitSessionBatch")
+      .mockImplementation(async (header, batch) => {
+        if (batch.events.some((event) => event.agentId === id && event.type === "agent.idle"))
+          throw new Error("worker idle write failed");
+        return commit(header, batch);
+      });
+    agent.spec.model.stream = () => ({
+      async *[Symbol.asyncIterator]() {},
+      async result() {
+        return fauxAssistantMessage("done");
+      },
+    });
+    try {
+      const [worker] = await supervisor.waitForAgents([id]);
+      expect(worker).toMatchObject({ status: "idle", reason: "failed" });
+      await supervisor.waitForIdle();
+      expect(supervisor.getActiveCount()).toBe(0);
+      expect((await session.snapshot()).unavailable[id]).toBeTruthy();
+      expect((await store.loadSession(session.sessionId)).agents[id].lifecycle).toBe("running");
+      const scope = supervisor.scope(session.sessionId);
+      const page = await scope.readTranscript(id, { type: "read", options: {} });
+      expect(page.entries.map((entry) => entry.role)).toEqual(["user", "assistant"]);
+      expect(await scope.getLastResponse(id)).toBeUndefined();
+      writes.mockRestore();
+      expect(() => scope.sendInput({ id, mode: "queue", prompt: "retry" })).toThrow(
+        expect.objectContaining({ code: "unavailable" }),
+      );
+      const sibling = spawnNative(session, "independent task");
+      sibling.agent.spec.model.stream = agent.spec.model.stream;
+      await supervisor.waitForIdle();
+      expect(await scope.getLastResponse(sibling.id)).toBe("done");
+      host.releaseSession(session);
+      expect(await host.collectSession(session.sessionId)).toEqual({ disposed: true });
+      const recovered = await host.observeSession(session.sessionId);
+      expect(recovered.runtime.supervisor.hasRuntime(id)).toBe(true);
+      expect(recovered.runtime.supervisor.read(id)).toMatchObject({
+        status: "idle",
+        reason: "interrupted",
+      });
+    } finally {
+      await host.shutdown();
+    }
+  });
+
   it("surfaces automatic admission failures and leaves the notification undelivered", async () => {
     const host = createHost(new MemorySessionStore());
     const session = await host.createSession(localCreateInput);
@@ -2269,6 +2385,65 @@ describe("LocalSessionHost", () => {
     await host.shutdown();
   });
 
+  it.each([false, true])(
+    "budgets concurrent steers together and keeps them cancellable during compaction (replace: %s)",
+    async (replace) => {
+      const host = createHost(new MemorySessionStore());
+      const release = deferred();
+      try {
+        const session = await host.createSession({
+          ...localCreateInput,
+          autoCompactThresholdTokens: 50_000,
+        });
+        const { model } = session.runtime.persona;
+        const first = fauxAssistantMessage("answer");
+        const started = deferred();
+        const replies = [
+          {
+            ...first,
+            model: model.id,
+            provider: model.provider,
+            api: model.api,
+            usage: { ...first.usage, input: 49_900, output: 1, totalTokens: 49_901 },
+          },
+          fauxAssistantMessage("handoff"),
+          fauxAssistantMessage("done"),
+        ];
+        const stream = vi.fn(() => ({
+          async *[Symbol.asyncIterator]() {},
+          async result() {
+            if (replies.length === 2) {
+              started.resolve();
+              await release.promise;
+            }
+            return replies.shift();
+          },
+        }));
+        session.runtime.agent.spec.model.stream = stream;
+        await run(session, "original");
+        const steer = (text) => session.send({ mode: "steer", text });
+        const original = ["tiny", "x".repeat(8_000)];
+        const sent = await Promise.all(original.map(steer));
+        await started.promise;
+        const expected = replace ? ["change", "direction"] : original;
+        if (replace) {
+          const { cancelled } = await session.cancelPendingMessages();
+          expect(cancelled.map(({ id }) => id)).toEqual(sent.map(({ messageId }) => messageId));
+          await Promise.all(expected.map(steer));
+        }
+        release.resolve();
+        await session.waitForActiveWork();
+        expect(stream).toHaveBeenCalledTimes(3);
+        const [handoff, ...inputs] = stream.mock.calls[2][0].messages;
+        expect(handoff.content[1].text).toContain("handoff");
+        expect(inputs.map((message) => message.content[0].text)).toEqual(expected);
+      } finally {
+        release.resolve();
+        await host.shutdown();
+      }
+    },
+  );
+
   it("replays compacted windows, keeping original messages and client keys", async () => {
     const directory = mkdtempSync(join(tmpdir(), "tau-windows-"));
     let store = new FileSessionStore({ directory });
@@ -2982,8 +3157,17 @@ describe("LocalSessionHost", () => {
           executionEnvironment,
         );
         try {
-          const recovered = await (await restarted.observeSession(after.sessionId)).snapshot();
+          const reopened = await restarted.observeSession(after.sessionId);
+          const recovered = await reopened.snapshot();
           const agent = mainAgent(recovered);
+          const evidence = reopened.runtime.supervisor.transcript(agent.id).entries();
+          expect(evidence.filter((entry) => entry.role === "toolResult")).toMatchObject(
+            Object.values(agent.tools).map(({ toolCallId, status, cancellation }) => ({
+              toolCallId,
+              outcome: status,
+              ...(cancellation ? { cancellation } : {}),
+            })),
+          );
           expect(agent.idleReason).toEqual({ status: "interrupted" });
           const assistant = currentEntries(agent).find(
             ({ message }) => message.role === "assistant",
@@ -4053,18 +4237,16 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("retries collection after a snapshot fails before disposal", async () => {
+  it("lists and releases a session even when its snapshot cannot be read", async () => {
     const host = createHost(new MemorySessionStore());
     try {
       const session = await host.createSession(localCreateInput);
-      const snapshot = vi.spyOn(session, "snapshot");
-      snapshot.mockRejectedValueOnce(new Error("save failed"));
+      vi.spyOn(session, "snapshot").mockRejectedValue(new Error("snapshot unavailable"));
+      const { sessionId } = session;
+      expect(await host.listSessions()).toEqual([{ sessionId, lifecycle: "idle" }]);
       host.releaseSession(session);
-      await expect(host.collectSession(session.sessionId)).rejects.toThrow();
-      expect(session.isDisposed).toBe(false);
-      expect(await host.observeSession(session.sessionId)).toBe(session);
-      host.releaseSession(session);
-      expect(await host.collectSession(session.sessionId)).toEqual({ disposed: true });
+      expect(await host.collectSession(sessionId)).toEqual({ disposed: true });
+      expect(await host.observeSession(sessionId)).not.toBe(session);
     } finally {
       await host.shutdown();
     }
@@ -4174,6 +4356,120 @@ describe("LocalSessionHost", () => {
       await host.shutdown();
     }
   });
+
+  it.each(["throw", "error"])(
+    "keeps a worker's completed edit and ordered blocks after a stream failure (%s)",
+    async (failure) => {
+      const directory = mkdtempSync(join(tmpdir(), "tau-worker-recovery-"));
+      let host = createHost(new FileSessionStore({ directory }));
+      const completed = deferred();
+      try {
+        const path = join(directory, "note.txt");
+        writeFileSync(path, "before");
+        const session = await host.createSession(localCreateInput);
+        let observed = await session.snapshot();
+        let result;
+        session.onDelta((delta) => {
+          observed = applySessionProtocolDelta(observed, delta);
+          for (const event of delta.events) {
+            if (event.type !== "tool.completed") continue;
+            result = event.result;
+            completed.resolve();
+          }
+        });
+        const { id, agent } = spawnNative(session, "edit the note");
+        const args = { path, oldText: "before", newText: "after" };
+        const call = { ...fauxToolCall("edit", args), thoughtSignature: "hidden-signature" };
+        const partial = fauxAssistantMessage([
+          { type: "thinking", thinking: "hidden-signature" },
+          { type: "text", text: "one", textSignature: "hidden-signature" },
+          call,
+          { type: "text", text: "two" },
+        ]);
+        const stream = vi
+          .fn()
+          .mockImplementationOnce(() => ({
+            async *[Symbol.asyncIterator]() {
+              yield { type: "thinking_end", contentIndex: 0, content: "hidden-signature", partial };
+              yield { type: "text_end", contentIndex: 1, content: "one", partial };
+              yield { type: "toolcall_start", contentIndex: 2, partial };
+              yield { type: "toolcall_end", contentIndex: 2, toolCall: call, partial };
+              yield { type: "text_end", contentIndex: 3, content: "two", partial };
+              yield { type: "text_delta", contentIndex: 4, delta: "unfinished", partial };
+              await completed.promise;
+              if (failure === "throw") throw new Error("connection lost");
+            },
+            async result() {
+              return fauxAssistantMessage([], {
+                stopReason: "error",
+                errorMessage: "connection lost",
+              });
+            },
+          }))
+          .mockImplementation(() => ({
+            async *[Symbol.asyncIterator]() {},
+            async result() {
+              return fauxAssistantMessage("done");
+            },
+          }));
+        agent.spec.model.stream = stream;
+        const supervisor = session.runtime.supervisor;
+        await supervisor.waitForIdle();
+        expect(readFileSync(path, "utf8")).toBe("after");
+        expect(stream).toHaveBeenCalledTimes(2);
+        const continuation = stream.mock.calls[1][0].messages;
+        expect(continuation.map((message) => message.role)).toEqual(["user", "user"]);
+        expect(continuation[1].content[0].text).toContain(call.id);
+        const request = { type: "read", options: {} };
+        const parent = supervisor.scope(session.sessionId);
+        const { entries } = await parent.readTranscript(id, request);
+        expect(entries).toEqual(supervisor.transcript(id).entries());
+        expect(entries.map((entry) => entry.role)).toEqual([
+          "user",
+          "assistant",
+          "toolResult",
+          "user",
+          "assistant",
+        ]);
+        expect(entries[1]).toMatchObject({
+          stopReason: "error",
+          content: [
+            { type: "text", text: "one" },
+            { type: "toolCall", id: call.id, name: "edit", arguments: args },
+            { type: "text", text: "two" },
+          ],
+        });
+        await expect(
+          parent.readTranscript(id, { type: "readText", id: entries[1].id }),
+        ).resolves.toBe("onetwo");
+        expect(JSON.stringify(entries)).not.toMatch(/hidden-signature|unfinished/);
+        expect(entries[2]).toMatchObject({
+          toolCallId: call.id,
+          toolName: "edit",
+          outcome: "succeeded",
+          timestamp: result.timestamp,
+          content: result.content,
+        });
+        expect(entries[3].content).toEqual(continuation[1].content);
+        await agent.compact();
+        expect(observed).toEqual(await session.snapshot());
+        await host.shutdown();
+        host = createHost(new FileSessionStore({ directory }));
+        const reopened = await host.observeSession(session.sessionId);
+        const restored = reopened.runtime.supervisor.scope(session.sessionId);
+        const page = await restored.readTranscript(id, request);
+        expect(page.entries.slice(0, -1)).toEqual(entries);
+        expect(page.entries.at(-1).epoch).toBe(2);
+        await expect(
+          restored.readTranscript(id, { type: "get", id: entries[2].id }),
+        ).resolves.toEqual(entries[2]);
+      } finally {
+        completed.resolve();
+        await host.shutdown();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("restores separate worker transcripts when workers finish out of order across a handoff", async () => {
     const directory = mkdtempSync(join(tmpdir(), "tau-worker-handoff-"));

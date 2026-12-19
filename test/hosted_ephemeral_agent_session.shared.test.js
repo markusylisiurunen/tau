@@ -201,29 +201,80 @@ describe("HostedEphemeralAgentSession", () => {
     }
   });
 
-  it("rejects a partial provider failure", async () => {
+  it("keeps recovered tool outcomes in a fork without adding tool results to the model context", async () => {
     const { session } = await createSession();
-    const thread = await session.getOrCreateThread("source");
-    const streamError = new Error("stream failed");
-    thread.runtime.spec.retryPolicy = { maxRetries: 0, delayMs: 0 };
-    thread.runtime.spec.model.stream = vi.fn(() =>
-      createFailingStream("incomplete review", streamError),
-    );
-
-    await expect(
-      session.submitThreadMessage({
-        contextId: "ephemeral-1",
-        threadId: "source",
-        message: "review this",
-      }),
-    ).rejects.toThrow("stream failed");
-    expect(thread.runtime.rawHistory.at(-1)).toMatchObject({
-      role: "assistant",
-      content: [{ type: "text", text: "incomplete review" }],
-      stopReason: "error",
-      errorMessage: "stream failed",
-    });
+    try {
+      const thread = await session.getOrCreateThread("source");
+      const call = { type: "toolCall", id: "unknown", name: "unknown_tool", arguments: {} };
+      const text = { type: "text", text: "starting" };
+      const partial = { ...createAssistant(""), content: [text, call] };
+      thread.runtime.spec.model.stream = () => ({
+        async *[Symbol.asyncIterator]() {
+          yield { type: "text_end", contentIndex: 0, content: text.text, partial };
+          yield { type: "toolcall_start", contentIndex: 1, partial };
+          yield { type: "toolcall_end", contentIndex: 1, toolCall: call, partial };
+        },
+        async result() {
+          return { ...partial, content: [], stopReason: "aborted" };
+        },
+      });
+      await expect(thread.runtime.submit("run the tool")).resolves.toMatchObject({ aborted: true });
+      const fork = await session.getOrCreateThread("fork", "source");
+      const entries = fork.transcript.entries();
+      expect(entries).toEqual(thread.transcript.entries());
+      expect(entries[1]).toMatchObject({ stopReason: "aborted", content: [text, call] });
+      expect(entries[2]).toMatchObject({
+        role: "toolResult",
+        toolCallId: call.id,
+        outcome: "blocked",
+      });
+      expect(fork.runtime.rawHistory.map(({ role }) => role)).toEqual([
+        "user",
+        "assistant",
+        "user",
+      ]);
+    } finally {
+      session.dispose();
+    }
   });
+
+  it.each(["thrown", "returned"])(
+    "keeps failed text without treating it as a reply (%s)",
+    async (failure) => {
+      const { session } = await createSession();
+      const thread = await session.getOrCreateThread("source");
+      const streamError = new Error("stream failed");
+      thread.runtime.spec.retryPolicy = { maxRetries: 0, delayMs: 0 };
+      thread.runtime.spec.model.stream = () =>
+        failure === "thrown"
+          ? createFailingStream("incomplete review", streamError)
+          : createStream({
+              ...createAssistant("incomplete review"),
+              stopReason: "error",
+              errorMessage: streamError.message,
+            });
+
+      await expect(
+        session.submitThreadMessage({
+          contextId: "ephemeral-1",
+          threadId: "source",
+          message: "review this",
+        }),
+      ).rejects.toThrow("stream failed");
+      expect(thread.runtime.rawHistory.at(-1)).toMatchObject({
+        role: "assistant",
+        content: [{ type: "text", text: "incomplete review" }],
+        stopReason: "error",
+        errorMessage: "stream failed",
+      });
+      expect(thread.transcript.entries().at(-1)).toMatchObject({
+        role: "assistant",
+        stopReason: "error",
+        content: [{ type: "text", text: "incomplete review" }],
+      });
+      session.dispose();
+    },
+  );
 });
 
 it("gives each ephemeral thread and fork its own jobs", async () => {

@@ -10,12 +10,7 @@ import {
 } from "../dist/core/code_mode/agents.js";
 import { loadModelResolver } from "../dist/core/models/catalog.js";
 import { personas } from "../dist/core/personas.js";
-import {
-  latestReply,
-  queryTrace,
-  readTraceContent,
-  readTraceText,
-} from "../dist/core/subagents/trace.js";
+import { answerTranscriptRequest } from "../dist/core/session/transcript_query.js";
 import { truncateToolText } from "../dist/core/tools/presentation.js";
 import { createWaitForAgentsToolDefinition } from "../dist/core/tools/wait_for_agents.js";
 
@@ -364,103 +359,17 @@ it("cancels the whole wait when a reply read is cancelled", async () => {
   expect(getLastResponse).toHaveBeenCalledWith("done", controller.signal);
 });
 
-describe("worker traces", () => {
-  const text = (value) => [{ type: "text", text: value }];
-  const items = [
-    { key: "u1", kind: "input", content: text("task") },
-    { key: "a1", kind: "assistant", content: text("0") },
-    { key: "a1/c1", kind: "tool_call", callId: "c1", toolName: "bash", arguments: [] },
-    {
-      key: "r1/c1",
-      kind: "tool_result",
-      callId: "c1",
-      toolName: "bash",
-      outcome: "failed",
-      content: text("no"),
-    },
-    { key: "a2", kind: "assistant", content: text("1") },
-    { key: "a3", kind: "assistant", content: text("2") },
-  ];
-
-  it("pages back from the newest match and rejects cursors from another query or a removed item", () => {
-    const first = queryTrace(items, { kinds: ["assistant"], limit: 2 });
-    expect(first.entries.map((entry) => entry.content.blocks[0].text)).toEqual(["1", "2"]);
-    const next = queryTrace(items, { kinds: ["assistant"], limit: 2, cursor: first.nextCursor });
-    expect(next).toEqual({
-      entries: [{ kind: "assistant", content: { kind: "inline", blocks: text("0") } }],
-    });
-    expect(queryTrace(items, { toolName: "bash" }).entries.map((entry) => entry.kind)).toEqual([
-      "tool_call",
-      "tool_result",
-    ]);
-    expect(() => queryTrace(items, { kinds: ["input"], cursor: first.nextCursor })).toThrow(
-      expect.objectContaining({ code: "invalid_cursor" }),
-    );
-    const compacted = items.filter((item) => item.key !== "a2");
-    expect(() => queryTrace(compacted, { kinds: ["assistant"], cursor: first.nextCursor })).toThrow(
-      expect.objectContaining({ code: "invalid_cursor" }),
-    );
-  });
-
-  it("reads large Unicode text exactly and refuses unavailable text", () => {
-    const value = "界😀\n".repeat(20000);
-    const large = [{ key: "a", kind: "assistant", content: text(value) }];
-    const entry = queryTrace(large, {}).entries[0];
-    expect(entry.content).toMatchObject({ kind: "reference", ref: "a" });
-    let cursor;
-    let actual = "";
-    do {
-      const page = readTraceContent(large, entry.content.ref, cursor);
-      actual += page.blocks[0].text;
-      cursor = page.nextCursor;
-    } while (cursor);
-    expect(actual).toBe(value);
-    expect(readTraceText(large, "a")).toBe(value);
-    const unavailable = [
-      { key: "b", kind: "assistant", content: [{ type: "unavailable", reason: "too large" }] },
-    ];
-    expect(() => readTraceText(unavailable, "b")).toThrow(
-      expect.objectContaining({ code: "expired_content" }),
-    );
-    expect(() => readTraceText(large, "gone")).toThrow(
-      expect.objectContaining({ code: "expired_content" }),
-    );
-  });
-
-  it("keeps images out of pages", () => {
-    const image = { type: "image", mimeType: "image/png", data: "aGVsbG8=" };
-    const withImage = [
-      {
-        key: "r",
-        kind: "tool_result",
-        callId: "c",
-        toolName: "read",
-        outcome: "succeeded",
-        content: [image],
-      },
-    ];
-    expect(queryTrace(withImage, {}).entries[0].content).toEqual({
-      kind: "reference",
-      ref: "r",
-      bytes: expect.any(Number),
-    });
-    expect(readTraceContent(withImage, "r").blocks).toEqual([image]);
-    expect(() => readTraceText(withImage, "r")).toThrow(
-      expect.objectContaining({ code: "content_type" }),
-    );
-  });
-
-  it("takes the reply from the closing assistant text and refuses an unavailable one", () => {
-    expect(latestReply(items)).toBe("2");
-    expect(latestReply([...items, { key: "u2", kind: "input", content: text("again") }])).toBe(
-      undefined,
-    );
-    expect(() =>
-      latestReply([
-        { key: "a", kind: "assistant", content: [{ type: "unavailable", reason: "big" }] },
-      ]),
-    ).toThrow(expect.objectContaining({ code: "expired_content" }));
-  });
+it("only returns a completed closing assistant reply", () => {
+  const assistant = { id: "a", role: "assistant", content: [{ type: "text", text: "answer" }] };
+  const reply = (...entries) => answerTranscriptRequest([assistant, ...entries], { type: "reply" });
+  expect(reply()).toBe("answer");
+  expect(reply({ id: "u", role: "user", content: [] })).toBeUndefined();
+  for (const stopReason of ["error", "aborted"]) {
+    expect(reply({ ...assistant, id: "b", stopReason })).toBeUndefined();
+  }
+  expect(() =>
+    reply({ id: "b", role: "assistant", content: [{ type: "unavailable", reason: "too large" }] }),
+  ).toThrow(expect.objectContaining({ code: "expired_content" }));
 });
 
 describe("subagent compaction thresholds", () => {

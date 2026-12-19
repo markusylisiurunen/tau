@@ -105,7 +105,7 @@ export function createCodeToolDefinition(options: {
   capabilities: AgentCapabilities;
   agents?: AgentsPackageOptions;
 }): AgentTool {
-  const { capabilities } = options;
+  const { agents, capabilities } = options;
   const packages: CodeModePackage[] = [
     createBashPackage(options.backend, options.cwd, options.bashJobs),
     createFilesPackage(options.backend),
@@ -113,12 +113,11 @@ export function createCodeToolDefinition(options: {
     createWebPackage(options.backend, options.config, capabilities.web),
     createModelsPackage(options.backend, options.config, capabilities.models),
     createHistoryPackage(options.history),
-    createTranscriptPackage(options.transcript),
+    createTranscriptPackage(options.transcript, agents?.supervisor.scope(agents.callerId)),
     createMcpPackage(options.mcp),
   ];
   const inbox = capabilities.completionNotifications.available ? options.notifications : undefined;
   const notifications = createNotificationsPackage(options.notifications);
-  const agents = options.agents;
   return createCodeTool({
     backend: options.backend,
     cwd: options.cwd,

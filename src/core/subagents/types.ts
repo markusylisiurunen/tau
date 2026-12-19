@@ -81,6 +81,7 @@ export type SubagentEvent =
       state: SubagentStateSnapshot;
       activity: SubagentActivity;
     }
+  | { type: "subagent_unavailable"; state: SubagentStateSnapshot; reason: string }
   | { type: "subagent_interrupt_requested"; state: SubagentStateSnapshot; cancelled: string[] }
   | { type: "subagent_finished"; state: SubagentStateSnapshot; reason: SessionProtocolIdleReason };
 

@@ -582,6 +582,31 @@ describe("telegram session manager", () => {
     }
   });
 
+  it("ends a running Telegram session if the agent becomes unavailable before send returns", async () => {
+    const harness = createClientHarness();
+    const manager = createDemoSessionManager(harness);
+    const events = [];
+    manager.onEvent((event) => events.push(event));
+    const send = harness.session.send.getMockImplementation();
+    harness.session.send.mockImplementationOnce(async (...args) => {
+      const accepted = await send(...args);
+      harness.reply(createAssistantProtocolMessage("reply", [{ type: "text", text: "done" }]));
+      harness.apply({ type: "agent.availabilityChanged", reason: "write failed" });
+      return accepted;
+    });
+    try {
+      const { id } = await manager.createSession({ projectId: "demo" });
+      await waitFor(() => manager.getSession(id)?.state === "waiting-input");
+      await manager.sendMessage(id, "task");
+      await waitFor(() => harness.client.close.mock.calls.length > 0);
+      expect(manager.getSession(id)).toMatchObject({ state: "failed", error: "write failed" });
+      expect(events.some((event) => event.type === "session-response-completed")).toBe(false);
+      expect(manager.getPendingTurnNotifications(id)).toEqual([]);
+    } finally {
+      await manager.close();
+    }
+  });
+
   it("records a saved prompt while idle without starting work", async () => {
     const harness = createClientHarness();
     const manager = createDemoSessionManager(harness);

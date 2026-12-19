@@ -7,10 +7,12 @@ import type {
   Message,
   Model,
   SystemMessage,
+  TextContent,
   ToolCall,
   ToolResultMessage,
   UserMessage,
 } from "@earendil-works/pi-ai";
+import type { SessionProtocolMessage } from "../../protocol/session_protocol.js";
 import type { CoreClock } from "../runtime/deps.js";
 import type { ModelExecutor } from "../runtime/model_executor.js";
 import { formatSteeringUserMessage } from "../runtime/steering.js";
@@ -61,10 +63,7 @@ const COMPACTION_REQUEST_TEXT = "Compact the context.";
 
 const DEFAULT_MAX_MODEL_SUBTURNS = 1024;
 
-export type HistoryEntry = {
-  id: string;
-  message: Message;
-};
+export type HistoryEntry = SessionProtocolMessage;
 
 export type AgentUsageCheckpoint = {
   historyEntryId: string;
@@ -131,10 +130,10 @@ export type AgentInput = { historyEntryId: string; text: string; record?: boolea
 export type AgentRunOptions = {
   notificationHistoryEntryId?: string;
   retry?: boolean;
-  /** The owner keeps input cancellable during compaction. Only take() reserves it. */
   pendingInput?: {
     peek(): readonly AgentInput[];
-    take(): Promise<readonly AgentInput[]>;
+    /** Input stays cancellable during compaction. A changed selection must be budgeted again. */
+    reserve(expected: readonly AgentInput[]): Promise<boolean>;
   };
 };
 
@@ -371,11 +370,14 @@ export class AgentRuntime {
   }
 
   async submit(text: string, options?: { historyEntryId?: string }): Promise<AgentTurnResult> {
-    const inputs = [{ text, historyEntryId: this.createHistoryEntryId(options?.historyEntryId) }];
+    let inputs = [{ text, historyEntryId: this.createHistoryEntryId(options?.historyEntryId) }];
     const result = await this.runTurn({
       pendingInput: {
         peek: () => inputs,
-        take: async () => inputs.splice(0),
+        reserve: async () => {
+          inputs = [];
+          return true;
+        },
       },
     });
     if (result.blocked && inputs.length) await this.commitUserText(text, options);
@@ -634,16 +636,11 @@ export class AgentRuntime {
     let lastFinalMessage: AssistantMessage | undefined;
     let needsContinuation = false;
     const { maxModelSubturns } = this.currentSpec;
-    for (let step = 0; step < maxModelSubturns && !signal.aborted; step++) {
+    let step = 0;
+    while (step < maxModelSubturns && !signal.aborted) {
       const incoming = pendingInput?.peek() ?? [];
-      const notifications = this.notifications?.signal();
-      if (
-        step > 0 &&
-        !needsContinuation &&
-        !incoming.some((input) => !input.record) &&
-        !notifications
-      )
-        break;
+      const hasInput = incoming.some((input) => !input.record);
+      if (step > 0 && !needsContinuation && !hasInput && !this.notifications?.signal()) break;
       this.refreshTools();
       if (this.shouldRunAutoCompaction(incoming, step > 0)) {
         const failure = await this.compactAtBoundary(signal);
@@ -651,9 +648,8 @@ export class AgentRuntime {
         if (signal.aborted) break;
       }
 
-      const inputs = (await pendingInput?.take()) ?? [];
-      const hasInput = inputs.some((input) => !input.record);
-      for (const { text, historyEntryId, record } of inputs) {
+      if (pendingInput && !(await pendingInput.reserve(incoming))) continue;
+      for (const { text, historyEntryId, record } of incoming) {
         const steering = step > 0 && !record;
         await this.commitUserText(steering ? formatSteeringUserMessage(text) : text, {
           historyEntryId,
@@ -701,7 +697,8 @@ export class AgentRuntime {
         continueAfterToolRecovery ||
         (finalMessage?.stopReason === "toolUse" &&
           finalMessage.content.some((content) => content.type === "toolCall"));
-      if (step + 1 === maxModelSubturns && needsContinuation) {
+      step++;
+      if (step === maxModelSubturns && needsContinuation) {
         return {
           aborted: false,
           finalMessage,
@@ -822,7 +819,7 @@ export class AgentRuntime {
                 ? createFailedAssistantMessage({
                     model,
                     snapshot: undefined,
-                    toolCalls: [],
+                    completedBlocks: [],
                     errorMessage: error.message,
                     aborted: signal.aborted,
                     timestamp: this.clock.now(),
@@ -855,6 +852,7 @@ export class AgentRuntime {
     const recoveryToolResults: ToolResultMessage[] = [];
     const admittedToolCalls: ToolCall[] = [];
     const admittedToolCallIds = new Set<string>();
+    let completedBlocks: Record<number, TextContent | ToolCall> = {};
     const streamingToolCallIdsByContentIndex = new Map<number, string>();
     let modelDone = false;
     let toolDone = false;
@@ -889,7 +887,7 @@ export class AgentRuntime {
           finalMessage = createFailedAssistantMessage({
             model: settings.model.model,
             snapshot: latestAssistantSnapshot,
-            toolCalls: admittedToolCalls,
+            completedBlocks: Object.values(completedBlocks),
             errorMessage,
             aborted: signal.aborted,
             timestamp: this.clock.now(),
@@ -925,7 +923,9 @@ export class AgentRuntime {
             void toolRunner.finish().catch(() => undefined);
 
             const reconciliation = reconcileAdmittedToolCalls(finalMessage, admittedToolCalls);
-            finalMessage = reconciliation.message;
+            finalMessage = isModelMessage(reconciliation.message)
+              ? reconciliation.message
+              : restoreFailedBlocks(reconciliation.message, Object.values(completedBlocks));
             toolRecoveryMode = reconciliation.recover
               ? finalMessage.stopReason === "aborted" || signal.aborted
                 ? "stop"
@@ -978,10 +978,13 @@ export class AgentRuntime {
           const event = next.result.value;
           try {
             if (event.type === "assistant_text_completed") {
-              if (!signal.aborted) yield { ...event, historyEntryId };
+              if (signal.aborted) continue;
+              completedBlocks[event.contentIndex] = event.block;
+              yield { ...event, historyEntryId };
               continue;
             }
             if (event.type === "model_retry_started") {
+              completedBlocks = {};
               latestAssistantSnapshot = undefined;
             }
             if (event.type === "tool_call_streaming") {
@@ -1040,6 +1043,7 @@ export class AgentRuntime {
               if (signal.aborted) continue;
               admittedToolCallIds.add(toolCall.id);
               admittedToolCalls.push(toolCall);
+              completedBlocks[contentIndex] = toolCall;
               const admission = toolRunner.prepare(toolCall);
               const call = {
                 type: "tool_call_admitted" as const,
@@ -1172,7 +1176,7 @@ export class AgentRuntime {
 function createFailedAssistantMessage(options: {
   model: Model<Api>;
   snapshot: AssistantPartialSnapshot | undefined;
-  toolCalls: readonly ToolCall[];
+  completedBlocks: AssistantMessage["content"];
   errorMessage: string;
   aborted: boolean;
   timestamp: number;
@@ -1181,10 +1185,10 @@ function createFailedAssistantMessage(options: {
   if (options.snapshot?.thinking.trim()) {
     content.push({ type: "thinking", thinking: options.snapshot.thinking });
   }
-  if (options.snapshot?.text.trim()) {
+  // A preview flattens text across calls. Prefer the ordered blocks when any completed.
+  if (options.completedBlocks.length) content.push(...options.completedBlocks);
+  else if (options.snapshot?.text.trim())
     content.push({ type: "text", text: options.snapshot.text });
-  }
-  content.push(...structuredClone(options.toolCalls));
 
   return {
     role: "assistant",
@@ -1203,6 +1207,26 @@ function createFailedAssistantMessage(options: {
     stopReason: options.aborted ? "aborted" : "error",
     errorMessage: options.errorMessage,
     timestamp: options.timestamp,
+  };
+}
+
+// Failed streams can return an empty or partial terminal message despite earlier text_end events.
+function restoreFailedBlocks(
+  message: AssistantMessage,
+  completed: (TextContent | ToolCall)[],
+): AssistantMessage {
+  if (!completed.some((block) => block.type === "text")) return message;
+  const visible = message.content.filter((block) => block.type !== "thinking");
+  const intact = completed.every((block, index) => {
+    const final = visible[index];
+    return block.type === "text"
+      ? final?.type === "text" && block.text === final.text
+      : final?.type === "toolCall" && block.id === final.id;
+  });
+  if (intact) return message;
+  return {
+    ...message,
+    content: [...message.content.filter((block) => block.type === "thinking"), ...completed],
   };
 }
 

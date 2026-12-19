@@ -22,7 +22,7 @@ type Scheduling = {
   record(input: Input, clientKey?: string): Promise<void>;
   recover(): Promise<void>;
   idle(reason: SessionProtocolIdleReason): Promise<void>;
-  failure(error: unknown): void;
+  failure(error: unknown): Promise<void>;
 };
 
 /** Each agent serializes input decisions separately from the session's durable event writes. */
@@ -34,8 +34,12 @@ export class AgentScheduler {
 
   constructor(private readonly agent: Scheduling) {}
 
+  get running(): boolean {
+    return this.work !== undefined;
+  }
+
   get stopping(): boolean {
-    return this.work !== undefined && this.stopped;
+    return this.running && this.stopped;
   }
 
   admit<T>(operation: () => Promise<T>): Promise<T> {
@@ -62,17 +66,17 @@ export class AgentScheduler {
   start(source: Source): void {
     this.stopped = false;
     this.work = this.run(source);
-    void this.work.catch((error) => this.agent.failure(error));
   }
 
   async cancel(interrupt: boolean): Promise<Input[]> {
+    if (!this.work) return [];
     const cancelled = this.agent
       .pending()
       .filter(({ id, mode }) => mode !== "record" && !this.applying.has(id));
-    if (cancelled.length || (interrupt && this.work))
+    if (cancelled.length || interrupt)
       await this.agent.cancel(
         cancelled.map(({ id }) => id),
-        interrupt && !!this.work,
+        interrupt,
       );
     if (interrupt) this.stop();
     return structuredClone(cancelled);
@@ -105,21 +109,25 @@ export class AgentScheduler {
       } catch (error) {
         reason = { status: "failed", message: formatErrorDiagnostic(error) };
       }
-      if (reason.status !== "completed") await this.agent.recover();
       const finished = await this.admit(async () => {
         this.applying.clear();
-        if (this.stopped) reason = { status: "interrupted" };
         if (
+          !this.stopped &&
           reason.status === "completed" &&
           this.agent.pending().some((input) => input.mode !== "record")
         )
           return false;
         try {
-          await this.finish(reason);
+          if (reason.status !== "completed") await this.agent.recover();
+          await this.finish(this.stopped ? { status: "interrupted" } : reason).catch((error) =>
+            this.finish({ status: "failed", message: formatErrorDiagnostic(error) }),
+          );
         } catch (error) {
-          await this.finish({ status: "failed", message: formatErrorDiagnostic(error) });
+          // Block the next admission until the owner has taken this agent out of service.
+          await this.agent.failure(error);
+        } finally {
+          this.work = undefined;
         }
-        this.work = undefined;
         return true;
       });
       if (finished) return;
@@ -132,8 +140,8 @@ export class AgentScheduler {
     await this.agent.idle(reason);
   }
 
-  private pendingInput(allowQueue: boolean) {
-    const peek = () => {
+  private pendingInput(allowQueue: boolean): NonNullable<AgentRunOptions["pendingInput"]> {
+    const select = () => {
       if (this.stopped) return [];
       const messages = this.agent.pending();
       const selected = messages.filter((m) => m.mode !== "queue");
@@ -141,20 +149,26 @@ export class AgentScheduler {
         const queued = messages.find((m) => m.mode === "queue");
         if (queued) selected.push(queued);
       }
-      return selected.map((input) => ({
-        historyEntryId: input.id,
-        text: pendingUserText(input),
-        record: input.mode === "record",
-      }));
+      return selected;
     };
     return {
-      peek,
-      take: () =>
+      peek: () =>
+        select().map((input) => ({
+          historyEntryId: input.id,
+          text: pendingUserText(input),
+          record: input.mode === "record",
+        })),
+      reserve: (expected) =>
         this.admit(async () => {
-          const selected = peek();
+          const selected = select();
+          if (
+            selected.length !== expected.length ||
+            selected.some(({ id }, index) => id !== expected[index]!.historyEntryId)
+          )
+            return false;
           allowQueue = false;
-          for (const { historyEntryId } of selected) this.applying.add(historyEntryId);
-          return selected;
+          for (const { id } of selected) this.applying.add(id);
+          return true;
         }),
     };
   }

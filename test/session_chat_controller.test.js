@@ -962,6 +962,18 @@ describe("SessionChatController", () => {
     await controller.dispose();
   });
 
+  it("stops the working indicator when the running agent becomes unavailable", async () => {
+    const { session, view, controller } = await createControllerHarness();
+    controller.start();
+    session.beginReply();
+    session.publish([{ type: "agent.availabilityChanged", reason: "write failed" }]);
+    expect(view.workingIconStops).toBe(1);
+    expect(view.programStatuses.at(-1)).toBe("error");
+    session.resync(structuredClone(session.state));
+    expect(view.workingIconStarts).toBe(1);
+    await controller.dispose();
+  });
+
   it("retains editor submissions while manual compaction is active", async () => {
     const { session, controller } = await createControllerHarness({
       targetLabel: "in-process",

@@ -2,6 +2,7 @@ import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { delimiter, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import type { JsonValue } from "@earendil-works/pi-ai";
 
 type JsonRpcError = { code?: number; message?: string; data?: unknown };
 type JsonRpcMessage = {
@@ -34,7 +35,7 @@ export type AcpPromptResult = {
   };
 };
 
-export type AcpUpdate = Record<string, unknown> & { sessionUpdate?: string };
+export type AcpUpdate = Record<string, JsonValue> & { sessionUpdate?: string };
 
 const MAX_ACP_LINE_BYTES = 64 * 1024 * 1024;
 const CLOSE_GRACE_MS = 2_000;

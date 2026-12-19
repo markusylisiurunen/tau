@@ -1091,7 +1091,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     entry.record.error = undefined;
     this.observeSession(entry, tauSession, snapshot, true);
     this.log(entry, "info", "session recovered", { tauSessionId, workspacePath });
-    if (shouldPrepareWorkspace) {
+    if (shouldPrepareWorkspace && entry.record.state !== "failed") {
       this.startProvision(entry, tauSession, provisionTargets);
     }
   }
@@ -1850,52 +1850,57 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     }
     const wasRunning = entry.record.state === "running" && entry.pendingClientKeys.size === 0;
     entry.pendingClientKeys.clear();
+    const failObservation = (error: unknown) => {
+      if (entry.cancelRequested) return;
+      this.invalidateCompletedResponse(entry);
+      entry.record.error = formatErrorDiagnostic(error);
+      this.setState(entry, "failed");
+      void this.stopClient(entry, "session observation failed");
+    };
+    if (agent.lifecycle === "running" && snapshot.unavailable[agent.id]) {
+      failObservation(snapshot.unavailable[agent.id]);
+      return;
+    }
     if (agent.lifecycle === "idle" && (accepted || wasRunning)) {
       this.handleIdle(entry, agent.idleReason, snapshot.revision);
     } else {
       this.setState(entry, agent.lifecycle === "running" ? "running" : "waiting-input");
     }
-    entry.unsubscribeClientEvents = session.subscribe(
-      (state, change) => {
-        if (!change || entry.cancelRequested) return;
-        const current = mainAgent(state);
-        if (change.type === "resync") {
-          this.handleResync(entry, mainAgent(change.previous), current, state.revision);
-          return;
-        }
-        for (const event of change.events) {
-          if (!("agentId" in event) || event.agentId !== current.id) continue;
-          switch (event.type) {
-            case "agent.started":
-              this.resetResponse(entry);
-              this.setState(entry, "running");
-              break;
-            case "agent.idle":
-              this.handleIdle(entry, event.reason, state.revision);
-              break;
-            case "notice.recorded":
-              this.handleNotice(entry, event);
-              break;
-            case "assistant.completed": {
-              const message = allEntries(current).findLast((item) => item.id === event.messageId);
-              if (message) this.handleAssistantMessageProgress(entry, message);
-              break;
-            }
-            case "tool.previewed":
-            case "tool.activity":
-            case "tool.completed":
-              if (event.activity) this.handleToolProgress(entry, event.activity);
-              break;
+    entry.unsubscribeClientEvents = session.subscribe((state, change) => {
+      if (!change || entry.cancelRequested) return;
+      const current = mainAgent(state);
+      if (current.lifecycle === "running" && state.unavailable[current.id])
+        return failObservation(state.unavailable[current.id]);
+      if (change.type === "resync") {
+        this.handleResync(entry, mainAgent(change.previous), current, state.revision);
+        return;
+      }
+      for (const event of change.events) {
+        if (!("agentId" in event) || event.agentId !== current.id) continue;
+        switch (event.type) {
+          case "agent.started":
+            this.resetResponse(entry);
+            this.setState(entry, "running");
+            break;
+          case "agent.idle":
+            this.handleIdle(entry, event.reason, state.revision);
+            break;
+          case "notice.recorded":
+            this.handleNotice(entry, event);
+            break;
+          case "assistant.completed": {
+            const message = allEntries(current).findLast((item) => item.id === event.messageId);
+            if (message) this.handleAssistantMessageProgress(entry, message);
+            break;
           }
+          case "tool.previewed":
+          case "tool.activity":
+          case "tool.completed":
+            if (event.activity) this.handleToolProgress(entry, event.activity);
+            break;
         }
-      },
-      (error) => {
-        if (entry.cancelRequested) return;
-        entry.record.error = formatErrorDiagnostic(error);
-        this.setState(entry, "failed");
-        void this.stopClient(entry, "session observation failed");
-      },
-    );
+      }
+    }, failObservation);
   }
 
   private resetResponse(entry: SessionEntry): void {

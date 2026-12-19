@@ -1,7 +1,15 @@
 import type { Message } from "@earendil-works/pi-ai";
+import type { SessionProtocolToolRun } from "../../protocol/session_protocol.js";
 import type { HistoryEntry } from "../agent/agent_runtime.js";
+import type { AgentEvent } from "../agent/events.js";
+import type { TranscriptBlock, TranscriptEntry } from "./transcript_query.js";
 
 export type TranscriptItem = HistoryEntry & { epoch: number };
+
+type ToolStatus = {
+  status: SessionProtocolToolRun["status"];
+  cancellation?: "notStarted" | "mayHaveRun";
+};
 
 export function isModelMessage(message: Message): boolean {
   return (
@@ -10,46 +18,20 @@ export function isModelMessage(message: Message): boolean {
   );
 }
 
-export function transcriptMessage(message: Message) {
-  const { role, timestamp } = message;
-  if (message.role === "assistant") {
-    const blocks = [];
-    for (const block of message.content) {
-      if (block.type === "text") blocks.push({ type: block.type, text: block.text });
-      if (block.type === "toolCall")
-        blocks.push({
-          type: block.type,
-          id: block.id,
-          name: block.name,
-          arguments: block.arguments,
-        });
-    }
-    return { role, timestamp, content: blocks };
-  }
-  const content =
-    typeof message.content === "string"
-      ? message.content
-      : message.content.map((block) =>
-          block.type === "text"
-            ? { type: block.type, text: block.text }
-            : { type: block.type, mimeType: block.mimeType, data: block.data },
-        );
-  if (message.role === "toolResult") {
-    const { toolCallId, toolName, isError } = message;
-    return { role, timestamp, content, toolCallId, toolName, isError };
-  }
-  return { role, timestamp, content };
-}
-
 /** Compaction replaces the active window but keeps the covered prefix addressable by ID. */
 export class Transcript {
   readonly items: TranscriptItem[] = [];
   readonly positions = new Map<string, number>();
+  private readonly tools = new Map<string, ToolStatus>();
   private epoch = 1;
   private start = 0;
 
-  static fromWindows(windows: Iterable<readonly HistoryEntry[]>): Transcript {
+  static fromWindows(
+    windows: Iterable<readonly HistoryEntry[]>,
+    tools: Record<string, ToolStatus>,
+  ): Transcript {
     const transcript = new Transcript();
+    for (const [id, tool] of Object.entries(tools)) transcript.tools.set(id, tool);
     let epoch = 0;
     for (const entries of windows) {
       transcript.epoch = ++epoch;
@@ -63,8 +45,73 @@ export class Transcript {
     const copy = new Transcript();
     copy.epoch = this.epoch;
     copy.start = this.start;
+    for (const [id, tool] of this.tools) copy.tools.set(id, tool);
     for (const item of this.items) copy.add(item);
     return copy;
+  }
+
+  /** Memory-only agents have no session snapshot to supply tool outcomes. */
+  observeTool(event: AgentEvent): void {
+    const run =
+      event.type === "tool_call_admitted"
+        ? event.blocked
+        : event.type === "tool_result_buffered" || event.type === "tool_result"
+          ? event
+          : undefined;
+    if (run)
+      this.tools.set(run.message.toolCallId, {
+        status: run.outcome,
+        ...(run.outcome === "cancelled" ? { cancellation: run.cancellation } : {}),
+      });
+  }
+
+  entries(): TranscriptEntry[] {
+    return this.items.map(({ id, epoch, message }): TranscriptEntry => {
+      const { role, timestamp } = message;
+      const content: TranscriptBlock[] = [];
+      const base = { id, epoch, timestamp, content };
+      if (typeof message.content === "string")
+        content.push({ type: "text", text: message.content });
+      else {
+        for (const block of message.content) {
+          switch (block.type) {
+            case "text":
+              content.push({ type: block.type, text: block.text });
+              break;
+            case "image":
+              content.push({ type: block.type, mimeType: block.mimeType, data: block.data });
+              break;
+            case "toolCall":
+              content.push({
+                type: block.type,
+                id: block.id,
+                name: block.name,
+                arguments: block.arguments,
+              });
+              break;
+          }
+        }
+      }
+      if (role === "assistant") return { ...base, role, stopReason: message.stopReason };
+      if (role !== "toolResult") return { ...base, role };
+      const { toolCallId, toolName } = message;
+      const tool = this.tools.get(toolCallId);
+      if (
+        !tool ||
+        tool.status === "streaming" ||
+        tool.status === "queued" ||
+        tool.status === "running"
+      )
+        throw new Error(`missing tool outcome for '${toolCallId}'`);
+      return {
+        ...base,
+        role,
+        toolCallId,
+        toolName,
+        outcome: tool.status,
+        ...(tool.cancellation ? { cancellation: tool.cancellation } : {}),
+      };
+    });
   }
 
   private add(item: TranscriptItem): void {
@@ -82,8 +129,12 @@ export class Transcript {
       this.epoch++;
     }
     while (this.items.length > this.start) this.positions.delete(this.items.pop()!.id);
-    for (const { id, message } of entries) {
-      if (isModelMessage(message)) this.add({ id, message, epoch: this.epoch });
+    for (const { id, message, recoveredResults } of entries) {
+      if (recoveredResults) {
+        for (const result of recoveredResults)
+          this.add({ id: `${id}/${result.toolCallId}`, message: result, epoch: this.epoch });
+      }
+      this.add({ id, message, epoch: this.epoch });
     }
   }
 }

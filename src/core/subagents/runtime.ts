@@ -5,6 +5,7 @@ import type { HistoryRecordSink } from "../history/recorder.js";
 import type { HistoryQuery } from "../history/types.js";
 import type { McpManager } from "../mcp/manager.js";
 import type { CoreDeps } from "../runtime/deps.js";
+import type { TranscriptAnswers, TranscriptRequest } from "../session/transcript_query.js";
 import type { AgentJobRegistry } from "../tools/agent_jobs.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import type { AgentSupervisor } from "./agent_supervisor.js";
@@ -12,7 +13,6 @@ import { AntigravityRuntime } from "./antigravity_runtime.js";
 import { ClaudeCodeRuntime } from "./claude_code_runtime.js";
 import type { SubagentRuntimeEvent } from "./events.js";
 import { NativeSubagentRuntime } from "./native_subagent_runtime.js";
-import type { TraceAnswers, TraceRequest } from "./trace.js";
 import type { SubagentRunFailure, SubagentRuntimeConfig, SubagentStateSnapshot } from "./types.js";
 
 export type SubagentRuntimeOutcome =
@@ -27,10 +27,10 @@ export type SubagentRuntimeSettlement = {
 
 export interface SubagentRuntime {
   /** Answers from the worker's conversation, which is the only record of what it did. */
-  readTrace<R extends TraceRequest>(
+  readTranscript<R extends TranscriptRequest>(
     request: R,
     signal?: AbortSignal,
-  ): Promise<TraceAnswers[R["type"]]>;
+  ): Promise<TranscriptAnswers[R["type"]]>;
   readonly model: SubagentStateSnapshot["model"];
   readonly contextWindow: number;
   interrupt(): void;

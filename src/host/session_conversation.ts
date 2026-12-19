@@ -20,8 +20,10 @@ import {
 import type { SessionStore } from "../store/session_store.js";
 
 export function sessionTranscript(snapshot: SessionProtocolSnapshot, agentId: string) {
+  const agent = nativeAgent(snapshot, agentId);
   return Transcript.fromWindows(
-    nativeAgent(snapshot, agentId).windows.map((window) => window.entries),
+    agent.windows.map((window) => window.entries),
+    agent.tools,
   );
 }
 

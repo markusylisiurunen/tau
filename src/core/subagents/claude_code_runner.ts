@@ -11,21 +11,21 @@ import {
   type SDKUserMessage,
   type SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
+import type { JsonValue } from "@earendil-works/pi-ai";
+import type { TranscriptBlock, TranscriptEntry } from "../session/transcript_query.js";
 import {
   type ClaudeCodeEvent,
   type ClaudeCodeInput,
   claudeCodeInputSchema,
   claudeCodeReadInputSchema,
 } from "./claude_code_protocol.js";
-import { AgentRequestError } from "./errors.js";
-import type { ContentBlock, TraceItem } from "./events.js";
 import { externalWorkerSystemPromptAppend } from "./external_subagent_protocol.js";
 import {
-  answerTraceRequest,
+  boundedExternalContent,
   boundedHistoryText,
   boundedHistoryValue,
-  boundedTraceBlocks,
-} from "./trace.js";
+  externalTranscriptAnswer,
+} from "./external_transcript.js";
 
 type ClaudeMessageContent = SDKUserMessage["message"]["content"];
 type ClaudeToolResult = Extract<
@@ -34,10 +34,10 @@ type ClaudeToolResult = Extract<
 >;
 function claudeContent(
   content: ClaudeMessageContent | ClaudeToolResult["content"],
-): ContentBlock[] {
+): TranscriptBlock[] {
   if (content === undefined) return [{ type: "unavailable", reason: "Unsupported content" }];
   if (typeof content === "string") return [{ type: "text", text: content }];
-  return content.map((block): ContentBlock => {
+  return content.map((block): TranscriptBlock => {
     if (block.type === "text") return { type: "text", text: block.text };
     if (block.type === "image" && block.source.type === "base64")
       return { type: "image", data: block.source.data, mimeType: block.source.media_type };
@@ -346,7 +346,7 @@ export async function runClaudeCode(
               type: "toolResult",
               callId: block.tool_use_id,
               sourceId: message.uuid ?? `${block.tool_use_id}:result`,
-              result: boundedTraceBlocks(claudeContent(block.content)),
+              result: boundedExternalContent(claudeContent(block.content)),
               outcome: block.is_error ? "failed" : "succeeded",
             },
           });
@@ -415,84 +415,123 @@ export async function runClaudeCode(
   }
 }
 
-/** Answers a trace request from a saved Claude Code session, so only the answer leaves it. */
 export async function readClaudeCodeConversation(
   raw: unknown,
   emit: (event: ClaudeCodeEvent) => void,
 ): Promise<void> {
   const input = claudeCodeReadInputSchema.parse(raw);
-  const messages = await getSessionMessages(input.sessionId, { dir: input.cwd });
+  const messages = await getSessionMessages(input.sessionId, {
+    dir: input.cwd,
+    includeSystemMessages: true,
+  });
   if (!messages.length) throw new Error(`Claude Code session ${input.sessionId} was not found`);
-  let answer: unknown;
-  try {
-    answer = answerTraceRequest(claudeTraceItems(messages), input.request);
-  } catch (error) {
-    if (!(error instanceof AgentRequestError)) throw error;
-    emit({ type: "trace_error", code: error.code, message: error.message.slice(0, 8192) });
-    return;
-  }
-  type Answer = Extract<ClaudeCodeEvent, { type: "trace_answer" }>["answer"];
-  emit({ type: "trace_answer", ...(answer === undefined ? {} : { answer: answer as Answer }) });
+  emit(externalTranscriptAnswer(claudeTranscript(messages), input.request));
 }
 
-function claudeTraceItems(messages: SessionMessage[]): TraceItem[] {
+function claudeStopReason(reason: string): string {
+  switch (reason) {
+    case "end_turn":
+    case "stop_sequence":
+      return "stop";
+    case "max_tokens":
+    case "model_context_window_exceeded":
+      return "length";
+    case "tool_use":
+      return "toolUse";
+    default:
+      return reason;
+  }
+}
+
+function claudeTranscript(messages: SessionMessage[]): TranscriptEntry[] {
   const toolNames = new Map<string, string>();
-  const items: TraceItem[] = [];
-  // Claude Code saves each block of a model response as its own message. Adjacent text
-  // blocks of one response form one entry, and calls keep their place between them.
-  let response: string | undefined;
+  const entries: TranscriptEntry[] = [];
+  let responseId: string | undefined;
   for (const entry of messages) {
     if (entry.parent_tool_use_id !== null) continue;
+    const timestamp =
+      "timestamp" in entry && typeof entry.timestamp === "string"
+        ? Date.parse(entry.timestamp)
+        : NaN;
+    const time = Number.isFinite(timestamp) ? { timestamp } : {};
     if (entry.type === "assistant") {
+      // The SDK can save one record per block. Keep one ordered response, using
+      // its first record's UUID even as the SDK appends more blocks.
       const message = entry.message as SDKAssistantMessage["message"];
-      for (const [index, block] of message.content.entries()) {
-        const last = items.at(-1);
-        if (block.type === "text" && block.text) {
-          if (response === message.id && last?.kind === "assistant")
-            last.content.push({ type: "text", text: block.text });
-          else
-            items.push({
-              key: `${entry.uuid}#${index}`,
-              kind: "assistant",
-              content: [{ type: "text", text: block.text }],
-            });
-        } else if (block.type === "tool_use") {
+      const last = entries.at(-1);
+      let assistant: Extract<TranscriptEntry, { role: "assistant" }>;
+      if (message.id && responseId === message.id && last?.role === "assistant") {
+        assistant = last;
+      } else {
+        assistant = { id: entry.uuid, ...time, role: "assistant", content: [] };
+        entries.push(assistant);
+      }
+      responseId = message.id;
+      if (message.stop_reason) assistant.stopReason = claudeStopReason(message.stop_reason);
+      for (const block of message.content) {
+        if (block.type === "text") {
+          assistant.content.push({ type: "text", text: block.text });
+        } else if (
+          block.type === "tool_use" ||
+          block.type === "server_tool_use" ||
+          block.type === "mcp_tool_use"
+        ) {
           toolNames.set(block.id, block.name);
-          items.push({
-            key: `${entry.uuid}/${block.id}`,
-            kind: "tool_call",
-            callId: block.id,
-            toolName: block.name,
-            arguments: [{ type: "json", value: JSON.parse(JSON.stringify(block.input ?? null)) }],
+          assistant.content.push({
+            type: "toolCall",
+            id: block.id,
+            name: block.name,
+            arguments: (block.input ?? null) as JsonValue,
           });
         }
       }
-      response = message.id;
       continue;
     }
-    if (entry.type !== "user") continue;
-    response = undefined;
+    if (entry.type === "system") {
+      // Informational SDK records such as compact boundaries have no message.
+      const message = entry.message as
+        | { role?: string; content?: ClaudeMessageContent }
+        | undefined;
+      if (message?.role === "system" && message.content !== undefined)
+        entries.push({
+          id: entry.uuid,
+          ...time,
+          role: "system",
+          content: claudeContent(message.content),
+        });
+      continue;
+    }
+    responseId = undefined;
     const content = (entry.message as SDKUserMessage["message"]).content;
-    const input: ContentBlock[] = [];
-    for (const block of typeof content === "string"
-      ? [{ type: "text" as const, text: content }]
-      : content) {
-      if (block.type === "tool_result")
-        items.push({
-          key: `${entry.uuid}/${block.tool_use_id}`,
-          kind: "tool_result",
-          callId: block.tool_use_id,
-          toolName: toolNames.get(block.tool_use_id) ?? "unknown",
+    const blocks =
+      typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
+    let input: TranscriptBlock[] | undefined;
+    for (const [index, block] of blocks.entries()) {
+      if (block.type === "tool_result") {
+        input = undefined;
+        const name = toolNames.get(block.tool_use_id);
+        entries.push({
+          id: `${entry.uuid}/${block.tool_use_id}`,
+          ...time,
+          role: "toolResult",
+          toolCallId: block.tool_use_id,
+          ...(name ? { toolName: name } : {}),
           outcome: block.is_error ? "failed" : "succeeded",
           content: claudeContent(block.content),
         });
-      else input.push(...claudeContent([block]));
+      } else {
+        if (!input) {
+          input = [];
+          entries.push({
+            id: index ? `${entry.uuid}#${index}` : entry.uuid,
+            ...time,
+            role: "user",
+            content: input,
+          });
+        }
+        input.push(...claudeContent([block]));
+      }
     }
-    if (input.length) items.push({ key: entry.uuid, kind: "input", content: input });
   }
-  for (const item of items) {
-    if ("content" in item) item.content = boundedTraceBlocks(item.content);
-    else item.arguments = boundedTraceBlocks(item.arguments);
-  }
-  return items;
+  return entries;
 }

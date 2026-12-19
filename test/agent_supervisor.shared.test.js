@@ -5,6 +5,7 @@ import {
   workerCapabilities,
 } from "../dist/core/agent/capabilities.js";
 import { NotificationInbox } from "../dist/core/agent/notification_inbox.js";
+import { createTranscriptPackage } from "../dist/core/code_mode/transcript.js";
 import { McpManager } from "../dist/core/mcp/manager.js";
 import { personas } from "../dist/core/personas.js";
 import { renderSubagentPrefixPrompt } from "../dist/core/static/index.js";
@@ -203,10 +204,10 @@ describe("AgentSupervisor", () => {
     await reopened.sendInput({ id: done.id, prompt: "continue", mode: "queue" });
     await reopened.waitForAgents([done.id]);
     expect(
-      (await reopened.readTrace(done.id, { type: "trace", options: {} })).entries.map(
-        (entry) => entry.kind,
+      (await reopened.readTranscript(done.id, { type: "read", options: {} })).entries.map(
+        (entry) => entry.role,
       ),
-    ).toEqual(["input", "assistant", "input", "assistant"]);
+    ).toEqual(["user", "assistant", "user", "assistant"]);
     reopened.dispose();
   });
 
@@ -233,6 +234,8 @@ describe("AgentSupervisor", () => {
       createStream(createAssistant("nested reply"));
     await supervisor.waitForIdle();
     const saved = [savedWorker(events, nested.id), savedWorker(events, elsewhere.id)];
+    const request = { type: "read", options: {} };
+    const original = await supervisor.scope("main").readTranscript(elsewhere.id, request);
     supervisor.dispose();
     const agents = {
       ...spawnOptions,
@@ -251,6 +254,7 @@ describe("AgentSupervisor", () => {
     });
     expect(Object.keys(unavailable)).toEqual([elsewhere.id]);
     const scope = reopened.scope("main");
+    await expect(scope.readTranscript(elsewhere.id, request)).resolves.toEqual(original);
     await expect(scope.getLastResponse(elsewhere.id)).resolves.toBe("done");
     expect(() => scope.sendInput({ id: elsewhere.id, mode: "queue", prompt: "blocked" })).toThrow(
       expect.objectContaining({ code: "unavailable" }),
@@ -446,6 +450,30 @@ describe("AgentSupervisor", () => {
       await supervisor.waitForAgents([id]);
       expect(agent.spec.model.stream).toHaveBeenCalledTimes(2);
       expect(agent.rawHistory.filter(({ role }) => role === "user")).toHaveLength(2);
+    } finally {
+      supervisor.dispose();
+    }
+  });
+
+  it("releases worker waits even when recovery and reporting its failure both fail", async () => {
+    const store = createMemorySubagentStateStore();
+    store.recover = vi.fn().mockRejectedValue(new Error("recovery failed"));
+    const supervisor = new AgentSupervisor({
+      store,
+      mainAgentId: "main",
+      onEvent: async (event) => {
+        if (event.type === "subagent_unavailable") throw new Error("sink closed");
+      },
+    });
+    try {
+      const { id } = supervisor.spawn(createSpawnOptions());
+      const { runtime } = getRecord(supervisor, id);
+      vi.spyOn(runtime, "runTurn").mockRejectedValue(new Error("turn failed"));
+      const [worker] = await supervisor.waitForAgents([id]);
+      expect(worker).toMatchObject({ status: "idle", reason: "failed" });
+      expect(store.recover).toHaveBeenCalledWith(id);
+      expect(supervisor.hasRuntime(id)).toBe(false);
+      await supervisor.waitForIdle();
     } finally {
       supervisor.dispose();
     }
@@ -768,8 +796,11 @@ describe("worker conversation scheduling", () => {
     });
     expect(
       (
-        await supervisor.readTrace(record.id, { type: "trace", options: { kinds: ["assistant"] } })
-      ).entries.map((entry) => entry.content.blocks[0].text),
+        await supervisor.readTranscript(record.id, {
+          type: "read",
+          options: { roles: ["assistant"] },
+        })
+      ).entries.map((entry) => entry.content[0].text),
     ).toEqual(["first", "second", "third"]);
     supervisor.dispose();
   });
@@ -798,8 +829,8 @@ describe("worker conversation scheduling", () => {
     await expect(supervisor.getLastResponse(record.id)).resolves.toBe("steered answer");
     expect(
       (
-        await supervisor.readTrace(record.id, { type: "trace", options: { kinds: ["input"] } })
-      ).entries.at(-1).content.blocks[0].text,
+        await supervisor.readTranscript(record.id, { type: "read", options: { roles: ["user"] } })
+      ).entries.at(-1).content[0].text,
     ).toMatch(/change focus$/);
     supervisor.dispose();
   });
@@ -1070,22 +1101,34 @@ describe("nested supervision", () => {
         .get("wait_for_agents")
         .execute({ id: "wait", name: "wait_for_agents", arguments: { ids: [a.id] } }, leafContext);
       expect(waited.outcome).toBe("blocked");
+      await supervisor.waitForIdle();
       const listed = await leafTools.get("code").execute(
         {
           id: "list",
           name: "code",
           arguments: {
             timeout: 10_000,
-            code: 'import { list } from "@tau/agents"; import { printText } from "@tau/core"; try { await list(); } catch (error) { printText(error.code); }',
+            code: `import { list } from "@tau/agents";
+              import { printText } from "@tau/core";
+              import { read } from "@tau/transcript";
+              const result = [(await read()).entries.at(-1).id];
+              for (const call of [list, () => read({ agentId: "${a.id}" })]) {
+                try { await call(); } catch (error) { result.push(error.code); }
+              }
+              printText(JSON.stringify(result));`,
           },
         },
         leafContext,
       );
-      expect(listed.content[0].text).toBe("unavailable");
+      expect(JSON.parse(listed.content[0].text)).toEqual([
+        supervisor.transcript(b.id).entries().at(-1).id,
+        "unavailable",
+        "unknown_agent",
+      ]);
       for (const id of [a.id, sibling.id, "main"]) {
         for (const call of [
           () => scope.read(id),
-          () => scope.readTrace(id, { type: "reply" }),
+          () => scope.readTranscript(id, { type: "reply" }),
           () => scope.getSnapshot(id),
           () => scope.getLastResponse(id),
           () => scope.sendInput({ id, mode: "queue", prompt: "no" }),
@@ -1095,7 +1138,28 @@ describe("nested supervision", () => {
           expect(call).toThrow(expect.objectContaining({ code: "unknown_agent" }));
         }
       }
-      await Promise.all([a, b, sibling].map(({ id }) => supervisor.waitForAgents([id])));
+      const { api } = createTranscriptPackage(() => supervisor.transcript(a.id), scope);
+      const target = { agentId: b.id };
+      const own = await api.read([], leafContext);
+      const child = await api.read([target], leafContext);
+      expect(own.entries).toEqual(supervisor.transcript(a.id).entries());
+      expect(child.entries).toEqual(supervisor.transcript(b.id).entries());
+      const answer = child.entries.at(-1);
+      await expect(api.get([answer.id, target], leafContext)).resolves.toEqual(answer);
+      await expect(api.readContent([answer.id, target], leafContext)).resolves.toEqual(
+        answer.content,
+      );
+      await expect(api.readText([answer.id, target], leafContext)).resolves.toBe("done");
+      for (const agentId of [a.id, sibling.id, "main", "another-session"]) {
+        await expect(api.read([{ agentId }], leafContext)).rejects.toMatchObject({
+          code: "unknown_agent",
+        });
+        for (const method of [api.get, api.readContent, api.readText]) {
+          await expect(method([answer.id, { agentId }], leafContext)).rejects.toMatchObject({
+            code: "unknown_agent",
+          });
+        }
+      }
     } finally {
       supervisor.dispose();
     }

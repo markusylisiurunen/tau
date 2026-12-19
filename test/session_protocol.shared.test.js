@@ -2097,8 +2097,14 @@ describe("agent event replay", () => {
       queued: { cancellation: "notStarted" },
     });
     expect(currentEntries(agent).map((entry) => entry.id)).toEqual([messageId, "recovery"]);
+    expect(currentEntries(agent)[1].recoveredResults).toEqual(
+      mainAgent(interrupted).pendingCalls.map((pending) => pending.result),
+    );
     expect(() => apply(done, recover)).toThrow();
     expect(sessionProtocolSnapshotSchema.parse(done)).toEqual(done);
+    const incomplete = structuredClone(done);
+    currentEntries(mainAgent(incomplete))[1].recoveredResults.pop();
+    expect(sessionProtocolSnapshotSchema.safeParse(incomplete).success).toBe(false);
   });
 
   it("invalidates a measurement when a live tool binding changes during the model request", () => {

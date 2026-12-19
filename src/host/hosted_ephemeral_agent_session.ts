@@ -264,6 +264,7 @@ class EphemeralAgentThread {
     this.runtime = new AgentRuntime({
       spec,
       eventSink: async (event) => {
+        this.transcript.observeTool(event);
         if ("revision" in event)
           this.transcript.update(
             this.runtime.rawHistoryEntriesSnapshot,

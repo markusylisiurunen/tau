@@ -17,18 +17,20 @@ import type { HistoryQuery } from "../history/types.js";
 import type { McpManager } from "../mcp/manager.js";
 import type { ModelResolver } from "../models/catalog.js";
 import { type CoreDeps, createDefaultCoreDeps } from "../runtime/deps.js";
+import {
+  answerTranscriptRequest,
+  type TranscriptAnswers,
+  type TranscriptRequest,
+} from "../session/transcript_query.js";
 import type { AgentJobRegistry } from "../tools/agent_jobs.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import { appendUsageLogEntry, type UsageRecorder } from "../usage/logs.js";
-import { ANTIGRAVITY_PROVIDER } from "./antigravity_models.js";
-import { CLAUDE_CODE_PROVIDER } from "./claude_code_models.js";
 import { AgentRequestError, runtimeFailure } from "./errors.js";
 import type { SubagentRuntimeEvent } from "./events.js";
 
-import { NativeSubagentRuntime, readNativeTrace } from "./native_subagent_runtime.js";
+import { NativeSubagentRuntime } from "./native_subagent_runtime.js";
 import { createSubagentRuntime, type SubagentRuntimeOutcome } from "./runtime.js";
 import type { SubagentStateStore } from "./state_store.js";
-import type { TraceAnswers, TraceRequest } from "./trace.js";
 import type {
   SubagentCapacitySnapshot,
   SubagentConversationState,
@@ -458,7 +460,7 @@ export class AgentSupervisor {
       });
     }
     return this.externalOperation(record, async () => {
-      this.assertCanSend(record);
+      this.assertCanSend(this.requireRecord(record.id));
       const input = pendingUserInput(options.prompt, options.mode);
       if (record.run.status !== "running") {
         await this.startRun(record, input);
@@ -545,22 +547,16 @@ export class AgentSupervisor {
     };
   }
 
-  /** Answers a read of the worker's conversation from the worker itself. */
-  readTrace<R extends TraceRequest>(
+  async readTranscript<R extends TranscriptRequest>(
     id: string,
     request: R,
     signal?: AbortSignal,
-  ): Promise<TraceAnswers[R["type"]]> {
-    const saved = this.unavailable.get(id)?.state;
-    if (
-      saved &&
-      saved.model.provider !== CLAUDE_CODE_PROVIDER &&
-      saved.model.provider !== ANTIGRAVITY_PROVIDER &&
-      this.options.store.read(id)
-    ) {
-      return Promise.resolve(readNativeTrace(this.transcript(id), request));
+  ): Promise<TranscriptAnswers[R["type"]]> {
+    signal?.throwIfAborted();
+    if (this.unavailable.has(id) && this.options.store.read(id)) {
+      return answerTranscriptRequest(this.transcript(id).entries(), request);
     }
-    return this.requireRecord(id).runtime.readTrace(request, signal);
+    return this.requireRecord(id).runtime.readTranscript(request, signal);
   }
 
   async waitForAgents(ids: string[], signal?: AbortSignal): Promise<SubagentConversationState[]> {
@@ -628,8 +624,13 @@ export class AgentSupervisor {
    */
   async getLastResponse(id: string, signal?: AbortSignal): Promise<string | undefined> {
     const record = this.unavailable.get(id)?.state ?? this.requireRecord(id);
-    if (record.run.status !== "succeeded") return undefined;
-    return await this.readTrace(id, { type: "reply" }, signal);
+    const { run } = record;
+    if (run.status !== "succeeded") return undefined;
+    const reply = await this.readTranscript(id, { type: "reply" }, signal);
+    // An external read can race with the next turn writing to the same conversation.
+    if (record.run.revision !== run.revision)
+      throw new AgentRequestError("unavailable", "The agent started another turn during the read.");
+    return reply;
   }
 
   hasRuntime(id: string): boolean {
@@ -684,11 +685,7 @@ export class AgentSupervisor {
         if (!this.disposed)
           await this.finish(this.requireRecord(id), nativeOutcome(reason), reason);
       },
-      failure: (error) => {
-        if (this.disposed) return;
-        const record = this.requireRecord(id);
-        record.run = this.finishedRun(record, runtimeFailure(error));
-      },
+      failure: (error) => this.markUnavailable(id, error),
     });
   }
 
@@ -727,14 +724,26 @@ export class AgentSupervisor {
   }
 
   private startExternal(record: SubagentRecord & ExternalWorker, prompt: string): void {
-    record.completion = this.runExternal(record, prompt).catch((error) => {
-      if (this.disposed) return;
-      // Even the failure could not be saved. Do not start another run on top of it.
-      record.run = this.finishedRun(record, runtimeFailure(error));
-      this.unavailable.set(record.id, { state: this.toSnapshot(record), reason: String(error) });
-      this.records.delete(record.id);
-      record.runtime.dispose();
-    });
+    record.completion = this.runExternal(record, prompt).catch((error) =>
+      this.markUnavailable(record.id, error),
+    );
+  }
+
+  private async markUnavailable(id: string, error: unknown): Promise<void> {
+    if (this.disposed) return;
+    const record = this.requireRecord(id);
+    record.run = this.finishedRun(record, runtimeFailure(error));
+    const state = this.toSnapshot(record);
+    const reason = error instanceof Error ? error.message : String(error);
+    this.unavailable.set(id, { state, reason });
+    this.records.delete(id);
+    record.runtime.dispose();
+    try {
+      await this.emit({ type: "subagent_unavailable", state, reason });
+    } catch {
+      // The same sink that failed to save the run may also reject the live diagnostic.
+    }
+    if (record.notifyOnCompletion && !this.disposed) this.options.onCompletion(state);
   }
 
   private async runExternal(
@@ -977,9 +986,9 @@ export class ScopedAgentSupervisor {
     for (const id of ids) this.check(id);
     return this.supervisor.waitForAgents(ids, signal);
   }
-  readTrace<R extends TraceRequest>(id: string, request: R, signal?: AbortSignal) {
+  readTranscript<R extends TranscriptRequest>(id: string, request: R, signal?: AbortSignal) {
     this.check(id);
-    return this.supervisor.readTrace(id, request, signal);
+    return this.supervisor.readTranscript(id, request, signal);
   }
   getSnapshot(id: string) {
     this.check(id);

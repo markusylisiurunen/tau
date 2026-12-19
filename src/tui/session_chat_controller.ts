@@ -272,7 +272,7 @@ export class SessionChatController {
         if (change) this.onSessionChange(change);
         else {
           this.syncRenderedHistory();
-          this.hydrateRunningSnapshotState();
+          this.updateStreamingStateFromSnapshot(this.snapshot);
           this.syncProgramStatus();
         }
         for (const [agentId, reason] of Object.entries(snapshot.unavailable)) {
@@ -1540,10 +1540,13 @@ export class SessionChatController {
       );
     if (invalidatesSpeech) this.pendingAutoSpeak = undefined;
     if (resync) this.view.clearFooterNotice();
-    if (resync || current !== before) {
-      this.syncRenderedHistory(resync ? undefined : before);
+    if (resync || current !== before) this.syncRenderedHistory(resync ? undefined : before);
+    if (
+      resync ||
+      current !== before ||
+      previous.unavailable[current.id] !== this.snapshot.unavailable[current.id]
+    )
       this.updateStreamingStateFromSnapshot(this.snapshot);
-    }
     if (
       resync ||
       change.events.some((event) => "agentId" in event && event.agentId !== current.id)
@@ -1673,16 +1676,6 @@ export class SessionChatController {
     return viewId;
   }
 
-  private hydrateRunningSnapshotState(): void {
-    if (mainAgent(this.snapshot).lifecycle !== "running") {
-      return;
-    }
-
-    this.isStreaming = true;
-    this.startTurnTimer();
-    this.view.startWorkingIcon();
-  }
-
   private setProgramStatus(state: typeof this.programStatus): void {
     if (state === this.programStatus) return;
     this.programStatus = state;
@@ -1698,7 +1691,7 @@ export class SessionChatController {
       );
     }
     if (agent.lifecycle === "running") {
-      this.setProgramStatus("working");
+      this.setProgramStatus(this.snapshot.unavailable[agent.id] ? "error" : "working");
       return;
     }
     if (
@@ -1720,7 +1713,8 @@ export class SessionChatController {
 
   private updateStreamingStateFromSnapshot(snapshot: SessionProtocolSnapshot): void {
     if (mainAgent(snapshot).lifecycle === "running") {
-      this.startObservedSessionTurn();
+      if (snapshot.unavailable[snapshot.sessionId]) this.stopVisibleSessionTurn();
+      else this.startObservedSessionTurn();
       return;
     }
     this.finishObservedSessionTurn();
@@ -1729,13 +1723,15 @@ export class SessionChatController {
   private syncSubagentUi(): void {
     const { agents } = this.session.subagentActivities;
     this.view.reconcileSubagentUiSession(
-      workerRuns(this.snapshot).map((state) => {
-        const activity = agents[state.id];
-        return {
-          state,
-          activities: activity?.runRevision === state.run.revision ? activity.activities : [],
-        };
-      }),
+      workerRuns(this.snapshot)
+        .filter(({ id }) => !this.snapshot.unavailable[id])
+        .map((state) => {
+          const activity = agents[state.id];
+          return {
+            state,
+            activities: activity?.runRevision === state.run.revision ? activity.activities : [],
+          };
+        }),
     );
   }
 
@@ -2166,6 +2162,7 @@ export class SessionChatController {
   }
 
   private hasRunningCompactionOperation(snapshot: SessionProtocolSnapshot): boolean {
+    if (snapshot.unavailable[snapshot.sessionId]) return false;
     return Object.values(mainAgent(snapshot).operations).some(
       (operation) =>
         operation.status === "running" &&

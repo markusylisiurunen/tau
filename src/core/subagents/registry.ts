@@ -77,7 +77,7 @@ export function formatSubagentsForPrompt(persona: Persona): string {
     "",
     "You can start general-purpose subagents that work on independent tasks in the background. Start them only when the user or active instructions explicitly ask for delegation, because related work alone is no such request.",
     "",
-    'Start and manage subagents with `@tau/agents` in the `code` tool, and read its reference with `docs("@tau/agents")` from `@tau/core` first. It can send a subagent queued or steering input, interrupt it, and read selected parts of its conversation.',
+    'Start and manage subagents with `@tau/agents` in the `code` tool. Read its reference with `docs("@tau/agents")` from `@tau/core` first. Use `readResponse(id)` for the latest reply and `@tau/transcript` to check what a subagent did.',
     "",
     "Leave `notifyOnCompletion` at its default and check the value returned by `spawn`. Do independent work while subagents run. When `notifyOnCompletion` is true and only dependent work remains, end your turn. Tau starts a new turn if you are idle when the notification arrives. Read and verify the result then. When it is false, use `wait_for_agents` for results you need before ending your turn.",
     "",

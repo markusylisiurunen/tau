@@ -22,7 +22,8 @@ const WAIT_FOR_AGENTS_DESCRIPTION = [
   "Use only when completion notifications are off or the user explicitly asks you to wait within this turn.",
   "Wait until at least one of the requested subagents is idle, then return the state of every requested subagent.",
   "When a subagent's latest turn completed, the result also contains that turn's reply.",
-  "response_complete is false when the reply was shortened to fit the output budget. In code, @tau/agents reads the full reply with readResponse(id), and the messages and tool evidence of any turn, including a failed or interrupted one, with trace(id).",
+  "response_complete is false when the reply was shortened. Use readResponse(id) from @tau/agents in code for the full reply.",
+  "Use read({ agentId: id }) from @tau/transcript to inspect messages and tool results, even after a failed or interrupted turn.",
   "response: none means the completed turn ended without a reply, and response: unavailable gives the reason the reply could not be read.",
 ].join(" ");
 

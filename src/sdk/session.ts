@@ -556,8 +556,11 @@ class TauSdkSessionImpl implements TauSdkSession {
     const onAbort = () => idle.reject(signal.reason);
     signal.addEventListener("abort", onAbort, { once: true });
     const unsubscribe = this.subscribe((state) => {
+      if (this.pending) return;
       const agent = mainAgent(state);
-      if (!this.pending && agent.lifecycle === "idle") idle.resolve(agent.idleReason);
+      const unavailable = state.unavailable[agent.id];
+      if (agent.lifecycle === "idle") idle.resolve(agent.idleReason);
+      else if (unavailable) idle.reject(new TauSessionClientError(unavailable));
     });
     try {
       return await idle.promise;

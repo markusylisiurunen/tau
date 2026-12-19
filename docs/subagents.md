@@ -41,11 +41,11 @@ By default, a subagent uses its parent's model and reasoning. An agent can choos
 
 The nearest list replaces broader ones. Each entry is an exact `<provider>/<model>:<effort>` combination. Agents omit the model unless you or active instructions ask for one.
 
-Each native worker compacts independently and can read its own earlier windows with `@tau/transcript`. A subagent without an override uses its parent's compaction threshold. With an override, it uses the persona's `subagentAutoCompactThresholdTokens` entry for that model, or the model's default.
+Each native worker compacts independently. A subagent without an override uses its parent's compaction threshold. With an override, it uses the persona's `subagentAutoCompactThresholdTokens` entry for that model, or the model's default.
 
 ## Managing subagents
 
-Agents use `@tau/agents` inside [`code`](code-mode.md), and the `wait_for_agents` tool. With the package they start, steer, interrupt, and wait for subagents and read what they said and did. They read the reference with `docs("@tau/agents")` from `@tau/core`.
+In [code mode](code-mode.md), agents use `@tau/agents` to manage workers and read their latest replies. With `@tau/transcript` they can inspect their own messages and those of their descendants, including tool calls and results from failed or interrupted turns.
 
 ```js
 import { spawn } from "@tau/agents";

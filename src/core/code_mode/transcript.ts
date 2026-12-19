@@ -1,104 +1,53 @@
 import { z } from "zod";
-import { codeModeError } from "../../code_mode/errors.js";
-import { type Transcript, type TranscriptItem, transcriptMessage } from "../session/transcript.js";
+import type { Transcript } from "../session/transcript.js";
+import { answerTranscriptRequest, type TranscriptRequest } from "../session/transcript_query.js";
+import type { ScopedAgentSupervisor } from "../subagents/agent_supervisor.js";
+import { AgentRequestError } from "../subagents/errors.js";
 import { definePackage, method } from "./package.js";
 
 const idSchema = z.string().min(1);
-const pageSchema = z
-  .strictObject({
+const target = z.strictObject({ agentId: z.string().min(1).max(256).optional() });
+const entryArgs = z.tuple([idSchema, target.optional()]);
+const pageSchema = target
+  .extend({
     before: idSchema.optional(),
     after: idSchema.optional(),
+    roles: z
+      .array(z.enum(["user", "system", "assistant", "toolResult"]))
+      .max(4)
+      .optional(),
+    toolName: z.string().min(1).max(256).optional(),
     limit: z.int().min(1).max(50).optional(),
   })
   .refine((value) => !value.before || !value.after, "pass before or after, not both");
-const chunkSize = 64 * 1024;
 
-function position(transcript: Transcript, id: string) {
-  const index = transcript.positions.get(id);
-  if (index === undefined)
-    throw codeModeError("unknown_entry", "No such entry in this conversation.");
-  return index;
-}
+export function createTranscriptPackage(
+  transcript: () => Transcript,
+  supervisor?: ScopedAgentSupervisor,
+) {
+  function query(agentId: string | undefined, request: TranscriptRequest, signal: AbortSignal) {
+    if (agentId === undefined) return answerTranscriptRequest(transcript().entries(), request);
+    if (!supervisor)
+      throw new AgentRequestError("unknown_agent", `Unknown subagent ID: ${agentId}`);
+    return supervisor.readTranscript(agentId, request, signal);
+  }
 
-function entry(item: TranscriptItem) {
-  return { id: item.id, epoch: item.epoch, ...transcriptMessage(item.message) };
-}
-
-function preview(content: ReturnType<typeof transcriptMessage>["content"]) {
-  const text =
-    typeof content === "string"
-      ? content
-      : content
-          .map((block) => {
-            if (block.type === "text") return block.text;
-            if (block.type === "image") return `[${block.mimeType}]`;
-            return `${block.name}(${JSON.stringify(block.arguments)})`;
-          })
-          .join("\n");
-  return text.slice(0, 1024).toWellFormed();
-}
-
-export function createTranscriptPackage(transcript: () => Transcript) {
   return definePackage(
     "transcript",
-    "Read your own model-visible conversation by ID or page across context windows, including earlier handoffs.",
+    "Read your conversation or a descendant's, including tool calls, results and earlier context windows.",
     {
-      read: method(z.tuple([pageSchema.optional()]), async ([options], { signal }) => {
-        const { before, after, limit = 20 } = options ?? {};
-        const log = transcript();
-        const end = before ? position(log, before) : log.items.length;
-        const start = after ? position(log, after) + 1 : Math.max(0, end - limit);
-        const items = log.items.slice(start, Math.min(end, start + limit));
-        const entries = [];
-        for (const item of items) {
-          signal.throwIfAborted();
-          const value = entry(item);
-          const text = JSON.stringify(value);
-          entries.push(
-            Buffer.byteLength(text) <= 4096
-              ? value
-              : {
-                  id: item.id,
-                  epoch: item.epoch,
-                  role: item.message.role,
-                  preview: preview(value.content),
-                  truncated: true,
-                },
-          );
-        }
-        return {
-          entries,
-          hasEarlier: start > 0,
-          hasLater: start + items.length < log.items.length,
-        };
+      read: method(z.tuple([pageSchema.optional()]), ([input], { signal }) => {
+        const { agentId, ...options } = input ?? {};
+        return query(agentId, { type: "read", options }, signal);
       }),
-      get: method(
-        z.tuple([
-          idSchema,
-          z.strictObject({ cursor: z.string().min(1).max(4096).optional() }).optional(),
-        ]),
-        async ([id, options]) => {
-          const log = transcript();
-          const value = entry(log.items[position(log, id)]!);
-          const json = JSON.stringify(value);
-          const cursor = options?.cursor;
-          if (!cursor && json.length <= chunkSize) return value;
-          const offset = cursor ? Number(cursor.slice(cursor.lastIndexOf(":") + 1)) : 0;
-          if (
-            cursor &&
-            (cursor !== `${id}:${offset}` ||
-              !Number.isSafeInteger(offset) ||
-              offset <= 0 ||
-              offset >= json.length)
-          )
-            throw codeModeError("invalid_cursor", "Invalid entry cursor.");
-          let end = Math.min(json.length, offset + chunkSize);
-          if (end < json.length && /[\uD800-\uDBFF]/.test(json[end - 1]!)) end--;
-          return {
-            json: json.slice(offset, end),
-            ...(end < json.length ? { nextCursor: `${id}:${end}` } : {}),
-          };
-        },
+      get: method(entryArgs, ([id, options], { signal }) =>
+        query(options?.agentId, { type: "get", id }, signal),
+      ),
+      readContent: method(entryArgs, ([id, options], { signal }) =>
+        query(options?.agentId, { type: "readContent", id }, signal),
+      ),
+      readText: method(entryArgs, ([id, options], { signal }) =>
+        query(options?.agentId, { type: "readText", id }, signal),
       ),
     },
   );

@@ -328,19 +328,6 @@ export function tokens(text) {
   return Math.ceil(byteLength(text) / 6);
 }
 
-// Cut text to at most `maxTokens` tokens, marking the cut.
-export function truncateTokens(text, maxTokens) {
-  const maxBytes = maxTokens * 6;
-  let bytes = 0;
-  let end = 0;
-  for (const char of text) {
-    bytes += byteLength(char);
-    if (bytes > maxBytes) return `${text.slice(0, end)} [cut]`;
-    end += char.length;
-  }
-  return text;
-}
-
 export function ensure(condition, message) {
   if (!condition) throw new Error(message);
 }

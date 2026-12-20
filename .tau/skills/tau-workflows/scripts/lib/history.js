@@ -1,17 +1,9 @@
 // Shared selection, reading, screening, and classification for the history
 // workflows.
 
-import { docs } from "@tau/core";
 import * as history from "@tau/history";
 import { decisions } from "@tau/models";
-import {
-  bash,
-  ensure,
-  inParallel,
-  logStart,
-  tokens,
-  truncateTokens,
-} from "./workflow.js";
+import { bash, ensure, inParallel, logStart, tokens } from "./workflow.js";
 
 const DECISION_MODEL = "typesafe/jev-1.16";
 
@@ -19,13 +11,16 @@ const DECISION_MODEL = "typesafe/jev-1.16";
 const MAX_TAIL_TOKENS = 8192;
 const MAX_SCREEN_BATCH_TOKENS = 65_536;
 const CHUNK_TOKENS = 65_536;
-const MAX_ENTRY_TOKENS = 32_768;
-const MAX_TOOL_ARGUMENTS_TOKENS = 64;
-const MAX_TOOL_RESULT_TOKENS = 128;
+const FORMAT = {
+  timestamps: true,
+  maxMessageTokens: 32_768,
+  maxToolArgumentsTokens: 64,
+  maxToolResultTokens: 128,
+};
 
-// For 512 summarized candidates, one tail page, one full page, their waits,
-// and one classification each use at most 2,560 calls before selection and
-// batch screening. Count extra pages and chunks against the job's 4,096 calls.
+// One tail and one transcript page per candidate can take seven calls:
+// two reads, two waits, format, chunk and classification. Count extra pages
+// and chunks against the job's 4,096 calls too.
 // Background jobs have no time limit. Leave room for setup and the final agent.
 const MAX_SESSIONS = 512;
 const HISTORY_AND_MODEL_CALLS = 4096 - 64;
@@ -277,25 +272,34 @@ async function* readEntries(sessionId, options = {}) {
 async function readTranscript(sessionId) {
   const entries = [];
   for await (const page of readEntries(sessionId)) {
-    entries.push(...page.map(formatEntry));
+    entries.push(...page);
   }
-  return entries;
+  reserveCalls(1);
+  const [window] = await history.chunk(entries, {
+    ...FORMAT,
+    maxTokens: CHUNK_TOKENS,
+  });
+  if (!window) return [];
+  return window.chunks.map(({ firstIndex, lastIndex, text }) => ({
+    from: window.entryIds[firstIndex],
+    to: window.entryIds[lastIndex],
+    text,
+  }));
 }
 
-// The entries after a session's summary as tail entries, or null when they
-// are longer than MAX_TAIL_TOKENS.
+// Stop reading as soon as the tail is too long to screen. Format the
+// accumulated entries together so numbering continues across pages.
 async function readTail(session) {
-  const tail = [];
-  let size = 0;
+  const entries = [];
+  let tail = "";
   for await (const page of readEntries(session.sessionId, {
     afterEntryId: session.digest.updatedThroughEntryId,
   })) {
-    for (const entry of page) {
-      const item = tailEntry(entry);
-      size += tokens(JSON.stringify(item));
-      if (size > MAX_TAIL_TOKENS) return null;
-      tail.push(item);
-    }
+    entries.push(...page);
+    reserveCalls(1);
+    const [window] = await history.format(entries, FORMAT);
+    tail = window?.text ?? "";
+    if (tokens(JSON.stringify(tail)) > MAX_TAIL_TOKENS) return null;
   }
   return tail;
 }
@@ -308,7 +312,7 @@ export async function readSessions(run, sessions) {
     sessions,
     async (session) => {
       try {
-        return { session, entries: await readTranscript(session.sessionId) };
+        return { session, chunks: await readTranscript(session.sessionId) };
       } catch (error) {
         if (error instanceof HistoryWorkflowError) throw error;
         return null;
@@ -331,85 +335,29 @@ export async function readSessions(run, sessions) {
   return read;
 }
 
-function formatEntry(entry) {
-  const time = new Date(entry.timestamp).toISOString().slice(0, 16);
-  if (entry.type === "tool") {
-    return {
-      id: entry.id,
-      text: `\n[${time} tool ${entry.name}, ${entry.outcome}, id=${entry.id}]\n${toolArguments(entry)}\n${toolResult(entry)}\n`,
-    };
-  }
-  return {
-    id: entry.id,
-    text: `\n[${time} ${entry.type}, id=${entry.id}]\n${truncateTokens(messageText(entry), MAX_ENTRY_TOKENS)}\n`,
-  };
-}
-
-// A tail entry for screening, with only the fields Jev needs and the same
-// cuts as transcript chunks.
-function tailEntry(entry) {
-  if (entry.type === "tool") {
-    return {
-      type: "tool",
-      name: entry.name,
-      outcome: entry.outcome,
-      arguments: toolArguments(entry),
-      result: toolResult(entry),
-    };
-  }
-  return {
-    type: entry.type,
-    text: truncateTokens(messageText(entry), MAX_ENTRY_TOKENS),
-  };
-}
-
-function toolArguments(entry) {
-  return truncateTokens(
-    JSON.stringify(entry.arguments) ?? "",
-    MAX_TOOL_ARGUMENTS_TOKENS,
-  );
-}
-
-function toolResult(entry) {
-  return truncateTokens(
-    JSON.stringify(entry.result) ?? "",
-    MAX_TOOL_RESULT_TOKENS,
-  );
-}
-
-// A message's text, with images as placeholders.
-function messageText(entry) {
-  return typeof entry.content === "string"
-    ? entry.content
-    : entry.content
-        .map((part) => (part.type === "text" ? part.text : "[image]"))
-        .join("\n");
-}
-
 // ── Screening ───────────────────────────────────────────────────────────
 
 // Screen summaries and unsummarized tails in batches. A summary that covers
 // the session's last entry has no tail to read. Sessions without a usable
 // summary, and sessions in a failed batch, pass through.
 export async function screen(run, sessions, { state, question }) {
+  ensure(
+    typeof history.format === "function" && typeof history.chunk === "function",
+    "Upgrade Tau before searching: @tau/history must support format and chunk.",
+  );
   const tailStarted = Date.now();
   const before = pages;
   const anchored = sessions.filter(
     (s) => s.digest?.summary && s.digest.updatedThroughEntryId,
   ).length;
   logStart("tails", "@tau/history", `${anchored} summarized sessions`);
-  if (anchored)
-    ensure(
-      (await docs("@tau/history")).includes("afterEntryId"),
-      "Upgrade Tau before screening: @tau/history.read must support afterEntryId.",
-    );
   const reads = await inParallel(
     sessions,
     async (session) => {
       if (!session.digest?.summary || !session.digest.updatedThroughEntryId)
         return { session, tail: null };
       if (session.digest.updatedThroughEntryId === session.lastEntryId)
-        return { session, tail: [], current: true };
+        return { session, tail: "", current: true };
       try {
         return { session, tail: await readTail(session) };
       } catch (error) {
@@ -517,8 +465,8 @@ function batches(items) {
 // Classify transcript chunks, and select a session when any chunk passes.
 export async function classify(run, sessions, { state, question }) {
   const started = Date.now();
-  const chunks = sessions.flatMap(({ session, entries }) =>
-    split(entries).map((chunk) => ({ session, ...chunk })),
+  const chunks = sessions.flatMap(({ session, chunks }) =>
+    chunks.map((chunk) => ({ session, ...chunk })),
   );
   logStart(
     "classify",
@@ -585,21 +533,4 @@ export async function classify(run, sessions, { state, question }) {
     ].join("\n"),
   );
   return result;
-}
-
-// Split a transcript into chunks of whole entries.
-function split(entries) {
-  const chunks = [];
-  let chunk = null;
-  for (const entry of entries) {
-    const size = tokens(entry.text);
-    if (!chunk || chunk.tokens + size > CHUNK_TOKENS) {
-      chunk = { from: entry.id, to: entry.id, text: "", tokens: 0 };
-      chunks.push(chunk);
-    }
-    chunk.to = entry.id;
-    chunk.text += entry.text;
-    chunk.tokens += size;
-  }
-  return chunks.map(({ from, to, text }) => ({ from, to, text }));
 }

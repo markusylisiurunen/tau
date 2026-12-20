@@ -3,13 +3,24 @@ name: "tau-workflows"
 description: "Run reusable JavaScript workflows through Tau's code tool: `find-sessions` finds past sessions, `answer-from-history` answers questions from them, `review` reviews committed changes, `gather-context` collects the conversations behind them, `improve` improves their design, `review-and-improve` combines code review and improvement, `prune` removes what they add that does not earn its place, `rewrite` rewrites text for its readers, and `explain` explains a change in a Markdown file or an Artifacts document and keeps it up to date. Use only when the user explicitly names this skill or active repository or skill instructions explicitly require it; do not activate merely because a task is related. Trigger: explicit."
 ---
 
-Each workflow is a script in `scripts/`. Its header comment lists its steps, and its prompts show what each agent is asked to do. Read the script when you need more detail than this file gives.
+## Run a workflow
 
-Run a script as a background code job, with its absolute path as `file` and its inputs in `input`. The script collects its workers' results and suppresses their completion notifications. Wait with `wait_for_code_jobs` at its maximum timeout of `300000` milliseconds, and repeat until the job finishes. A wait timeout leaves the job running. A foreground program can time out while its agents keep working.
+Start the script as a background code job with its absolute path in `file`, its arguments in `input`, and `notifyOnCompletion: true`. The script collects its workers' replies. Wait for the job itself, not individual workers.
 
-The output is a timestamped log, with each step's duration, cost, running total, and key results such as finding titles, followed by any warnings and the final result. It is normally enough. Each step's prompt and results are also saved in the run folder printed at the start. Read them only when the output is not enough, or to continue after a failure, because rerunning a script starts from the beginning. Tau does not recover the code job or its log after a restart. Subagents whose conversations are still available come back idle under the same IDs when the parent session reopens. A turn cut off by the restart ends as interrupted.
+When you need the result to continue, end your turn. Tau wakes you when the job succeeds or fails. Use `read_code_job` to read the warnings and result.
 
-The workflows start subagents and call models, so they fail when your instructions list either as unavailable. Each script fixes the models it uses, and the workflows that work on committed changes share theirs by role in `scripts/lib/review.js`. The subagent launch allowlist must include them. A failed model call fails the step, and no other model is tried.
+If notifications are unavailable or the user asks you to wait within the turn, omit `notifyOnCompletion` at launch. Call `wait_for_code_jobs` with `timeout: 300000` until the job finishes. A timeout ends only the wait.
+
+The workflows need subagents and model calls. Check the script for its steps, prompts and required models. The workflows that review or improve changes share model settings in `scripts/lib/review.js`. If a model is unavailable, the workflow won't substitute another.
+
+## Recover an interrupted workflow
+
+Rerunning a script starts it from the beginning. Before retrying, check the working tree for partial edits and the run folder printed at startup for saved prompts and results.
+
+A Tau restart loses the job, its log and any pending notification. Restored workers keep their IDs. If you lost the ID, use `list()` from `@tau/agents` and match the working directory and title. Workers keep their original step titles: look for `write` during Rewrite's `revise` step and `study` during Prune's `prune` step.
+
+- For a completed turn, use `readResponse(id)` from `@tau/agents` to get the reply.
+- If the turn failed or was interrupted, use `read({ agentId })` from `@tau/transcript` to see how far it got. You can also use the transcript to distinguish workers with the same title before sending a follow-up.
 
 ## Search past sessions
 
@@ -55,7 +66,7 @@ For workflows that take `context`, the agents read the diff and the repository t
 - `Read issue #123 for context. We chose to drop the v1 config format, so code that reads it can go.`
 - `This is the first version of the setup guide, for people who have never used the CLI.`
 
-Review requires authorization to delegate, Explain to delegate and write its output, and the other workflows to delegate and edit. Edits are left uncommitted. If a workflow is interrupted, inspect the printed agent IDs, the run folder, and the working tree before retrying. If Tau restored a subagent, use its printed ID to read its trace or send it a follow-up.
+All of these workflows require permission to delegate. `explain` also needs permission to write its output. `improve`, `review-and-improve`, `prune` and `rewrite` need permission to edit the working tree. They leave edits uncommitted.
 
 ### Review and improve
 
@@ -95,7 +106,7 @@ For example, any of the three:
 
 `scripts/gather-context.js` collects the conversations behind a commit range, the same step Review, Improve, and Review and Improve run with `gatherContext`. The range can be a pull request, an unpublished branch, or a single local commit. A Sol agent starts from the commits, selects the pull request and the issues behind the change, and searches Tau history for sessions where the user shaped the change. It looks only at the user's Tau terminal, Claude Code, and Telegram assistant sessions in a short window around the commits. A helper screens them by summary and tail with Jev and classifies the remaining transcripts in chunks. Changes with no decisions behind them, such as dependency upgrades, skip the history search. The log shows each search with its window, its cost, and how many sessions matched the filters, passed screening, and passed classification.
 
-The workflow exports the selected discussions and sessions as numbered entries in time order. It writes `manifest.md` with sources in start-time order, their active dates in UTC, why each was included, and any gaps.
+Start with `manifest.md` to see which sources the workflow selected, why it included them and what it missed. Each export numbers entries in chronological order. In session files, the first two columns are the entry number and Unix time in milliseconds. A tool call and its result share an entry number. If `…` hides a detail you need, read that entry in the original session.
 
 It takes `base`, `head`, and `workingDirectory`. The request must authorize history access and delegation.
 

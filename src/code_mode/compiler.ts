@@ -14,9 +14,11 @@ export async function compileProgram(
   code: string,
   sources: CodeModeSources | undefined,
   packageExports: ReadonlyMap<string, string[]>,
-  signal: AbortSignal,
+  caller: AbortSignal,
 ): Promise<string> {
-  signal.throwIfAborted();
+  caller.throwIfAborted();
+  const controller = new AbortController();
+  const signal = AbortSignal.any([caller, controller.signal]);
   const generation = serviceGeneration;
   const aborted = Promise.withResolvers<never>();
   let build: BuildContext<{ write: false }> | undefined;
@@ -38,7 +40,7 @@ export async function compileProgram(
         platform: "neutral",
         define: { "import.meta": "{}", require: "undefined" },
         logLevel: "silent",
-        plugins: [modules(code, sources, packageExports, signal, aborted.promise)],
+        plugins: [modules(code, sources, packageExports, signal, aborted.promise, controller)],
       });
       signal.throwIfAborted();
       const { outputFiles } = await build.rebuild();
@@ -65,7 +67,7 @@ export async function compileProgram(
   try {
     return await Promise.race([bundle(), aborted.promise]);
   } finally {
-    signal.removeEventListener("abort", cancel);
+    controller.abort();
   }
 }
 
@@ -76,7 +78,15 @@ function modules(
   packageExports: ReadonlyMap<string, string[]>,
   signal: AbortSignal,
   aborted: Promise<never>,
+  controller: AbortController,
 ): Plugin {
+  // esbuild can keep resolving imports after cancellation. Discard them without
+  // accumulating diagnostics for a bundle that will never run.
+  const discard = { external: true };
+  const invalidImport = (message: string) => {
+    controller.abort(new Error(message));
+    return discard;
+  };
   const entry = sources?.entryPath ?? "<inline>";
   let files = 0;
   let bytes = 0;
@@ -98,9 +108,10 @@ function modules(
     name: "tau-modules",
     setup(builder) {
       builder.onResolve({ filter: /.*/ }, ({ path, importer, kind, with: attributes }) => {
+        if (signal.aborted) return discard;
         if (kind === "entry-point") return { path: WRAPPER, namespace: "tau-entry" };
         if (kind !== "import-statement" || Object.keys(attributes).length > 0) {
-          throw new Error("Code Mode supports static JavaScript imports without attributes");
+          return invalidImport("Code Mode supports static JavaScript imports without attributes");
         }
         if (importer === WRAPPER) return { path: entry, namespace: "tau-source" };
         if (packageExports.has(path)) return { path, namespace: "tau-package" };
@@ -117,7 +128,7 @@ function modules(
             namespace: "tau-source",
           };
         }
-        throw new Error(`Unavailable Code Mode module: ${path}`);
+        return invalidImport(`Unavailable Code Mode module: ${path}`);
       });
       builder.onLoad({ filter: /.*/, namespace: "tau-entry" }, () => ({
         contents: `import ${JSON.stringify(entry)};`,

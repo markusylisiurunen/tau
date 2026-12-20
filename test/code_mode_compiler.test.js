@@ -58,3 +58,33 @@ it.each(["cancelled", "timed-out"])("isolates a %s build with a blocked import",
     vi.useRealTimers();
   }
 });
+
+it("stops pending and queued reads when the compiler dies", async () => {
+  const started = Promise.withResolvers();
+  const source = Promise.withResolvers();
+  const read = vi.fn((_path, signal) => {
+    started.resolve(signal);
+    return source.promise;
+  });
+  const run = runTauCodeMode({
+    code: 'import "./a.js"; import "./b.js"; import "./c.js";',
+    packages: [],
+    sources: { cwd: "/workspace", read },
+    timeoutMs: 10_000,
+  });
+  try {
+    const signal = await started.promise;
+    const pid = execFileSync("pgrep", ["-P", String(process.pid), "-x", "esbuild"], {
+      encoding: "utf8",
+    });
+    process.kill(Number(pid), "SIGKILL");
+    expect((await run).status).toBe("failed");
+    expect(signal.aborted).toBe(true);
+  } finally {
+    source.resolve("export {};");
+  }
+  expect((await runTauCodeMode({ packages: [], code: "1", timeoutMs: 10_000 })).status).toBe(
+    "succeeded",
+  );
+  expect(read).toHaveBeenCalledOnce();
+});

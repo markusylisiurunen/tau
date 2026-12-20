@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { AVAILABLE, unavailable } from "../dist/core/agent/capabilities.js";
+import { createHistoryPackage } from "../dist/core/code_mode/history.js";
 import { createModelsPackage } from "../dist/core/code_mode/models.js";
 import { createTranscriptPackage } from "../dist/core/code_mode/transcript.js";
 import { Transcript } from "../dist/core/session/transcript.js";
@@ -14,7 +15,7 @@ it("exposes saved message blocks across windows and keeps hidden user instructio
     content: formatTauUserText({ text: "", hiddenSystemMessages: ["worker finished"] }),
     timestamp: 1,
   };
-  const result = "🙂".repeat(80000);
+  const result = `start${"🙂".repeat(80000)}end`;
   const transcript = Transcript.fromWindows(
     [
       [
@@ -36,12 +37,12 @@ it("exposes saved message blocks across windows and keeps hidden user instructio
             timestamp: 2,
             content: [
               { type: "thinking", thinking: "private" },
-              { type: "text", text: "ok", textSignature: "private" },
+              { type: "text", text: "okay", textSignature: "private" },
               {
                 type: "toolCall",
                 id: "call",
                 name: "inspect",
-                arguments: { key: "input" },
+                arguments: { key: `start${"x".repeat(2500)}end` },
                 thoughtSignature: "private",
               },
               { type: "text", text: "\nnow" },
@@ -80,6 +81,40 @@ it("exposes saved message blocks across windows and keeps hidden user instructio
   await expect(api.chapters([{ model: "openai/gpt-6-luna" }], context)).rejects.toMatchObject({
     code: "unavailable",
   });
+  const all = transcript.entries();
+  const [first, second] = await api.format([all], context);
+  expect(first.entryIds[4]).toBe("result");
+  expect(first.callIds).toEqual({ c1: "call" });
+  expect(second.entryIds[1]).toBe("summary");
+  const rows = first.text.split("\n").map((line) => line.split("\t"));
+  expect(rows[0]).toEqual(["1", "user", JSON.stringify(user.content)]);
+  expect(rows[3]).toEqual([
+    "3",
+    "tool_call",
+    "c1",
+    "inspect",
+    expect.stringMatching(/startx+…x+end/),
+  ]);
+  expect(rows[5]).toEqual([
+    "4",
+    "tool_result",
+    "c1",
+    "succeeded",
+    expect.stringMatching(/^"start🙂+…🙂+end"$/u),
+  ]);
+  expect(first.text).not.toContain("private");
+  const [group] = await api.chunk([all, { maxTokens: 1 }], context);
+  expect(group.chunks.map((c) => c.text).join("\n")).toBe(first.text);
+  expect(group.chunks).toHaveLength(4);
+  const [short] = await api.format(
+    [[all[2]], { timestamps: true, maxMessageTokens: 1, maxToolArgumentsTokens: 1 }],
+    context,
+  );
+  expect(short.text.split("\n")).toEqual([
+    '3\t2\tassistant\t"o…"',
+    '3\t2\ttool_call\tc1\tinspect\t{…"}',
+    '3\t2\tassistant\t"ow"',
+  ]);
   const page = await api.read([], context);
   expect(page.entries.map(({ id, epoch }) => [id, epoch])).toEqual([
     ["user", 1],
@@ -109,7 +144,7 @@ it("exposes saved message blocks across windows and keeps hidden user instructio
     truncated: true,
     preview: expect.any(String),
   });
-  await expect(api.readText(["response"], context)).resolves.toBe("ok\nnow");
+  await expect(api.readText(["response"], context)).resolves.toBe("okay\nnow");
   await expect(api.readText(["result"], context)).resolves.toBe(result);
   await expect(api.readContent(["result"], context)).resolves.toEqual([
     { type: "text", text: result },
@@ -189,25 +224,40 @@ it("inlines small nontext blocks and measures the entire entry in UTF-8 bytes", 
 
 it("locates evidence across windows and opens the corresponding chapter by position", async () => {
   const user = (id, text) => ({ id, message: { role: "user", timestamp: 1, content: text } });
+  const long = "x".repeat(100000);
   const transcript = Transcript.fromWindows(
     [
-      [user("a", "review"), user("b", `${"x".repeat(80000)}push`), user("c", "yes")],
+      [
+        user("a", long),
+        user("b", `${long}push`),
+        ...Array.from({ length: 5 }, (_, i) => user(`context-${i}`, long)),
+        user("more", long),
+        user("yes", "yes"),
+      ],
       [user("d", "wait")],
     ],
     {},
   );
-  const decisions = { model: "openai/gpt-6-luna-decisions" };
-  const chat = { model: "openai/gpt-6-luna", reasoning: "medium" };
+  const decisions = { model: "typesafe/jev-1.16" };
+  const chat = { model: "google/gemini-helium", reasoning: "low" };
   let starts = [1, 2];
   let batches = 0;
   const fetchImpl = async (_, { body }) => {
     const request = JSON.parse(body);
     if (request.questions) {
       batches++;
-      const { messages } = JSON.parse(request.state);
+      const [header, ...lines] = request.state.split("\n");
+      expect(JSON.parse(header).question).toBe("Did the user approve pushing?");
+      const messages = lines.map((line) => {
+        const [index, role, text] = line.split("\t");
+        expect(role).toBe("user");
+        return { index: Number(index), text: JSON.parse(text) };
+      });
+      if (messages.some((row) => row.text === "wait")) expect(messages).toHaveLength(1);
+      if (request.questions.m7) expect(messages.map((row) => row.index)).toContain(6);
       const answers = {};
       for (const key of Object.keys(request.questions)) {
-        const { text } = messages.find((row) => row.key === key);
+        const { text } = messages.find((row) => `m${row.index}` === key);
         answers[key] = {
           type: "noul",
           noul: text.endsWith("push") ? 0.8 : text === "wait" ? 0.99 : 0.1,
@@ -220,10 +270,17 @@ it("locates evidence across windows and opens the corresponding chapter by posit
       });
     }
     expect(request.reasoning.effort).toBe(chat.reasoning);
-    const rows = JSON.parse(request.messages.at(-1).content[0].text);
-    expect(rows.map((row) => row.index)).toEqual([1, 2, 3]);
+    const lines = request.messages.at(-1).content[0].text.split("\n");
+    const previous = lines[0].startsWith("{")
+      ? JSON.parse(lines.shift()).previousChapter
+      : undefined;
+    const indices = lines.map((line) => Number(line.split("\t")[0]));
+    if (previous) {
+      expect(previous.firstIndex).toBe(2);
+      expect(indices).toEqual([8, 9]);
+    } else expect(indices).toEqual([1, 2, 3, 4, 5, 6, 7]);
     const content = JSON.stringify({
-      chapters: starts.map((firstIndex) => ({
+      chapters: (previous ? [2, 9] : starts).map((firstIndex) => ({
         firstIndex,
         title: "Review",
         points: ["Check approval"],
@@ -244,7 +301,7 @@ it("locates evidence across windows and opens the corresponding chapter by posit
   const result = await api.search(["Did the user approve pushing?", decisions], context);
   expect(result.matches).toMatchObject([
     { entry: { id: "d", epoch: 2, index: 1, total: 1 }, relevance: 0.99 },
-    { entry: { id: "b", epoch: 1, index: 2, total: 3, truncated: true }, relevance: 0.8 },
+    { entry: { id: "b", epoch: 1, index: 2, total: 9, truncated: true }, relevance: 0.8 },
   ]);
   expect(result.usage).toEqual({ inputTokens: 10 * batches, outputTokens: batches });
   const { chapters } = await api.chapters(
@@ -253,11 +310,73 @@ it("locates evidence across windows and opens the corresponding chapter by posit
   );
   expect(chapters).toMatchObject([
     { firstId: "a", lastId: "a", firstIndex: 1, lastIndex: 1 },
-    { firstId: "b", lastId: "c", firstIndex: 2, lastIndex: 3, epoch: 1, total: 3 },
+    { firstId: "b", lastId: "more", firstIndex: 2, lastIndex: 8, epoch: 1, total: 9 },
+    { firstId: "yes", lastId: "yes", firstIndex: 9, lastIndex: 9 },
   ]);
   const { epoch, firstIndex, lastIndex } = chapters[1];
   const page = await api.read([{ epoch, from: firstIndex, to: lastIndex }], context);
-  expect(page.entries.map((entry) => entry.id)).toEqual(["b", "c"]);
+  expect(page.entries.map((entry) => entry.id)).toEqual(
+    transcript.items.slice(1, 8).map((item) => item.id),
+  );
   starts = [1, 2, 2];
   await expect(api.chapters([{ ...chat, epoch }], context)).rejects.toThrow();
+});
+
+it("limits concurrent search batches and cancels outstanding calls on failure", async () => {
+  const entries = Array.from({ length: 801 }, (_, i) => ({
+    id: String(i),
+    message: { role: "user", timestamp: i, content: "test" },
+  }));
+  const transcript = Transcript.fromWindows([entries], {});
+  const error = new Error("provider error");
+  let started = 0;
+  let cancelled = 0;
+  const { api } = createTranscriptPackage(() => transcript, {
+    availability: AVAILABLE,
+    async decisions(_, __, signal) {
+      if (++started === 1) throw error;
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      cancelled++;
+      signal.throwIfAborted();
+    },
+  });
+  await expect(
+    api.search(["test", { model: "openai/gpt-6-luna-decisions" }], context),
+  ).rejects.toBe(error);
+  expect(started).toBe(4);
+  expect(cancelled).toBe(3);
+});
+
+it("keeps history calls and results together and resolves the same references in overlapping chunks", async () => {
+  const { api } = createHistoryPackage({});
+  const entries = Array.from({ length: 6 }, (_, i) => ({
+    id: `id${i}`,
+    sourceIds: [],
+    timestamp: i,
+    type: "tool",
+    name: "bash",
+    arguments: { command: "ls" },
+    outcome: "succeeded",
+    result: [{ type: "text", text: "a\nb" }],
+  }));
+  const [full] = await api.format([entries], context);
+  expect(full.text.split("\n").slice(0, 2)).toEqual([
+    '1\ttool_call\tc1\tbash\t{"command":"ls"}',
+    '1\ttool_result\tc1\tsucceeded\t"a\\nb"',
+  ]);
+  const maxTokens = Math.ceil(Buffer.byteLength(full.text.split("\n").slice(0, 6).join("\n")) / 6);
+  const [{ epoch, chunks, entryIds, callIds }] = await api.chunk(
+    [entries, { maxTokens, overlap: 1 }],
+    context,
+  );
+  expect(epoch).toBe(1);
+  expect(entryIds[3]).toBe(callIds.c3);
+  expect(chunks[1]).toMatchObject({
+    firstIndex: 3,
+    lastIndex: 3,
+    contextFirstIndex: 2,
+    contextLastIndex: 4,
+  });
+  expect(chunks.every((c) => c.estimatedTokens <= maxTokens)).toBe(true);
+  expect(chunks[1].text).toBe(full.text.split("\n").slice(2, 8).join("\n"));
 });

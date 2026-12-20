@@ -1,6 +1,8 @@
 import { z } from "zod";
+import { historyEntrySchema } from "../history/schema.js";
 import type { HistoryQuery } from "../history/types.js";
 import { type CodeModePackage, definePackage, method } from "./package.js";
+import { formattingMethods } from "./transcript_format.js";
 
 const description = "Search and read the transcripts of past Tau sessions.";
 
@@ -57,6 +59,7 @@ const readInputSchema = z
 
 export function createHistoryPackage(history: HistoryQuery): CodeModePackage {
   return definePackage("history", description, {
+    ...formattingMethods(historyEntrySchema),
     search: method(z.tuple([searchInputSchema.optional()]), ([options], { signal }) =>
       history.search(options ?? searchInputSchema.parse({}), signal),
     ),

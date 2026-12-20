@@ -1,28 +1,45 @@
 import type { JsonValue } from "@earendil-works/pi-ai";
+import { z } from "zod";
 import { AgentRequestError } from "../subagents/errors.js";
 
-export type TranscriptBlock =
-  | { type: "text"; text: string }
-  | { type: "image"; mimeType: string; data: string }
-  | { type: "json"; value: JsonValue }
-  | { type: "unavailable"; reason: string }
-  | { type: "toolCall"; id: string; name?: string; arguments: JsonValue };
-
-type TranscriptMetadata = { id: string; timestamp?: number } & (
-  | { role: "user" }
-  | { role: "system" }
-  | { role: "assistant"; stopReason?: string }
-  | {
-      role: "toolResult";
-      toolCallId: string;
-      toolName?: string;
-      outcome: "succeeded" | "failed" | "blocked" | "cancelled";
-      cancellation?: "notStarted" | "mayHaveRun";
-    }
-);
-
+const jsonValue: z.ZodType<JsonValue> = z.json();
+const blockSchema = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("text"), text: z.string() }),
+  z.strictObject({ type: z.literal("image"), mimeType: z.string(), data: z.string() }),
+  z.strictObject({ type: z.literal("json"), value: jsonValue }),
+  z.strictObject({ type: z.literal("unavailable"), reason: z.string() }),
+  z.strictObject({
+    type: z.literal("toolCall"),
+    id: z.string(),
+    name: z.string().optional(),
+    arguments: jsonValue,
+  }),
+]);
+const metadata = z.object({ id: z.string(), timestamp: z.number().optional() });
+const roles = z.discriminatedUnion("role", [
+  z.object({ role: z.literal("user") }),
+  z.object({ role: z.literal("system") }),
+  z.object({ role: z.literal("assistant"), stopReason: z.string().optional() }),
+  z.object({
+    role: z.literal("toolResult"),
+    toolCallId: z.string(),
+    toolName: z.string().optional(),
+    outcome: z.enum(["succeeded", "failed", "blocked", "cancelled"]),
+    cancellation: z.enum(["notStarted", "mayHaveRun"]).optional(),
+  }),
+]);
+const positionSchema = z.object({
+  epoch: z.int().positive(),
+  index: z.int().positive(),
+  total: z.int().positive(),
+});
+export const locatedEntrySchema = metadata
+  .extend({ content: z.array(blockSchema), ...positionSchema.shape })
+  .and(roles);
+export type TranscriptBlock = z.infer<typeof blockSchema>;
+type TranscriptMetadata = z.infer<typeof metadata> & z.infer<typeof roles>;
 export type TranscriptEntry = TranscriptMetadata & { content: TranscriptBlock[] };
-type Position = { epoch: number; index: number; total: number };
+type Position = z.infer<typeof positionSchema>;
 export type LocatedEntry = TranscriptEntry & Position;
 export type PageEntry =
   LocatedEntry | (TranscriptMetadata & Position & { truncated: true; preview: string });
@@ -62,7 +79,7 @@ function position(entries: readonly LocatedEntry[], id: string): number {
   return index;
 }
 
-function preview(block: TranscriptBlock): string {
+export function blockText(block: TranscriptBlock): string {
   switch (block.type) {
     case "text":
       return block.text;
@@ -77,8 +94,8 @@ function preview(block: TranscriptBlock): string {
   }
 }
 
-export function transcriptText(entry: TranscriptEntry): string {
-  return entry.content.map(preview).join("\n");
+function transcriptText(entry: TranscriptEntry): string {
+  return entry.content.map(blockText).join("\n");
 }
 
 export function pageEntry(entry: LocatedEntry): PageEntry {

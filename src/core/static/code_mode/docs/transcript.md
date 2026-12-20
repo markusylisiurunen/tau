@@ -32,7 +32,7 @@ import { printText } from "@tau/core";
 import { search } from "@tau/transcript";
 
 const { matches } = await search("Did the user approve pushing the branch?", {
-  model: "openai/gpt-6-luna-decisions",
+  model: "typesafe/jev-1.16",
 });
 for (const { entry, relevance } of matches.slice(0, 8)) {
   const { id, epoch, index, total, role } = entry;
@@ -41,7 +41,7 @@ for (const { entry, relevance } of matches.slice(0, 8)) {
 }
 ```
 
-Matches are ranked by relevance (0.5–1), not by how likely the answer is “yes”. No matches means the model found no evidence. It does not prove something never happened. Inspect promising entries and their neighbors. Search considers the full available text, so a match can be beyond the preview.
+Matches are ranked by relevance (0.5–1), not by how likely the answer is “yes”. No matches means the model found no evidence. It does not prove something never happened. Inspect promising entries and their neighbors. A match can be beyond the preview.
 
 ## Map earlier work
 
@@ -49,7 +49,7 @@ Matches are ranked by relevance (0.5–1), not by how likely the answer is “ye
 import { printText } from "@tau/core";
 import { chapters } from "@tau/transcript";
 
-const { chapters: index } = await chapters({ model: "openai/gpt-6-luna", reasoning: "medium" });
+const { chapters: index } = await chapters({ model: "google/gemini-helium", reasoning: "low" });
 for (const chapter of index) {
   const { epoch, firstIndex, lastIndex, total, title, points } = chapter;
   printText(`${epoch}:${firstIndex}–${lastIndex}/${total} ${title}`);
@@ -61,9 +61,61 @@ The model chooses topic boundaries within each window. Chapters cover it in orde
 
 ## Choosing a model
 
-The examples use recommended models. Choose a decision model for `search` and a chat model for `chapters`. `list()` from `@tau/models` gives the IDs and supported reasoning settings. For chapters, choose a model that can fit a whole window.
+Use any model that `list()` from `@tau/models` returns for the corresponding operation. For `search`, start with Jev (`typesafe/jev-1.16`) from `decisions`. For `chapters`, start with Gemini Helium (`google/gemini-helium`) from `chat` with `reasoning: "low"`. If you switch chat models, check the supported reasoning settings in `list()`.
 
-Both functions run on demand over all windows unless you pass one `epoch`. They see text, including tool arguments and results, with placeholders for images. `usage` sums the calls when all report usage.
+Both functions cover all windows unless you pass one `epoch`. Each call to the model covers one window or part of one. Batches target 128,000 estimated tokens. `usage` sums the calls when all report usage.
+
+The models see image placeholders and may miss details in long entries. Tau cuts the middle of messages over 16,384 estimated tokens, tool arguments over 128 and tool results over 256. Use `get` to check the original, especially when you need an exact command or error.
+
+## Format entries for a model
+
+`format` and `chunk` work on the entries you supply. Neither calls a model. Pass one conversation in chronological order. Replace previews with `get` first. For example, to format the latest 20 entries:
+
+```js
+import { printText } from "@tau/core";
+import { read, get, chunk } from "@tau/transcript";
+
+const page = await read();
+const entries = await Promise.all(page.entries.map(e => e.truncated ? get(e.id) : e));
+for (const { epoch, chunks, entryIds } of await chunk(entries, { overlap: 1 })) {
+  for (const part of chunks) {
+    printText(`${epoch}:${part.firstIndex}–${part.lastIndex} starts at ${entryIds[part.firstIndex]}`);
+  }
+}
+```
+
+Both return one result per nonempty epoch. Indices keep their original values. Each line is a tab-separated block. Repeated indices belong to one entry. User text keeps embedded `<system>` notes. Images become placeholders. Text and arguments are JSON-encoded, but shortened arguments can be invalid JSON. `…` marks a cut.
+
+```text
+1	user	"Run the tests."
+2	assistant	"Checking now."
+2	tool_call	c1	bash	{"command":"npm test"}
+3	tool_result	c1	succeeded	"All tests passed."
+```
+
+`entryIds[2]` gives the original entry ID and `callIds.c1` the original tool call ID. The maps cover the whole epoch, including all chunks. With `timestamps`, a column after the index gives Unix milliseconds or `-` if unknown.
+
+`chunk` keeps all rows of an entry together. Process `firstIndex` through `lastIndex` once. The wider context range includes up to `overlap` extra entries on each side, counted toward the budget. A single oversized entry gets its own chunk. Estimates use six UTF-8 bytes per token. If `chunk` fails with `output_limit`, reduce overlap or pass fewer entries.
+
+```ts
+type FormatOptions = {
+  timestamps?: boolean; // default false
+  maxMessageTokens?: number; // 16,384
+  maxToolArgumentsTokens?: number; // 128
+  maxToolResultTokens?: number; // 256
+};
+type References = { epoch: number; entryIds: Record<number, string>; callIds: Record<string, string> };
+type Formatted = { text: string; estimatedTokens: number };
+type Chunk = Formatted & {
+  firstIndex: number; lastIndex: number;
+  contextFirstIndex: number; contextLastIndex: number;
+};
+function format(entries: Entry[], options?: FormatOptions): Promise<Array<References & Formatted>>;
+function chunk(entries: Entry[], options?: FormatOptions & {
+  maxTokens?: number; // 128,000
+  overlap?: number; // 0
+}): Promise<Array<References & { chunks: Chunk[] }>>;
+```
 
 ## API
 

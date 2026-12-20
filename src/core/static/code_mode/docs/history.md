@@ -103,6 +103,26 @@ if (nextCursor) printText("more entries follow");
 
 Compaction keeps the original history searchable. Entries over 1 MiB can be cut in the middle with a marker.
 
+## Format entries for a model
+
+`format(entries, options?)` and `chunk(entries, options?)` accept this package’s `Entry[]` and use the options and return types in the “Format entries for a model” section of `docs("@tau/transcript")`. Neither calls a model. Collect pages from one session in order before formatting. History treats the supplied entries as one window, numbered from 1. Empty input returns `[]`.
+
+```js
+import { input, printText } from "@tau/core";
+import { read, chunk } from "@tau/history";
+
+const { entries } = await read(input.sessionId, { limit: 50 });
+const [window] = await chunk(entries, { maxTokens: 65536, overlap: 1 });
+for (const part of window?.chunks ?? []) printText(`${part.firstIndex}–${part.lastIndex}: ${part.estimatedTokens} tokens`);
+```
+
+Each combined tool entry produces two tab-separated rows with the same index. Both `entryIds[3]` and `callIds.c1` below refer to the original tool entry ID.
+
+```text
+3	tool_call	c1	bash	{"command":"npm test"}
+3	tool_result	c1	succeeded	"All tests passed."
+```
+
 ## Errors
 
 Invalid arguments, failed queries, and unavailable sessions throw. An empty page is not a failure.

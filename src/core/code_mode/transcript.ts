@@ -4,6 +4,7 @@ import { resolveOpenRouterModel } from "../models/openrouter.js";
 import type { Transcript } from "../session/transcript.js";
 import {
   answerTranscriptRequest,
+  locatedEntrySchema,
   type TranscriptAnswers,
   type TranscriptRequest,
 } from "../session/transcript_query.js";
@@ -12,6 +13,7 @@ import { AgentRequestError } from "../subagents/errors.js";
 import type { ModelInference } from "./models.js";
 import { definePackage, method } from "./package.js";
 import { chapters, search } from "./transcript_analysis.js";
+import { formattingMethods } from "./transcript_format.js";
 
 const idSchema = z.string().min(1);
 const target = z.strictObject({ agentId: z.string().min(1).max(256).optional() });
@@ -68,6 +70,7 @@ export function createTranscriptPackage(
     "transcript",
     "Read your conversation or a descendant’s, search by meaning, and map earlier context windows into chapters.",
     {
+      ...formattingMethods(locatedEntrySchema),
       search: method(
         z.tuple([z.string().trim().min(1), analysis]),
         async ([question, options], { signal }) => {

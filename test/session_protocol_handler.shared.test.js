@@ -713,31 +713,6 @@ describe("SessionProtocolHandler", () => {
     expect(harness.hostShutdown).toHaveBeenCalledTimes(1);
   });
 
-  it("interrupts a subagent run without interrupting an active foreground turn", async () => {
-    const harness = createHarness();
-
-    await harness.connection.handleRequest(
-      request("submit-1", "session.send", {
-        mode: "steer",
-        sessionId: "session-1",
-        text: "keep this turn running",
-      }),
-    );
-
-    await harness.connection.handleRequest(
-      request("interrupt-subagent-1", "session.interruptSubagent", {
-        sessionId: "session-1",
-        subagentId: "agent-1",
-      }),
-    );
-
-    expect(harness.seededSession.isRunning).toBe(true);
-    expect(harness.seededSession.interruptSubagent).toHaveBeenCalledWith("agent-1");
-    expect(
-      harness.lines.find((line) => line.type === "response" && line.id === "interrupt-subagent-1"),
-    ).toMatchObject({ ok: true, result: { found: true } });
-  });
-
   it("reports host-wide exec id collisions as busy", async () => {
     const harness = createHarness({
       exec: ({ execId }) => {

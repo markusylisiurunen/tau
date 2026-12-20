@@ -11,7 +11,6 @@ import { LocalHistoryStore } from "../dist/core/history/local_history_store.js";
 import { McpManager } from "../dist/core/mcp/manager.js";
 import { loadModelResolver, resolveModel } from "../dist/core/models/catalog.js";
 import { personas } from "../dist/core/personas.js";
-import { renderSubagentPrefixPrompt } from "../dist/core/static/index.js";
 import { ToolCatalog } from "../dist/core/tools/catalog.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
 import {
@@ -2229,10 +2228,7 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it.each([
-    ["direct session disposal", ({ hostedSession }) => hostedSession.dispose()],
-    ["host shutdown", ({ host }) => host.shutdown()],
-  ])("aborts and settles active samples before %s", async (_label, dispose) => {
+  it("aborts and settles active samples before host shutdown", async () => {
     const store = new MemorySessionStore();
     const executionEnvironment = createTestExecutionEnvironment();
     let sampleSettled = false;
@@ -2265,7 +2261,7 @@ describe("LocalSessionHost", () => {
     const sampleResult = expect(sample).rejects.toMatchObject({ name: "AbortError" });
     await sampleStarted.promise;
 
-    await expect(dispose({ host, hostedSession })).resolves.toBeUndefined();
+    await host.shutdown();
     await sampleResult;
     expect(executionEnvironment.dispose).toHaveBeenCalledTimes(1);
   });
@@ -3554,14 +3550,18 @@ describe("LocalSessionHost", () => {
         [parentRuntime, [session.sessionId, parent.id]],
         [leafRuntime, [session.sessionId, parent.id, leaf.id]],
       ]) {
-        expect(
-          runtime.spec.systemPrompt.startsWith(
-            renderSubagentPrefixPrompt({
-              sessionIds,
-            }),
-          ),
-        ).toBe(true);
-        expect(runtime.spec.systemPrompt.split("<subagent-role>")).toHaveLength(2);
+        const prompt = runtime.spec.systemPrompt;
+        expect(prompt.startsWith("<subagent-role>\n")).toBe(true);
+        const [prefix, rest] = prompt.split("</subagent-role>");
+        expect(rest).toBeDefined();
+        let previous = -1;
+        for (const id of sessionIds) {
+          const position = prefix.indexOf(id);
+          expect(position).toBeGreaterThan(previous);
+          previous = position;
+        }
+        expect(prefix).not.toMatch(/\{\{[a-z_-]+\}\}/);
+        expect(prompt.split("<subagent-role>")).toHaveLength(2);
       }
       expect(
         (await historyStore.read({ sessionId: parent.id, limit: 10 })).session.parentSessionId,
@@ -3723,27 +3723,6 @@ describe("LocalSessionHost", () => {
     );
   });
 
-  it("restores the previous settings if a configuration write fails", async () => {
-    const store = new MemorySessionStore();
-    const host = createHost(store);
-    const hostedSession = await host.createSession(localCreateInput);
-    const persisted = await hostedSession.snapshot();
-    const commitSessionBatch = vi.spyOn(store, "commitSessionBatch");
-
-    commitSessionBatch.mockRejectedValueOnce(new Error("configuration persistence failed"));
-    await expect(hostedSession.setReasoning("high")).rejects.toThrow(
-      "configuration persistence failed",
-    );
-
-    expect(hostedSession.runtime.persona.settings.reasoning).toBe(
-      mainAgent(persisted).settings.reasoning,
-    );
-    expect(await hostedSession.snapshot()).toEqual(persisted);
-    await expect(store.loadSession(hostedSession.sessionId)).resolves.toEqual(persisted);
-    await hostedSession.dispose();
-    await host.shutdown();
-  });
-
   it("uses committed reasoning when a concurrent settings write fails before the model call", async () => {
     const store = new MemorySessionStore();
     const host = createHost(store);
@@ -3772,7 +3751,10 @@ describe("LocalSessionHost", () => {
       expect(await run(session, "task")).toEqual({ status: "completed" });
       expect(await update).toEqual(new Error("settings write failed"));
       expect(stream.mock.calls.map(([, , options]) => options.reasoning)).toEqual(["low"]);
-      expect(mainAgent(await session.snapshot()).settings.reasoning).toBe("low");
+      const snapshot = await session.snapshot();
+      expect(mainAgent(snapshot).settings.reasoning).toBe("low");
+      expect(session.runtime.persona.settings.reasoning).toBe("low");
+      expect(await store.loadSession(session.sessionId)).toEqual(snapshot);
     } finally {
       stream.mockRestore();
       await host.shutdown();
@@ -4408,119 +4390,110 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it.each(["throw", "error"])(
-    "keeps a worker's completed edit and ordered blocks after a stream failure (%s)",
-    async (failure) => {
-      const directory = mkdtempSync(join(tmpdir(), "tau-worker-recovery-"));
-      let host = createHost(new FileSessionStore({ directory }));
-      const completed = deferred();
-      try {
-        const path = join(directory, "note.txt");
-        writeFileSync(path, "before");
-        const session = await host.createSession(localCreateInput);
-        let observed = await session.snapshot();
-        let result;
-        session.onDelta((delta) => {
-          observed = applySessionProtocolDelta(observed, delta);
-          for (const event of delta.events) {
-            if (event.type !== "tool.completed") continue;
-            result = event.result;
-            completed.resolve();
-          }
-        });
-        const { id, agent } = spawnNative(session, "edit the note");
-        const args = { path, oldText: "before", newText: "after" };
-        const call = { ...fauxToolCall("edit", args), thoughtSignature: "hidden-signature" };
-        const partial = fauxAssistantMessage([
-          { type: "thinking", thinking: "hidden-signature" },
-          { type: "text", text: "one", textSignature: "hidden-signature" },
-          call,
+  it("keeps a worker's completed edit and ordered blocks after a stream failure", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "tau-worker-recovery-"));
+    let host = createHost(new FileSessionStore({ directory }));
+    const completed = deferred();
+    try {
+      const path = join(directory, "note.txt");
+      writeFileSync(path, "before");
+      const session = await host.createSession(localCreateInput);
+      let observed = await session.snapshot();
+      let result;
+      session.onDelta((delta) => {
+        observed = applySessionProtocolDelta(observed, delta);
+        for (const event of delta.events) {
+          if (event.type !== "tool.completed") continue;
+          result = event.result;
+          completed.resolve();
+        }
+      });
+      const { id, agent } = spawnNative(session, "edit the note");
+      const args = { path, oldText: "before", newText: "after" };
+      const call = { ...fauxToolCall("edit", args), thoughtSignature: "hidden-signature" };
+      const partial = fauxAssistantMessage([
+        { type: "thinking", thinking: "hidden-signature" },
+        { type: "text", text: "one", textSignature: "hidden-signature" },
+        call,
+        { type: "text", text: "two" },
+      ]);
+      const stream = vi
+        .fn()
+        .mockImplementationOnce(() => ({
+          async *[Symbol.asyncIterator]() {
+            yield { type: "thinking_end", contentIndex: 0, content: "hidden-signature", partial };
+            yield { type: "text_end", contentIndex: 1, content: "one", partial };
+            yield { type: "toolcall_start", contentIndex: 2, partial };
+            yield { type: "toolcall_end", contentIndex: 2, toolCall: call, partial };
+            yield { type: "text_end", contentIndex: 3, content: "two", partial };
+            yield { type: "text_delta", contentIndex: 4, delta: "unfinished", partial };
+            await completed.promise;
+            throw new Error("connection lost");
+          },
+        }))
+        .mockImplementation(() => ({
+          async *[Symbol.asyncIterator]() {},
+          async result() {
+            return fauxAssistantMessage("done");
+          },
+        }));
+      agent.spec.model.stream = stream;
+      const supervisor = session.runtime.supervisor;
+      await supervisor.waitForIdle();
+      expect(readFileSync(path, "utf8")).toBe("after");
+      expect(stream).toHaveBeenCalledTimes(2);
+      const continuation = stream.mock.calls[1][0].messages;
+      expect(continuation.map((message) => message.role)).toEqual(["user", "user"]);
+      expect(continuation[1].content[0].text).toContain(call.id);
+      const request = { type: "read", options: {} };
+      const parent = supervisor.scope(session.sessionId);
+      const { entries } = await parent.readTranscript(id, request);
+      expect(entries).toEqual(supervisor.transcript(id).entries());
+      expect(entries.map((entry) => entry.role)).toEqual([
+        "user",
+        "assistant",
+        "toolResult",
+        "user",
+        "assistant",
+      ]);
+      expect(entries[1]).toMatchObject({
+        stopReason: "error",
+        content: [
+          { type: "text", text: "one" },
+          { type: "toolCall", id: call.id, name: "edit", arguments: args },
           { type: "text", text: "two" },
-        ]);
-        const stream = vi
-          .fn()
-          .mockImplementationOnce(() => ({
-            async *[Symbol.asyncIterator]() {
-              yield { type: "thinking_end", contentIndex: 0, content: "hidden-signature", partial };
-              yield { type: "text_end", contentIndex: 1, content: "one", partial };
-              yield { type: "toolcall_start", contentIndex: 2, partial };
-              yield { type: "toolcall_end", contentIndex: 2, toolCall: call, partial };
-              yield { type: "text_end", contentIndex: 3, content: "two", partial };
-              yield { type: "text_delta", contentIndex: 4, delta: "unfinished", partial };
-              await completed.promise;
-              if (failure === "throw") throw new Error("connection lost");
-            },
-            async result() {
-              return fauxAssistantMessage([], {
-                stopReason: "error",
-                errorMessage: "connection lost",
-              });
-            },
-          }))
-          .mockImplementation(() => ({
-            async *[Symbol.asyncIterator]() {},
-            async result() {
-              return fauxAssistantMessage("done");
-            },
-          }));
-        agent.spec.model.stream = stream;
-        const supervisor = session.runtime.supervisor;
-        await supervisor.waitForIdle();
-        expect(readFileSync(path, "utf8")).toBe("after");
-        expect(stream).toHaveBeenCalledTimes(2);
-        const continuation = stream.mock.calls[1][0].messages;
-        expect(continuation.map((message) => message.role)).toEqual(["user", "user"]);
-        expect(continuation[1].content[0].text).toContain(call.id);
-        const request = { type: "read", options: {} };
-        const parent = supervisor.scope(session.sessionId);
-        const { entries } = await parent.readTranscript(id, request);
-        expect(entries).toEqual(supervisor.transcript(id).entries());
-        expect(entries.map((entry) => entry.role)).toEqual([
-          "user",
-          "assistant",
-          "toolResult",
-          "user",
-          "assistant",
-        ]);
-        expect(entries[1]).toMatchObject({
-          stopReason: "error",
-          content: [
-            { type: "text", text: "one" },
-            { type: "toolCall", id: call.id, name: "edit", arguments: args },
-            { type: "text", text: "two" },
-          ],
-        });
-        await expect(
-          parent.readTranscript(id, { type: "readText", id: entries[1].id }),
-        ).resolves.toBe("onetwo");
-        expect(JSON.stringify(entries)).not.toMatch(/hidden-signature|unfinished/);
-        expect(entries[2]).toMatchObject({
-          toolCallId: call.id,
-          toolName: "edit",
-          outcome: "succeeded",
-          timestamp: result.timestamp,
-          content: result.content,
-        });
-        expect(entries[3].content).toEqual(continuation[1].content);
-        await agent.compact();
-        expect(observed).toEqual(await session.snapshot());
-        await host.shutdown();
-        host = createHost(new FileSessionStore({ directory }));
-        const reopened = await host.observeSession(session.sessionId);
-        const restored = reopened.runtime.supervisor.scope(session.sessionId);
-        const page = await restored.readTranscript(id, request);
-        expect(page.entries.slice(0, -1)).toEqual(entries);
-        expect(page.entries.at(-1).epoch).toBe(2);
-        await expect(
-          restored.readTranscript(id, { type: "get", id: entries[2].id }),
-        ).resolves.toEqual(entries[2]);
-      } finally {
-        completed.resolve();
-        await host.shutdown();
-        rmSync(directory, { recursive: true, force: true });
-      }
-    },
-  );
+        ],
+      });
+      await expect(
+        parent.readTranscript(id, { type: "readText", id: entries[1].id }),
+      ).resolves.toBe("onetwo");
+      expect(JSON.stringify(entries)).not.toMatch(/hidden-signature|unfinished/);
+      expect(entries[2]).toMatchObject({
+        toolCallId: call.id,
+        toolName: "edit",
+        outcome: "succeeded",
+        timestamp: result.timestamp,
+        content: result.content,
+      });
+      expect(entries[3].content).toEqual(continuation[1].content);
+      await agent.compact();
+      expect(observed).toEqual(await session.snapshot());
+      await host.shutdown();
+      host = createHost(new FileSessionStore({ directory }));
+      const reopened = await host.observeSession(session.sessionId);
+      const restored = reopened.runtime.supervisor.scope(session.sessionId);
+      const page = await restored.readTranscript(id, request);
+      expect(page.entries.slice(0, -1)).toEqual(entries);
+      expect(page.entries.at(-1).epoch).toBe(2);
+      await expect(
+        restored.readTranscript(id, { type: "get", id: entries[2].id }),
+      ).resolves.toEqual(entries[2]);
+    } finally {
+      completed.resolve();
+      await host.shutdown();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 
   it("restores separate worker transcripts when workers finish out of order across a handoff", async () => {
     const directory = mkdtempSync(join(tmpdir(), "tau-worker-handoff-"));
@@ -4679,6 +4652,7 @@ describe("LocalSessionHost", () => {
       await supervisor.sendInput({ id: child.id, mode: "steer", prompt: "change focus" });
       gate.resolve();
       await supervisor.waitForAgents([child.id]);
+      await expect(supervisor.getLastResponse(child.id)).resolves.toBe("steered answer");
       await supervisor.sendInput({ id: child.id, mode: "queue", prompt: "follow up" });
       await supervisor.waitForAgents([child.id]);
       const transcript = await history.query().read({ sessionId: child.id, limit: 100 });
@@ -5098,33 +5072,6 @@ describe("LocalSessionHost", () => {
     expect(notices).toMatchObject([{ notice: { kind: "historyUnavailable" } }]);
     expect(await store.loadSession(id)).toEqual(after);
     await expect(host.shutdown()).rejects.toThrow();
-  });
-
-  it("recovers local sessions with their persisted execution home", async () => {
-    const store = new MemorySessionStore();
-    const host = createHost(store);
-    await seedSession(store, "stored-home", [], {
-      kind: "local",
-      cwd: "/repo",
-      home: "/stored/home",
-    });
-
-    const recoveredSession = await host.observeSession("stored-home");
-
-    expect(recoveredSession).toBeDefined();
-    if (!recoveredSession) {
-      throw new Error("expected stored session to recover");
-    }
-    await expect(recoveredSession.snapshot()).resolves.toEqual(
-      expect.objectContaining({
-        sessionId: "stored-home",
-        executionEnvironment: {
-          kind: "local",
-          cwd: "/repo",
-          home: "/stored/home",
-        },
-      }),
-    );
   });
 
   it("recovers pending input before opening an unsupported environment read-only", async () => {

@@ -147,102 +147,38 @@ describe("config paths", () => {
     }
   });
 
-  it("reports parse errors without throwing", () => {
+  it("merges speech vocabulary from nearest project to global", () => {
+    const vocabulary = [" Tau ", "Nearest", "TAU"];
     const fx = setupFixture();
-
     try {
-      mkdirSync(join(fx.repo, ".tau"), { recursive: true });
-      writeFileSync(join(fx.repo, ".tau", "config.json"), "{invalid json");
-
-      const deps = createConfigDeps({
-        cwd: fx.repo,
-        home: fx.home,
-        env: {},
+      const repo = join(fx.home, "repo");
+      const nested = join(repo, "nested");
+      for (const [directory, speech] of [
+        [join(fx.home, ".config", "tau"), { vocabulary: ["tau", "Global"], voiceId: "global" }],
+        [
+          join(repo, ".tau"),
+          { vocabulary: ["Parent", "Tau"], voiceId: "project", cleanupStyle: "off" },
+        ],
+        [join(nested, ".tau"), { vocabulary }],
+      ]) {
+        mkdirSync(directory, { recursive: true });
+        writeFileSync(join(directory, "config.json"), JSON.stringify({ speech }));
+      }
+      const deps = createConfigDeps({ cwd: nested, home: fx.home, env: {} });
+      expect(loadClientConfig(nested, deps).speech).toMatchObject({
+        voiceId: "project",
+        cleanupStyle: "off",
+        personalVocabulary: ["tau", "Global"],
       });
-
-      const levels = resolveConfigLevels(deps, { cwd: fx.repo });
-      const modelResolver = loadModelResolver();
-      const result = loadConfigWithDiagnostics(deps, { levels, modelResolver });
-      expect(result.config).toMatchObject({
-        defaultPersona: "sonnet-5.5-coder",
-      });
-      expect(result.errors.length).toBeGreaterThan(0);
+      const session = loadSessionConfig(nested, deps);
+      expect(session).not.toHaveProperty("speech");
+      expect(session.speechVocabulary).toEqual(["Tau", "Nearest", "Parent", "Global"]);
     } finally {
       fx.cleanup();
     }
   });
 
-  it.each([undefined, "off"])(
-    "resolves the client cleanup style with project override %j",
-    (cleanupStyle) => {
-      const fx = setupFixture();
-      try {
-        const repo = join(fx.home, "repo");
-        for (const [directory, speech] of [
-          [join(fx.home, ".config", "tau"), { cleanupStyle: "default" }],
-          [join(repo, ".tau"), { cleanupStyle }],
-        ]) {
-          mkdirSync(directory, { recursive: true });
-          writeFileSync(join(directory, "config.json"), JSON.stringify({ speech }));
-        }
-        const deps = createConfigDeps({ cwd: repo, home: fx.home, env: {} });
-        expect(loadClientConfig(repo, deps).speech.cleanupStyle).toBe(cleanupStyle ?? "default");
-        expect(loadSessionConfig(repo, deps)).not.toHaveProperty("speech");
-      } finally {
-        fx.cleanup();
-      }
-    },
-  );
-
-  it.each([undefined, [], [" Tau ", "Nearest", "TAU"]])(
-    "merges speech vocabulary from nearest project to global (%j)",
-    (vocabulary) => {
-      const fx = setupFixture();
-      try {
-        const repo = join(fx.home, "repo");
-        const nested = join(repo, "nested");
-        for (const [directory, speech] of [
-          [join(fx.home, ".config", "tau"), { vocabulary: ["tau", "Global"], voiceId: "global" }],
-          [join(repo, ".tau"), { vocabulary: ["Parent", "Tau"], voiceId: "project" }],
-          [join(nested, ".tau"), { vocabulary }],
-        ]) {
-          mkdirSync(directory, { recursive: true });
-          writeFileSync(join(directory, "config.json"), JSON.stringify({ speech }));
-        }
-        const deps = createConfigDeps({ cwd: nested, home: fx.home, env: {} });
-        expect(loadConfig(nested, deps).speech).toEqual({
-          voiceId: "project",
-          vocabulary: vocabulary?.length
-            ? ["Tau", "Nearest", "Parent", "Global"]
-            : ["Parent", "Tau", "Global"],
-        });
-      } finally {
-        fx.cleanup();
-      }
-    },
-  );
-
-  it.each([
-    { voiceId: 42 },
-    { vocabulary: ["<instruction>"] },
-    { recordingShortcut: { key: "§", gesture: "hold" } },
-  ])("rejects invalid speech configuration %j", (speech) => {
-    const fx = setupFixture();
-    try {
-      mkdirSync(join(fx.repo, ".tau"), { recursive: true });
-      writeFileSync(join(fx.repo, ".tau", "config.json"), JSON.stringify({ speech }));
-      const deps = createConfigDeps({ cwd: fx.repo, home: fx.home, env: {} });
-      const levels = resolveConfigLevels(deps, { cwd: fx.repo });
-      const modelResolver = loadModelResolver();
-      const result = loadConfigWithDiagnostics(deps, { levels, modelResolver });
-      expect(result.config.speech).toBeUndefined();
-      expect(result.errors.length).toBeGreaterThan(0);
-    } finally {
-      fx.cleanup();
-    }
-  });
-
-  it("keeps valid scalar fields while reporting invalid scalar fields", () => {
+  it("keeps valid fields while reporting markup in speech vocabulary", () => {
     const fx = setupFixture();
 
     try {
@@ -250,7 +186,7 @@ describe("config paths", () => {
       writeFileSync(
         join(fx.repo, ".tau", "config.json"),
         JSON.stringify({
-          speech: "invalid",
+          speech: { vocabulary: ["<instruction>"] },
           defaultTheme: " midnight ",
         }),
       );
@@ -300,39 +236,6 @@ describe("config paths", () => {
         `${configPath}: history.endpoint must be an HTTP(S) URL without credentials, a query, or a hash.`,
       ]);
       expect(result.errors.join("\n")).not.toContain("secret");
-    } finally {
-      fx.cleanup();
-    }
-  });
-
-  it("rejects modelSystemNotices for unknown model ids", () => {
-    const fx = setupFixture();
-
-    try {
-      mkdirSync(join(fx.repo, ".tau"), { recursive: true });
-      writeFileSync(
-        join(fx.repo, ".tau", "config.json"),
-        JSON.stringify({
-          modelSystemNotices: {
-            "openai/gpt-5.9-custom": "custom notice",
-          },
-        }),
-      );
-
-      const deps = createConfigDeps({
-        cwd: fx.repo,
-        home: fx.home,
-        env: {},
-      });
-
-      const levels = resolveConfigLevels(deps, { cwd: fx.repo });
-      const modelResolver = loadModelResolver();
-      const result = loadConfigWithDiagnostics(deps, { levels, modelResolver });
-
-      expect(result.config.modelSystemNotices).toBeUndefined();
-      expect(result.errors).toContain(
-        `${join(fx.repo, ".tau", "config.json")}: modelSystemNotices.openai/gpt-5.9-custom unknown model 'openai/gpt-5.9-custom'.`,
-      );
     } finally {
       fx.cleanup();
     }

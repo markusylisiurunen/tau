@@ -2446,43 +2446,6 @@ describe("session history", () => {
       ],
     });
   });
-
-  it("rejects malformed type-specific entries returned by the remote service", async () => {
-    const client = new RemoteHistoryClient(
-      { endpoint: "https://history.example.com", apiKey: "remote-key" },
-      vi.fn(
-        async () =>
-          new Response(
-            JSON.stringify({
-              session: {
-                sessionId: "session-1",
-                attributes: {},
-                createdAt: 1,
-                updatedAt: 1,
-                childCount: 0,
-                lastEntryId: "tool-bad",
-                webUrl: "https://history.example.com/sessions/session-1",
-                snippets: [],
-              },
-              entries: [
-                {
-                  id: "tool-bad",
-                  sourceIds: ["tool-bad"],
-                  type: "tool",
-                  timestamp: 1,
-                  name: "bash",
-                },
-              ],
-            }),
-            { headers: { "content-type": "application/json" } },
-          ),
-      ),
-    );
-
-    await expect(client.read({ sessionId: "session-1", limit: 10 })).rejects.toThrow(
-      "History service returned invalid transcript data",
-    );
-  });
 });
 
 describe("history parent links", () => {

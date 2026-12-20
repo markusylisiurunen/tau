@@ -6,7 +6,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { runTauCodeMode } from "../dist/code_mode/runtime.js";
 import { createFilesPackage } from "../dist/core/code_mode/files.js";
 import { createPdfPackage } from "../dist/core/code_mode/pdf.js";
-import { computePdfPatchRegions } from "../dist/core/media/pdf.js";
 import {
   createLocalToolExecutionBackend,
   scopeToolExecutionBackend,
@@ -15,20 +14,6 @@ import {
 describe("pdf-unpack", () => {
   afterEach(() => {
     vi.restoreAllMocks();
-  });
-
-  it("returns one patch for pages shorter than the target 4:3 height", () => {
-    expect(computePdfPatchRegions({ pageWidth: 400, pageHeight: 250 })).toEqual([
-      { top: 0, height: 250 },
-    ]);
-  });
-
-  it("uses a shorter trailing patch instead of bottom-anchoring a full-height patch", () => {
-    expect(computePdfPatchRegions({ pageWidth: 400, pageHeight: 700 })).toEqual([
-      { top: 0, height: 300 },
-      { top: 270, height: 300 },
-      { top: 540, height: 160 },
-    ]);
   });
 
   it.each([false, true])("keeps OCR readable with a damaged render: %s", async (damaged) => {

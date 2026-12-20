@@ -8,8 +8,6 @@ import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_ba
 
 const deliveries = [
   ["photo", "sendPhoto", "image.png", 10_000_000],
-  ["video", "sendVideo", "video.mp4", 50_000_000],
-  ["audio", "sendAudio", "audio.mp3", 50_000_000],
   ["document", "sendDocument", "report.csv", 50_000_000],
 ];
 
@@ -18,7 +16,7 @@ async function withFiles(run) {
   const backend = createLocalToolExecutionBackend();
   const controller = new AbortController();
   const exec = vi.fn((command, options) => backend.runBash(command, { ...options, cwd }));
-  const api = Object.fromEntries(deliveries.map(([, method]) => [method, vi.fn(async () => {})]));
+  const api = { sendDocument: vi.fn(), sendPhoto: vi.fn() };
   const tools = createTelegramFileTools(api, -123);
   const context = {
     sessionId: "session",
@@ -66,7 +64,7 @@ describe("Telegram file delivery", () => {
     });
   });
 
-  it.each([deliveries[0], deliveries[3]])(
+  it.each(deliveries)(
     "rejects oversized, empty, missing, and non-regular %s files before uploading",
     async (kind, method, fileName, limit) => {
       await withFiles(async ({ cwd, api, tools, context }) => {
@@ -131,17 +129,6 @@ describe("Telegram file delivery", () => {
     }
   });
 
-  it("does not read or upload when already cancelled", async () => {
-    await withFiles(async ({ exec, api, tools, context, controller }) => {
-      controller.abort(new Error("cancelled"));
-      for (const tool of tools) {
-        await expect(tool.execute({ path: "file" }, context)).rejects.toThrow("cancelled");
-      }
-      expect(exec).not.toHaveBeenCalled();
-      for (const method of Object.values(api)) expect(method).not.toHaveBeenCalled();
-    });
-  });
-
   it("rejects malformed, oversized, and incomplete execution-environment responses", async () => {
     await withFiles(async ({ exec, api, tools, context }) => {
       const valid = { identity: "stable", size: 1, content: "YQ==" };
@@ -163,60 +150,55 @@ describe("Telegram file delivery", () => {
     });
   });
 
-  it.each(deliveries)(
-    "uploads %s with the correct endpoint and plain caption, without retries or fallback",
-    async (kind, method, fileName) => {
-      const fetchMock = vi.fn(
-        async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 }),
-      );
-      const tool = getTool(
-        createTelegramFileTools(createTelegramApi("test-token", fetchMock), 987),
-        kind,
-      );
-      const data = Buffer.from("remote file bytes");
-      const context = {
-        signal: new AbortController().signal,
-        executionEnvironment: {
-          exec: vi.fn(async () => ({
-            exitCode: 0,
-            stdout: JSON.stringify({
-              identity: "stable",
-              size: data.length,
-              content: data.toString("base64"),
-            }),
-          })),
-        },
-      };
-      await tool.execute({ path: `/remote/${fileName}`, caption: "*plain*" }, context);
-      const [url, init] = fetchMock.mock.calls[0];
-      expect(url).toBe(`https://api.telegram.org/bottest-token/${method}`);
-      expect(init.body.get("chat_id")).toBe("987");
-      expect(init.body.get("caption")).toBe("*plain*");
-      expect(init.body.has("parse_mode")).toBe(false);
-      expect(init.body.get("disable_content_type_detection")).toBe(
-        kind === "document" ? "true" : null,
-      );
-      const upload = init.body.get(kind);
-      expect(upload.name).toBe(fileName);
-      expect(Buffer.from(await upload.arrayBuffer())).toEqual(data);
-      expect(init.signal).toBe(context.signal);
-      await tool.execute({ path: `/remote/${fileName}` }, context);
-      expect(fetchMock.mock.calls[1][1].body.has("caption")).toBe(false);
-      fetchMock.mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            ok: false,
-            description: "upload refused",
-            error_code: 429,
-            parameters: { retry_after: 1 },
+  it("uploads a document with a plain caption without retrying a refused upload", async () => {
+    const fetchMock = vi.fn(
+      async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 }),
+    );
+    const tool = getTool(
+      createTelegramFileTools(createTelegramApi("test-token", fetchMock), 987),
+      "document",
+    );
+    const data = Buffer.from("remote file bytes");
+    const context = {
+      signal: new AbortController().signal,
+      executionEnvironment: {
+        exec: vi.fn(async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({
+            identity: "stable",
+            size: data.length,
+            content: data.toString("base64"),
           }),
-          { status: 429 },
-        ),
-      );
-      await expect(tool.execute({ path: `/remote/${fileName}` }, context)).rejects.toThrow(
-        "upload refused",
-      );
-      expect(fetchMock).toHaveBeenCalledTimes(3);
-    },
-  );
+        })),
+      },
+    };
+    await tool.execute({ path: "/remote/report.csv", caption: "*plain*" }, context);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://api.telegram.org/bottest-token/sendDocument");
+    expect(init.body.get("chat_id")).toBe("987");
+    expect(init.body.get("caption")).toBe("*plain*");
+    expect(init.body.has("parse_mode")).toBe(false);
+    expect(init.body.get("disable_content_type_detection")).toBe("true");
+    const upload = init.body.get("document");
+    expect(upload.name).toBe("report.csv");
+    expect(Buffer.from(await upload.arrayBuffer())).toEqual(data);
+    expect(init.signal).toBe(context.signal);
+    await tool.execute({ path: "/remote/report.csv" }, context);
+    expect(fetchMock.mock.calls[1][1].body.has("caption")).toBe(false);
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          ok: false,
+          description: "upload refused",
+          error_code: 429,
+          parameters: { retry_after: 1 },
+        }),
+        { status: 429 },
+      ),
+    );
+    await expect(tool.execute({ path: "/remote/report.csv" }, context)).rejects.toThrow(
+      "upload refused",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
 });

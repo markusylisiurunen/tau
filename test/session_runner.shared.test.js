@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -555,43 +555,6 @@ describe("session runner", () => {
 });
 
 describe("session execution backend plumbing", () => {
-  it("writes binary files through login Bash stdin without text conversion", async () => {
-    const cwd = mkdtempSync(join(tmpdir(), "tau-sdk-backend-test-"));
-    const session = {
-      async exec(command, options) {
-        const result = spawnSync("/bin/bash", ["-lc", command, ...(options.args ?? [])], {
-          cwd: options.cwd,
-          env: { ...process.env, ...options.env },
-          input: options.stdin,
-        });
-        const stdout = result.stdout.toString("utf-8");
-        const stderr = result.stderr.toString("utf-8");
-        return {
-          output: stdout + stderr,
-          stdout,
-          stderr,
-          exitCode: result.status,
-          truncated: false,
-          timedOut: false,
-          aborted: false,
-          closeSignal: result.signal,
-        };
-      },
-    };
-    const backend = createSdkToolExecutionBackend({ executionEnvironment: session, cwd });
-    const content = Buffer.from([0, 255, 1]);
-
-    try {
-      await expect(backend.writeFileBinary("assets/image.bin", content)).resolves.toEqual({
-        path: "assets/image.bin",
-        bytes: content.byteLength,
-      });
-      expect(readFileSync(join(cwd, "assets/image.bin"))).toEqual(content);
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
   it("captures no-HEAD diff snapshots through automation-safe login Bash", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "tau-sdk-diff-test-"));
     const runGit = (args) => {

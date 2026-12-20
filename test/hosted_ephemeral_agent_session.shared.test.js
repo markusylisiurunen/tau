@@ -238,43 +238,33 @@ describe("HostedEphemeralAgentSession", () => {
     }
   });
 
-  it.each(["thrown", "returned"])(
-    "keeps failed text without treating it as a reply (%s)",
-    async (failure) => {
-      const { session } = await createSession();
-      const thread = await session.getOrCreateThread("source");
-      const streamError = new Error("stream failed");
-      thread.runtime.spec.retryPolicy = { maxRetries: 0, delayMs: 0 };
-      thread.runtime.spec.model.stream = () =>
-        failure === "thrown"
-          ? createFailingStream("incomplete review", streamError)
-          : createStream({
-              ...createAssistant("incomplete review"),
-              stopReason: "error",
-              errorMessage: streamError.message,
-            });
+  it("keeps partial text from a broken stream without treating it as a reply", async () => {
+    const { session } = await createSession();
+    const thread = await session.getOrCreateThread("source");
+    const streamError = new Error("stream failed");
+    thread.runtime.spec.retryPolicy = { maxRetries: 0, delayMs: 0 };
+    thread.runtime.spec.model.stream = () => createFailingStream("incomplete review", streamError);
 
-      await expect(
-        session.submitThreadMessage({
-          contextId: "ephemeral-1",
-          threadId: "source",
-          message: "review this",
-        }),
-      ).rejects.toThrow("stream failed");
-      expect(thread.runtime.rawHistory.at(-1)).toMatchObject({
-        role: "assistant",
-        content: [{ type: "text", text: "incomplete review" }],
-        stopReason: "error",
-        errorMessage: "stream failed",
-      });
-      expect(thread.transcript.entries().at(-1)).toMatchObject({
-        role: "assistant",
-        stopReason: "error",
-        content: [{ type: "text", text: "incomplete review" }],
-      });
-      session.dispose();
-    },
-  );
+    await expect(
+      session.submitThreadMessage({
+        contextId: "ephemeral-1",
+        threadId: "source",
+        message: "review this",
+      }),
+    ).rejects.toThrow("stream failed");
+    expect(thread.runtime.rawHistory.at(-1)).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: "incomplete review" }],
+      stopReason: "error",
+      errorMessage: "stream failed",
+    });
+    expect(thread.transcript.entries().at(-1)).toMatchObject({
+      role: "assistant",
+      stopReason: "error",
+      content: [{ type: "text", text: "incomplete review" }],
+    });
+    session.dispose();
+  });
 });
 
 it("gives each ephemeral thread and fork its own jobs", async () => {

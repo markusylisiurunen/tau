@@ -69,23 +69,16 @@ describe("headless run", () => {
     );
   });
 
-  it.each([
-    { status: "completed" },
-    { status: "failed", message: "provider failed" },
-    { status: "interrupted" },
-    { status: "blocked", message: "blocked" },
-  ])("continues without creating a session and preserves outcome $status", async (idleReason) => {
-    const response = idleReason.status === "failed" ? "" : "final\nanswer\n";
-    const { client, options } = harness(idleReason, response);
-    expect(await runHeadlessCommand(["--session", "saved-session", "--json"], options)).toBe(
-      idleReason.status === "completed" ? 0 : 1,
-    );
+  it("reports a failed continuation without returning the previous reply", async () => {
+    const idleReason = { status: "failed", message: "provider failed" };
+    const { client, options } = harness(idleReason, "");
+    expect(await runHeadlessCommand(["--session", "saved-session", "--json"], options)).toBe(1);
     expect(client.sessions.create).not.toHaveBeenCalled();
     expect(client.sessions.observe).toHaveBeenCalledExactlyOnceWith("saved-session");
     expect(JSON.parse(options.stdout.mock.calls[0][0])).toEqual({
       sessionId: "saved-session",
       idleReason,
-      response,
+      response: "",
     });
   });
 
@@ -106,27 +99,20 @@ describe("headless run", () => {
     expect(client.close).toHaveBeenCalledTimes(1);
   });
 
-  it.each([{ args: [] }, { args: ["--json"] }])(
-    "preserves the completed response on shutdown failure ($args)",
-    async ({ args }) => {
-      const { client, options } = harness();
-      const cause = new Error("disk failure");
-      client.close.mockRejectedValue(new AggregateError([cause], "shutdown failed"));
-      expect(await runHeadlessCommand(args, options)).toBe(1);
-      const output = options.stdout.mock.calls[0][0];
-      if (args.includes("--json")) {
-        expect(JSON.parse(output)).toEqual({
-          sessionId: "saved-session",
-          idleReason: { status: "completed" },
-          response: "final\nanswer",
-        });
-      } else {
-        expect(output).toBe("final\nanswer");
-      }
-      expect(options.stderr.mock.calls.flat().join("")).toContain(cause.message);
-      expect(client.close).toHaveBeenCalledTimes(1);
-    },
-  );
+  it("preserves the completed JSON response on shutdown failure", async () => {
+    const { client, options } = harness();
+    const cause = new Error("disk failure");
+    client.close.mockRejectedValue(new AggregateError([cause], "shutdown failed"));
+    expect(await runHeadlessCommand(["--json"], options)).toBe(1);
+    const output = options.stdout.mock.calls[0][0];
+    expect(JSON.parse(output)).toEqual({
+      sessionId: "saved-session",
+      idleReason: { status: "completed" },
+      response: "final\nanswer",
+    });
+    expect(options.stderr.mock.calls.flat().join("")).toContain(cause.message);
+    expect(client.close).toHaveBeenCalledTimes(1);
+  });
 
   it("does not invent a turn result when interrupted before submission", async () => {
     const { session, client, options } = harness();

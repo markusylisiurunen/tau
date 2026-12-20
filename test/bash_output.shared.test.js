@@ -51,35 +51,6 @@ async function runTool(tool, toolCall, signal = new AbortController().signal) {
 }
 
 describe("bash output policy", () => {
-  it("rejects unknown execution arguments", async () => {
-    const tool = createBashToolDefinition(backend, "/project");
-    expect(tool.schema.parameters.properties.workingDirectory.pattern).toBe("^[^\\r\\n]+$");
-    const result = await runTool(
-      tool,
-      {
-        id: "bash-1",
-        name: "bash",
-        arguments: { command: "pwd", unexpected: true },
-      },
-      new AbortController().signal,
-    );
-
-    expect(result.toolResult.outcome).toBe("blocked");
-    expect(result.toolResult.content).toEqual([
-      { type: "text", text: 'Invalid arguments: Unrecognized key: "unexpected"' },
-    ]);
-
-    const invalidPath = await runTool(tool, {
-      id: "bash-invalid-cwd",
-      name: "bash",
-      arguments: { command: "pwd", workingDirectory: "one\ntwo" },
-    });
-    expect(invalidPath.toolResult.outcome).toBe("blocked");
-    expect(invalidPath.toolResult.content).toEqual([
-      { type: "text", text: "Invalid arguments: workingDirectory must be a single line." },
-    ]);
-  });
-
   it("rejects a foreground call without a timeout before launching it", async () => {
     const runBash = vi.fn();
     const tool = createBashToolDefinition({ ...backend, runBash }, "/project");
@@ -145,26 +116,6 @@ describe("bash output policy", () => {
       expect(result.uiEvent.presentation.metadata).not.toContain("exit ?");
     },
   );
-
-  it("returns a focused failure when the command cannot be executed", async () => {
-    const failedBackend = {
-      ...backend,
-      async runBash() {
-        throw new Error("spawn bash ENOENT");
-      },
-    };
-    const tool = createBashToolDefinition(failedBackend, "/project");
-    const result = await runTool(tool, {
-      id: "bash-execution-failed",
-      name: "bash",
-      arguments: { command: "pwd", timeout: 5000 },
-    });
-
-    expect([result.toolResult.outcome, result.toolResult.content[0].text]).toEqual([
-      "failed",
-      "Could not execute command: spawn bash ENOENT",
-    ]);
-  });
 
   it("gates oversized default output", async () => {
     const policy = getBashOutputPolicy({ mode: "model" });

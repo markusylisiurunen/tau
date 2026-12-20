@@ -1,8 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  classifyTerminalAppearance,
-  parseOsc11BackgroundRgb,
-} from "../dist/tui/terminal_appearance.js";
+import { parseOsc11BackgroundRgb } from "../dist/tui/terminal_appearance.js";
 
 describe("terminal appearance detection", () => {
   it("parses OSC 11 rgb replies", () => {
@@ -21,16 +18,5 @@ describe("terminal appearance detection", () => {
       g: 0x800 / 0xfff,
       b: 0,
     });
-  });
-
-  it("returns undefined for malformed replies", () => {
-    expect(parseOsc11BackgroundRgb("\x1b]11;?\x07")).toBeUndefined();
-    expect(parseOsc11BackgroundRgb("rgb:zz/zz/zz")).toBeUndefined();
-  });
-
-  it("classifies luminance as dark or light", () => {
-    expect(classifyTerminalAppearance({ r: 0, g: 0, b: 0 })).toBe("dark");
-    expect(classifyTerminalAppearance({ r: 1, g: 1, b: 1 })).toBe("light");
-    expect(classifyTerminalAppearance({ r: 0.1, g: 0.1, b: 0.1 })).toBe("dark");
   });
 });

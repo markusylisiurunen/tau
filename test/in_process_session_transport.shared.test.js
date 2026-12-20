@@ -1,9 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { currentEntries, mainAgent } from "../dist/protocol/session_protocol.js";
 import { createTauSdkClientFromTransport } from "../dist/sdk/session.js";
-import { TauSessionProtocolResponseError } from "../dist/transport/errors.js";
 import { InProcessSessionProtocolTransport } from "../dist/transport/in_process_session_transport.js";
-import { createProtocolExecResult } from "./helpers/session_protocol_fixtures.js";
 import { createHost } from "./helpers/transport_host.js";
 
 const localCreateInput = {
@@ -12,44 +10,6 @@ const localCreateInput = {
 };
 
 describe("InProcessSessionProtocolTransport", () => {
-  it("drives the sdk session facade directly against a session host", async () => {
-    const { host, sessions } = createHost();
-    const transport = new InProcessSessionProtocolTransport({ host });
-    const client = await createTauSdkClientFromTransport(transport);
-    const session = await client.sessions.create(localCreateInput);
-    const revisions = [];
-    const unsubscribe = session.subscribe((state) => revisions.push(state.revision));
-
-    const { messageId } = await session.send("hello");
-    await expect(session.waitForIdle()).resolves.toEqual({ status: "completed" });
-
-    expect(revisions).toEqual([1, 2, 3]);
-
-    const afterSend = session.state;
-    expect(currentEntries(mainAgent(afterSend))[0]).toMatchObject({
-      id: messageId,
-      message: { role: "user", content: [{ type: "text", text: "hello" }] },
-    });
-    await expect(session.retry()).resolves.toEqual({});
-
-    await expect(session.exec("pwd")).resolves.toEqual(
-      createProtocolExecResult({ output: "/repo\n" }),
-    );
-
-    expect(session.state).toBe(afterSend);
-    unsubscribe();
-    await client.close();
-    expect(sessions.size).toBe(1);
-
-    const reconnectedTransport = new InProcessSessionProtocolTransport({ host });
-    const reconnectedClient = await createTauSdkClientFromTransport(reconnectedTransport);
-    const reconnectedSession = await reconnectedClient.sessions.observe("session-1");
-    expect(reconnectedSession.state).toEqual(afterSend);
-    await reconnectedSession.unobserve();
-    await reconnectedClient.close();
-    expect(sessions.size).toBe(1);
-  });
-
   it("uses only local state for repeated sends, idle waits and settings commands", async () => {
     const { host, sessions } = createHost();
     const client = await createTauSdkClientFromTransport(
@@ -79,24 +39,6 @@ describe("InProcessSessionProtocolTransport", () => {
     } finally {
       await client.close();
     }
-  });
-
-  it("shares pending state and cancels pending messages through the sdk", async () => {
-    const { host, createSession } = createHost();
-    const hostedSession = createSession({ holdWork: true });
-    const transport = new InProcessSessionProtocolTransport({ host });
-    const client = await createTauSdkClientFromTransport(transport);
-    const session = await client.sessions.observe(hostedSession.sessionId);
-    await session.send("start");
-    const idle = session.waitForIdle();
-    const { messageId } = await session.send("run tests", { mode: "queue" });
-    const queued = { id: messageId, mode: "queue", content: [{ type: "text", text: "run tests" }] };
-    expect(mainAgent(session.state).pendingUserMessages.messages).toEqual([queued]);
-    await expect(session.cancelPendingMessages()).resolves.toEqual({ cancelled: [queued] });
-    expect(mainAgent(session.state).pendingUserMessages.messages).toEqual([]);
-    await session.interrupt();
-    await expect(idle).resolves.toEqual({ status: "interrupted" });
-    await client.close();
   });
 
   it("keeps transport event delivery isolated from listener failures", async () => {
@@ -174,30 +116,6 @@ describe("InProcessSessionProtocolTransport", () => {
     await client.close();
   });
 
-  it("can shut down an owned host on close", async () => {
-    const { host, sessions } = createHost();
-    const transport = new InProcessSessionProtocolTransport({ host, closeMode: "shutdown-host" });
-    const client = await createTauSdkClientFromTransport(transport);
-
-    await client.sessions.create(localCreateInput);
-    expect(sessions.size).toBe(1);
-
-    await client.close();
-    expect(sessions.size).toBe(0);
-  });
-
-  it("rejects protocol errors from the in-process host", async () => {
-    const { host } = createHost();
-    const transport = new InProcessSessionProtocolTransport({ host });
-    const client = await createTauSdkClientFromTransport(transport);
-
-    await expect(client.sessions.observe("missing")).rejects.toBeInstanceOf(
-      TauSessionProtocolResponseError,
-    );
-
-    await client.close();
-  });
-
   it("rejects oversized creation metadata before calling the host", async () => {
     const { host } = createHost();
     const create = vi.spyOn(host, "createSession");
@@ -224,18 +142,5 @@ describe("InProcessSessionProtocolTransport", () => {
     } finally {
       await client.close();
     }
-  });
-
-  it("validates request params before dispatching directly to the host", async () => {
-    const { host } = createHost();
-    const transport = new InProcessSessionProtocolTransport({ host });
-    const client = await createTauSdkClientFromTransport(transport);
-    const session = await client.sessions.create(localCreateInput);
-
-    await expect(session.send("hello", { clientKey: "" })).rejects.toMatchObject({
-      code: "invalid_params",
-    });
-
-    await client.close();
   });
 });

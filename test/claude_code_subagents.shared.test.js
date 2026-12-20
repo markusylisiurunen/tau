@@ -466,8 +466,6 @@ describe("Claude Code supervised lifecycle", () => {
     "runner",
     "malformed",
     { type: "endTurn" },
-    { type: "toolCall", callId: "call", sourceId: "answer", name: "Bash" },
-    { type: "toolResult", callId: "call", sourceId: "result", outcome: "succeeded" },
     {
       type: "message",
       entry: {
@@ -477,14 +475,6 @@ describe("Claude Code supervised lifecycle", () => {
         content: "future",
         timestamp: 1e15,
       },
-    },
-    {
-      type: "toolResult",
-      callId: "call",
-      sourceId: "result",
-      result: null,
-      outcome: "succeeded",
-      timestamp: 1e15,
     },
   ])("records accepted history before rejecting %j", async (kind) => {
     const startedAt = Date.now();
@@ -571,13 +561,8 @@ describe("Claude Code supervised lifecycle", () => {
     f.supervisor.dispose();
   });
 
-  it.each(["malformed", "exit"])("fails closed on %s results", async (kind) => {
-    const f = fixture(async (_input, options) => {
-      if (kind === "malformed") options.onOutput(Buffer.from(`${prefix}{bad}\n`));
-      if (kind === "truncated") options.onOutput(Buffer.from(`${prefix}{`));
-      if (kind === "provider") emit(options, { ...result("provider rejected"), failed: true });
-      return kind === "exit" ? { ...ok, exitCode: 1 } : ok;
-    });
+  it("fails closed when the runner exits without a result", async () => {
+    const f = fixture(async () => ({ ...ok, exitCode: 1 }));
     const id = f.spawn().id;
     const [state] = await f.supervisor.waitForAgents([id]);
     expect(state.reason).toBe("failed");

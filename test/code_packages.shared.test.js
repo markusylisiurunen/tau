@@ -140,7 +140,7 @@ it("does exact batch edits in one write and passes file bytes directly to image 
       try { await files.edit(path, tooMany); } catch (error) { printText(error.code); }
       printText(await files.readText(path));
       await files.edit(path, [{ oldText: "first", newText: "changed" }, { oldText: "changed", newText: "third" }]);
-      await files.edit(path, [{ oldText: "second", newText: "fourth" }]);
+      await files.edit(path, [{ oldText: "second", newText: "$$$&" }]);
       const bytes = await files.readBytes("sample.png");
       if (!(bytes instanceof Uint8Array)) throw new Error("Not bytes");
       await files.writeBytes("reports/sample.png", bytes.subarray());
@@ -151,7 +151,7 @@ it("does exact batch edits in one write and passes file bytes directly to image 
       "file_too_large\nedit_no_match\ninvalid_arguments\nfirst\nsecond",
     );
     expect(result.content.at(-1)?.type).toBe("image");
-    expect(await readFile(join(cwd, "reports/test.md"), "utf8")).toBe("third\nfourth\n");
+    expect(await readFile(join(cwd, "reports/test.md"), "utf8")).toBe("third\n$$$&\n");
     expect(await readFile(join(cwd, "reports/sample.png"))).toEqual(image);
   });
 });

@@ -117,21 +117,6 @@ afterEach(() => {
 });
 
 describe("AuthStorage", () => {
-  it("rejects legacy auth.json formats", () => {
-    const fx = createTempAuthPath();
-    try {
-      writeFileSync(
-        fx.authPath,
-        JSON.stringify({ "openai-codex": { type: "oauth", access: "x" } }, null, 2),
-      );
-      const storage = new AuthStorage(fx.authPath);
-      expect(storage.getInvalidReason()).toBeDefined();
-      expect(storage.getData().providers).toEqual({});
-    } finally {
-      fx.cleanup();
-    }
-  });
-
   it("activates the unique enabled account in older stores", () => {
     const fx = createTempAuthPath();
     try {

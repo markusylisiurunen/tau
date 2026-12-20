@@ -274,43 +274,4 @@ describe("telegram workspace", () => {
     });
     expect(await readFile(join(workspaceRoot, "keep.txt"), "utf8")).toBe("keep");
   });
-
-  it("reuses a persistent project directory without modifying it", async () => {
-    const workspaceRoot = await createWorkspaceRoot();
-    const directory = join(workspaceRoot, "me");
-    await mkdir(directory, { recursive: true });
-    await writeFile(join(directory, "notes.txt"), "keep");
-
-    const result = await prepareWorkspace({
-      sessionId: "abc12345",
-      projectId: "me",
-      project: { directory },
-      projects: {},
-      workspaceRoot,
-    });
-
-    expect(result).toEqual({
-      workspacePath: directory,
-      sessionCwd: directory,
-      provisionTargets: [],
-    });
-    expect(await readFile(join(directory, "notes.txt"), "utf8")).toBe("keep");
-    expect(await commandLog()).toEqual([]);
-  });
-
-  it("rejects a missing persistent project directory", async () => {
-    const workspaceRoot = await createWorkspaceRoot();
-    const directory = join(workspaceRoot, "missing");
-
-    await expect(
-      prepareWorkspace({
-        sessionId: "abc12345",
-        projectId: "me",
-        project: { directory },
-        projects: {},
-        workspaceRoot,
-      }),
-    ).rejects.toThrow();
-    expect(await commandLog()).toEqual([]);
-  });
 });

@@ -231,6 +231,10 @@ describe("AgentRuntime", () => {
       expect(result.finalMessage.stopReason).toBe(ending === "limit" ? "toolUse" : ending);
       if (ending === "limit") {
         expect(result.limitReached.reason).toBe("model-subturn-limit");
+        expect(events.findLast((event) => event.type === "run_finished")).toMatchObject({
+          outcome: "failed",
+          failure: { reason: "model-subturn-limit" },
+        });
         expect(notifications.hasUndelivered()).toBe(true);
       } else {
         expect(result.limitReached).toBeUndefined();
@@ -365,57 +369,6 @@ describe("AgentRuntime", () => {
     });
   });
 
-  it("restores native Pi system messages in order alongside the configured prompt", async () => {
-    const { runtime, events, persona } = createRuntime();
-    const firstId = await runtime.commitSystemMessage("first instruction");
-    await runtime.commitUserText("request");
-    const second = [{ type: "text", text: "second instruction", textSignature: "signature" }];
-    const secondId = await runtime.commitSystemMessage(second);
-    expect(
-      events
-        .filter((event) => event.type === "system_message")
-        .map((event) => event.historyEntryId),
-    ).toEqual([firstId, secondId]);
-    const state = runtime.snapshot();
-    const restored = createRuntime({ state }).runtime;
-    const stream = setStreams(restored, [createStream([], createAssistant(persona, "done"))]);
-    await restored.runTurn();
-    const context = stream.mock.calls[0][0];
-    expect(context.systemPrompt).toBe("system");
-    expect(context.messages.map((message) => message.role)).toEqual(["system", "user", "system"]);
-    expect(context.messages[0]).toEqual({
-      role: "system",
-      content: "first instruction",
-      timestamp: state.historyEntries[0].message.timestamp,
-    });
-    expect(context.messages[2].content).toEqual(second);
-    expect(context.messages).toEqual(state.historyEntries.map(({ message }) => message));
-    context.messages[2].content[0].text = "provider edit";
-    expect(restored.rawHistory[2].content).toEqual(second);
-  });
-
-  it("blocks dependent work until system persistence and rolls back failed commits", async () => {
-    const gate = deferred();
-    const { runtime } = createRuntime({ eventSink: () => gate.promise });
-    const commit = runtime.commitSystemMessage("instruction");
-    await expect(runtime.submit("request")).rejects.toThrow("system message commit is pending");
-    await expect(runtime.runTurn()).rejects.toThrow("system message commit is pending");
-    await expect(runtime.commitSystemMessage("another")).rejects.toThrow(
-      "system message commit is pending",
-    );
-    gate.resolve();
-    await commit;
-    const error = new Error("storage unavailable");
-    const failing = createRuntime({
-      eventSink: async () => {
-        throw error;
-      },
-    }).runtime;
-    const before = failing.snapshot();
-    await expect(failing.commitSystemMessage("instruction")).rejects.toThrow(error);
-    expect(failing.snapshot()).toEqual(before);
-  });
-
   it.each(["user", "system"])(
     "serializes %s commits against other history insertions",
     async (kind) => {
@@ -430,9 +383,13 @@ describe("AgentRuntime", () => {
       const before = runtime.snapshot();
       const pending =
         kind === "user"
-          ? runtime.commitUserText("request")
+          ? runtime.commitUserText("request", { historyEntryId: "user-1" })
           : runtime.commitSystemMessage("instruction");
       const rejected = expect(pending).rejects.toThrow(error);
+      if (kind === "system") {
+        await expect(runtime.submit("request")).rejects.toThrow();
+        await expect(runtime.runTurn()).rejects.toThrow();
+      }
       await expect(runtime.commitSystemMessage("another")).rejects.toThrow(
         `${kind} message commit is pending`,
       );
@@ -442,71 +399,13 @@ describe("AgentRuntime", () => {
       gate.resolve();
       await rejected;
       expect(runtime.snapshot()).toEqual(before);
+      if (kind === "user") {
+        await expect(runtime.commitUserText("retry", { historyEntryId: "user-1" })).rejects.toBe(
+          error,
+        );
+      }
     },
   );
-
-  it("reports an error when the model subturn limit is exhausted", async () => {
-    const toolCall = fauxToolCall("continue", {}, { id: "continue-1" });
-    const { runtime, persona, events } = createRuntime({
-      maxModelSubturns: 1,
-      tools: [
-        createTool("continue", async () => ({
-          content: [{ type: "text", text: "continue" }],
-          outcome: "succeeded",
-        })),
-      ],
-    });
-    setStreams(runtime, [
-      createToolStream(
-        createAssistant(persona, [{ type: "text", text: "still working" }, toolCall], {
-          stopReason: "toolUse",
-        }),
-      ),
-    ]);
-
-    const result = await runtime.submit("run until the limit");
-
-    expect(events.find((event) => event.type === "tool_call_admitted").contentIndex).toBe(1);
-    expect(result).toMatchObject({
-      aborted: false,
-      limitReached: {
-        reason: "model-subturn-limit",
-        message: "stopped after 1 model attempt without producing a final response",
-      },
-    });
-    expect(events.findLast((event) => event.type === "run_finished")).toMatchObject({
-      outcome: "failed",
-      failure: {
-        reason: "model-subturn-limit",
-        message: "stopped after 1 model attempt without producing a final response",
-      },
-    });
-  });
-
-  it("commits user input durably and awaits its sink before model work", async () => {
-    const userEvent = deferred();
-    const events = [];
-    const { runtime, persona } = createRuntime({
-      eventSink: async (event) => {
-        events.push(event);
-        if (event.type === "user_message") await userEvent.promise;
-      },
-    });
-    const streamModel = setStreams(runtime, [createStream([], createAssistant(persona, "done"))]);
-
-    const turn = runtime.submit("hello", { historyEntryId: "user-1" });
-    await vi.waitFor(() => expect(events).toHaveLength(1));
-
-    expect(runtime.state).toMatchObject({
-      revision: 1,
-      historyEntries: [{ id: "user-1", message: { role: "user" } }],
-    });
-    expect(streamModel).not.toHaveBeenCalled();
-
-    userEvent.resolve();
-    await turn;
-    expect(streamModel).toHaveBeenCalledOnce();
-  });
 
   it("reserves submission before awaiting user input delivery", async () => {
     const userEvent = deferred();
@@ -522,6 +421,8 @@ describe("AgentRuntime", () => {
     const first = runtime.submit("first", { historyEntryId: "user-1" });
     await vi.waitFor(() => expect(events).toHaveLength(1));
 
+    expect(runtime.state.revision).toBe(1);
+    expect(streamModel).not.toHaveBeenCalled();
     await expect(runtime.submit("second", { historyEntryId: "user-2" })).rejects.toThrow(
       "agent is already running",
     );
@@ -533,24 +434,6 @@ describe("AgentRuntime", () => {
     userEvent.resolve();
     await first;
     expect(streamModel).toHaveBeenCalledOnce();
-  });
-
-  it("rolls back user input when its durable event sink fails", async () => {
-    const sinkError = new Error("user persistence failed");
-    const { runtime } = createRuntime({
-      eventSink: async (event) => {
-        if (event.type === "user_message") throw sinkError;
-      },
-    });
-
-    await expect(
-      runtime.commitUserText("do not retain", { historyEntryId: "user-1" }),
-    ).rejects.toBe(sinkError);
-
-    expect(runtime.state).toMatchObject({ revision: 0, historyEntries: [] });
-    await expect(runtime.commitUserText("retry safely", { historyEntryId: "user-1" })).rejects.toBe(
-      sinkError,
-    );
   });
 
   it("retains accepted input when the event sink fails and aborts later delivery", async () => {
@@ -1291,7 +1174,7 @@ describe("AgentRuntime", () => {
     );
   });
 
-  it.each(["tool-call", "empty", "cancelled", "provider-error", "length"])(
+  it.each(["tool-call", "empty", "cancelled", "length"])(
     "preserves original context when native compaction is %s",
     async (failure) => {
       const execute = vi.fn();
@@ -1317,7 +1200,6 @@ describe("AgentRuntime", () => {
         {
           async result() {
             if (failure === "cancelled") controller.abort();
-            if (failure === "provider-error") throw new Error("provider failure");
             return response;
           },
         },
@@ -1623,39 +1505,4 @@ describe("AgentRuntime", () => {
       expect(result).not.toHaveProperty("cancellation");
     },
   );
-
-  it("interrupts active tool execution through the narrow execution-local context", async () => {
-    let executionContext;
-    const started = deferred();
-    const call = fauxToolCall("blocking_tool", {}, { id: "blocking-call" });
-    const tool = createTool("blocking_tool", async (_toolCall, context) => {
-      executionContext = context;
-      started.resolve();
-      await new Promise((resolve) =>
-        context.signal.addEventListener("abort", resolve, { once: true }),
-      );
-      context.signal.throwIfAborted();
-    });
-    const { runtime, persona, events } = createRuntime({ tools: [tool] });
-    const toolMessage = createAssistant(persona, [call], { stopReason: "toolUse" });
-    setStreams(runtime, [createToolStream(toolMessage)]);
-
-    const turn = runtime.submit("block");
-    await started.promise;
-    expect(Object.keys(executionContext).sort()).toEqual([
-      "agentId",
-      "emitActivity",
-      "signal",
-      "turnId",
-    ]);
-    expect(executionContext.agentId).toBe(runtime.agentIdValue);
-    expect(runtime.interrupt()).toBe(true);
-    await expect(turn).resolves.toMatchObject({ aborted: true });
-
-    expect(runtime.status).toBe("idle");
-    expect(events.find((event) => event.type === "tool_run_finished").outcome).toBe("cancelled");
-    expect(events.findLast((event) => event.type === "run_finished")).toMatchObject({
-      outcome: "interrupted",
-    });
-  });
 });

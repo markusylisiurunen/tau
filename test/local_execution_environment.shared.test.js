@@ -12,21 +12,6 @@ import {
 } from "../dist/execution/local_execution_environment.js";
 
 describe("LocalExecutionEnvironment", () => {
-  it("captures bash stdout and stderr separately plus interleaved output", async () => {
-    const backend = createLocalToolExecutionBackend();
-
-    const result = await backend.runBash(
-      "node -e \"process.stdout.write('stdout-line\\\\n'); process.stderr.write('stderr-line\\\\n')\"",
-    );
-
-    expect(result.stdout).toBe("stdout-line\n");
-    expect(result.stderr).toBe("stderr-line\n");
-    expect(result.output).toContain("stdout-line\n");
-    expect(result.output).toContain("stderr-line\n");
-    expect(result.exitCode).toBe(0);
-    expect(result.truncated).toBe(false);
-  });
-
   it("runs Bash syntax through the execution environment login profile", async () => {
     const home = await mkdtemp(join(tmpdir(), "tau-local-bash-home-"));
     const repo = join(home, "repo");
@@ -102,28 +87,6 @@ describe("LocalExecutionEnvironment", () => {
     } finally {
       await rm(home, { recursive: true, force: true });
     }
-  });
-
-  it("keeps termination state separate from captured output", async () => {
-    const backend = createLocalToolExecutionBackend({
-      spawn: async () => ({
-        stdout: "partial output\n",
-        stderr: "",
-        output: "partial output\n",
-        exitCode: null,
-        captureLimitExceeded: false,
-        timedOut: true,
-        aborted: false,
-        closeSignal: "SIGTERM",
-      }),
-    });
-
-    await expect(backend.runBash("sleep 10", { timeoutMs: 10 })).resolves.toMatchObject({
-      output: "partial output\n",
-      stderr: "",
-      timedOut: true,
-      closeSignal: "SIGTERM",
-    });
   });
 
   it("scopes explicit environment variables without filtering sensitive names", async () => {
@@ -258,27 +221,6 @@ describe("LocalExecutionEnvironment", () => {
     }
   });
 
-  it("restores persisted local execution home", async () => {
-    const resolver = new LocalExecutionEnvironmentResolver({
-      home: "/host/home",
-      toolBackend: createLocalToolExecutionBackend(),
-    });
-
-    const environment = await resolver.restore({
-      kind: "local",
-      cwd: "/repo",
-      home: "/stored/home",
-      env: { GH_CONFIG_DIR: "/stored/gh" },
-    });
-
-    expect(environment.snapshot()).toEqual({
-      kind: "local",
-      cwd: "/repo",
-      home: "/stored/home",
-      env: { GH_CONFIG_DIR: "/stored/gh" },
-    });
-  });
-
   it("loads runtime config through the persisted local execution home", async () => {
     const storedHome = await mkdtemp(join(tmpdir(), "tau-local-env-home-"));
     try {
@@ -305,6 +247,11 @@ describe("LocalExecutionEnvironment", () => {
         kind: "local",
         cwd: repo,
         home: storedHome,
+        env: { GH_CONFIG_DIR: "/stored/gh" },
+      });
+      expect(environment.snapshot()).toMatchObject({
+        home: storedHome,
+        env: { GH_CONFIG_DIR: "/stored/gh" },
       });
       const { runtime } = await environment.inspectSession({
         includeAgentContext: true,

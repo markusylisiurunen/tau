@@ -614,43 +614,40 @@ describe("session_protocol", () => {
     });
   });
 
-  it.each([null, 60_000, -1])(
-    "validates client tool deadline %s in definitions and calls",
-    (timeout) => {
-      const valid = timeout === null || timeout === 60_000;
-      expect(
-        validateSessionProtocolParams("initialize", {
-          client: {
-            name: "test",
-            version: "1",
-            tools: [
-              {
-                name: "review",
-                description: "Review",
-                parameters: {},
-                executionTimeoutMs: timeout,
-              },
-            ],
-          },
-        }).ok,
-      ).toBe(valid);
-      const parsed = parseSessionProtocolOutgoingLine(
-        JSON.stringify({
-          version: SESSION_PROTOCOL_VERSION,
-          type: "session.clientTool.call",
-          sessionId: "session-1",
-          agentId: "main",
-          callId: "call-1",
-          toolName: "review",
-          arguments: {},
-          ackDeadlineMs: 5000,
-          executionDeadlineMs: timeout,
-        }),
-      );
-      expect(parsed.ok).toBe(valid);
-      if (valid) expect(parsed.message.executionDeadlineMs).toBe(timeout);
-    },
-  );
+  it.each([null, -1])("validates client tool deadline %s in definitions and calls", (timeout) => {
+    const valid = timeout === null;
+    expect(
+      validateSessionProtocolParams("initialize", {
+        client: {
+          name: "test",
+          version: "1",
+          tools: [
+            {
+              name: "review",
+              description: "Review",
+              parameters: {},
+              executionTimeoutMs: timeout,
+            },
+          ],
+        },
+      }).ok,
+    ).toBe(valid);
+    const parsed = parseSessionProtocolOutgoingLine(
+      JSON.stringify({
+        version: SESSION_PROTOCOL_VERSION,
+        type: "session.clientTool.call",
+        sessionId: "session-1",
+        agentId: "main",
+        callId: "call-1",
+        toolName: "review",
+        arguments: {},
+        ackDeadlineMs: 5000,
+        executionDeadlineMs: timeout,
+      }),
+    );
+    expect(parsed.ok).toBe(valid);
+    if (valid) expect(parsed.message.executionDeadlineMs).toBe(timeout);
+  });
 
   it("validates per-method params", () => {
     for (const [method, value] of [
@@ -1350,7 +1347,7 @@ describe("session_protocol", () => {
         settings: { personaId: "persona-1", reasoning: "high", relay: false },
       },
     };
-    const next = apply(
+    const started = delta(
       initial,
       worker,
       { type: "agent.started", agentId: "child" },
@@ -1359,6 +1356,9 @@ describe("session_protocol", () => {
       { type: "externalAgent.sessionBound", agentId: "leaf", externalSessionId: "resume" },
       { type: "agent.idle", agentId: "child", reason: { status: "completed" } },
     );
+    const parsed = parseSessionProtocolOutgoingLine(JSON.stringify(started));
+    expect(parsed.ok).toBe(true);
+    const next = applySessionProtocolDelta(initial, parsed.message);
     expect(mainAgent(next)).toBe(mainAgent(initial));
     expect(workerRuns(next).map((worker) => [worker.depth, worker.run.status])).toEqual([
       [1, "succeeded"],

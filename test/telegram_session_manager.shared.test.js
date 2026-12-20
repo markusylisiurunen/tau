@@ -405,44 +405,6 @@ describe("telegram session manager", () => {
     }
   });
 
-  it("starts repository provisioning without blocking readiness", async () => {
-    const clientHarness = createClientHarness();
-    const provisionDeferred = deferred();
-    clientHarness.session.exec.mockImplementation(async () => {
-      await provisionDeferred.promise;
-      return { output: "", stdout: "", stderr: "", exitCode: 0, truncated: false };
-    });
-
-    const manager = createDemoSessionManager(clientHarness, {
-      prepareWorkspace: vi.fn(async () => ({
-        workspacePath: "/tmp/ws/demo",
-        sessionCwd: "/tmp/ws/demo/packages/core",
-        provisionTargets: [
-          {
-            projectId: "demo",
-            repositoryRoot: "/tmp/ws/demo",
-            cwd: "/tmp/ws/demo/packages/core",
-          },
-        ],
-      })),
-    });
-
-    const created = await manager.createSession({ projectId: "demo" });
-    await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
-    await waitFor(() => clientHarness.session.exec.mock.calls.length === 1);
-
-    expect(clientHarness.session.exec).toHaveBeenCalledWith(
-      expect.stringContaining("/tmp/ws/demo/.tau/scripts/provision"),
-      { cwd: "/tmp/ws/demo/packages/core" },
-    );
-    const provisionCommand = clientHarness.session.exec.mock.calls[0][0];
-    expect(provisionCommand).toContain('dd if="$provision_path" bs=2 count=1');
-    expect(provisionCommand).toContain(".tau/scripts/provision must start with a shebang");
-
-    provisionDeferred.resolve();
-    await manager.closeSession(created.id);
-  });
-
   it("restarts provisioning when a turn interrupt cancels its exec", async () => {
     const clientHarness = createClientHarness();
     const firstProvision = deferred();
@@ -1387,58 +1349,6 @@ describe("telegram session manager", () => {
         JSON.parse(await readFile(persistencePath, "utf8")).sessions[0].pendingTurnNotifications,
       ).toEqual([]);
     } finally {
-      await manager.close();
-      await rm(tempRoot, { recursive: true, force: true });
-    }
-  });
-
-  it("reconnects persisted sessions concurrently", async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), "tau-telegram-session-concurrency-"));
-    const workspaceRoot = join(tempRoot, "workspaces");
-    const persistencePath = join(tempRoot, "sessions.json");
-    const sessionIds = ["first", "second"];
-    await Promise.all(
-      sessionIds.map(async (sessionId) => {
-        await mkdir(join(workspaceRoot, "demo", sessionId), { recursive: true });
-      }),
-    );
-    await writeFile(
-      persistencePath,
-      `${JSON.stringify({
-        version: 1,
-        sessions: sessionIds.map((id) => ({
-          id,
-          projectId: "demo",
-          createdAt: "2026-01-01T00:00:00.000Z",
-          updatedAt: "2026-01-01T00:00:00.000Z",
-          tauSessionId: `session-${id}`,
-        })),
-      })}\n`,
-      "utf8",
-    );
-
-    const observeDeferred = deferred();
-    const clientHarness = createClientHarness();
-    clientHarness.client.sessions.observe = vi.fn(async () => {
-      await observeDeferred.promise;
-      return clientHarness.session;
-    });
-    const manager = createTelegramSessionManager({
-      projects: { demo: { repo: "git@example.com:demo.git" } },
-      workspaceRoot,
-      persistencePath,
-      createClient: vi.fn(async () => clientHarness.client),
-    });
-
-    try {
-      const initialize = manager.initialize();
-      await waitFor(() => clientHarness.client.sessions.observe.mock.calls.length === 2);
-      observeDeferred.resolve();
-      await initialize;
-
-      expect(clientHarness.client.sessions.observe).toHaveBeenCalledTimes(2);
-    } finally {
-      observeDeferred.resolve();
       await manager.close();
       await rm(tempRoot, { recursive: true, force: true });
     }

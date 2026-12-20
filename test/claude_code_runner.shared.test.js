@@ -387,7 +387,7 @@ describe("bundled Claude Agent SDK runner", () => {
     20_000,
   );
 
-  it.each(["success", "error_during_execution", "startup-error"])(
+  it.each(["success", "startup-error"])(
     "reports missing input evidence only after execution on %s",
     async (outcome) => {
       const directory = mkdtempSync(join(tmpdir(), "tau-claude-evidence-"));

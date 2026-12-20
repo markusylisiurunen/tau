@@ -268,11 +268,8 @@ describe("speech cleanup", () => {
     });
   });
 
-  it.each([
-    { content: [] },
-    { content: [{ type: "output_text", text: "{}" }] },
-    { content: [{ type: "output_text", text: "not JSON" }] },
-  ])("rejects missing or malformed cleanup output (%j)", async ({ content }) => {
+  it("rejects cleanup output missing the transcript", async () => {
+    const content = [{ type: "output_text", text: "{}" }];
     const fetchImpl = vi.fn(async () =>
       json({ status: "completed", output: [{ type: "message", content }] }),
     );

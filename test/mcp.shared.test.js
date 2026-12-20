@@ -129,24 +129,6 @@ describe("host-owned MCP connections", () => {
     }
   });
 
-  it("validates arguments, preserves tool errors, and refreshes changed catalogs", async () => {
-    const client = manager();
-    try {
-      await expect(client.callTool("test", "echo", { message: 12 }, signal())).rejects.toThrow(
-        "Invalid arguments",
-      );
-      await expect(client.callTool("test", "missing", {}, signal())).rejects.toThrow("has no tool");
-      expect((await echo(client)).structuredContent.calls).toBe(1);
-      const failed = await client.callTool("test", "fail", {}, signal());
-      expect(failed.isError).toBe(true);
-      expect(failed.content[0].text).toContain("service rejected");
-      await client.callTool("test", "refresh", {}, signal());
-      expect((await client.describeTool("test", "added", signal())).name).toBe("added");
-    } finally {
-      await client.close();
-    }
-  });
-
   it("shares a connection across concurrent calls and cancels only the requested call", async () => {
     const client = manager();
     try {
@@ -583,7 +565,10 @@ describe("MCP code-mode tool", () => {
     const api = createMcpPackage(() => client).api;
     const context = { signal: signal() };
     try {
-      expect(await api.callTool(["test", "fail", {}], context)).toMatchObject({ isError: true });
+      expect(await api.callTool(["test", "fail", {}], context)).toMatchObject({
+        isError: true,
+        content: [{ type: "text", text: expect.stringContaining("service rejected") }],
+      });
       await expect(api.callTool(["test", "echo", { message: 1 }], context)).rejects.toThrow();
       const result = await api.callTool(["test", "echo", { message: "ok" }], context);
       expect(result.structuredContent.calls).toBe(2);

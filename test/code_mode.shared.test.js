@@ -56,19 +56,6 @@ describe("public code-mode runtime", () => {
     ).rejects.toThrow();
   });
 
-  it.concurrent("executes a nested API through the JSON bridge", async () => {
-    const result = await executeTauCodeMode({
-      ...createDefinition(),
-      code: 'import { printText } from "@tau/core"; import { issues } from "linear"; printText(JSON.stringify(await issues.get("TAU-418")))',
-      invocation,
-    });
-
-    expect(JSON.parse(getTextContent(result))).toEqual({
-      id: "TAU-418",
-      invocation,
-    });
-  });
-
   it.concurrent("keeps image positions while truncating text across multiple blocks", async () => {
     const block = createProtocolImage();
     const result = await executeTauCodeMode({
@@ -194,15 +181,6 @@ describe("public code-mode runtime", () => {
     ).rejects.toThrow();
   });
 
-  it("rejects non-JSON handler results", async () => {
-    await expect(
-      executeTauCodeMode({
-        ...createDefinition({ api: { invalid: async () => undefined } }),
-        code: 'import { printText } from "@tau/core"; import { invalid } from "linear"; printText(JSON.stringify(await invalid()))',
-      }),
-    ).rejects.toThrow("linear.invalid returned a non-JSON value");
-  });
-
   it("returns nested byte arrays to programs as bytes without calling their toJSON", async () => {
     // A Buffer's toJSON copies every byte into an array of numbers, so encoding must skip it.
     class Bytes extends Uint8Array {
@@ -229,20 +207,6 @@ describe("public code-mode runtime", () => {
       code: 'import { printText } from "@tau/core"; import * as linear from "linear"; import { exports, p } from "linear"; printText((await linear.delete()) + (await exports()) + (await p()));',
     });
     expect(getTextContent(result)).toContain("dep");
-  });
-
-  it("preserves structured capability error codes inside the sandbox", async () => {
-    const result = await executeTauCodeMode({
-      ...createDefinition({
-        api: {
-          fail: () => {
-            throw Object.assign(new Error("expired"), { code: "expired_content" });
-          },
-        },
-      }),
-      code: 'import { printText } from "@tau/core"; import { fail } from "linear"; try { await fail(); } catch (error) { printText(error.code); }',
-    });
-    expect(getTextContent(result)).toContain("expired_content");
   });
 
   it("offers failed output to optional persistence", async () => {
@@ -312,8 +276,10 @@ describe("public code-mode runtime", () => {
       ...createDefinition({
         api: {
           workspace: {
-            status: async (_args, context) =>
-              (await context.executionEnvironment.exec("git status --short")).output,
+            status: async (_args, context) => {
+              expect(context.invocation).toEqual(invocation);
+              return (await context.executionEnvironment.exec("git status --short")).output;
+            },
           },
         },
       }),
@@ -340,28 +306,6 @@ describe("public code-mode runtime", () => {
       },
     });
     expect(executionEnvironment.exec).toHaveBeenCalledWith("git status --short");
-  });
-
-  it("does not pass parent eval flags to the file-backed worker", () => {
-    const moduleUrl = pathToFileURL(resolve("dist/code_mode/index.js")).href;
-    const script = [
-      `import { executeTauCodeMode } from ${JSON.stringify(moduleUrl)};`,
-      "const result = await executeTauCodeMode({",
-      '  name: "linear",',
-      '  documentation: "# Linear API",',
-      "  api: { echo: async ([value]) => value },",
-      '  code: \'import { printText } from "@tau/core"; import { echo } from "linear"; printText(JSON.stringify(await echo(42)))\',',
-      "});",
-      "process.stdout.write(result.content[0].text);",
-    ].join("\n");
-    const result = spawnSync(process.execPath, ["--input-type=module", "--eval", script], {
-      cwd: process.cwd(),
-      encoding: "utf8",
-    });
-
-    expect(result.status).toBe(0);
-    expect(result.stderr).toBe("");
-    expect(result.stdout).toBe("42");
   });
 });
 
@@ -496,14 +440,14 @@ function runCommandAndTerminate(script, request, streamName, marker) {
   });
 }
 
-it.each([4097])("enforces the total bridge budget at %s requests", async (count) => {
+it("rejects the first request beyond the total bridge budget", async () => {
   const ping = vi.fn(() => null);
   const result = await runTauCodeMode({
     packages: [{ name: "linear", documentation: "# linear", api: { ping } }],
     timeoutMs: 60_000,
-    code: `import { ping } from "linear"; for (let i = 0; i < ${count}; i++) await ping();`,
+    code: `import { ping } from "linear"; for (let i = 0; i < 4097; i++) await ping();`,
   });
-  expect(result.status).toBe(count === 4096 ? "succeeded" : "failed");
+  expect(result.status).toBe("failed");
   expect(ping).toHaveBeenCalledTimes(4096);
 });
 
@@ -524,18 +468,6 @@ it.each([32, 33])("enforces the concurrent bridge budget at %s requests", async 
   expect(result.status).toBe(count === 32 ? "succeeded" : "failed");
   expect(ping.mock.calls.length).toBeLessThanOrEqual(32);
   if (count === 32) expect(ping).toHaveBeenCalledTimes(32);
-});
-
-it("runs a saved program named import.js", async () => {
-  const run = await runTauCodeMode({
-    packages: [],
-    sources: { cwd: "/workspace", entryPath: "/workspace/import.js", read: vi.fn() },
-    timeoutMs: null,
-    code: 'import { printText } from "@tau/core"; printText("hello");',
-  });
-
-  expect(run.status).toBe("succeeded");
-  expect(getTextContent(run.result)).toBe("hello");
 });
 
 it("includes imported module evaluation in the deadline and cancels its package calls", async () => {

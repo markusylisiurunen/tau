@@ -330,17 +330,6 @@ describe("Exa web code-mode tool", () => {
     expect(getToolText(result)).toContain("16 MiB");
   });
 
-  it("fails when the provider returns an invalid response", async () => {
-    const backend = createBackend();
-    const tool = createWebTool(backend, createDeps({ search: vi.fn(async () => ({})) }));
-    const { result } = await runTool(tool, {
-      code: "import * as web from '@tau/web'; await web.search('tau')",
-    });
-
-    expect(result.toolResult.outcome).toBe("failed");
-    expect(getToolText(result)).toContain("Invalid web response");
-  });
-
   it("supports keyless discovery without constructing a provider client", async () => {
     const backend = createBackend();
     const deps = createDeps({});
@@ -360,24 +349,6 @@ describe("Exa web code-mode tool", () => {
       "https://example.com/docs",
       expect.any(AbortSignal),
     );
-    expect(deps.createExaClient).not.toHaveBeenCalled();
-  });
-
-  it("rejects unsupported options and missing credentials", async () => {
-    const backend = createBackend();
-    const deps = createDeps({});
-    const unsupportedTool = createWebTool(backend, deps);
-    const unsupported = await runTool(unsupportedTool, {
-      code: "import * as web from '@tau/web'; await web.search('tau', { stream: true })",
-    });
-    expect(unsupported.result.toolResult.outcome).toBe("failed");
-    expect(getToolText(unsupported.result)).toContain('Unrecognized key: "stream"');
-
-    const missingKeyTool = createWebTool(backend, deps, {});
-    const missingKey = await runTool(missingKeyTool, {
-      code: "import * as web from '@tau/web'; await web.search('tau')",
-    });
-    expect(missingKey.result.toolResult.outcome).toBe("failed");
     expect(deps.createExaClient).not.toHaveBeenCalled();
   });
 

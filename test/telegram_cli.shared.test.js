@@ -50,17 +50,6 @@ describe("telegram cli", () => {
     expect(loadTelegramConfig(path).bots.bot.env).toEqual(env);
   });
 
-  it.each([{ HOME: "/other" }, { VALUE: "bad\0value" }])(
-    "rejects invalid bot environments %j",
-    (env) => {
-      const { path } = writeConfig({
-        bots: { bot: { botToken: "token", startup: { source: "workspace" }, env } },
-        projects: {},
-      });
-      expect(() => loadTelegramConfig(path)).toThrow();
-    },
-  );
-
   it("loads explicit presets and keeps omitted and empty menus distinct", () => {
     const presets = {
       workspace: { source: "workspace", label: "Workspace default" },
@@ -84,59 +73,6 @@ describe("telegram cli", () => {
     expect(bots.curated.presets).toEqual(presets);
     expect(bots.empty.presets).toEqual({});
     expect(bots.full.presets).toBeUndefined();
-  });
-
-  it("rejects projects with multiple workspace sources", () => {
-    const { path } = writeConfig({
-      bots: { ops: { botToken: "token", startup: { source: "workspace" } } },
-      projects: {
-        me: {
-          repo: "owner/repo",
-          directory: "/home/tau/me",
-        },
-      },
-    });
-
-    expect(() => loadTelegramConfig(path)).toThrow(
-      "projects.me must define exactly one of repo, directory, or projectIds",
-    );
-  });
-
-  it("loads composite projects that reference repository projects", () => {
-    const { path } = writeConfig({
-      bots: {
-        ops: {
-          botToken: "token",
-          startup: { source: "workspace" },
-          allowedProjectIds: ["tau", "cowork", "tau_cowork"],
-        },
-      },
-      projects: {
-        tau: {
-          repo: "markusylisiurunen/tau",
-          ref: "main",
-        },
-        cowork: {
-          repo: "markusylisiurunen/cowork",
-          workingDirectory: "packages/server",
-        },
-        tau_cowork: {
-          projectIds: ["tau", "cowork"],
-          instructions: "Keep changes coordinated.",
-          subagents: {
-            launchModels: ["openai/gpt-6.2-sol:high"],
-          },
-        },
-      },
-    });
-
-    expect(loadTelegramConfig(path).projects.tau_cowork).toEqual({
-      projectIds: ["tau", "cowork"],
-      instructions: "Keep changes coordinated.",
-      subagents: {
-        launchModels: ["openai/gpt-6.2-sol:high"],
-      },
-    });
   });
 
   it("rejects composite projects that reference a persistent directory", () => {

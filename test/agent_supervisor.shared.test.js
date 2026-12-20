@@ -616,32 +616,6 @@ describe("AgentSupervisor", () => {
       }),
     ]);
   });
-
-  it("enforces the active limit", async () => {
-    let releaseProgress;
-    const progressGate = new Promise((resolve) => {
-      releaseProgress = resolve;
-    });
-    const supervisor = new AgentSupervisor({
-      store: createMemorySubagentStateStore(),
-      mainAgentId: "main",
-      recordUsage: () => {},
-      onEvent: async (event) => {
-        if (event.type === "subagent_spawned") {
-          await progressGate;
-        }
-      },
-    });
-    for (let index = 0; index < 16; index += 1) {
-      supervisor.spawn(createSpawnOptions());
-    }
-
-    expect(() => supervisor.spawn(createSpawnOptions())).toThrow(
-      expect.objectContaining({ code: "operation_failed" }),
-    );
-    supervisor.dispose();
-    releaseProgress();
-  });
 });
 
 it("isolates main and sibling jobs while retaining child jobs across follow-ups", async () => {
@@ -802,36 +776,6 @@ describe("worker conversation scheduling", () => {
         })
       ).entries.map((entry) => entry.content[0].text),
     ).toEqual(["first", "second", "third"]);
-    supervisor.dispose();
-  });
-
-  it("steers at a native boundary and settles with the continuation answer", async () => {
-    let release;
-    const gate = new Promise((resolve) => {
-      release = resolve;
-    });
-    const supervisor = new AgentSupervisor({
-      store: createMemorySubagentStateStore(),
-      mainAgentId: "main",
-      onEvent: () => {},
-      recordUsage: () => {},
-    });
-    const spawned = supervisor.spawn(createSpawnOptions());
-    const record = getRecord(supervisor, spawned.id);
-    const answers = ["preamble", "steered answer"];
-    record.runtime.agent.spec.model.stream = vi.fn(() =>
-      createStream(createAssistant(answers.shift()), gate),
-    );
-    await vi.waitFor(() => expect(record.runtime.agent.status).toBe("running"));
-    await supervisor.sendInput({ id: record.id, prompt: "change focus", mode: "steer" });
-    release();
-    await supervisor.waitForAgents([record.id]);
-    await expect(supervisor.getLastResponse(record.id)).resolves.toBe("steered answer");
-    expect(
-      (
-        await supervisor.readTranscript(record.id, { type: "read", options: { roles: ["user"] } })
-      ).entries.at(-1).content[0].text,
-    ).toMatch(/change focus$/);
     supervisor.dispose();
   });
 

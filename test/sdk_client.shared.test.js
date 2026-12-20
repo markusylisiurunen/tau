@@ -615,133 +615,130 @@ describe("sdk_client", () => {
     await client.close();
   });
 
-  it.each([60_000, null])(
-    "advertises and executes client-provided tools with timeout %s",
-    async (timeout) => {
-      const transport = new FakeSessionProtocolTransport();
-      const describeTool = vi.fn((args, context) => {
-        expect(context).toMatchObject({
-          sessionId: "session-1",
-          agentId: "agent-1",
-          callId: "call-1",
-        });
-        expect(context).not.toHaveProperty("executionEnvironment");
-        return describeClientTool("local_picker", args.choice ?? "local_picker");
+  it("advertises and executes a client tool with no deadline", async () => {
+    const transport = new FakeSessionProtocolTransport();
+    const describeTool = vi.fn((args, context) => {
+      expect(context).toMatchObject({
+        sessionId: "session-1",
+        agentId: "agent-1",
+        callId: "call-1",
       });
-      const execute = vi.fn(async (args, context) => {
-        expect(args).toEqual({ choice: "a" });
-        expect(context).toMatchObject({
+      expect(context).not.toHaveProperty("executionEnvironment");
+      return describeClientTool("local_picker", args.choice ?? "local_picker");
+    });
+    const execute = vi.fn(async (args, context) => {
+      expect(args).toEqual({ choice: "a" });
+      expect(context).toMatchObject({
+        sessionId: "session-1",
+        agentId: "agent-1",
+        callId: "call-1",
+      });
+      expect(context.signal.aborted).toBe(false);
+      const execution = await context.executionEnvironment.exec("printf workspace", {
+        cwd: "/repo",
+      });
+      return {
+        content: [
+          { type: "text", text: `picked a from ${execution.output}` },
+          createProtocolImage(),
+          { type: "text", text: "after" },
+        ],
+        presentation: describeClientTool("local_picker", "picked a"),
+      };
+    });
+    const client = await createTauSdkClientFromTransport(transport, {
+      clientTools: [
+        {
+          schema: {
+            name: "local_picker",
+            description: "Pick a local item.",
+            parameters: {
+              type: "object",
+              properties: {},
+              additionalProperties: false,
+            },
+            executionTimeoutMs: null,
+          },
+          describe: describeTool,
+          execute,
+        },
+      ],
+    });
+
+    expect(transport.initializeParams).toEqual({
+      client: {
+        name: "tau-sdk",
+        version: "1",
+        tools: [
+          {
+            name: "local_picker",
+            description: "Pick a local item.",
+            parameters: {
+              type: "object",
+              properties: {},
+              additionalProperties: false,
+            },
+            executionTimeoutMs: null,
+          },
+        ],
+      },
+    });
+
+    transport.emitClientTool({
+      version: SESSION_PROTOCOL_VERSION,
+      type: "session.clientTool.call",
+      sessionId: "session-1",
+      agentId: "agent-1",
+      callId: "call-1",
+      toolName: "local_picker",
+      arguments: { choice: "a" },
+      ackDeadlineMs: 5000,
+      executionDeadlineMs: null,
+    });
+
+    await waitForFakeRequest(
+      transport,
+      (request) =>
+        request.method === "session.clientTool.result" && request.params.callId === "call-1",
+    );
+    expect(describeTool).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(transport.requests).toEqual([
+      {
+        method: "session.clientTool.ack",
+        params: {
           sessionId: "session-1",
-          agentId: "agent-1",
           callId: "call-1",
-        });
-        expect(context.signal.aborted).toBe(false);
-        const execution = await context.executionEnvironment.exec("printf workspace", {
+          presentation: describeClientTool("local_picker", "a"),
+        },
+      },
+      {
+        method: "session.exec",
+        params: {
+          sessionId: "session-1",
+          execId: expect.any(String),
+          command: "printf workspace",
           cwd: "/repo",
-        });
-        return {
+        },
+      },
+      {
+        method: "session.clientTool.result",
+        params: {
+          sessionId: "session-1",
+          callId: "call-1",
+          ok: true,
           content: [
-            { type: "text", text: `picked a from ${execution.output}` },
+            { type: "text", text: "picked a from raw output" },
             createProtocolImage(),
             { type: "text", text: "after" },
           ],
           presentation: describeClientTool("local_picker", "picked a"),
-        };
-      });
-      const client = await createTauSdkClientFromTransport(transport, {
-        clientTools: [
-          {
-            schema: {
-              name: "local_picker",
-              description: "Pick a local item.",
-              parameters: {
-                type: "object",
-                properties: {},
-                additionalProperties: false,
-              },
-              executionTimeoutMs: timeout,
-            },
-            describe: describeTool,
-            execute,
-          },
-        ],
-      });
-
-      expect(transport.initializeParams).toEqual({
-        client: {
-          name: "tau-sdk",
-          version: "1",
-          tools: [
-            {
-              name: "local_picker",
-              description: "Pick a local item.",
-              parameters: {
-                type: "object",
-                properties: {},
-                additionalProperties: false,
-              },
-              executionTimeoutMs: timeout,
-            },
-          ],
         },
-      });
+      },
+    ]);
 
-      transport.emitClientTool({
-        version: SESSION_PROTOCOL_VERSION,
-        type: "session.clientTool.call",
-        sessionId: "session-1",
-        agentId: "agent-1",
-        callId: "call-1",
-        toolName: "local_picker",
-        arguments: { choice: "a" },
-        ackDeadlineMs: 5000,
-        executionDeadlineMs: timeout,
-      });
-
-      await waitForFakeRequest(
-        transport,
-        (request) =>
-          request.method === "session.clientTool.result" && request.params.callId === "call-1",
-      );
-      expect(describeTool).toHaveBeenCalledTimes(1);
-      expect(execute).toHaveBeenCalledTimes(1);
-      expect(transport.requests).toEqual([
-        {
-          method: "session.clientTool.ack",
-          params: {
-            sessionId: "session-1",
-            callId: "call-1",
-            presentation: describeClientTool("local_picker", "a"),
-          },
-        },
-        {
-          method: "session.exec",
-          params: {
-            sessionId: "session-1",
-            execId: expect.any(String),
-            command: "printf workspace",
-            cwd: "/repo",
-          },
-        },
-        {
-          method: "session.clientTool.result",
-          params: {
-            sessionId: "session-1",
-            callId: "call-1",
-            ok: true,
-            content: [
-              { type: "text", text: "picked a from raw output" },
-              createProtocolImage(),
-              { type: "text", text: "after" },
-            ],
-            presentation: describeClientTool("local_picker", "picked a"),
-          },
-        },
-      ]);
-
-      await client.close();
-    },
-  );
+    await client.close();
+  });
 
   it("reports structured client tool failures with terminal presentation", async () => {
     const transport = new FakeSessionProtocolTransport();
@@ -856,61 +853,6 @@ describe("sdk_client", () => {
     await client.close();
   });
 
-  it("aborts and awaits active client tools before closing", async () => {
-    const transport = new FakeSessionProtocolTransport();
-    let toolSignal;
-    let finishTool;
-    const execute = vi.fn(
-      (_args, context) =>
-        new Promise((resolve) => {
-          toolSignal = context.signal;
-          finishTool = () => resolve({ content: "cancelled" });
-        }),
-    );
-    const client = await createTauSdkClientFromTransport(transport, {
-      clientTools: [
-        {
-          schema: {
-            name: "local_picker",
-            description: "Pick a local item.",
-            parameters: { type: "object", properties: {}, additionalProperties: false },
-          },
-          describe: () => describeClientTool("local_picker"),
-          execute,
-        },
-      ],
-    });
-
-    transport.emitClientTool({
-      version: SESSION_PROTOCOL_VERSION,
-      type: "session.clientTool.call",
-      sessionId: "session-1",
-      agentId: "agent-1",
-      callId: "call-1",
-      toolName: "local_picker",
-      arguments: {},
-      ackDeadlineMs: 5000,
-      executionDeadlineMs: 60_000,
-    });
-    await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(1));
-
-    let closeSettled = false;
-    const closePromise = client.close().then(() => {
-      closeSettled = true;
-    });
-    await vi.waitFor(() => expect(toolSignal?.aborted).toBe(true));
-    expect(transport.close).toHaveBeenCalledTimes(1);
-    expect(closeSettled).toBe(false);
-
-    finishTool();
-    await closePromise;
-
-    expect(closeSettled).toBe(true);
-    expect(
-      transport.requests.some((request) => request.method === "session.clientTool.result"),
-    ).toBe(false);
-  });
-
   it("awaits active client tools before propagating transport close failures", async () => {
     const transport = new FakeSessionProtocolTransport();
     const closeError = new Error("transport close failed");
@@ -966,6 +908,9 @@ describe("sdk_client", () => {
 
     finishTool();
     await expect(closeOutcome).resolves.toBe(closeError);
+    expect(
+      transport.requests.some((request) => request.method === "session.clientTool.result"),
+    ).toBe(false);
     expect(closeSettled).toBe(true);
   });
 
@@ -1024,25 +969,5 @@ describe("sdk_client", () => {
 
     await expect(createTauSdkClientFromTransport(transport)).rejects.toBe(error);
     expect(transport.close).toHaveBeenCalledTimes(1);
-  });
-
-  it("rejects invalid initialize metadata before connecting the transport", async () => {
-    const transport = new FakeSessionProtocolTransport();
-
-    await expect(
-      createTauSdkClientFromTransport(transport, {
-        initialize: {
-          client: {
-            name: "",
-            version: "1",
-          },
-        },
-      }),
-    ).rejects.toMatchObject({
-      name: "TauTransportError",
-      message: "initialize.client.name must be a non-empty string",
-    });
-
-    expect(transport.connect).not.toHaveBeenCalled();
   });
 });

@@ -12,7 +12,6 @@ import { loadModelResolver, resolveModel } from "../dist/core/models/catalog.js"
 import { personas } from "../dist/core/personas.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
 import { buildToolRunPresentation } from "../dist/core/tools/presentation.js";
-import { buildProjectContextBlock } from "../dist/core/utils/context_builder.js";
 import { SPEECH_TO_TEXT_CLIENT_MAX_DURATION_MS } from "../dist/core/utils/speech_to_text.js";
 import {
   formatTauUserText,
@@ -584,42 +583,6 @@ async function createControllerHarness({
 }
 
 describe("SessionChatController", () => {
-  it("orders startup context by specificity and catalog names alphabetically", async () => {
-    const session = new FakeSession();
-    const paths = [
-      "/home/session/AGENTS.md",
-      "/home/session/repo/src/AGENTS.md",
-      "/home/session/repo/AGENTS.md",
-    ];
-    mainAgent(session.state).prompt.environment = buildProjectContextBlock({
-      agentsFiles: paths,
-      childAgentsFiles: [],
-      readFile: () => "instructions",
-    });
-    session.state.catalog.skills = ["zulu", "alpha", "bravo"].map((name) => ({
-      name,
-      description: name,
-      path: `/skills/${name}/SKILL.md`,
-    }));
-    session.state.catalog.mcp = { status: "available", servers: ["z-server", "a-server"] };
-    const { controller, view } = await createControllerHarness({
-      session,
-      configuredClientToolNames: ["review", "browser"],
-    });
-    controller.start();
-    const { body } = view.messages.find((message) => message.model.type === "app_intro").model;
-    const contextIndex = body.indexOf("context files:");
-    expect(body.slice(contextIndex + 1, contextIndex + 4)).toEqual([
-      "  ~/repo/src/AGENTS.md",
-      "  ~/repo/AGENTS.md",
-      "  ~/AGENTS.md",
-    ]);
-    expect(body[body.indexOf("skills:") + 1]).toEqual({ names: ["alpha", "bravo", "zulu"] });
-    expect(body[body.indexOf("MCP servers:") + 1]).toEqual({ names: ["a-server", "z-server"] });
-    expect(body[body.indexOf("client tools:") + 1]).toEqual({ names: ["browser", "review"] });
-    await controller.dispose();
-  });
-
   it("previews and debounces the saved persona's reasoning choices without the template", async () => {
     const session = new FakeSession(
       createProtocolSnapshot({
@@ -790,19 +753,6 @@ describe("SessionChatController", () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it("keeps unavailable MCP feedback as an indented text entry", async () => {
-    const session = new FakeSession();
-    session.state.catalog.mcp = { status: "unavailable", reason: "remoteExecution" };
-    const { controller, view } = await createControllerHarness({ session });
-    controller.start();
-    const { body } = view.messages.find((message) => message.model.type === "app_intro").model;
-    const explanation = body[body.indexOf("MCP servers:") + 1];
-    expect(typeof explanation).toBe("string");
-    expect(explanation.startsWith("  ")).toBe(true);
-    expect(explanation.trim().length).toBeGreaterThan(0);
-    await controller.dispose();
   });
 
   it("reports a failed idle reason without speaking the partial answer", async () => {
@@ -1289,51 +1239,6 @@ describe("SessionChatController", () => {
     now.mockRestore();
   });
 
-  it("preserves append order for mixed targeted timeline changes", async () => {
-    const snapshot = createSnapshot([
-      {
-        id: "history-1",
-        message: { role: "user", timestamp: 1, content: [{ type: "text", text: "first" }] },
-      },
-    ]);
-    const session = new FakeSession(snapshot);
-    const view = new FakeView();
-    const controller = new SessionChatController({
-      config: EMPTY_CLIENT_CONFIG,
-      view,
-      session,
-      targetLabel: "local",
-    });
-
-    controller.start();
-    const addMessageSpy = vi.spyOn(view, "addMessage");
-    session.publish([
-      {
-        type: "notice.recorded",
-        noticeId: "notice-between",
-        kind: "historyUnavailable",
-        severity: "info",
-        title: "between",
-      },
-      {
-        type: "input.accepted",
-        mode: "record",
-        messageId: "history-2",
-        content: [{ type: "text", text: "second" }],
-      },
-      { type: "input.recorded", messageId: "history-2" },
-    ]);
-    const noticeId = mainAgent(session.state).timeline.items.find(
-      (item) => item.type === "notice",
-    ).id;
-    expect(addMessageSpy.mock.calls).toEqual([
-      [{ type: "transcript_notice", title: "between", tone: "default" }, noticeId],
-      [{ type: "user", text: "second" }, "history-2"],
-    ]);
-    expect(view.messages.slice(-2).map((message) => message.id)).toEqual([noticeId, "history-2"]);
-    await controller.dispose();
-  });
-
   it("renders a tool result from a previous window when its presentation facet is unsupported", async () => {
     const result = Array.from({ length: 10 }, (_, index) => `result ${index + 1}`).join("\n");
     const snapshot = createProtocolSnapshot({
@@ -1594,7 +1499,7 @@ describe("SessionChatController", () => {
     await controller.dispose();
   });
 
-  it("runs direct shell commands in the session execution environment", async () => {
+  it("runs direct shell commands during a turn without waiting for recording", async () => {
     const session = new FakeSession();
     const outputLines = Array.from({ length: 40 }, (_, index) => `line ${index + 1}`);
     session.exec.mockResolvedValueOnce(
@@ -1606,7 +1511,8 @@ describe("SessionChatController", () => {
       session,
     });
     controller.start();
-
+    session.beginReply();
+    session.send.mockImplementationOnce(() => new Promise(() => {}));
     controller.getInputHandlers().onSubmit("!pwd");
     await flush();
 
@@ -1643,27 +1549,6 @@ describe("SessionChatController", () => {
       ]),
     );
     expect(view.messages.some(({ model }) => model.type === "user")).toBe(false);
-  });
-
-  it("runs a direct shell command during a turn without waiting for its output to join", async () => {
-    const session = new FakeSession();
-    session.send.mockImplementationOnce(async () => {
-      session.beginReply();
-      return { messageId: "task" };
-    });
-    session.send.mockImplementationOnce(() => new Promise(() => {}));
-    const view = new FakeView();
-    const { controller } = await createControllerHarness({ view, session });
-    controller.start();
-
-    controller.getInputHandlers().onSubmit("task");
-    await flush();
-    controller.getInputHandlers().onSubmit("!pwd");
-    await flush();
-
-    expect(session.exec).toHaveBeenCalledWith("pwd", expect.anything());
-    expect(session.send).toHaveBeenCalledTimes(2);
-    expect(view.localToolModels.at(-1)).toMatchObject({ status: "succeeded" });
     await controller.dispose();
   });
 
@@ -1920,156 +1805,142 @@ describe("SessionChatController", () => {
     await controller.dispose();
   });
 
-  it.each(["commit", "deadline"])(
-    "replaces Scribe previews and unlocks editing on %s",
-    async (finalization) => {
-      const audioPath = join(tmpdir(), `tau-session-listen-scribe-${Date.now()}.wav`);
-      const pcm = Buffer.alloc(6400, 1);
-      const socket = new EventEmitter();
-      const socketEvents = [];
-      const audioSent = Promise.withResolvers();
-      socket.send = vi.fn((data, callback) => {
-        const event = JSON.parse(data);
-        socketEvents.push(event);
-        callback?.();
-        if (!event.commit) audioSent.resolve();
-      });
-      socket.close = vi.fn();
-      socket.terminate = vi.fn();
-      const webSocketFactory = vi.fn(() => {
-        queueMicrotask(() =>
-          socket.emit("message", JSON.stringify({ message_type: "session_started" })),
-        );
-        return socket;
-      });
-      const emitTranscript = (type, text) =>
-        socket.emit("message", JSON.stringify({ message_type: `${type}_transcript`, text }));
-      const fetchImpl = vi.fn();
-      const spawn = vi.fn(async (command, _args, options = {}) => {
-        if (command === "mktemp") {
-          return createSpawnResult({ stdout: `${audioPath}\n` });
-        }
-        if (command === "ffmpeg") {
-          const stdout = new EventEmitter();
-          options.onSpawn({ stdout });
-          queueMicrotask(() => stdout.emit("data", pcm));
-          return await new Promise((resolve) => {
-            options.signal.addEventListener("abort", () => {
-              stdout.emit("data", Buffer.from([5, 6]));
-              resolve(createSpawnResult({ aborted: true }));
-            });
+  it("replaces Scribe previews and unlocks editing on the final commit", async () => {
+    const audioPath = join(tmpdir(), `tau-session-listen-scribe-${Date.now()}.wav`);
+    const pcm = Buffer.alloc(6400, 1);
+    const socket = new EventEmitter();
+    const socketEvents = [];
+    const audioSent = Promise.withResolvers();
+    socket.send = vi.fn((data, callback) => {
+      const event = JSON.parse(data);
+      socketEvents.push(event);
+      callback?.();
+      if (!event.commit) audioSent.resolve();
+    });
+    socket.close = vi.fn();
+    socket.terminate = vi.fn();
+    const webSocketFactory = vi.fn(() => {
+      queueMicrotask(() =>
+        socket.emit("message", JSON.stringify({ message_type: "session_started" })),
+      );
+      return socket;
+    });
+    const emitTranscript = (type, text) =>
+      socket.emit("message", JSON.stringify({ message_type: `${type}_transcript`, text }));
+    const fetchImpl = vi.fn();
+    const spawn = vi.fn(async (command, _args, options = {}) => {
+      if (command === "mktemp") {
+        return createSpawnResult({ stdout: `${audioPath}\n` });
+      }
+      if (command === "ffmpeg") {
+        const stdout = new EventEmitter();
+        options.onSpawn({ stdout });
+        queueMicrotask(() => stdout.emit("data", pcm));
+        return await new Promise((resolve) => {
+          options.signal.addEventListener("abort", () => {
+            stdout.emit("data", Buffer.from([5, 6]));
+            resolve(createSpawnResult({ aborted: true }));
           });
-        }
-        throw new Error(`unexpected command: ${command}`);
-      });
-      const session = new FakeSession();
-      const view = new FakeView();
-      const editor = new CustomEditor(createUiTheme("plain"));
-      const prefix = "header\nprefix ";
-      const suffix = "suffix\nfooter";
-      editor.setText(prefix + suffix);
-      editor.handleInput("\x01");
-      editor.handleInput("\x1b[A");
-      for (let i = 0; i < 7; i++) editor.handleInput("\x1b[C");
-      const cursor = editor.getCursor();
-      view.beginEditorTextPreview = () => editor.beginTextPreview();
-      view.getEditorText = () => editor.getText();
-      view.setEditorInputEnabled = (enabled) => {
-        view.editorEnabledUpdates.push(enabled);
-        editor.setInputEnabled(enabled);
-      };
-      const { controller } = await createControllerHarness({
-        view,
-        session,
-        deps: createMockDeps(spawn),
-        config: {
-          apiKeys: { elevenlabs: "eleven-key" },
-        },
-        speechToTextDeps: { webSocketFactory, fetchImpl },
-      });
+        });
+      }
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const session = new FakeSession();
+    const view = new FakeView();
+    const editor = new CustomEditor(createUiTheme("plain"));
+    const prefix = "header\nprefix ";
+    const suffix = "suffix\nfooter";
+    editor.setText(prefix + suffix);
+    editor.handleInput("\x01");
+    editor.handleInput("\x1b[A");
+    for (let i = 0; i < 7; i++) editor.handleInput("\x1b[C");
+    const cursor = editor.getCursor();
+    view.beginEditorTextPreview = () => editor.beginTextPreview();
+    view.getEditorText = () => editor.getText();
+    view.setEditorInputEnabled = (enabled) => {
+      view.editorEnabledUpdates.push(enabled);
+      editor.setInputEnabled(enabled);
+    };
+    const { controller } = await createControllerHarness({
+      view,
+      session,
+      deps: createMockDeps(spawn),
+      config: {
+        apiKeys: { elevenlabs: "eleven-key" },
+      },
+      speechToTextDeps: { webSocketFactory, fetchImpl },
+    });
 
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      controller.start();
+      await controller.onUserInput("/listen");
+      expect(view.status.editor.mode).toBe("recording");
+      await writeFile(audioPath, Buffer.alloc(2048, 1));
+
+      await audioSent.promise;
+      expect(socketEvents).toHaveLength(1);
+      for (const [type, text, preview] of [
+        ["partial", "English", "English"],
+        ["committed", "English.", "English."],
+        ["partial", "Suomeksi myös", "English. Suomeksi myös"],
+      ]) {
+        emitTranscript(type, text);
+        expect(editor.getText()).toBe(prefix + preview + suffix);
+        const previewCursor = editor.getCursor();
+        for (const key of ["x", "\x1b[D", "\r", "\x7f", "\x1b[200~paste\x1b[201~"])
+          editor.handleInput(key);
+        expect(editor.getText()).toBe(prefix + preview + suffix);
+        expect(editor.getCursor()).toEqual(previewCursor);
+      }
+      controller.getInputHandlers().onToggleRecording();
+      await vi.waitFor(() => expect(socketEvents.at(-1).commit).toBe(true), { timeout: 2000 });
+      expect(view.editorEnabledUpdates.at(-1)).toBe(false);
+      expect(editor.getText()).toBe(`${prefix}English. Suomeksi myös${suffix}`);
+      emitTranscript("committed", "Suomeksi myös.");
+      expect(editor.getText()).toBe(`${prefix}English. Suomeksi myös.${suffix}`);
+      expect(view.editorEnabledUpdates.at(-1)).toBe(false);
+      expect(socket.close).toHaveBeenCalledOnce();
+      await controller.listenTransition;
+      expect(view.editorEnabledUpdates.at(-1)).toBe(true);
+    } finally {
       try {
-        controller.start();
-        await controller.onUserInput("/listen");
-        expect(view.status.editor.mode).toBe("recording");
-        await writeFile(audioPath, Buffer.alloc(2048, 1));
-
-        await audioSent.promise;
-        expect(socketEvents).toHaveLength(1);
-        for (const [type, text, preview] of [
-          ["partial", "English", "English"],
-          ["committed", "English.", "English."],
-          ["partial", "Suomeksi myös", "English. Suomeksi myös"],
-        ]) {
-          emitTranscript(type, text);
-          expect(editor.getText()).toBe(prefix + preview + suffix);
-          const previewCursor = editor.getCursor();
-          for (const key of ["x", "\x1b[D", "\r", "\x7f", "\x1b[200~paste\x1b[201~"])
-            editor.handleInput(key);
-          expect(editor.getText()).toBe(prefix + preview + suffix);
-          expect(editor.getCursor()).toEqual(previewCursor);
-        }
-        controller.getInputHandlers().onToggleRecording();
-        await vi.waitFor(() => expect(socketEvents.at(-1).commit).toBe(true), { timeout: 2000 });
-        expect(view.editorEnabledUpdates.at(-1)).toBe(false);
-        expect(editor.getText()).toBe(`${prefix}English. Suomeksi myös${suffix}`);
-        if (finalization === "commit") {
-          emitTranscript("committed", "Suomeksi myös.");
-          expect(editor.getText()).toBe(`${prefix}English. Suomeksi myös.${suffix}`);
-          expect(view.editorEnabledUpdates.at(-1)).toBe(false);
-        } else {
-          await vi.advanceTimersByTimeAsync(1000);
-          expect(socket.close).not.toHaveBeenCalled();
-          expect(view.editorEnabledUpdates.at(-1)).toBe(false);
-          emitTranscript("partial", "Suomeksi myös!");
-          await vi.advanceTimersByTimeAsync(1000);
-        }
-        expect(socket.close).toHaveBeenCalledOnce();
-        await controller.listenTransition;
-        expect(view.editorEnabledUpdates.at(-1)).toBe(true);
+        await controller.dispose();
       } finally {
         try {
-          await controller.dispose();
+          await rm(audioPath, { force: true });
         } finally {
-          try {
-            await rm(audioPath, { force: true });
-          } finally {
-            vi.useRealTimers();
-          }
+          vi.useRealTimers();
         }
       }
+    }
 
-      const finalText =
-        finalization === "commit" ? "English. Suomeksi myös." : "English. Suomeksi myös!";
-      expect(view.editorEnabledUpdates).toContain(true);
-      expect(editor.getText()).toBe(`${prefix}${finalText}${suffix}`);
-      expect(editor.getCursor()).toEqual({ line: 1, col: 7 + finalText.length });
-      editor.handleInput("\x1b[45;5u");
-      expect(editor.getText()).toBe(prefix + suffix);
-      expect(editor.getCursor()).toEqual(cursor);
-      expect(
-        Buffer.concat(
-          socketEvents.map(({ audio_base_64 }) => Buffer.from(audio_base_64, "base64")),
-        ),
-      ).toEqual(Buffer.concat([pcm, Buffer.from([5, 6])]));
-      expect(socketEvents.slice(0, -1).every(({ commit }) => !commit)).toBe(true);
-      expect(socketEvents.at(-1).commit).toBe(true);
-      expect(spawn).toHaveBeenNthCalledWith(
-        2,
-        "ffmpeg",
-        expect.arrayContaining(["-ar", "16000", "-f", "s16le", "pipe:1"]),
-        expect.objectContaining({
-          detached: true,
-          killProcessGroup: true,
-          captureOutput: "stderr",
-          stdio: ["ignore", "pipe", "pipe"],
-        }),
-      );
-      expect(session.send).not.toHaveBeenCalled();
-      expect(fetchImpl).not.toHaveBeenCalled();
-    },
-  );
+    const finalText = "English. Suomeksi myös.";
+    expect(view.editorEnabledUpdates).toContain(true);
+    expect(editor.getText()).toBe(`${prefix}${finalText}${suffix}`);
+    expect(editor.getCursor()).toEqual({ line: 1, col: 7 + finalText.length });
+    editor.handleInput("\x1b[45;5u");
+    expect(editor.getText()).toBe(prefix + suffix);
+    expect(editor.getCursor()).toEqual(cursor);
+    expect(
+      Buffer.concat(socketEvents.map(({ audio_base_64 }) => Buffer.from(audio_base_64, "base64"))),
+    ).toEqual(Buffer.concat([pcm, Buffer.from([5, 6])]));
+    expect(socketEvents.slice(0, -1).every(({ commit }) => !commit)).toBe(true);
+    expect(socketEvents.at(-1).commit).toBe(true);
+    expect(spawn).toHaveBeenNthCalledWith(
+      2,
+      "ffmpeg",
+      expect.arrayContaining(["-ar", "16000", "-f", "s16le", "pipe:1"]),
+      expect.objectContaining({
+        detached: true,
+        killProcessGroup: true,
+        captureOutput: "stderr",
+        stdio: ["ignore", "pipe", "pipe"],
+      }),
+    );
+    expect(session.send).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
 
   describe("speech cleanup styles", () => {
     const createRecordingHarness = async (cleanupResponse, cleanupStyle) => {

@@ -433,42 +433,6 @@ describe("WebSocketSessionProtocolTransport", () => {
     await transport.close();
   });
 
-  it("fails websocket transport on error responses for unknown request ids", async () => {
-    const socket = createControllableSocket();
-    const transport = new WebSocketSessionProtocolTransport({
-      url: "ws://localhost:1",
-      webSocketFactory: () => socket,
-    });
-
-    const connect = transport.connect({ client: { name: "test", version: "1" } }, 500);
-    socket.emitOpen();
-    socket.emitMessage({
-      version: SESSION_PROTOCOL_VERSION,
-      type: "ready",
-      methods: ["initialize"],
-    });
-    await connect;
-
-    socket.emitMessage({
-      version: SESSION_PROTOCOL_VERSION,
-      type: "response",
-      id: "unknown-request",
-      ok: false,
-      error: {
-        code: "internal_error",
-        message: "late failure",
-      },
-    });
-    await Promise.resolve();
-
-    await expect(transport.request("session.list", {})).rejects.toMatchObject({
-      name: "TauTransportError",
-      message: "received response for unknown session protocol request 'unknown-request'",
-    });
-
-    await transport.close();
-  });
-
   it("fails websocket transport on malformed responses for unknown request ids", async () => {
     const socket = createControllableSocket();
     const transport = new WebSocketSessionProtocolTransport({

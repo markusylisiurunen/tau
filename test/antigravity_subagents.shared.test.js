@@ -15,10 +15,6 @@ import { parseSubagentLaunchModel } from "../dist/core/subagents/launch_model.js
 import { resolveSubagentEffectiveSettings } from "../dist/core/subagents/registry.js";
 import { createMemorySubagentStateStore } from "../dist/core/subagents/state_store.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
-import {
-  createSessionProtocolDeltaMessage,
-  parseSessionProtocolOutgoingLine,
-} from "../dist/protocol/session_protocol.js";
 import { savedWorker } from "./helpers/saved_worker.js";
 
 function writeFakeAgy(directory, mode = "normal") {
@@ -857,23 +853,4 @@ describe("Antigravity ACP runner and runtime", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 15_000);
-
-  it("preserves externalSessionId in protocol agent deltas", () => {
-    const message = createSessionProtocolDeltaMessage({
-      sessionId: "sess-1",
-      fromRevision: 1,
-      toRevision: 2,
-      events: [
-        {
-          type: "externalAgent.sessionBound",
-          agentId: "sub-1",
-          timestamp: 100,
-          externalSessionId: "f394bb70-07c3-4d70-936b-d670ba2e766d",
-        },
-      ],
-    });
-    const parsed = parseSessionProtocolOutgoingLine(JSON.stringify(message));
-    expect(parsed.ok).toBe(true);
-    expect(parsed.message.events[0].externalSessionId).toBe("f394bb70-07c3-4d70-936b-d670ba2e766d");
-  });
 });

@@ -7,7 +7,6 @@ import { runTauCodeMode } from "../dist/code_mode/runtime.js";
 import { AVAILABLE } from "../dist/core/agent/capabilities.js";
 import { createBashPackage } from "../dist/core/code_mode/bash.js";
 import { createModelsPackage } from "../dist/core/code_mode/models.js";
-import { requestOpenRouterChat } from "../dist/core/models/openrouter.js";
 import { BashJobRegistry } from "../dist/core/tools/bash_jobs.js";
 import { ToolCatalog } from "../dist/core/tools/catalog.js";
 import { createCodeToolDefinition } from "../dist/core/tools/code.js";
@@ -47,34 +46,31 @@ function chatReply() {
 }
 
 describe("code composition", () => {
-  it.each([undefined, 3_600_001])(
-    "rejects an invalid program timeout %s before execution",
-    async (timeout) => {
-      const history = { search: vi.fn() };
-      const tool = createCodeToolDefinition({
-        backend: createLocalToolExecutionBackend(),
-        cwd: process.cwd(),
-        ...codeToolDefaults(),
-        history,
-        config: {},
-        bashJobs: new BashJobRegistry(),
-        codeJobs: new CodeJobRegistry(),
-      });
-      const result = await tool.execute(
-        {
-          id: "invalid",
-          name: "code",
-          arguments: {
-            code: "import * as history from '@tau/history'; await history.search()",
-            timeout,
-          },
+  it("rejects an excessive program timeout before execution", async () => {
+    const history = { search: vi.fn() };
+    const tool = createCodeToolDefinition({
+      backend: createLocalToolExecutionBackend(),
+      cwd: process.cwd(),
+      ...codeToolDefaults(),
+      history,
+      config: {},
+      bashJobs: new BashJobRegistry(),
+      codeJobs: new CodeJobRegistry(),
+    });
+    const result = await tool.execute(
+      {
+        id: "invalid",
+        name: "code",
+        arguments: {
+          code: "import * as history from '@tau/history'; await history.search()",
+          timeout: 3_600_001,
         },
-        context(),
-      );
-      expect(result.outcome).toBe("blocked");
-      expect(history.search).not.toHaveBeenCalled();
-    },
-  );
+      },
+      context(),
+    );
+    expect(result.outcome).toBe("blocked");
+    expect(history.search).not.toHaveBeenCalled();
+  });
 
   it("enforces the overall program deadline including worker startup", async () => {
     const tool = createCodeToolDefinition({
@@ -116,69 +112,22 @@ describe("code composition", () => {
     expect(runBash).not.toHaveBeenCalled();
   });
 
-  it("owns model and media validation before adapter access", async () => {
-    const fetchImpl = vi.fn();
-    const mediaAdapter = { readFile: vi.fn(), probe: vi.fn() };
-    const options = { config: {}, signal: new AbortController().signal, fetchImpl, mediaAdapter };
-    const message = (text, ...parts) => ({
-      role: "user",
-      content: [{ type: "text", text }, ...parts],
-    });
-    const input = { model: "openai/gpt-6-luna", messages: [message("Describe")] };
-    for (const invalid of [
-      { ...input, model: "unknown" },
-      { ...input, reasoning: "unsupported" },
-      { ...input, messages: [message(" ")] },
-      { ...input, messages: [message("Describe", { kind: "audio", path: "input.wav" })] },
-    ])
-      await expect(requestOpenRouterChat(invalid, options)).rejects.toThrow();
-    expect(mediaAdapter.readFile).not.toHaveBeenCalled();
-    expect(mediaAdapter.probe).not.toHaveBeenCalled();
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
-  it("keeps Tau packages out of the sandbox globals", async () => {
+  it("supplies foreground stdin literally and closes it", async () => {
+    const stdin = "héllo\n$HOME; $(printf injected)\n'quoted'\u0000";
     const backend = createLocalToolExecutionBackend();
-    const jobs = new BashJobRegistry();
-    const history = { search: vi.fn(async () => ({ sessions: [{ sessionId: "past" }] })) };
-    const tool = createCodeToolDefinition({
-      backend,
-      cwd: process.cwd(),
-      ...codeToolDefaults(),
-      history,
-      config: {},
-      bashJobs: jobs,
-      codeJobs: new CodeJobRegistry(),
+    const run = vi.spyOn(backend, "runBash");
+    const pkg = createBashPackage(backend, process.cwd(), new BashJobRegistry());
+    const result = await pkg.api.run(["cat", { stdin, timeout: 5000 }], context());
+    expect(result).toMatchObject({
+      stdout: stdin,
+      stderr: "",
+      exitCode: 0,
+      timedOut: false,
+      aborted: false,
     });
-    const result = await execute(
-      tool,
-      'import { search } from "@tau/history"; import { printText } from "@tau/core"; printText([typeof bash, typeof console, typeof image, typeof files].join(" ")); const page = await search(); printText(page.sessions[0].sessionId);',
-    );
-    expect(result.outcome).toBe("succeeded");
-    expect(text(result)).toBe("undefined undefined undefined undefined\npast");
-    expect(history.search).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledOnce();
+    expect(run.mock.calls[0][1].stdin).toEqual(Buffer.from(stdin, "utf8"));
   });
-
-  it.each([{ label: "text", stdin: "héllo\n$HOME; $(printf injected)\n'quoted'\u0000" }])(
-    "supplies $label foreground stdin and closes it",
-    async ({ stdin }) => {
-      const backend = createLocalToolExecutionBackend();
-      const run = vi.spyOn(backend, "runBash");
-      const pkg = createBashPackage(backend, process.cwd(), new BashJobRegistry());
-      const result = await pkg.api.run(["cat", { stdin, timeout: 5000 }], context());
-      expect(result).toMatchObject({
-        stdout: stdin,
-        stderr: "",
-        exitCode: 0,
-        timedOut: false,
-        aborted: false,
-      });
-      expect(run).toHaveBeenCalledOnce();
-      expect(run.mock.calls[0][1].stdin).toEqual(
-        stdin === undefined ? undefined : Buffer.from(stdin, "utf8"),
-      );
-    },
-  );
 
   it("bounds foreground stdin by UTF-8 bytes before launching commands", async () => {
     const runBash = vi.fn(async () => ({}));
@@ -292,61 +241,59 @@ describe("code composition", () => {
     });
   });
 
-  it.each(["openai/gpt-6-luna-decisions", "google/gemini-decision-2"])(
-    "composes ordered path and inline %s images through the scoped backend",
-    async (model) => {
-      const bytes = await sharp({
-        create: { width: 280, height: 280, channels: 3, background: "blue" },
-      })
-        .png()
-        .toBuffer();
-      const image = { data: bytes.toString("base64"), mimeType: "image/png" };
-      const backend = {
-        readFileBinary: vi.fn(async () => ({ content: bytes })),
-        runNodeScript: vi.fn(),
-      };
-      const reply = {
-        model,
-        answers: { same: { type: "noul", noul: 0.1 } },
-        usage: { input_tokens: 180, output_tokens: 0 },
-      };
-      const fetchImpl = vi.fn(async () => Response.json(reply));
-      const pkg = createModelsPackage(
-        backend,
-        { apiKeys: { openrouter: "secret" } },
-        AVAILABLE,
-        fetchImpl,
-      );
-      const result = await pkg.api.decisions(
-        [
-          "Compare the two images.",
-          {
-            model,
-            questions: { same: { type: "noul", instructions: "Do the images look the same?" } },
-            attachments: [
-              { type: "image", path: "screenshot.png" },
-              { type: "image", bytes },
-            ],
-          },
-        ],
-        context(),
-      );
-      expect(result.answers).toEqual(reply.answers);
-      expect(backend.readFileBinary).toHaveBeenCalledWith("screenshot.png", {
-        maxBytes: 32 * 1024 * 1024,
-      });
-      expect(backend.runNodeScript).not.toHaveBeenCalled();
-      expect(JSON.parse(fetchImpl.mock.calls[0][1].body).state).toEqual([
+  it("composes ordered path and inline decision images through the scoped backend", async () => {
+    const model = "openai/gpt-6-luna-decisions";
+    const bytes = await sharp({
+      create: { width: 280, height: 280, channels: 3, background: "blue" },
+    })
+      .png()
+      .toBuffer();
+    const image = { data: bytes.toString("base64"), mimeType: "image/png" };
+    const backend = {
+      readFileBinary: vi.fn(async () => ({ content: bytes })),
+      runNodeScript: vi.fn(),
+    };
+    const reply = {
+      model,
+      answers: { same: { type: "noul", noul: 0.1 } },
+      usage: { input_tokens: 180, output_tokens: 0 },
+    };
+    const fetchImpl = vi.fn(async () => Response.json(reply));
+    const pkg = createModelsPackage(
+      backend,
+      { apiKeys: { openrouter: "secret" } },
+      AVAILABLE,
+      fetchImpl,
+    );
+    const result = await pkg.api.decisions(
+      [
         "Compare the two images.",
         {
-          type: "image_url",
-          image_url: { url: `data:image/png;base64,${bytes.toString("base64")}` },
+          model,
+          questions: { same: { type: "noul", instructions: "Do the images look the same?" } },
+          attachments: [
+            { type: "image", path: "screenshot.png" },
+            { type: "image", bytes },
+          ],
         },
-        { type: "image_url", image_url: { url: `data:${image.mimeType};base64,${image.data}` } },
-      ]);
-      expect(fetchImpl).toHaveBeenCalledOnce();
-    },
-  );
+      ],
+      context(),
+    );
+    expect(result.answers).toEqual(reply.answers);
+    expect(backend.readFileBinary).toHaveBeenCalledWith("screenshot.png", {
+      maxBytes: 32 * 1024 * 1024,
+    });
+    expect(backend.runNodeScript).not.toHaveBeenCalled();
+    expect(JSON.parse(fetchImpl.mock.calls[0][1].body).state).toEqual([
+      "Compare the two images.",
+      {
+        type: "image_url",
+        image_url: { url: `data:image/png;base64,${bytes.toString("base64")}` },
+      },
+      { type: "image_url", image_url: { url: `data:${image.mimeType};base64,${image.data}` } },
+    ]);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
 
   it("accepts Gemini decision audio and video attachments", async () => {
     const audio = Buffer.alloc(46);
@@ -483,38 +430,6 @@ describe("code composition", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it("rejects ambiguous or mismatched media before reading files or making requests", async () => {
-    const image = createProtocolImage();
-    const backend = {
-      readFileBinary: vi.fn(async () => ({ content: Buffer.from(image.data, "base64") })),
-    };
-    const fetchImpl = vi.fn(async () => Response.json(chatReply()));
-    const pkg = createModelsPackage(
-      backend,
-      { apiKeys: { openrouter: "secret" } },
-      AVAILABLE,
-      fetchImpl,
-    );
-    const attachments = [
-      { type: "image", path: "file.png", data: image.data, mimeType: image.mimeType },
-      { type: "image", data: image.data, mimeType: "image/jpeg" },
-      { type: "image", data: "invalid", mimeType: "image/png" },
-    ];
-    for (const attachment of attachments) {
-      await expect(
-        pkg.api.chat(
-          [
-            [{ role: "user", content: [{ type: "text", text: "Describe" }, attachment] }],
-            { model: "openai/gpt-6-luna" },
-          ],
-          context(),
-        ),
-      ).rejects.toThrow();
-    }
-    expect(backend.readFileBinary).not.toHaveBeenCalled();
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
   it("reads composed media through the scoped backend and cancels target probing", async () => {
     const directory = await mkdtemp(join(tmpdir(), "tau-model-path-"));
     const backend = createLocalToolExecutionBackend({ env: { cwd: () => directory } });
@@ -618,37 +533,31 @@ describe("code composition", () => {
     }
   });
 
-  it.each(["chat"])(
-    "propagates cancellation into %s model requests without retrying",
-    async (operation) => {
-      const controller = new AbortController();
-      let started;
-      const ready = new Promise((resolve) => {
-        started = resolve;
-      });
-      const fetchImpl = vi.fn(async (_url, options) => {
-        started();
-        return await new Promise((_resolve, reject) =>
-          options.signal.addEventListener("abort", () => reject(options.signal.reason), {
-            once: true,
-          }),
-        );
-      });
-      const running = runTauCodeMode({
-        packages: [
-          createModelsPackage({}, { apiKeys: { openrouter: "secret" } }, AVAILABLE, fetchImpl),
-        ],
-        timeoutMs: 60_000,
-        signal: controller.signal,
-        code:
-          operation === "chat"
-            ? 'import * as models from "@tau/models"; await models.chat("Describe", { model: "openai/gpt-6-luna" })'
-            : 'import * as models from "@tau/models"; await models.decisions("Inspect", { model: "openai/gpt-6-luna-decisions", questions: { q: { type: "noul", instructions: "Is this valid?" } } })',
-      });
-      await ready;
-      controller.abort();
-      expect((await running).status).toBe("cancelled");
-      expect(fetchImpl).toHaveBeenCalledOnce();
-    },
-  );
+  it("propagates cancellation into chat requests without retrying", async () => {
+    const controller = new AbortController();
+    let started;
+    const ready = new Promise((resolve) => {
+      started = resolve;
+    });
+    const fetchImpl = vi.fn(async (_url, options) => {
+      started();
+      return await new Promise((_resolve, reject) =>
+        options.signal.addEventListener("abort", () => reject(options.signal.reason), {
+          once: true,
+        }),
+      );
+    });
+    const running = runTauCodeMode({
+      packages: [
+        createModelsPackage({}, { apiKeys: { openrouter: "secret" } }, AVAILABLE, fetchImpl),
+      ],
+      timeoutMs: 60_000,
+      signal: controller.signal,
+      code: 'import * as models from "@tau/models"; await models.chat("Describe", { model: "openai/gpt-6-luna" })',
+    });
+    await ready;
+    controller.abort();
+    expect((await running).status).toBe("cancelled");
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
 });

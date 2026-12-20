@@ -71,46 +71,6 @@ function createClientTool(name, defaultEnabled, toolParameters = parameters) {
 }
 
 describe("command client tool config", () => {
-  it("loads global tools and resolves relative commands from home", () => {
-    const fx = setupFixture();
-
-    try {
-      writeFileSync(
-        join(fx.home, ".config", "tau", "config.json"),
-        JSON.stringify({
-          clientTools: [
-            {
-              name: "notify",
-              defaultEnabled: true,
-              description: "Show a local notification.",
-              parameters,
-              command: "./tools/notify",
-              args: ["--json"],
-              executionTimeoutMs: 5000,
-            },
-          ],
-        }),
-      );
-
-      const result = loadFixtureConfig(fx);
-
-      expect(result.errors).toEqual([]);
-      expect(result.config.clientTools).toEqual([
-        {
-          name: "notify",
-          defaultEnabled: true,
-          description: "Show a local notification.",
-          parameters,
-          command: join(fx.home, "tools", "notify"),
-          args: ["--json"],
-          executionTimeoutMs: 5000,
-        },
-      ]);
-    } finally {
-      fx.cleanup();
-    }
-  });
-
   it("uses the most specific workspace allowlist and skips unknown tool names", () => {
     const fx = setupFixture();
     const nested = join(fx.repo, "packages", "app");
@@ -183,7 +143,7 @@ describe("command client tool config", () => {
               defaultEnabled: true,
               description: "Show a local notification.",
               parameters,
-              command: "notify",
+              command: "./tools/notify",
             },
             {
               name: "notify",
@@ -205,7 +165,9 @@ describe("command client tool config", () => {
 
       const result = loadFixtureConfig(fx);
 
-      expect(result.config.clientTools?.map((tool) => tool.name)).toEqual(["notify"]);
+      expect(result.config.clientTools).toMatchObject([
+        { name: "notify", command: join(fx.home, "tools", "notify") },
+      ]);
       expect(result.errors).toEqual([
         `${join(fx.home, ".config", "tau", "config.json")}: clientTools[1].name duplicates client tool 'notify'.`,
         `${join(fx.home, ".config", "tau", "config.json")}: clientTools[2].parameters must be an object JSON Schema with type 'object'.`,

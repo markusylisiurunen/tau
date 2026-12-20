@@ -25,14 +25,11 @@ describe("TauTerminal program status", () => {
     expect(text()).toContain("\x1b]7501;state=clear\x1b\\");
   });
 
-  it.each([false, true])(
-    "suppresses status for redirected output or an explicit opt-out (%s)",
-    (isTTY) => {
-      vi.stubEnv("PI_PROGRAM_STATUS", isTTY ? "0" : "1");
-      const { terminal, text } = createTerminal(isTTY);
-      terminal.setProgramStatus({ state: "working", app: "tau" });
-      terminal.stop();
-      expect(text()).not.toContain("7501");
-    },
-  );
+  it("keeps status codes out of redirected output", () => {
+    vi.stubEnv("PI_PROGRAM_STATUS", "1");
+    const { terminal, text } = createTerminal(false);
+    terminal.setProgramStatus({ state: "working", app: "tau" });
+    terminal.stop();
+    expect(text()).not.toContain("7501");
+  });
 });

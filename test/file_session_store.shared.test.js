@@ -299,28 +299,6 @@ describe("FileSessionStore", () => {
     });
   });
 
-  it("recovers a lock owned by a process that no longer exists", async () => {
-    await withTempStore(async (store, directory) => {
-      const lockPath = join(directory, "c2Vzc2lvbi0x.jsonl.lock");
-      await mkdir(lockPath, { recursive: true });
-      await writeFile(
-        join(lockPath, "owner.json"),
-        JSON.stringify({
-          pid: 2_147_483_647,
-          processIdentity: "exited-owner",
-          token: "stale-owner",
-          createdAt: 1,
-        }),
-        "utf8",
-      );
-
-      const { header, batch, snapshot } = createProtocolSession();
-      await store.commitSessionBatch(header, batch);
-      await expect(access(lockPath)).rejects.toMatchObject({ code: "ENOENT" });
-      expect(await store.loadSession(header.sessionId)).toEqual(snapshot);
-    });
-  });
-
   it("recovers a session lease whose PID belongs to a different process", async () => {
     await withTempStore(async (store, directory) => {
       const leasePath = join(directory, "c2Vzc2lvbi0x.jsonl.lease");

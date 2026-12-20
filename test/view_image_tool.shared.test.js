@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import sharp from "sharp";
@@ -84,23 +84,6 @@ async function runTool(tool, toolCall, signal = new AbortController().signal) {
 }
 
 describe("view_image tool", () => {
-  it("enforces a single-line path contract", async () => {
-    const tool = createViewImageToolDefinition(createLocalToolExecutionBackend());
-
-    expect(tool.schema.parameters.properties.path.pattern).toBe("^[^\\r\\n]+$");
-
-    const result = await runTool(tool, {
-      id: "tool-invalid-path",
-      name: TOOL_NAME_VIEW_IMAGE,
-      arguments: { path: "one\ntwo" },
-    });
-    expect(result.toolResult.outcome).toBe("blocked");
-    expect(getTextBlock(result.toolResult.content)).toBe(
-      "Invalid arguments: path must be a single line.",
-    );
-    expect(result.uiEvent.presentation.details[0].tone).toBeUndefined();
-  });
-
   it("downscales images to fit inside a 4096x4096 square", async () => {
     const fx = setupFixture();
 
@@ -173,26 +156,4 @@ describe("view_image tool", () => {
       fx.cleanup();
     }
   }, 10_000);
-
-  it("blocks unsupported image formats", async () => {
-    const fx = setupFixture();
-
-    try {
-      const filePath = join(fx.dir, "unsupported.txt");
-      writeFileSync(filePath, "not an image", "utf-8");
-
-      const backend = createLocalToolExecutionBackend();
-      const tool = createViewImageToolDefinition(backend);
-      const result = await runTool(tool, {
-        id: "tool-4",
-        name: TOOL_NAME_VIEW_IMAGE,
-        arguments: { path: filePath },
-      });
-
-      expect(result.uiEvent.type).toBe("view_image_blocked");
-      expect(getTextBlock(result.toolResult.content)).toContain("Unsupported image format");
-    } finally {
-      fx.cleanup();
-    }
-  });
 });

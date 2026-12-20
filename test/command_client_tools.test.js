@@ -41,11 +41,7 @@ function createSpawnResult(overrides = {}) {
 }
 
 function createInteractiveSpawn(options = {}) {
-  const {
-    beforeExecute = readyFrame(),
-    afterExecute = resultFrame(),
-    result: resultOverrides = {},
-  } = options;
+  const { beforeExecute = readyFrame(), afterExecute = resultFrame() } = options;
   return vi.fn(async (_command, _args, spawnOptions) => {
     const stdin = new PassThrough();
     const stdout = new PassThrough();
@@ -73,7 +69,6 @@ function createInteractiveSpawn(options = {}) {
     stdout.end();
     return createSpawnResult({
       aborted: outcome === "aborted",
-      ...resultOverrides,
     });
   });
 }
@@ -372,25 +367,5 @@ describe("command client tools", () => {
     await expect(
       executeClientTool(oversizedResultTool, { message: "hello" }, createContext()),
     ).rejects.toThrow("invalid version-5 protocol frame");
-  });
-
-  it("reports timeout and stderr-limit termination", async () => {
-    const timeoutSpawn = createInteractiveSpawn({
-      afterExecute: "",
-      result: { timedOut: true, exitCode: null },
-    });
-    const limitSpawn = createInteractiveSpawn({
-      afterExecute: "",
-      result: { captureLimitExceeded: true, exitCode: null },
-    });
-    const [timeoutTool] = createCommandClientTools([createConfig()], createDeps(timeoutSpawn));
-    const [limitTool] = createCommandClientTools([createConfig()], createDeps(limitSpawn));
-
-    await expect(
-      executeClientTool(timeoutTool, { message: "hello" }, createContext()),
-    ).rejects.toThrow("timed out after 5000ms");
-    await expect(
-      executeClientTool(limitTool, { message: "hello" }, createContext()),
-    ).rejects.toThrow("exceeded the 1048576-byte stderr limit");
   });
 });

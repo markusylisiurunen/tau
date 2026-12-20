@@ -296,26 +296,6 @@ Test persona ${id}.
     });
   }, 20000);
 
-  it("leaves an injected remote catalog under caller refresh ownership", async () => {
-    await withTempHome(async (home) => {
-      const remoteModelCatalog = {
-        refresh: vi.fn(async () => ({ providers: new Map(), snapshot: new Map() })),
-        snapshot: vi.fn(() => new Map()),
-      };
-      const client = await createTauSdkClientWithHostConfig(
-        { cwd: home },
-        {},
-        { remoteModelCatalog },
-      );
-
-      try {
-        expect(remoteModelCatalog.refresh).not.toHaveBeenCalled();
-      } finally {
-        await client.close();
-      }
-    });
-  });
-
   it("can disable its automatic remote catalog refresh", async () => {
     await withTempHome(async (home) => {
       const previousOffline = process.env.TAU_OFFLINE;

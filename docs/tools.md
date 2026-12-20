@@ -7,7 +7,7 @@ Some capabilities depend on the session or credentials:
 - Starting subagents, for subagents at the depth limit and for side contexts such as diff review. See [subagents](subagents.md).
 - Completion notifications, for subagents and for sessions created with `notifications: false`.
 - Web search and fetch, without an Exa key.
-- Chat and decision calls in `@tau/models`, without an OpenRouter key.
+- Model calls without an OpenRouter key: `chat` and `decisions` in `@tau/models`, plus `search` and `chapters` in `@tau/transcript`.
 
 A call that needs a missing capability fails with an error instead of disappearing from the tool set.
 

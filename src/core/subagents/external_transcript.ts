@@ -37,7 +37,11 @@ export function externalTranscriptAnswer(
   request: TranscriptRequest,
 ): TranscriptEvent {
   try {
-    const answer = answerTranscriptRequest(entries, request);
+    // External runtimes expose a conversation without native window boundaries.
+    const answer = answerTranscriptRequest(
+      entries.map((entry, i) => ({ ...entry, epoch: 1, index: i + 1, total: entries.length })),
+      request,
+    );
     if (answer === undefined) return { type: "transcriptAnswer" };
     if (
       !fitsExternalContent(

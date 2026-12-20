@@ -20,6 +20,7 @@ import { getEffectiveAutoCompactThresholdTokens } from "../session/auto_compacti
 import {
   buildSessionCompactionPrompt,
   COMPACTION_CONTINUATION_GUIDANCE,
+  type CompactionEntry,
   prepareSessionCompaction,
   resolveCompactionCitations,
 } from "../session/compaction.js";
@@ -523,7 +524,7 @@ export class AgentRuntime {
   }
 
   private async runCompactionSummary(
-    entries: readonly HistoryEntry[],
+    entries: readonly CompactionEntry[],
     options: {
       sessionId: string;
       signal?: AbortSignal;

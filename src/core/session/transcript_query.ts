@@ -8,7 +8,7 @@ export type TranscriptBlock =
   | { type: "unavailable"; reason: string }
   | { type: "toolCall"; id: string; name?: string; arguments: JsonValue };
 
-type TranscriptMetadata = { id: string; timestamp?: number; epoch?: number } & (
+type TranscriptMetadata = { id: string; timestamp?: number } & (
   | { role: "user" }
   | { role: "system" }
   | { role: "assistant"; stopReason?: string }
@@ -22,9 +22,15 @@ type TranscriptMetadata = { id: string; timestamp?: number; epoch?: number } & (
 );
 
 export type TranscriptEntry = TranscriptMetadata & { content: TranscriptBlock[] };
-type PageEntry = TranscriptEntry | (TranscriptMetadata & { truncated: true; preview: string });
+type Position = { epoch: number; index: number; total: number };
+export type LocatedEntry = TranscriptEntry & Position;
+export type PageEntry =
+  LocatedEntry | (TranscriptMetadata & Position & { truncated: true; preview: string });
 
 export type TranscriptOptions = {
+  epoch?: number;
+  from?: number;
+  to?: number;
   before?: string;
   after?: string;
   roles?: TranscriptEntry["role"][];
@@ -33,6 +39,7 @@ export type TranscriptOptions = {
 };
 
 export type TranscriptRequest =
+  | { type: "scan"; epoch?: number }
   | { type: "read"; options: TranscriptOptions }
   | { type: "get"; id: string }
   | { type: "readContent"; id: string }
@@ -40,14 +47,15 @@ export type TranscriptRequest =
   | { type: "reply" };
 
 export type TranscriptAnswers = {
+  scan: readonly LocatedEntry[];
   read: { entries: PageEntry[]; hasEarlier: boolean; hasLater: boolean };
-  get: TranscriptEntry;
+  get: LocatedEntry;
   readContent: TranscriptBlock[];
   readText: string;
   reply: string | undefined;
 };
 
-function position(entries: readonly TranscriptEntry[], id: string): number {
+function position(entries: readonly LocatedEntry[], id: string): number {
   const index = entries.findIndex((entry) => entry.id === id);
   if (index < 0)
     throw new AgentRequestError("unknown_entry", "No such entry in this conversation.");
@@ -69,13 +77,17 @@ function preview(block: TranscriptBlock): string {
   }
 }
 
-function pageEntry(entry: TranscriptEntry): PageEntry {
+export function transcriptText(entry: TranscriptEntry): string {
+  return entry.content.map(preview).join("\n");
+}
+
+export function pageEntry(entry: LocatedEntry): PageEntry {
   if (Buffer.byteLength(JSON.stringify(entry)) <= 4096) return entry;
   const { content, ...metadata } = entry;
   return {
     ...metadata,
     truncated: true,
-    preview: content.map(preview).join("\n").slice(0, 1024).toWellFormed(),
+    preview: transcriptText(entry).slice(0, 1024).toWellFormed(),
   };
 }
 
@@ -88,23 +100,27 @@ function matchesTool(entry: TranscriptEntry, toolName: string): boolean {
 }
 
 function readPage(
-  entries: readonly TranscriptEntry[],
+  entries: readonly LocatedEntry[],
   options: TranscriptOptions,
 ): TranscriptAnswers["read"] {
   const { before, after, roles, toolName, limit = 20 } = options;
   const anchor = before ?? after;
   const boundary =
     anchor === undefined ? entries.length : position(entries, anchor) + (after ? 1 : 0);
-  const matches: TranscriptEntry[] = [];
+  const matches: LocatedEntry[] = [];
   let split = 0;
   for (const [index, entry] of entries.entries()) {
+    if (options.epoch !== undefined && entry.epoch !== options.epoch) continue;
+    if (options.from !== undefined && entry.index < options.from) continue;
+    if (options.to !== undefined && entry.index > options.to) continue;
     if (roles && !roles.includes(entry.role)) continue;
     if (toolName && !matchesTool(entry, toolName)) continue;
     matches.push(entry);
     if (index < boundary) split++;
   }
-  const start = after ? split : Math.max(0, split - limit);
-  const end = after ? Math.min(matches.length, split + limit) : split;
+  const forward = after !== undefined || (before === undefined && options.from !== undefined);
+  const start = forward ? (after ? split : 0) : Math.max(0, split - limit);
+  const end = forward ? Math.min(matches.length, start + limit) : split;
   return {
     entries: matches.slice(start, end).map(pageEntry),
     hasEarlier: start > 0,
@@ -116,7 +132,7 @@ function textOf(entry: TranscriptEntry): string {
   return entry.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
 }
 
-function latestReply(entries: readonly TranscriptEntry[]): string | undefined {
+function latestReply(entries: readonly LocatedEntry[]): string | undefined {
   const last = entries.at(-1);
   if (
     last?.role !== "assistant" ||
@@ -132,13 +148,17 @@ function latestReply(entries: readonly TranscriptEntry[]): string | undefined {
 }
 
 export function answerTranscriptRequest<R extends TranscriptRequest>(
-  entries: readonly TranscriptEntry[],
+  entries: readonly LocatedEntry[],
   request: R,
 ): TranscriptAnswers[R["type"]];
 export function answerTranscriptRequest(
-  entries: readonly TranscriptEntry[],
+  entries: readonly LocatedEntry[],
   request: TranscriptRequest,
 ): TranscriptAnswers[TranscriptRequest["type"]] {
+  if (request.type === "scan")
+    return request.epoch === undefined
+      ? entries
+      : entries.filter((entry) => entry.epoch === request.epoch);
   if (request.type === "read") return readPage(entries, request.options);
   if (request.type === "reply") return latestReply(entries);
   const entry = entries[position(entries, request.id)]!;

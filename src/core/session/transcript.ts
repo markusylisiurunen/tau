@@ -2,7 +2,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { SessionProtocolToolRun } from "../../protocol/session_protocol.js";
 import type { HistoryEntry } from "../agent/agent_runtime.js";
 import type { AgentEvent } from "../agent/events.js";
-import type { TranscriptBlock, TranscriptEntry } from "./transcript_query.js";
+import type { LocatedEntry, TranscriptBlock } from "./transcript_query.js";
 
 export type TranscriptItem = HistoryEntry & { epoch: number };
 
@@ -65,11 +65,16 @@ export class Transcript {
       });
   }
 
-  entries(): TranscriptEntry[] {
-    return this.items.map(({ id, epoch, message }): TranscriptEntry => {
+  entries(): LocatedEntry[] {
+    const totals = new Map<number, number>();
+    for (const { epoch } of this.items) totals.set(epoch, (totals.get(epoch) ?? 0) + 1);
+    let index = 0;
+    return this.items.map(({ id, epoch, message }, i): LocatedEntry => {
+      if (this.items[i - 1]?.epoch !== epoch) index = 0;
+      index++;
       const { role, timestamp } = message;
       const content: TranscriptBlock[] = [];
-      const base = { id, epoch, timestamp, content };
+      const base = { id, epoch, index, total: totals.get(epoch)!, timestamp, content };
       if (typeof message.content === "string")
         content.push({ type: "text", text: message.content });
       else {

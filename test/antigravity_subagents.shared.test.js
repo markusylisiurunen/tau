@@ -370,6 +370,8 @@ describe("Antigravity ACP runner and runtime", () => {
         "toolResult",
         "assistant",
       ]);
+      expect(entries[0]).toMatchObject({ epoch: 1, index: 1, total: 4 });
+      expect(await read({ type: "scan" })).toEqual(entries);
       expect(await read({ type: "get", id: entries[0].id })).toEqual(entries[0]);
       expect(await read({ type: "readContent", id: entries[1].id })).toEqual([
         {

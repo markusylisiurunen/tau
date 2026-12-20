@@ -1,6 +1,10 @@
 import { StringDecoder } from "node:string_decoder";
 import type { HistoryRecordSink } from "../history/recorder.js";
-import type { TranscriptAnswers, TranscriptRequest } from "../session/transcript_query.js";
+import type {
+  LocatedEntry,
+  TranscriptAnswers,
+  TranscriptRequest,
+} from "../session/transcript_query.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import { AgentRequestError, runtimeFailure } from "./errors.js";
 import type { SubagentRuntimeEvent } from "./events.js";
@@ -143,10 +147,43 @@ export abstract class ExternalSubagentRuntime<
     return this.pending.length;
   }
 
+  // Only bounded pages and individual entries cross the runner boundary. Fix the end
+  // at the first page so an active worker can't keep extending the scan.
+  private async scanTranscript(epoch = 1, signal?: AbortSignal) {
+    const entries: LocatedEntry[] = [];
+    let total: number | undefined;
+    while (true) {
+      signal?.throwIfAborted();
+      const page = await this.readTranscript(
+        { type: "read", options: { epoch, from: entries.length + 1, to: total, limit: 50 } },
+        signal,
+      );
+      total ??= page.entries[0]?.total ?? 0;
+      for (const item of page.entries) {
+        const entry =
+          "truncated" in item
+            ? await this.readTranscript({ type: "get", id: item.id }, signal)
+            : item;
+        if (entry.id !== item.id || entry.index !== entries.length + 1 || entry.epoch !== epoch)
+          throw new AgentRequestError("unavailable", "Worker transcript changed during the scan.");
+        entries.push({ ...entry, total });
+      }
+      if (!page.hasLater || !page.entries.length) break;
+    }
+    if (entries.length !== total)
+      throw new AgentRequestError("unavailable", "Incomplete worker transcript.");
+    return entries;
+  }
+
   async readTranscript<R extends TranscriptRequest>(
     request: R,
     signal?: AbortSignal,
-  ): Promise<TranscriptAnswers[R["type"]]> {
+  ): Promise<TranscriptAnswers[R["type"]]>;
+  async readTranscript(
+    request: TranscriptRequest,
+    signal?: AbortSignal,
+  ): Promise<TranscriptAnswers[TranscriptRequest["type"]]> {
+    if (request.type === "scan") return this.scanTranscript(request.epoch, signal);
     if (!this.sessionId)
       throw new AgentRequestError(
         "unavailable",
@@ -206,7 +243,7 @@ export abstract class ExternalSubagentRuntime<
         `${this.runtimeOptions.label} conversation could not be read. ${result.stderr.slice(-2048)}`,
       );
     if (reply.type === "transcriptError") throw new AgentRequestError(reply.code, reply.message);
-    return reply.answer as TranscriptAnswers[R["type"]];
+    return reply.answer as TranscriptAnswers[TranscriptRequest["type"]];
   }
 
   private async deliverInput(message: string): Promise<boolean> {

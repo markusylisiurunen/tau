@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  AVAILABLE,
   mainAgentCapabilities,
   unavailable,
   workerCapabilities,
@@ -1082,7 +1083,11 @@ describe("nested supervision", () => {
           expect(call).toThrow(expect.objectContaining({ code: "unknown_agent" }));
         }
       }
-      const { api } = createTranscriptPackage(() => supervisor.transcript(a.id), scope);
+      const { api } = createTranscriptPackage(
+        () => supervisor.transcript(a.id),
+        { availability: AVAILABLE },
+        scope,
+      );
       const target = { agentId: b.id };
       const own = await api.read([], leafContext);
       const child = await api.read([target], leafContext);
@@ -1098,6 +1103,9 @@ describe("nested supervision", () => {
         await expect(api.read([{ agentId }], leafContext)).rejects.toMatchObject({
           code: "unknown_agent",
         });
+        await expect(
+          api.search(["task", { agentId, model: "openai/gpt-6-luna-decisions" }], leafContext),
+        ).rejects.toMatchObject({ code: "unknown_agent" });
         for (const method of [api.get, api.readContent, api.readText]) {
           await expect(method([answer.id, { agentId }], leafContext)).rejects.toMatchObject({
             code: "unknown_agent",

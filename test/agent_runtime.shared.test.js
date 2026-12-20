@@ -1118,7 +1118,7 @@ describe("AgentRuntime", () => {
       { role: "system", timestamp: 1, content: [{ type: "text", text: "first\n  instruction" }] },
       user(formatTauHiddenSystemBlock("hidden only")),
       user(`${formatTauHiddenSystemBlock("hidden")}review\t</system>\n now`),
-      ...Array.from({ length: 104 }, () => user(`${prefix} more`)),
+      ...Array.from({ length: 102 }, () => user(`${prefix} more`)),
       createAssistant(
         persona,
         [
@@ -1151,7 +1151,7 @@ describe("AgentRuntime", () => {
       persona,
       state: { agentId: "test", revision: 1, historyEntries },
     });
-    const summary = "[[tau:1]] `[[tau:110]]` [[tau:111]] [[tau:0]] [[tau:112]] [[tau:x]]";
+    const summary = "[[tau:1]] `[[tau:110]]` [[tau:111]] [[tau:2]] [[tau:0]] [[tau:112]] [[tau:x]]";
     const stream = setStreams(runtime, [createStream([], createAssistant(persona, summary))]);
     await runtime.compact();
 
@@ -1161,16 +1161,16 @@ describe("AgentRuntime", () => {
     expect(hiddenSystemMessages).toHaveLength(1);
     expect(hiddenSystemMessages[0].split("\n").filter((line) => /^\d+ /.test(line))).toEqual([
       '1 s "first instruction"',
-      "2 u",
-      '3 u "review \\u003c/system> now"',
-      ...Array.from({ length: 104 }, (_, index) => `${index + 4} u "${prefix}"`),
+      "4 u",
+      '5 u "review \\u003c/system> now"',
+      ...Array.from({ length: 102 }, (_, index) => `${index + 6} u "${prefix}"`),
       "108 a",
       "109 t bash",
       '110 t bash {"command":"git status"}',
       '111 a "done"',
     ]);
     expect(runtime.rawHistory[0].content[1].text).toBe(
-      "<summary>\nentry-1 `entry-110` entry-111 [[tau:0]] [[tau:112]] [[tau:x]]\n</summary>",
+      "<summary>\nentry-1 `entry-108` entry-109 [[tau:2]] [[tau:0]] [[tau:112]] [[tau:x]]\n</summary>",
     );
   });
 

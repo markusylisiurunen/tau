@@ -12,6 +12,7 @@ import {
   voiceOptions,
 } from "../media/speech.js";
 import {
+  type OpenRouterChatInput,
   openRouterModels,
   requestOpenRouterChat,
   requestOpenRouterDecisions,
@@ -61,7 +62,54 @@ export function createModelsPackage(
   config: ApiKeysConfig,
   availability: Availability,
   fetchImpl?: typeof fetch,
-): CodeModePackage {
+): CodeModePackage & { inference: ModelInference } {
+  const inference = createModelInference(backend, config, availability, fetchImpl);
+  const pkg = definePackage(
+    "models",
+    "Make one-off LLM calls to analyze text and media, return structured output, and make typed decisions. Generate images and speech.",
+    {
+      generateImage: method(
+        z.tuple([z.string().refine((s) => s.trim().length > 0), imageOptions]),
+        ([prompt, opts], { signal }) =>
+          generateImage(prompt, opts, { backend, config, signal, fetchImpl }),
+      ),
+      generateSpeech: method(
+        z.tuple([speechDocument, speechOptions]),
+        ([script, opts], { signal }) =>
+          generateSpeech(script, opts, { backend, config, signal, fetchImpl }),
+      ),
+      listVoices: method(z.tuple([voiceOptions]), ([opts], { signal }) =>
+        listVoices(opts, { backend, config, signal, fetchImpl }),
+      ),
+      list: method(z.tuple([]), () => ({
+        image: imageModels.map((id) => ({ id })),
+        speech: speechModels.map((id) => ({ id })),
+        ...Object.fromEntries(
+          Object.entries(openRouterModels).map(([operation, models]) => [
+            operation,
+            models.map(({ id, inputs, reasoning, role }) => ({ id, inputs, reasoning, role })),
+          ]),
+        ),
+      })),
+      chat: method(z.tuple([chatInput, chatOptions]), ([input, options], { signal }) =>
+        inference.chat(input, options, signal),
+      ),
+      decisions: method(z.tuple([z.json(), decisionOptions]), ([state, options], { signal }) =>
+        inference.decisions(state, options, signal),
+      ),
+    },
+  );
+  return { ...pkg, inference };
+}
+
+export type ModelInference = ReturnType<typeof createModelInference>;
+
+function createModelInference(
+  backend: ToolExecutionBackend,
+  config: ApiKeysConfig,
+  availability: Availability,
+  fetchImpl?: typeof fetch,
+) {
   function mediaAdapter(signal: AbortSignal): OpenRouterMediaAdapter {
     return {
       readFile: async (path, limit) => {
@@ -112,108 +160,89 @@ export function createModelsPackage(
     };
   }
 
-  return definePackage(
-    "models",
-    "Make one-off LLM calls to analyze text and media, return structured output, and make typed decisions. Generate images and speech.",
-    {
-      generateImage: method(
-        z.tuple([z.string().refine((s) => s.trim().length > 0), imageOptions]),
-        ([prompt, opts], { signal }) =>
-          generateImage(prompt, opts, { backend, config, signal, fetchImpl }),
-      ),
-      generateSpeech: method(
-        z.tuple([speechDocument, speechOptions]),
-        ([script, opts], { signal }) =>
-          generateSpeech(script, opts, { backend, config, signal, fetchImpl }),
-      ),
-      listVoices: method(z.tuple([voiceOptions]), ([opts], { signal }) =>
-        listVoices(opts, { backend, config, signal, fetchImpl }),
-      ),
-      list: method(z.tuple([]), () => ({
-        image: imageModels.map((id) => ({ id })),
-        speech: speechModels.map((id) => ({ id })),
-        ...Object.fromEntries(
-          Object.entries(openRouterModels).map(([operation, models]) => [
-            operation,
-            models.map(({ id, inputs, reasoning, role }) => ({ id, inputs, reasoning, role })),
-          ]),
-        ),
-      })),
-      chat: method(z.tuple([chatInput, chatOptions]), async ([input, options], context) => {
-        requireCapability(availability, "Model inference");
-        const turns =
-          typeof input === "string" ? [{ role: "user" as const, content: input }] : input;
-        const result = await requestOpenRouterChat(
-          {
-            ...options,
-            messages: turns.map((turn) =>
-              turn.role === "assistant"
-                ? turn
-                : {
-                    role: "user",
-                    content:
-                      typeof turn.content === "string"
-                        ? [{ type: "text", text: turn.content }]
-                        : turn.content.map((part) =>
-                            part.type === "text" ? part : providerAttachment(part),
-                          ),
-                  },
-            ),
-          },
-          {
-            config,
-            signal: context.signal,
-            fetchImpl,
-            mediaAdapter: mediaAdapter(context.signal),
-          },
-        );
-        const status =
-          result.refusal || result.finish_reason === "content_filter"
-            ? "refused"
-            : result.finish_reason === "length"
-              ? "incomplete"
-              : "complete";
-        const usage = result.usage;
-        return {
-          status,
-          answer: status === "complete" ? result.answer : null,
-          ...(usage
-            ? {
-                usage: {
-                  inputTokens: usage.prompt_tokens,
-                  outputTokens: usage.completion_tokens,
-                  ...(usage.cost !== undefined ? { cost: usage.cost } : {}),
+  return {
+    availability,
+    async chat(
+      input: z.output<typeof chatInput>,
+      options: Omit<OpenRouterChatInput, "messages">,
+      signal: AbortSignal,
+    ) {
+      requireCapability(availability, "Model inference");
+      const turns = typeof input === "string" ? [{ role: "user" as const, content: input }] : input;
+      const result = await requestOpenRouterChat(
+        {
+          ...options,
+          messages: turns.map((turn) =>
+            turn.role === "assistant"
+              ? turn
+              : {
+                  role: "user",
+                  content:
+                    typeof turn.content === "string"
+                      ? [{ type: "text", text: turn.content }]
+                      : turn.content.map((part) =>
+                          part.type === "text" ? part : providerAttachment(part),
+                        ),
                 },
-              }
-            : {}),
-        };
-      }),
-      decisions: method(z.tuple([z.json(), decisionOptions]), async ([state, options], context) => {
-        requireCapability(availability, "Model inference");
-        const { answers, usage } = await requestOpenRouterDecisions(
-          {
-            model: options.model,
-            value: { state, questions: options.questions },
-            attachments: options.attachments.map(providerAttachment),
-          },
-          {
-            config,
-            signal: context.signal,
-            fetchImpl,
-            mediaAdapter: mediaAdapter(context.signal),
-          },
-        );
-        return {
-          answers,
-          usage: {
-            inputTokens: usage.input_tokens,
-            outputTokens: usage.output_tokens,
-            ...(usage.cost !== undefined ? { cost: usage.cost } : {}),
-          },
-        };
-      }),
+          ),
+        },
+        {
+          config,
+          signal,
+          fetchImpl,
+          mediaAdapter: mediaAdapter(signal),
+        },
+      );
+      const status =
+        result.refusal || result.finish_reason === "content_filter"
+          ? "refused"
+          : result.finish_reason === "length"
+            ? "incomplete"
+            : "complete";
+      const usage = result.usage;
+      return {
+        status,
+        answer: status === "complete" ? result.answer : null,
+        ...(usage
+          ? {
+              usage: {
+                inputTokens: usage.prompt_tokens,
+                outputTokens: usage.completion_tokens,
+                ...(usage.cost !== undefined ? { cost: usage.cost } : {}),
+              },
+            }
+          : {}),
+      };
     },
-  );
+    async decisions(
+      state: unknown,
+      options: z.output<typeof decisionOptions>,
+      signal: AbortSignal,
+    ) {
+      requireCapability(availability, "Model inference");
+      const { answers, usage } = await requestOpenRouterDecisions(
+        {
+          model: options.model,
+          value: { state, questions: options.questions },
+          attachments: options.attachments.map(providerAttachment),
+        },
+        {
+          config,
+          signal,
+          fetchImpl,
+          mediaAdapter: mediaAdapter(signal),
+        },
+      );
+      return {
+        answers,
+        usage: {
+          inputTokens: usage.input_tokens,
+          outputTokens: usage.output_tokens,
+          ...(usage.cost !== undefined ? { cost: usage.cost } : {}),
+        },
+      };
+    },
+  };
 }
 
 const stageScript = `

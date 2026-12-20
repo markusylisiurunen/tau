@@ -134,9 +134,15 @@ export const openRouterModels: Record<Operation, OpenRouterModel[]> = {
   ],
 };
 
-export function resolveOpenRouterModel(operation: Operation, id: string): OpenRouterModel {
+export function resolveOpenRouterModel(
+  operation: Operation,
+  id: string,
+  reasoning?: string,
+): OpenRouterModel {
   const model = openRouterModels[operation].find((model) => model.id === id);
   if (!model) throw new Error(`unsupported ${operation} model; use ${operation} --list-models`);
+  if (reasoning !== undefined && !model.reasoning.includes(reasoning))
+    throw new Error("unsupported reasoning effort");
   return model;
 }
 
@@ -269,9 +275,7 @@ export async function requestOpenRouterChat(
   options: OpenRouterRequestOptions & { mediaAdapter: OpenRouterMediaAdapter },
 ) {
   options.signal.throwIfAborted();
-  const spec = resolveOpenRouterModel("chat", input.model);
-  if (input.reasoning !== undefined && !spec.reasoning.includes(input.reasoning))
-    throw new Error("unsupported reasoning effort");
+  const spec = resolveOpenRouterModel("chat", input.model, input.reasoning);
   const turns = input.messages;
   const attachments = turns.flatMap((turn) =>
     turn.role === "user"

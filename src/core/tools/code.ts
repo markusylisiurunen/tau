@@ -106,14 +106,19 @@ export function createCodeToolDefinition(options: {
   agents?: AgentsPackageOptions;
 }): AgentTool {
   const { agents, capabilities } = options;
+  const models = createModelsPackage(options.backend, options.config, capabilities.models);
   const packages: CodeModePackage[] = [
     createBashPackage(options.backend, options.cwd, options.bashJobs),
     createFilesPackage(options.backend),
     createPdfPackage(options.backend, options.config),
     createWebPackage(options.backend, options.config, capabilities.web),
-    createModelsPackage(options.backend, options.config, capabilities.models),
+    models,
     createHistoryPackage(options.history),
-    createTranscriptPackage(options.transcript, agents?.supervisor.scope(agents.callerId)),
+    createTranscriptPackage(
+      options.transcript,
+      models.inference,
+      agents?.supervisor.scope(agents.callerId),
+    ),
     createMcpPackage(options.mcp),
   ];
   const inbox = capabilities.completionNotifications.available ? options.notifications : undefined;

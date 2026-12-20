@@ -8,6 +8,7 @@ import { bytesToTokens } from "../core/utils/token.js";
 import { formatBytes, truncateForTokens } from "../core/utils/truncate.js";
 import { SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES } from "../protocol/session_protocol.js";
 import type { TauSdkClientToolExecutionEnvironment } from "../sdk/types.js";
+import { compileProgram } from "./compiler.js";
 import { codeModeError } from "./errors.js";
 import { prepareCodeModeImage } from "./images.js";
 import { CodeModeOutput } from "./output.js";
@@ -286,43 +287,35 @@ export async function runTauCodeMode(
   };
   const packages = [{ name: CORE_PACKAGE, api: core }, ...options.packages];
   const methods: RegisteredMethod[] = [];
+  const packageExports = new Map<string, string[]>();
   const apis = packages.map(({ name, api }) => {
     const registered = registerMethods(api, name, methods.length);
     methods.push(...registered);
+    const names = Object.keys(api);
+    if (name === CORE_PACKAGE) names.push("input", "printText", "truncate");
+    packageExports.set(name, names);
     return { name, methods: registered.map(({ id, path }) => ({ id, path })) };
   });
-  const sources = options.sources;
-  const sourceMethodId = methods.length;
-  methods.push({
-    id: sourceMethodId,
-    label: "module loader",
-    path: [],
-    handler: ([path], context) => {
-      if (!sources) throw new Error("This tool cannot import local files");
-      if (typeof path !== "string") throw new Error("Invalid module path");
-      return sources.read(path, context.signal);
-    },
-  });
-
   const timeoutMs = options.timeoutMs;
   const invocation = options.invocation ?? null;
   const executionEnvironment = options.executionEnvironment ?? null;
   const signal = options.signal ?? new AbortController().signal;
   const startedAt = Date.now();
-  let execution: CodeModeWorkerResult;
+  const deadline = new AbortController();
+  const runSignal = AbortSignal.any([signal, deadline.signal]);
+  const timeout = timeoutMs === null ? undefined : setTimeout(() => deadline.abort(), timeoutMs);
+  timeout?.unref();
+  let exitCode: number | null;
+  let compiling = true;
   try {
-    execution = await executeCodeModeWorker({
+    const inputJson = options.input === undefined ? null : JSON.stringify(options.input);
+    const program = await compileProgram(options.code, options.sources, packageExports, runSignal);
+    runSignal.throwIfAborted();
+    compiling = false;
+    const worker = await executeCodeModeWorker({
       sandboxRunnerUrl,
-      workerData: {
-        code: options.code,
-        cwd: sources?.cwd ?? "/",
-        entryPath: sources?.entryPath,
-        sourceMethodId,
-        inputJson: options.input === undefined ? null : JSON.stringify(options.input),
-        apis,
-      },
-      signal,
-      timeoutMs,
+      workerData: { program, inputJson, apis },
+      signal: runSignal,
       onOutput: (text, truncated) => {
         orderedOutput.appendText(text);
         orderedOutput.truncated ||= truncated;
@@ -339,11 +332,30 @@ export async function runTauCodeMode(
         return serializeBridgeResult(value, method);
       },
     });
+    exitCode = worker.exitCode;
+    orderedOutput.truncated ||= worker.truncated;
   } catch (error) {
-    const message = error instanceof Error ? error.stack || error.message : String(error);
-    orderedOutput.appendText(`${message}\n`);
-    execution = { exitCode: 1, truncated: false, timedOut: false, aborted: false };
+    if (runSignal.aborted) {
+      exitCode = null;
+    } else {
+      const message = error instanceof Error ? error.message : String(error);
+      const detail = compiling
+        ? `The program did not start. Failed while compiling the source:\n${message}`
+        : (error instanceof Error && error.stack) || message;
+      orderedOutput.appendText(`${detail}\n`);
+      exitCode = 1;
+    }
+  } finally {
+    clearTimeout(timeout);
   }
+  const timedOut =
+    exitCode === null && deadline.signal.aborted && runSignal.reason === deadline.signal.reason;
+  const execution: CodeModeWorkerResult = {
+    exitCode,
+    truncated: orderedOutput.truncated,
+    timedOut,
+    aborted: exitCode === null && !timedOut,
+  };
   const durationMs = Math.max(0, Date.now() - startedAt);
   const status = getExecutionStatus(execution);
   const rawOutput = orderedOutput.text;

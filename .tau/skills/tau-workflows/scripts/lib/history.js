@@ -13,7 +13,7 @@ import {
   truncateTokens,
 } from "./workflow.js";
 
-const DECISION_MODEL = "typesafe/jev-1.14";
+const DECISION_MODEL = "typesafe/jev-1.16";
 
 // Limits in tokens, estimated like Tau at six bytes per token.
 const MAX_TAIL_TOKENS = 8192;

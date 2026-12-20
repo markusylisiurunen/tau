@@ -359,7 +359,7 @@
     },
     ".tau/skills/tau-workflows/scripts/lib/context-helpers.js": {
       "type": "file",
-      "hash": "0115d00350d964b13ef39e671144bd2e3d6ab62184cb579de34ba49aa7247d8f"
+      "hash": "df8fab7cae4547a10417b49ea7f8598ac1027054cd2684d83758c8285d890f27"
     },
     ".tau/skills/tau-workflows/scripts/lib/context.js": {
       "type": "file",
@@ -367,7 +367,7 @@
     },
     ".tau/skills/tau-workflows/scripts/lib/history.js": {
       "type": "file",
-      "hash": "3c977a1de3c09985d1f674c055a93bffc0b38801757e50fd54982d44ee6ff7a3"
+      "hash": "b46041a3295e69f24e851db7fde9c13ec05b9636054cbab17ff64157ae81e766"
     },
     ".tau/skills/tau-workflows/scripts/lib/review.js": {
       "type": "file",

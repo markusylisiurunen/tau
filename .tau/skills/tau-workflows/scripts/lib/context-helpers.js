@@ -20,7 +20,7 @@ const MAX_IN_FLIGHT = 6;
 
 // Jev calls go to the model service, not the history service, so more of
 // them can run at once.
-const JEV = "typesafe/jev-1.14";
+const JEV = "typesafe/jev-1.16";
 const JEV_CONCURRENCY = 10;
 
 // Limits in tokens at six bytes per token, as in the history workflows. An

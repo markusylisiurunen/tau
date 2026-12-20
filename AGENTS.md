@@ -264,7 +264,7 @@ For Claude subagents, prefer the Claude Code models, which use subscription limi
 - Terra: `openai-codex/gpt-6.1-terra`; allowed efforts: low, medium, high; default: `medium`.
 - Sol: `openai-codex/gpt-6.2-sol`; allowed efforts: low, medium, high; default: `medium`.
 - Astra: `openai-codex/gpt-6.3-astra`; allowed efforts: low, medium, high; default: `medium`.
-- Hydrogen: `google/gemini-4-hydrogen`; allowed efforts: low, medium, high; default: `medium`.
+- Helium: `google/gemini-helium`; allowed efforts: low, medium, high; default: `medium`.
 - Neon: `google/gemini-4-neon`; allowed efforts: low, medium, high; default: `medium`.
 - Antigravity Neon: `antigravity/gemini-4-neon`; allowed efforts: low, medium, high; default: `medium`.
 - Carbon: `google/gemini-4-carbon`; allowed efforts: low, medium, high; default: `medium`.
@@ -274,5 +274,5 @@ For Claude subagents, prefer the Claude Code models, which use subscription limi
 - Claude Code Haiku: `claude-code/claude-haiku-5-5`; allowed efforts: low, medium, high; default: `medium`.
 - Opus: `anthropic/claude-opus-5-5`; allowed efforts: low, medium, high; default: `medium`.
 
-Hydrogen, Neon, Antigravity Neon, Carbon, Sonnet, Claude Code Sonnet, Claude Code Opus, Claude Code Haiku, and Opus may be selected as model overrides only when explicitly requested by the user or active instructions. Do not select them on your own. This does not prevent inheriting the parent model when no override is requested.
+Helium, Neon, Antigravity Neon, Carbon, Sonnet, Claude Code Sonnet, Claude Code Opus, Claude Code Haiku, and Opus may be selected as model overrides only when explicitly requested by the user or active instructions. Do not select them on your own. This does not prevent inheriting the parent model when no override is requested.
 <!-- agents:subagents:end -->

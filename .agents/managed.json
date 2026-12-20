@@ -247,7 +247,7 @@
     },
     ".tau/config.json": {
       "type": "file",
-      "hash": "c0de89fa98293537f72f4e1674a9af9073be04e89fcaad6e632de942ef3eb8fb"
+      "hash": "3d29e9197bcad7ba4c469d6e2bc743377df989a2c0e1cea2d57a47a38bc37a63"
     },
     ".tau/prompts/address-review-comments.md": {
       "type": "file",
@@ -407,7 +407,7 @@
           "hash": "25596144a8b11d99cc06dfee753b11121d5fb86dc9844872d135f8d812158ea2"
         },
         "subagents": {
-          "hash": "c7ef23b5b6290ad7cf285e5fc2b0bf0db63d07e64d4e4ac61fab1a60fdc52709"
+          "hash": "16b96d9be583dda8e534c585b395a7e226a97f6f30188b1f103f80e46cd21bc6"
         }
       }
     }

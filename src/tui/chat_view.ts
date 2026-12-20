@@ -36,8 +36,8 @@ export type ChatInputMode = "normal" | "bash" | "bash_incognito" | "recording";
 
 export type ChatViewEditorStatus = {
   personaName: string;
-  reasoningLabel: string;
-  reasoning?: ReasoningEffort;
+  reasoning: ReasoningEffort;
+  reasoningSelection?: ReasoningEffort;
 } & (
   | { mode: Exclude<ChatInputMode, "recording"> }
   | { mode: "recording"; recordingStyle: SpeechCleanupStyle }
@@ -413,9 +413,14 @@ export class TuiChatView implements ChatView {
       this.editor.borderColor = palette.editorBorder;
     }
 
+    const preview =
+      state.reasoningSelection && state.reasoningSelection !== state.reasoning
+        ? palette.editorPreview(` → ${state.reasoningSelection}`)
+        : "";
+    const persona = `${state.personaName} (${state.reasoning}${preview})`;
     if (state.mode === "bash" || state.mode === "bash_incognito") {
       const label = state.mode === "bash_incognito" ? "$ bash incognito" : "$ bash";
-      this.editor.setHeader(label, "");
+      this.editor.setHeader(label, preview ? persona : "");
       return;
     }
 
@@ -427,7 +432,7 @@ export class TuiChatView implements ChatView {
       return;
     }
 
-    this.editor.setHeader("", `${state.personaName} (${state.reasoningLabel})`);
+    this.editor.setHeader("", persona);
   }
 
   private setRecordingIndicatorActive(active: boolean): void {

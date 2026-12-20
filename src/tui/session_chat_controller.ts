@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   formatAutoCompactThreshold,
@@ -146,6 +147,13 @@ const MCP_UNAVAILABLE_EXPLANATIONS: Record<
 
 const LISTEN_CAPTURE_START_CANCELLED = Symbol("listen capture start cancelled");
 
+type ReasoningSelection = {
+  level: ReasoningEffort;
+  waitingInputs: string[];
+  timer?: ReturnType<typeof setTimeout>;
+  saving?: Promise<boolean>;
+};
+
 export class SessionChatController {
   private readonly view: ChatView;
   private session: TauSdkSession;
@@ -173,20 +181,19 @@ export class SessionChatController {
   private subagentActivitiesUnsubscribe?: () => void;
   private pendingIdleNotification = false;
   private programStatus: "idle" | "working" | "done" | "error" | "clear" = "clear";
-  /** A turn is visibly running. Shell commands are counted apart, so neither clears the other. */
-  private isStreaming = false;
+  private observationFailed = false;
   private activeShellCommands = 0;
-  private assistantInterruptRequested = false;
-  private startingWork = false;
-  private manualCompactionInProgress = false;
+  private interruptTarget?: number | string;
+  private pendingSubmissions = 0;
+  private compactRequest?: TauSdkSession;
+  private reasoningSelection?: ReasoningSelection;
   private localDiffReviewInProgress = false;
   private sessionReplacementInProgress = false;
   private isBashMode = false;
   private isBashIncognito = false;
   private showThinking = false;
-  private currentTurnStartedAt?: number;
   private lastTurnDurationMs = 0;
-  private turnTimer?: ReturnType<typeof setInterval>;
+  private turnTimer?: { interval: ReturnType<typeof setInterval>; startedAt: number };
   private lastEmptySubmitAt?: number;
   private disposed = false;
   private listenRecording?: ListenRecording;
@@ -248,8 +255,6 @@ export class SessionChatController {
       view: this.view,
       interruptLifecycle: this.interruptLifecycle,
       refreshStatus: () => this.refreshStatus(),
-      startTurnTimer: () => this.startTurnTimer(),
-      stopTurnTimer: () => this.stopTurnTimer(),
       startSession: (args) => this.startDiffReviewBridge(args, this.session, this.snapshot),
       onReviewReturned: (review) => this.handleReturnedDiffReview(review, this.session),
     });
@@ -266,13 +271,13 @@ export class SessionChatController {
   }
 
   private followSession(): void {
+    this.observationFailed = false;
     this.eventUnsubscribe = this.session.subscribe(
       (snapshot, change) => {
         this.snapshot = snapshot;
         if (change) this.onSessionChange(change);
         else {
           this.syncRenderedHistory();
-          this.updateStreamingStateFromSnapshot(this.snapshot);
           this.syncProgramStatus();
         }
         for (const [agentId, reason] of Object.entries(snapshot.unavailable)) {
@@ -286,7 +291,10 @@ export class SessionChatController {
         this.refreshStatus();
       },
       (error) => {
-        this.stopVisibleSessionTurn();
+        this.observationFailed = true;
+        this.discardReasoningSelection();
+        this.pendingIdleNotification = false;
+        this.refreshStatus();
         this.setProgramStatus("error");
         this.view.addTranscriptNotice("failed to follow session", "error", [error.message]);
       },
@@ -305,6 +313,7 @@ export class SessionChatController {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.discardReasoningSelection();
     this.setProgramStatus("clear");
     this.markdownExportAbortController?.abort();
     this.endListenPreview();
@@ -374,7 +383,7 @@ export class SessionChatController {
   getInputHandlers(): ChatViewInputHandlers {
     return {
       onCtrlT: () => this.toggleThinkingVisibility(),
-      onShiftTab: () => void this.cycleReasoningLevel(),
+      onShiftTab: () => this.cycleReasoningLevel(),
       onCtrlP: () => void this.cyclePersonality(),
       onCtrlS: () => void this.stashEditorToClipboard(),
       onToggleRecording: () => void this.toggleListenCapture(),
@@ -402,29 +411,15 @@ export class SessionChatController {
   }
 
   private beforeSubmit(text: string): boolean {
-    if (!this.isSessionOperationActive()) {
-      return true;
-    }
-
-    if (this.isBlockingSessionOperationActive()) {
-      return false;
-    }
-
-    const trimmed = text.trimStart();
-    if (trimmed.startsWith("!")) {
-      return true;
-    }
-    if (trimmed.startsWith("/") && this.isSingleLineInput(text)) {
-      const parsed = this.commandRegistry.parse(trimmed);
-      if (parsed.type === "unknown") {
-        return true;
-      }
-      if (!this.isWorking) {
-        return false;
-      }
-      return this.commandRegistry.allowsDuringStreaming(parsed);
-    }
-    return true;
+    if (this.isBlockingSessionOperationActive()) return false;
+    if (!text.trimStart().startsWith("/") || !this.isSingleLineInput(text)) return true;
+    const command = this.commandRegistry.parse(text);
+    if (command.type === "compact" && this.compactRequest === this.session) return false;
+    return (
+      command.type === "unknown" ||
+      !this.isSessionOperationActive() ||
+      this.commandRegistry.allowsDuringStreaming(command)
+    );
   }
 
   private takeHiddenSystemSubmission(): string[] {
@@ -441,7 +436,7 @@ export class SessionChatController {
   ): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) {
-      if (this.isWorking || this.startingWork) {
+      if (this.isSessionOperationActive()) {
         return;
       }
 
@@ -451,7 +446,7 @@ export class SessionChatController {
         now - this.lastEmptySubmitAt <= DOUBLE_PRESS_WINDOW_MS
       ) {
         this.lastEmptySubmitAt = undefined;
-        await this.retryTurn();
+        await this.submitToSession();
       } else {
         this.lastEmptySubmitAt = now;
       }
@@ -460,41 +455,13 @@ export class SessionChatController {
 
     this.lastEmptySubmitAt = undefined;
 
-    if (trimmed.startsWith("!") && !this.isBlockingSessionOperationActive()) {
-      await this.runShellInput(trimmed);
+    if (!this.beforeSubmit(text)) {
+      this.view.showFooterNotice("wait for tau to become idle before submitting input", "default");
       return;
     }
 
-    if (this.isSessionOperationActive()) {
-      if (this.isBlockingSessionOperationActive()) {
-        this.view.showFooterNotice(
-          "wait for tau to become idle before submitting input",
-          "default",
-        );
-        return;
-      }
-      if (trimmed.startsWith("/") && this.isSingleLineInput(text)) {
-        const parsed = this.commandRegistry.parse(trimmed);
-        if (parsed.type !== "unknown") {
-          if (this.isWorking && this.commandRegistry.allowsDuringStreaming(parsed)) {
-            await this.commandRegistry.dispatch(parsed, this.commandHandlers);
-          } else {
-            this.view.showFooterNotice(
-              "wait for tau to become idle before running commands",
-              "default",
-            );
-          }
-          return;
-        }
-      }
-      const submittedText = formatTauUserText({ text: trimmed, hiddenSystemMessages });
-      try {
-        await this.session.send(submittedText, { mode });
-      } catch (error) {
-        this.view.addTranscriptNotice("failed to send message", "error", [
-          formatSessionError(error),
-        ]);
-      }
+    if (trimmed.startsWith("!")) {
+      await this.runShellInput(trimmed);
       return;
     }
 
@@ -506,9 +473,10 @@ export class SessionChatController {
       }
     }
 
-    await this.startSessionWork(() =>
-      this.session.send(formatTauUserText({ text: trimmed, hiddenSystemMessages }), { mode }),
-    );
+    await this.submitToSession({
+      text: formatTauUserText({ text: trimmed, hiddenSystemMessages }),
+      mode,
+    });
   }
 
   public async onUserInput(text: string): Promise<void> {
@@ -645,10 +613,6 @@ export class SessionChatController {
     return lines;
   }
 
-  private async retryTurn(): Promise<void> {
-    await this.startSessionWork(() => this.session.retry());
-  }
-
   private async runShellInput(trimmed: string): Promise<void> {
     const incognito = trimmed.startsWith("!!");
     const command = trimmed.slice(incognito ? 2 : 1).trim();
@@ -670,10 +634,6 @@ export class SessionChatController {
     const duringTurn = this.isSessionOperationActive();
     if (options.addToContext) this.hiddenCommandKeys.add(toolCallId);
 
-    if (!this.isWorking) {
-      this.startTurnTimer();
-      this.view.startWorkingIcon();
-    }
     this.activeShellCommands += 1;
     this.view.updateLocalToolUi({
       toolCallId,
@@ -727,12 +687,6 @@ export class SessionChatController {
       });
     } finally {
       this.activeShellCommands -= 1;
-      this.sendPendingIdleNotification();
-      if (!this.isWorking) {
-        this.assistantInterruptRequested = false;
-        this.view.stopWorkingIcon();
-        this.stopTurnTimer();
-      }
       this.refreshStatus();
       this.view.requestRender();
     }
@@ -764,7 +718,12 @@ export class SessionChatController {
     const restored = [
       ...cancelled.filter((message) => message.mode === "steer"),
       ...cancelled.filter((message) => message.mode === "queue"),
-    ].map((message) => splitTauUserText(pendingUserText(message)));
+    ].map(pendingUserText);
+    this.restoreEditorText(restored);
+  }
+
+  private restoreEditorText(messages: string[]): void {
+    const restored = messages.map(splitTauUserText);
     const draft = splitTauUserText(this.view.getEditorText());
     const hiddenSystemMessages = [
       ...restored.flatMap((message) => message.hiddenSystemMessages),
@@ -786,20 +745,34 @@ export class SessionChatController {
     this.view.requestRender();
   }
 
-  private async startSessionWork(task: () => Promise<unknown>): Promise<void> {
-    if (this.isSessionOperationActive()) return;
-    this.startingWork = true;
-    this.startObservedSessionTurn();
+  private async submitToSession(input?: {
+    text: string;
+    mode: EditorSubmissionMode;
+  }): Promise<void> {
+    const session = this.session;
+    this.pendingSubmissions++;
     try {
-      await task();
+      const selection = this.reasoningSelection;
+      if (selection) {
+        if (input) selection.waitingInputs.push(input.text);
+        if (!(await this.flushReasoning(true))) {
+          const waiting = selection.waitingInputs.splice(0);
+          if (waiting.length && !this.disposed && session === this.session)
+            this.restoreEditorText(waiting);
+          return;
+        }
+      }
+      if (this.disposed || session !== this.session) return;
+      if (input) await session.send(input.text, { mode: input.mode });
+      else await session.retry();
     } catch (error) {
-      this.view.addTranscriptNotice("failed to start assistant", "error", [
+      if (this.disposed || session !== this.session) return;
+      if (input) this.restoreEditorText([input.text]);
+      this.view.addTranscriptNotice(input ? "failed to send message" : "failed to retry", "error", [
         formatSessionError(error),
       ]);
-      this.stopVisibleSessionTurn();
-      this.updateStreamingStateFromSnapshot(this.snapshot);
     } finally {
-      this.startingWork = false;
+      this.pendingSubmissions--;
       this.refreshStatus();
     }
   }
@@ -837,20 +810,27 @@ export class SessionChatController {
       return;
     }
 
-    if ((!this.isWorking && !this.manualCompactionInProgress) || this.assistantInterruptRequested) {
-      return;
-    }
+    const agent = mainAgent(this.snapshot);
+    const compaction = this.activeCompaction;
+    const target =
+      compaction?.kind === "manualCompaction"
+        ? compaction.id
+        : this.isAgentRunning && !agent.execution?.interruptRequested
+          ? agent.execution?.revision
+          : undefined;
+    if (target === undefined || this.interruptTarget === target) return;
 
-    this.assistantInterruptRequested = true;
+    const session = this.session;
+    this.interruptTarget = target;
     this.pendingEditorMutations++;
     try {
-      const result = await this.session.interrupt();
+      const result = await session.interrupt();
+      if (this.disposed || session !== this.session) return;
       this.restorePendingMessages(result.cancelled);
-      if (!result.interrupted) {
-        this.assistantInterruptRequested = false;
-      }
+      if (!result.interrupted && this.interruptTarget === target) this.interruptTarget = undefined;
     } catch (error) {
-      this.assistantInterruptRequested = false;
+      if (this.disposed || session !== this.session) return;
+      if (this.interruptTarget === target) this.interruptTarget = undefined;
       this.view.addTranscriptNotice("failed to interrupt assistant", "error", [
         (error as Error).message,
       ]);
@@ -913,7 +893,7 @@ export class SessionChatController {
   }
 
   private async startListenCaptureFromCommand(): Promise<void> {
-    if (this.pendingEditorMutations > 0) {
+    if (this.pendingEditorMutations > 0 || this.pendingSubmissions > 0) {
       this.view.showFooterNotice("wait for the input update before recording", "default");
       return;
     }
@@ -1131,7 +1111,7 @@ export class SessionChatController {
   }
 
   private async retryRetainedListenAudio(): Promise<void> {
-    if (this.pendingEditorMutations > 0) {
+    if (this.pendingEditorMutations > 0 || this.pendingSubmissions > 0) {
       this.view.showFooterNotice("wait for the input update before transcribing", "default");
       return;
     }
@@ -1472,12 +1452,21 @@ export class SessionChatController {
       ...(settings.reasoning !== undefined ? { reasoning: settings.reasoning } : {}),
     };
     this.sessionReplacementInProgress = true;
+    this.discardReasoningSelection();
     this.refreshStatus();
 
     try {
       const nextSession = await this.createSession(createInput);
+      if (this.disposed) {
+        await nextSession.unobserve();
+        return;
+      }
       const previousSession = this.session;
       this.stopFollowingSession();
+      this.stopTurnTimer();
+      this.lastTurnDurationMs = 0;
+      this.interruptTarget = undefined;
+      this.pendingIdleNotification = false;
       this.autoSpeak = false;
       this.pendingAutoSpeak = undefined;
       this.lastAutoSpeakMessageId = undefined;
@@ -1542,11 +1531,24 @@ export class SessionChatController {
     if (resync) this.view.clearFooterNotice();
     if (resync || current !== before) this.syncRenderedHistory(resync ? undefined : before);
     if (
-      resync ||
-      current !== before ||
-      previous.unavailable[current.id] !== this.snapshot.unavailable[current.id]
-    )
-      this.updateStreamingStateFromSnapshot(this.snapshot);
+      this.reasoningSelection &&
+      (before.settings.personaId !== current.settings.personaId ||
+        !isDeepStrictEqual(before.model, current.model) ||
+        !isDeepStrictEqual(
+          before.policy.allowedReasoningLevels,
+          current.policy.allowedReasoningLevels,
+        ))
+    ) {
+      this.discardReasoningSelection();
+    }
+    if (
+      before.lifecycle === "running" &&
+      current.lifecycle === "idle" &&
+      !previous.unavailable[current.id]
+    ) {
+      this.pendingIdleNotification = true;
+    }
+    if (this.snapshot.unavailable[current.id]) this.pendingIdleNotification = false;
     if (
       resync ||
       change.events.some((event) => "agentId" in event && event.agentId !== current.id)
@@ -1696,10 +1698,14 @@ export class SessionChatController {
     }
     if (
       previous &&
-      this.programStatus !== "working" &&
+      mainAgent(previous).lifecycle === "idle" &&
       mainAgent(previous).execution?.revision === agent.execution?.revision
     )
       return;
+    if (agent.execution?.finishedAt !== undefined && !this.isWorking) {
+      this.stopTurnTimer();
+      this.lastTurnDurationMs = agent.execution.finishedAt - agent.execution.startedAt;
+    }
     const reason = agent.idleReason;
     if (reason?.status === "failed" || reason?.status === "blocked") {
       if (reason.status === "blocked" || this.getLastAssistantMessage()?.stopReason !== "error") {
@@ -1709,15 +1715,6 @@ export class SessionChatController {
     } else {
       this.setProgramStatus(previous && reason?.status === "completed" ? "done" : "idle");
     }
-  }
-
-  private updateStreamingStateFromSnapshot(snapshot: SessionProtocolSnapshot): void {
-    if (mainAgent(snapshot).lifecycle === "running") {
-      if (snapshot.unavailable[snapshot.sessionId]) this.stopVisibleSessionTurn();
-      else this.startObservedSessionTurn();
-      return;
-    }
-    this.finishObservedSessionTurn();
   }
 
   private syncSubagentUi(): void {
@@ -1735,15 +1732,6 @@ export class SessionChatController {
     );
   }
 
-  private finishObservedSessionTurn(): void {
-    if (!this.stopVisibleSessionTurn()) {
-      return;
-    }
-
-    this.pendingIdleNotification = true;
-    this.sendPendingIdleNotification();
-  }
-
   private sendPendingIdleNotification(): void {
     if (
       !this.pendingIdleNotification ||
@@ -1757,43 +1745,25 @@ export class SessionChatController {
     this.view.sendTerminalNotification("tau is waiting for your input");
   }
 
-  private stopVisibleSessionTurn(): boolean {
-    if (!this.isStreaming) {
-      return false;
-    }
-    this.isStreaming = false;
-    if (this.activeShellCommands === 0) {
-      this.assistantInterruptRequested = false;
-      this.view.stopWorkingIcon();
-      this.stopTurnTimer();
-    }
-    this.refreshStatus();
-    return true;
-  }
-
-  private startObservedSessionTurn(): void {
-    if (this.isStreaming) {
-      return;
-    }
-
-    this.isStreaming = true;
-    this.assistantInterruptRequested = false;
-    this.startTurnTimer();
-    this.view.startWorkingIcon();
-    this.refreshStatus();
+  private get isAgentRunning(): boolean {
+    return (
+      !this.observationFailed &&
+      !this.snapshot.unavailable[this.snapshot.sessionId] &&
+      mainAgent(this.snapshot).lifecycle === "running"
+    );
   }
 
   private get isWorking(): boolean {
-    return this.isStreaming || this.activeShellCommands > 0;
+    return this.isAgentRunning || this.activeShellCommands > 0 || this.localDiffReviewInProgress;
   }
 
   private isSessionOperationActive(): boolean {
-    return this.isWorking || this.startingWork || this.isBlockingSessionOperationActive();
+    return this.isWorking || this.pendingSubmissions > 0 || this.isBlockingSessionOperationActive();
   }
 
   private isBlockingSessionOperationActive(): boolean {
     return (
-      this.manualCompactionInProgress ||
+      this.activeCompaction?.kind === "manualCompaction" ||
       this.localDiffReviewInProgress ||
       this.sessionReplacementInProgress
     );
@@ -1852,18 +1822,78 @@ export class SessionChatController {
     }
   }
 
-  private async cycleReasoningLevel(): Promise<void> {
+  private cycleReasoningLevel(): void {
+    if (this.disposed || this.sessionReplacementInProgress || this.observationFailed) return;
     const allowed = this.getAllowedReasoningLevels();
-    const current = mainAgent(this.snapshot).settings.reasoning ?? allowed[0]!;
-    const index = allowed.indexOf(current);
-    const next = allowed[(index + 1) % allowed.length] ?? allowed[0]!;
+    const confirmed = mainAgent(this.snapshot).settings.reasoning ?? "none";
+    this.reasoningSelection ??= { level: confirmed, waitingInputs: [] };
+    const selection = this.reasoningSelection;
+    selection.level = allowed[(allowed.indexOf(selection.level) + 1) % allowed.length]!;
+    clearTimeout(selection.timer);
+    if (!selection.saving && selection.level === confirmed) {
+      this.reasoningSelection = undefined;
+    } else {
+      selection.timer = setTimeout(() => {
+        selection.timer = undefined;
+        void this.flushReasoning(false);
+      }, 300);
+    }
+    this.refreshStatus();
+  }
 
+  private discardReasoningSelection(): void {
+    clearTimeout(this.reasoningSelection?.timer);
+    this.reasoningSelection = undefined;
+  }
+
+  private async flushReasoning(immediate: boolean): Promise<boolean> {
+    while (this.reasoningSelection) {
+      const selection = this.reasoningSelection;
+      // A newer keypress gets its own debounce unless input is waiting to be sent.
+      if (selection.timer && !immediate) break;
+      clearTimeout(selection.timer);
+      selection.timer = undefined;
+      if (!selection.saving) {
+        if (selection.level === (mainAgent(this.snapshot).settings.reasoning ?? "none")) {
+          this.discardReasoningSelection();
+          this.refreshStatus();
+          break;
+        }
+        selection.saving = this.saveReasoning(selection, selection.level);
+      }
+      if (!(await selection.saving)) return false;
+    }
+    return true;
+  }
+
+  private async saveReasoning(
+    selection: ReasoningSelection,
+    level: ReasoningEffort,
+  ): Promise<boolean> {
     try {
-      await this.session.setReasoning(next);
+      await this.session.setReasoning(level);
+      if (selection !== this.reasoningSelection) return false;
+      if (
+        selection.level === level &&
+        (mainAgent(this.snapshot).settings.reasoning ?? "none") !== level
+      ) {
+        throw new Error(
+          "the session has a different reasoning effort. check it before submitting again",
+        );
+      }
+      return true;
     } catch (error) {
+      if (selection !== this.reasoningSelection) return false;
       this.view.addTranscriptNotice("failed to change reasoning", "error", [
-        (error as Error).message,
+        formatSessionError(error),
       ]);
+      return selection.level !== level;
+    } finally {
+      selection.saving = undefined;
+      if (selection === this.reasoningSelection && selection.level === level) {
+        this.discardReasoningSelection();
+        this.refreshStatus();
+      }
     }
   }
 
@@ -1898,12 +1928,12 @@ export class SessionChatController {
     }
 
     try {
-      await this.session.setPersona(persona.id);
-      this.refreshStatus();
-      this.view.showFooterNotice(
-        `switched to ${persona.label} (${mainAgent(this.snapshot).model.id})`,
-        "default",
-      );
+      const session = this.session;
+      await session.setPersona(persona.id);
+      const { settings, policy, model } = mainAgent(this.snapshot);
+      if (session === this.session && settings.personaId === persona.id) {
+        this.view.showFooterNotice(`switched to ${policy.personaLabel} (${model.id})`, "default");
+      }
     } catch (error) {
       this.view.addTranscriptNotice("failed to switch persona", "error", [
         (error as Error).message,
@@ -1969,18 +1999,17 @@ export class SessionChatController {
   }
 
   private async compactSession(): Promise<void> {
-    this.manualCompactionInProgress = true;
-    this.refreshStatus();
-
+    const session = this.session;
+    this.compactRequest = session;
     try {
-      await this.session.compact();
+      await session.compact();
     } catch (error) {
-      const message = (error as Error).message || "compaction failed";
-      this.view.addTranscriptNotice("failed to compact session", "error", [message]);
+      if (this.disposed || session !== this.session) return;
+      this.view.addTranscriptNotice("failed to compact session", "error", [
+        formatSessionError(error),
+      ]);
     } finally {
-      this.manualCompactionInProgress = false;
-      this.assistantInterruptRequested = false;
-      this.refreshStatus();
+      if (this.compactRequest === session) this.compactRequest = undefined;
     }
   }
 
@@ -2068,7 +2097,6 @@ export class SessionChatController {
 
     this.speechActivityLabel = "rewriting for speech";
     this.refreshStatus();
-    this.view.startWorkingIcon();
 
     const abortController = new AbortController();
     const completion = this.runSpeakTask({
@@ -2094,7 +2122,6 @@ export class SessionChatController {
         this.speakTask = undefined;
       }
       this.speechActivityLabel = undefined;
-      this.view.stopWorkingIcon();
       this.refreshStatus();
       this.view.requestRender();
     }
@@ -2121,6 +2148,9 @@ export class SessionChatController {
   }
 
   private refreshStatus(): void {
+    if (this.disposed) return;
+    this.syncTurnTimer();
+    this.sendPendingIdleNotification();
     this.drainAutoSpeak();
     const activityLabel = this.getActivityLabel();
     const { policy, settings } = mainAgent(this.snapshot);
@@ -2139,8 +2169,8 @@ export class SessionChatController {
           ? { mode: "recording", recordingStyle: this.listenRecording.cleanupStyle }
           : { mode: this.getInputMode() }),
         personaName: policy.personaLabel,
-        reasoningLabel: settings.reasoning ?? "none",
-        reasoning: settings.reasoning === "none" ? undefined : settings.reasoning,
+        reasoning: settings.reasoning ?? "none",
+        reasoningSelection: this.reasoningSelection?.level,
       },
     });
   }
@@ -2152,7 +2182,7 @@ export class SessionChatController {
   }
 
   private getActivityLabel(): string | undefined {
-    if (this.manualCompactionInProgress || this.hasRunningCompactionOperation(this.snapshot)) {
+    if (this.activeCompaction) {
       return "compacting context";
     }
     if (this.listenActivityLabel) {
@@ -2161,9 +2191,10 @@ export class SessionChatController {
     return this.diffReviewService.getActivityLabel(this.speechActivityLabel);
   }
 
-  private hasRunningCompactionOperation(snapshot: SessionProtocolSnapshot): boolean {
-    if (snapshot.unavailable[snapshot.sessionId]) return false;
-    return Object.values(mainAgent(snapshot).operations).some(
+  private get activeCompaction() {
+    if (this.observationFailed || this.snapshot.unavailable[this.snapshot.sessionId])
+      return undefined;
+    return Object.values(mainAgent(this.snapshot).operations).find(
       (operation) =>
         operation.status === "running" &&
         (operation.kind === "autoCompaction" || operation.kind === "manualCompaction"),
@@ -2197,32 +2228,33 @@ export class SessionChatController {
   }
 
   private getTurnDurationString(): string {
-    const now = Date.now();
-    const elapsed =
-      this.currentTurnStartedAt !== undefined
-        ? Math.max(0, now - this.currentTurnStartedAt)
-        : Math.max(0, this.lastTurnDurationMs);
-    return formatDurationMs(elapsed);
+    return formatDurationMs(
+      this.turnTimer ? Date.now() - this.turnTimer.startedAt : this.lastTurnDurationMs,
+    );
   }
 
-  private startTurnTimer(): void {
-    this.currentTurnStartedAt = Date.now();
-    this.lastTurnDurationMs = 0;
-    if (this.turnTimer) {
-      clearInterval(this.turnTimer);
+  private syncTurnTimer(): void {
+    if (!this.isWorking) {
+      this.stopTurnTimer();
+      return;
     }
-    this.turnTimer = setInterval(() => this.refreshStatus(), 1000);
+    if (!this.turnTimer) {
+      this.view.startWorkingIcon();
+      this.turnTimer = {
+        interval: setInterval(() => this.refreshStatus(), 1000),
+        startedAt: Date.now(),
+      };
+    }
+    if (this.isAgentRunning)
+      this.turnTimer.startedAt = mainAgent(this.snapshot).execution!.startedAt;
   }
 
   private stopTurnTimer(): void {
-    if (this.currentTurnStartedAt !== undefined) {
-      this.lastTurnDurationMs = Math.max(0, Date.now() - this.currentTurnStartedAt);
-    }
-    this.currentTurnStartedAt = undefined;
-    if (this.turnTimer) {
-      clearInterval(this.turnTimer);
-      this.turnTimer = undefined;
-    }
+    if (!this.turnTimer) return;
+    clearInterval(this.turnTimer.interval);
+    this.lastTurnDurationMs = Date.now() - this.turnTimer.startedAt;
+    this.turnTimer = undefined;
+    this.view.stopWorkingIcon();
   }
 
   private getLastAssistantMessage(): AssistantMessage | undefined {

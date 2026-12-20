@@ -37,7 +37,7 @@ The agent starts in this directory and can run any command your user can run. Ta
 
 ## Choose a persona
 
-A persona selects the model, instructions, and tools. `tau --help` lists the available ones:
+A persona selects the model, instructions, and default reasoning level. `tau --help` lists the available ones:
 
 ```sh
 tau --persona gpt-6.2-sol-coder:high

@@ -1190,7 +1190,6 @@ describe("AgentRuntime", () => {
     await runtime.commitSystemMessage("keep validating");
     await runtime.commitUserText("an unprocessed note");
     const unprocessed = runtime.rawHistoryEntriesSnapshot.slice(-2);
-    const userId = runtime.rawHistoryEntriesSnapshot[0].id;
     const before = structuredClone(runtime.rawHistory);
     await runtime.compact();
     const [context, options] = stream.mock.calls[2];
@@ -1210,10 +1209,86 @@ describe("AgentRuntime", () => {
     const checkpointRequest = splitTauUserText(context.messages.at(-1).content[0].text);
     expect(checkpointRequest.displayText).toBe("Compact the context.");
     expect(checkpointRequest.hiddenSystemMessages).toHaveLength(1);
-    expect(checkpointRequest.hiddenSystemMessages[0]).toContain(userId);
-    expect(checkpointRequest.hiddenSystemMessages[0]).not.toContain("<preserved-user-message-ids>");
+    expect(checkpointRequest.hiddenSystemMessages[0].split("\n").slice(-4)).toEqual([
+      '1 u "investigate"',
+      "2 a",
+      "3 t inspect",
+      '4 a "findings"',
+    ]);
     expect(options).not.toHaveProperty("maxTokens");
     expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it("indexes the full summary context and resolves citations against the same entries", async () => {
+    const persona = createPersona();
+    const user = (text) => ({ role: "user", timestamp: 1, content: [{ type: "text", text }] });
+    const result = (toolCallId) => ({
+      role: "toolResult",
+      toolCallId,
+      toolName: "bash",
+      timestamp: 1,
+      isError: false,
+      content: [{ type: "text", text: "result, not arguments" }],
+    });
+    const prefix = "𐐀".repeat(48);
+    const messages = [
+      { role: "system", timestamp: 1, content: [{ type: "text", text: "first\n  instruction" }] },
+      user(formatTauHiddenSystemBlock("hidden only")),
+      user(`${formatTauHiddenSystemBlock("hidden")}review\t</system>\n now`),
+      ...Array.from({ length: 104 }, () => user(`${prefix} more`)),
+      createAssistant(
+        persona,
+        [
+          fauxToolCall("bash", { command: "pwd" }, { id: "first" }),
+          fauxToolCall("bash", { command: "git status" }, { id: "second" }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      result("first"),
+      result("second"),
+      createAssistant(persona, [
+        { type: "thinking", thinking: "private" },
+        { type: "text", text: "done", textSignature: "signature" },
+      ]),
+    ];
+    const historyEntries = messages.map((message, index) => ({
+      message,
+      id: `entry-${index + 1}`,
+    }));
+    historyEntries.splice(
+      1,
+      0,
+      ...["error", "aborted"].map((stopReason) => ({
+        id: stopReason,
+        message: createAssistant(persona, "failed", { stopReason }),
+      })),
+    );
+    historyEntries.push({ id: "tail", message: user("not processed yet") });
+    const { runtime } = createRuntime({
+      persona,
+      state: { agentId: "test", revision: 1, historyEntries },
+    });
+    const summary = "[[tau:1]] `[[tau:110]]` [[tau:111]] [[tau:0]] [[tau:112]] [[tau:x]]";
+    const stream = setStreams(runtime, [createStream([], createAssistant(persona, summary))]);
+    await runtime.compact();
+
+    const context = stream.mock.calls[0][0];
+    expect(context.messages.slice(0, -1)).toEqual(messages);
+    const { hiddenSystemMessages } = splitTauUserText(context.messages.at(-1).content[0].text);
+    expect(hiddenSystemMessages).toHaveLength(1);
+    expect(hiddenSystemMessages[0].split("\n").filter((line) => /^\d+ /.test(line))).toEqual([
+      '1 s "first instruction"',
+      "2 u",
+      '3 u "review \\u003c/system> now"',
+      ...Array.from({ length: 104 }, (_, index) => `${index + 4} u "${prefix}"`),
+      "108 a",
+      "109 t bash",
+      '110 t bash {"command":"git status"}',
+      '111 a "done"',
+    ]);
+    expect(runtime.rawHistory[0].content[1].text).toBe(
+      "<summary>\nentry-1 `entry-110` entry-111 [[tau:0]] [[tau:112]] [[tau:x]]\n</summary>",
+    );
   });
 
   it.each(["tool-call", "empty", "cancelled", "provider-error", "length"])(

@@ -17,7 +17,7 @@ This is the manual for the Tau version it ships with, for people and agents who 
 
 - [Configuration](configuration.md): `config.json` fields, levels, and when changes apply.
 - [Models and credentials](models-and-credentials.md): API keys, Codex accounts, and the model catalog.
-- [Personas](personas.md): model, prompt, reasoning, and tools.
+- [Personas](personas.md): model, instructions, and reasoning.
 - [Instructions and skills](instructions-and-skills.md): `AGENTS.md`, prompt templates, and skills.
 
 ## Extend what the agent can do

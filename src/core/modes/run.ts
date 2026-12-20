@@ -110,7 +110,7 @@ export async function runHeadlessCommand(
         });
     stderr(`session: ${session.id}\n`);
     options.signal?.throwIfAborted();
-    stderr("running task\n");
+    stderr("submitting task\n");
     const { messageId } = await session.send(input);
     const idleReason = await session.waitForIdle();
     if (!idleReason) throw new Error("the main agent stopped without an idle reason");

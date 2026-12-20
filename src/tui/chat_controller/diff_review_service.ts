@@ -35,8 +35,6 @@ export type DiffReviewServiceOptions = {
   view: ChatView;
   interruptLifecycle: InterruptLifecycle;
   refreshStatus: () => void;
-  startTurnTimer: () => void;
-  stopTurnTimer: () => void;
   startSession: (args: {
     source: DiffReviewSnapshotSource;
     workingDirectory?: string;
@@ -66,8 +64,6 @@ export class DiffReviewService {
   private readonly view: ChatView;
   private readonly interruptLifecycle: InterruptLifecycle;
   private readonly refreshStatus: () => void;
-  private readonly startTurnTimer: () => void;
-  private readonly stopTurnTimer: () => void;
   private readonly startSession: (args: {
     source: DiffReviewSnapshotSource;
     workingDirectory?: string;
@@ -80,8 +76,6 @@ export class DiffReviewService {
     this.view = options.view;
     this.interruptLifecycle = options.interruptLifecycle;
     this.refreshStatus = options.refreshStatus;
-    this.startTurnTimer = options.startTurnTimer;
-    this.stopTurnTimer = options.stopTurnTimer;
     this.startSession = options.startSession;
     this.onReviewReturned = options.onReviewReturned;
   }
@@ -133,8 +127,6 @@ export class DiffReviewService {
     };
     state.messageId = this.view.addMessage(buildDiffReviewMessage(state));
     this.state = state;
-    this.view.startWorkingIcon();
-    this.startTurnTimer();
     this.refreshStatus();
 
     const busyTask: BusyTask = {
@@ -195,8 +187,6 @@ export class DiffReviewService {
         this.state = undefined;
       }
       this.interruptLifecycle.endBusyTask(busyTask);
-      this.view.stopWorkingIcon();
-      this.stopTurnTimer();
       this.refreshStatus();
     }
   }

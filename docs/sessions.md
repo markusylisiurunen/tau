@@ -1,51 +1,47 @@
 # Sessions
 
-A session includes the main agent and its workers. The host saves all native agents’ conversations in one private JSONL file per session.
+A session includes the main agent and its [workers](subagents.md). The host saves all native agents' conversations in one private JSONL file per session under `~/.config/tau/sessions`.
 
 ## Sending messages
 
-Tau saves each message before the agent acts on it. If the main agent is idle, sending a message starts it. While it works, you can steer it with instructions for the next model call or queue a separate request. Tau takes all waiting instructions together, then one queued request at a time as the agent finishes. Clients can also record a message without starting work.
+Tau saves each message before the agent acts on it. Sending starts an idle agent. While it works, you can steer it or queue a separate request. The agent reads all waiting steering messages before its next model call and takes one queued request each time it would otherwise stop. Clients can also record a note without starting work.
 
-Esc interrupts the main agent and returns pending messages to your editor. Alt+↑ returns them without interrupting. Subagents keep running. Retry continues from the current history without repeating your last message.
+Pending messages are shared across clients. [Interrupting in the TUI](tui.md#sending-input) returns cancelled messages to your editor and leaves workers running. Retry continues from the conversation without resending your last message.
 
 ## Compaction
 
-The model writes a handoff through its last successful reply or tool result. Tau starts a new context window with the handoff and keeps later messages verbatim, including notes the model has yet to see. If the handoff fails, the current window stays intact.
+Compaction makes room in the model's context without shortening the timeline. The model summarizes the conversation through its last successful reply or tool result. The next window starts with this handoff, followed by any later messages verbatim. If the handoff fails, the current window stays intact.
 
-Use `/compact` while idle. The full conversation stays on the timeline.
-
-Before each model call, Tau checks the context size including incoming messages. It compacts earlier exchanges before adding that input. The automatic threshold is the first of these that is set:
+Use `/compact` while the main agent is idle. Tau also checks the context size before each model call, counting incoming messages but adding them only after any compaction. The automatic threshold is the first of these that is set:
 
 1. the session override, set with `/auto-compact 50k`
 2. a Telegram bot's `autoCompactThresholdTokens`
 3. the persona's `autoCompactThresholdTokens`
 4. the model's context window minus 16,384 tokens
 
-The minimum is 50,000 tokens, and the last value is also the maximum. Applying a persona clears the session override. A lower threshold can reduce the cost of later requests, but each summary also costs tokens.
+The minimum is 50,000 tokens, and the last value is also the maximum. A threshold change applies to the next model call. Applying a persona clears the session override. A lower threshold can reduce the cost of later requests, but each summary also costs tokens.
 
 Each native agent can read its own earlier messages with `@tau/transcript` in [code mode](code-mode.md), even after a restart or when searchable [history](history.md) is offline.
 
 ## Reload
 
-Reopening restores each native agent’s saved instructions, model and settings. Editing `AGENTS.md` or removing a persona file does not change them. Built-in tools come from the installed Tau.
+Reopening restores each native agent's saved instructions, model, and settings, even if you edited `AGENTS.md` or removed the persona file. Built-in tools come from the installed Tau.
 
-Wait for **all agents** to be idle before running `/reload`. Tau refreshes the main agent’s instructions, persona and model definitions, project configuration, skill and prompt lists, and [MCP servers](mcp.md). It keeps the selected model, reasoning, explicit compaction threshold and conversations. Existing workers keep their instructions and settings.
+To apply edits, run `/reload` with **all agents idle**. Tau refreshes the main agent's instructions, persona and model definitions, project configuration, skill and prompt lists, and shared [MCP servers](mcp.md). It keeps the selected model, reasoning, service tier, and explicit compaction threshold. Existing workers keep their instructions and settings.
 
-Reload fails if the selected persona or model is unavailable. Any failure leaves the previous configuration in place. Reasoning and threshold changes apply to the next model call.
-
-## Background jobs
-
-Background [Bash and code jobs](tools.md) belong to the agent that started them and survive turns, interruption, and detaching. A running job keeps the session loaded. Jobs stop when the session closes or the host shuts down.
+If reload fails, for example because the selected persona or model is missing, the previous configuration stays in place.
 
 ## What survives
 
-Detaching from `tau serve` leaves work and pending messages in place. Exiting a local TUI shuts down its host. After a restart, the session opens idle and unfinished work is marked interrupted. Tau keeps completed tool results. It distinguishes calls that never started from calls that may have had effects and never reruns either automatically.
+Detaching from `tau serve` leaves work and pending messages in place. Running [background jobs](tools.md#background-jobs) keep the session loaded. Exiting a local TUI shuts down its host, which stops those jobs.
 
-After a restart, failure, or block, pending messages move into the conversation without starting work. This applies to every native agent.
+After a restart, agents reopen idle and unfinished runs count as interrupted. Tau keeps completed tool results and never repeats calls automatically. Check for side effects before repeating a call whose outcome is unknown.
 
-You can list and read saved sessions even if the working directory is gone or a Sprite is offline. Restore the environment, disconnect all readers and reopen the session to resume work. If only a worker’s directory or model is missing, the other agents can still run.
+After a restart, failure, or block, each native agent keeps pending messages in its conversation without acting on them.
 
-Once clients detach and work finishes, the host can unload the session without deleting its file. Tau opens only version 4 session logs. It leaves unsupported files untouched and out of the session list. [History](history.md) can help you find past work but cannot restore a session.
+If Tau cannot reach the working directory or Sprite, the session opens read-only. A save failure can also leave an agent unavailable even though its last saved state says it was running. Fix the cause, disconnect all clients from the session, then reopen it. If only a [worker](subagents.md#lifetime) is unavailable, the other agents can continue.
+
+Tau opens only version 1 of `tau-session-log`. It leaves older snapshot files untouched and excludes them from session lists. [History](history.md) can help you find past work but cannot restore a session.
 
 ## Reopen a saved session
 
@@ -63,12 +59,12 @@ Without `--session`, `tau attach` opens a selector.
 `tau run` runs a task without the TUI, so a script or another agent, such as Claude Code, can hand a task to Tau. It reads the task from stdin, starts a session in the current directory, and prints the final assistant response. The session ID goes to stderr, and `--json` prints `sessionId`, `idleReason`, and `response` together:
 
 ```sh
-tau run --persona gpt-6.1-terra-chatgpt:medium --json <<'TASK'
+tau run --persona gpt-6.1-terra-chatgpt-coder:medium --json <<'TASK'
 Find why the retry test is flaky and fix it. Summarize what you changed.
 TASK
 ```
 
-To continue, pass the ID with `--session`. Background jobs stop when the command exits. A session open in another Tau process, such as a TUI, cannot be continued until that process closes it. Read the full transcript with [`tau history read`](history.md#export-a-transcript).
+To continue, pass the ID with `--session`. Background jobs stop when the command exits. A session open in another Tau process, such as a TUI, cannot be continued until that process closes it. Read the recorded transcript with [`tau history read`](history.md#export-a-transcript).
 
 ## Session attributes
 

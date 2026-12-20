@@ -6,12 +6,12 @@ Tau is an AI agent that works in your projects from the terminal. You describe a
 
 ## How it fits together
 
-A session has three parts: the client you interact with, the host that runs the conversation and calls the model, and the machine the agent works on. Usually all three are your own computer. They can also be separate, so a session can run on a server or a cloud sandbox while you attach to it from your laptop, a Telegram chat, or your own program. Sessions are saved as you go and continue after a restart. [How Tau works](docs/how-tau-works.md) explains this in more detail.
+A session has three parts: the client you interact with, the host that runs the conversation and calls the model, and the machine the agent works on. Usually all three are your own computer. You can also connect from your laptop to a host on a server and have the agent work in a cloud sandbox. After a restart, reopen the saved session to continue the conversation. [How Tau works](docs/how-tau-works.md) explains this in more detail.
 
 ## What it can do
 
 - **Work in a project.** The agent runs shell commands, edits files, searches the web, and can combine these in small programs that do many steps in one call. You can connect [MCP servers](docs/mcp.md) and add your own tools.
-- **Follow your setup.** [Personas](docs/personas.md) choose the model, instructions, reasoning level, and tools. Projects add `AGENTS.md` instructions, prompt templates, and [skills](docs/instructions-and-skills.md).
+- **Follow your setup.** [Personas](docs/personas.md) choose the model, instructions, and reasoning level. Projects add `AGENTS.md` instructions, prompt templates, and [skills](docs/instructions-and-skills.md).
 - **Delegate.** The agent can start [subagents](docs/subagents.md) for parallel work, including Claude Code. Other agents can hand Tau a task with [`tau run`](docs/sessions.md#run-one-task-from-a-script).
 - **Run elsewhere.** `tau serve` and `tau attach` run [remote sessions](docs/remote-sessions.md). The [Telegram runner](docs/telegram.md) gives each chat a session in a project workspace. The [Node SDK](docs/sdk.md) and the [session protocol](docs/session-protocol.md) let you build your own clients.
 - **Remember.** Past sessions are [searchable](docs/history.md), locally or through a shared service across machines.

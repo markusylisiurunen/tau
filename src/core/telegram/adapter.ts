@@ -2065,7 +2065,7 @@ class TelegramAdapterImpl {
       const chatIdText = ownerId.slice(ownerPrefix.length);
       const chatId = Number(chatIdText);
       if (Number.isSafeInteger(chatId) && String(chatId) === chatIdText) {
-        this.setActiveSession(chatId, session.id);
+        this.setActiveSession(chatId, session);
       }
     }
   }
@@ -2588,11 +2588,11 @@ class TelegramAdapterImpl {
         );
         return;
       }
-      await sessionManager.setReasoning(sessionId, reasoning);
+      const { settings } = await sessionManager.setReasoning(sessionId, reasoning);
       this.effortPickers.delete(chatId);
       await this.sendSelectionResult(
         chatId,
-        `reasoning effort set to ${reasoning} from the next model call.`,
+        `reasoning effort set to ${settings.reasoning} from the next model call.`,
         pickerMessageId,
       );
     } catch (error) {
@@ -2646,7 +2646,7 @@ class TelegramAdapterImpl {
         projectId: parsed.projectId,
       });
 
-      this.setActiveSession(chatId, session.id);
+      this.setActiveSession(chatId, session);
     } catch (error) {
       await this.reply(chatId, this.formatManagerError(error));
     }
@@ -2687,11 +2687,10 @@ class TelegramAdapterImpl {
     const session = await this.requireActiveSession(chatId);
     if (!session) return;
 
-    if (session.state === "running") {
-      await this.reply(chatId, "wait for the current turn to finish, then use /compact again.");
+    if (session.sending || session.state === "running") {
+      await this.reply(chatId, "wait for Tau to finish, then use /compact again.");
       return;
     }
-    await this.reply(chatId, "compacting session...");
     try {
       const sessionManager = this.getSessionManagerForChat(chatId);
       await sessionManager.compactSession(session.id);
@@ -2724,7 +2723,7 @@ class TelegramAdapterImpl {
 
       await this.reply(
         chatId,
-        `stopping ${formatTelegramSessionName(result.session.id, result.session.projectId)}.`,
+        `requested an interrupt for ${formatTelegramSessionName(result.session.id, result.session.projectId)}.`,
       );
     } catch (error) {
       await this.reply(chatId, this.formatManagerError(error));
@@ -3164,13 +3163,14 @@ class TelegramAdapterImpl {
       return undefined;
     }
 
-    this.setActiveSession(chatId, singleSession.id);
+    this.setActiveSession(chatId, singleSession);
     return singleSession;
   }
 
-  private setActiveSession(chatId: number, sessionId: string): void {
-    this.activeSessionsByChat.set(chatId, sessionId);
-    this.linkChatToSession(chatId, sessionId);
+  private setActiveSession(chatId: number, session: TelegramSessionRecord): void {
+    this.activeSessionsByChat.set(chatId, session.id);
+    this.linkChatToSession(chatId, session.id);
+    if (session.state === "running") this.startTypingIndicators(session.id);
   }
 
   private clearActiveSession(chatId: number): void {

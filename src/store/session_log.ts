@@ -13,7 +13,7 @@ import {
 import { prepareSessionCommit, sessionHeaderSchema } from "./session_store.js";
 
 const format = "tau-session-log";
-const version = 4;
+const version = 1;
 const logHeaderSchema = sessionHeaderSchema.extend({
   format: z.literal(format),
   version: z.literal(version),

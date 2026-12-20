@@ -620,26 +620,68 @@ describe("telegram session manager", () => {
     await manager.close();
   });
 
-  it("returns from sendMessage immediately and rejects concurrent submits", async () => {
-    const clientHarness = createClientHarness();
-    const manager = createDemoSessionManager(clientHarness);
+  it("guards a pending send without announcing a run when the host rejects it", async () => {
+    const harness = createClientHarness();
+    const send = deferred();
+    harness.session.send.mockReturnValueOnce(send.promise);
+    const manager = createDemoSessionManager(harness);
+    const { id } = await manager.createSession({ projectId: "demo" });
+    await waitFor(() => manager.getSession(id)?.state === "waiting-input");
+    const events = [];
+    manager.onEvent((event) => events.push(event));
+    try {
+      expect(await manager.sendMessage(id, "first")).toMatchObject({
+        state: "waiting-input",
+        sending: true,
+      });
+      await expect(manager.sendMessage(id, "second")).rejects.toMatchObject({ code: "busy" });
+      expect(await manager.closeInactiveSessions()).toEqual([]);
+      const interrupt = manager.interruptSession(id);
+      send.reject(new Error("submission rejected"));
+      expect(await interrupt).toMatchObject({
+        interrupted: false,
+        session: { state: "waiting-input", sending: false },
+      });
+      expect(harness.session.interrupt).not.toHaveBeenCalled();
+      expect(harness.session.send).toHaveBeenCalledTimes(1);
+      expect(events.filter((event) => event.type === "session-state-changed")).toEqual([]);
+      expect(events.filter((event) => event.type === "session-turn-rejected")).toHaveLength(1);
+    } finally {
+      send.resolve();
+      await manager.close();
+    }
+  });
 
-    const created = await manager.createSession({ projectId: "demo" });
-    await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
+  it("delivers independent replies even if a pending send is rejected", async () => {
+    const harness = createClientHarness();
+    const send = deferred();
+    harness.session.send.mockReturnValueOnce(send.promise);
+    const manager = createDemoSessionManager(harness);
+    const { id } = await manager.createSession({ projectId: "demo" });
+    await waitFor(() => manager.getSession(id)?.state === "waiting-input");
+    const events = [];
+    manager.onEvent((event) => events.push(event));
+    const responses = () => events.filter((event) => event.type === "session-response-completed");
+    try {
+      await manager.sendMessage(id, "delayed");
+      harness.apply({ type: "agent.started" });
+      harness.reply(createAssistantProtocolMessage("first", [{ type: "text", text: "one" }]));
+      harness.finish();
+      expect(manager.getSession(id)).toMatchObject({ state: "waiting-input", sending: true });
+      expect(responses().map((event) => event.messageId)).toEqual(["first"]);
 
-    const accepted = await manager.sendMessage(created.id, "first");
-    expect(accepted.state).toBe("running");
-    expect(clientHarness.session.send).toHaveBeenCalledTimes(1);
-
-    await expect(manager.sendMessage(created.id, "second")).rejects.toEqual(
-      expect.objectContaining({
-        code: "busy",
-      }),
-    );
-
-    clientHarness.finish();
-
-    await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
+      await manager.sendMessage(id, "next", { mode: "auto" });
+      harness.reply(createAssistantProtocolMessage("second", [{ type: "text", text: "two" }]));
+      send.reject(new Error("submission rejected"));
+      await waitFor(() => !manager.getSession(id).sending);
+      expect(manager.getSession(id).state).toBe("running");
+      expect(events.filter((event) => event.type === "session-turn-rejected")).toHaveLength(1);
+      harness.finish();
+      expect(responses().map((event) => event.messageId)).toEqual(["first", "second"]);
+    } finally {
+      send.resolve();
+      await manager.close();
+    }
   });
 
   it("keeps a provider-failed turn recoverable and accepts the next message", async () => {
@@ -649,6 +691,13 @@ describe("telegram session manager", () => {
     await mkdir(workspacePath, { recursive: true });
 
     const clientHarness = createClientHarness();
+    const ack = deferred();
+    const send = clientHarness.session.send.getMockImplementation();
+    clientHarness.session.send.mockImplementationOnce(async (...args) => {
+      const accepted = await send(...args);
+      await ack.promise;
+      return accepted;
+    });
     const manager = createDemoSessionManager(clientHarness, {
       persistencePath,
       prepareWorkspace: vi.fn(async () => ({
@@ -685,6 +734,11 @@ describe("telegram session manager", () => {
         }),
       );
 
+      const pending = JSON.parse(await readFile(persistencePath, "utf8")).sessions[0];
+      expect(pending.activeTurnIds).toEqual([]);
+      expect(pending.pendingTurnNotifications).toMatchObject([{ kind: "failed" }]);
+      ack.resolve();
+      await waitFor(() => !manager.getSession(created.id).sending);
       await manager.sendMessage(created.id, "second");
       await waitFor(() => clientHarness.session.send.mock.calls.length === 2);
       clientHarness.finish();
@@ -710,6 +764,7 @@ describe("telegram session manager", () => {
       expect(recoveredManager.getSession(created.id)?.state).toBe("waiting-input");
       expect(recoveredClientHarness.client.sessions.observe).toHaveBeenCalledWith("session-1");
     } finally {
+      ack.resolve();
       await recoveredManager?.close();
       await manager.close();
       await rm(tempRoot, { recursive: true, force: true });
@@ -736,8 +791,10 @@ describe("telegram session manager", () => {
       const manager = createDemoSessionManager(clientHarness);
       const events = [];
       manager.onEvent((event) => events.push(event));
-      const { created } = await startRunningSession(manager);
-      await waitFor(() => clientHarness.session.send.mock.calls.length === 1);
+      const created = await manager.createSession({ projectId: "demo" });
+      await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
+      await manager.sendMessage(created.id, "run tasks");
+      await waitFor(() => !manager.getSession(created.id).sending);
       if (lifecycle === "running") {
         expect(manager.getSession(created.id)?.state).toBe("running");
         expect((await manager.interruptSession(created.id)).interrupted).toBe(true);
@@ -752,8 +809,14 @@ describe("telegram session manager", () => {
     },
   );
 
-  it("interrupts a running session without closing it", async () => {
+  it("waits for a pending send before interrupting the observed run", async () => {
     const clientHarness = createClientHarness();
+    const ready = deferred();
+    const send = clientHarness.session.send.getMockImplementation();
+    clientHarness.session.send.mockImplementationOnce(async (...args) => {
+      await ready.promise;
+      return send(...args);
+    });
     clientHarness.session.interrupt = vi.fn(async () => {
       clientHarness.finish({ status: "interrupted" });
       return { interrupted: true, cancelled: [] };
@@ -765,9 +828,9 @@ describe("telegram session manager", () => {
     await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
 
     await manager.sendMessage(created.id, "run");
-    await waitFor(() => manager.getSession(created.id)?.state === "running");
-
-    const result = await manager.interruptSession(created.id);
+    const interruption = manager.interruptSession(created.id);
+    ready.resolve();
+    const result = await interruption;
     expect(result.interrupted).toBe(true);
     expect(result.session.id).toBe(created.id);
 
@@ -958,10 +1021,6 @@ describe("telegram session manager", () => {
 
   it("detaches active sessions without deleting recoverable state during manager shutdown", async () => {
     const clientHarness = createClientHarness();
-    clientHarness.session.interrupt = vi.fn(async () => {
-      clientHarness.finish({ status: "interrupted" });
-      return { interrupted: true, cancelled: [] };
-    });
     const cleanupWorkspacePath = vi.fn(async () => {});
 
     const manager = createDemoSessionManager(clientHarness, {
@@ -977,7 +1036,7 @@ describe("telegram session manager", () => {
     await manager.close();
     await runningSubmit;
 
-    expect(manager.getSession(created.id)?.state).toBe("waiting-input");
+    expect(manager.getSession(created.id)?.state).toBe("running");
     expect(clientHarness.session.interrupt).toHaveBeenCalledTimes(1);
     expect(clientHarness.session.unobserve).toHaveBeenCalledTimes(1);
     expect(clientHarness.client.close).toHaveBeenCalledTimes(1);
@@ -1754,12 +1813,14 @@ describe("telegram session manager", () => {
   it("bulk-closes only inactive sessions belonging to the allowed owner and project", async () => {
     const sessions = [
       { id: "ready", projectId: "demo", ownerId: "ops", state: "waiting-input" },
+      { id: "sending", projectId: "demo", ownerId: "ops", state: "waiting-input", sending: true },
       { id: "running", projectId: "demo", ownerId: "ops", state: "running" },
       { id: "other-owner", projectId: "demo", ownerId: "docs", state: "waiting-input" },
       { id: "other-project", projectId: "docs", ownerId: "ops", state: "waiting-input" },
     ];
     const manager = {
       listSessions: () => sessions,
+      getSession: (id) => sessions.find((session) => session.id === id),
       closeSession: vi.fn(async (id) => sessions.find((session) => session.id === id)),
       closeInactiveSessions: vi.fn(),
     };

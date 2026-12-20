@@ -1,6 +1,6 @@
 # History
 
-Tau keeps a searchable record of past sessions, separate from saved sessions. History helps you find earlier work, and it cannot restore a session.
+History is a searchable record of past work. It is separate from the [saved sessions](sessions.md#what-survives) you can reopen.
 
 ## Local history
 

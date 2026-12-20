@@ -21,6 +21,7 @@ import {
   buildSessionCompactionPrompt,
   COMPACTION_CONTINUATION_GUIDANCE,
   prepareSessionCompaction,
+  resolveCompactionCitations,
 } from "../session/compaction.js";
 import type { AssistantPartialSnapshot } from "../session/message_accumulator.js";
 import {
@@ -468,14 +469,13 @@ export class AgentRuntime {
     let summary: string;
     try {
       summary = await this.runCompactionSummary(
-        buildSessionCompactionPrompt(covered),
+        covered,
         {
           sessionId: randomUUID(),
           signal,
           streamOptions: settings.streamOptions,
           systemPrompt: settings.systemPrompt,
           tools: settings.tools,
-          messages: covered.map((entry) => entry.message),
           contextTokens: this.getFreshContextUsageEstimateTokens(this.modelContextKey, covered),
         },
         settings.model,
@@ -523,14 +523,13 @@ export class AgentRuntime {
   }
 
   private async runCompactionSummary(
-    summaryPrompt: string,
+    entries: readonly HistoryEntry[],
     options: {
       sessionId: string;
       signal?: AbortSignal;
       streamOptions: Readonly<TauStreamOptions>;
       systemPrompt: string;
       tools: ToolRegistry;
-      messages: readonly Message[];
       contextTokens: number | undefined;
     },
     model: ModelExecutor = this.currentSpec.model,
@@ -542,7 +541,7 @@ export class AgentRuntime {
           type: "text",
           text: formatTauUserText({
             text: COMPACTION_REQUEST_TEXT,
-            hiddenSystemMessages: [summaryPrompt],
+            hiddenSystemMessages: [buildSessionCompactionPrompt(entries)],
           }),
         },
       ],
@@ -551,7 +550,7 @@ export class AgentRuntime {
     const context: Context = {
       systemPrompt: options.systemPrompt,
       tools: options.tools.schemas,
-      messages: [...options.messages.filter(isModelMessage), instruction],
+      messages: [...entries.map(({ message }) => message), instruction],
     };
     const instructionTokens = estimateMessageTokens(instruction);
     const inputTokens =
@@ -593,7 +592,7 @@ export class AgentRuntime {
           final.stopReason === "toolUse";
         const summary = extractAssistantText(final).trim();
         if (!toolCall && final.stopReason === "stop" && summary) {
-          return summary;
+          return resolveCompactionCitations(summary, entries);
         }
 
         if (attempt === COMPACTION_MAX_ATTEMPTS) {

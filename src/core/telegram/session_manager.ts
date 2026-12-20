@@ -72,6 +72,7 @@ export type TelegramSessionRecord = {
   projectId: string;
   ownerId?: string;
   state: TelegramSessionState;
+  sending: boolean;
   createdAt: string;
   updatedAt: string;
   workspacePath?: string;
@@ -326,7 +327,7 @@ export class TelegramSessionManagerError extends Error {
 }
 
 type SessionEntry = {
-  record: TelegramSessionRecord;
+  record: Omit<TelegramSessionRecord, "sending">;
   logs: TelegramSessionLogEntry[];
   project: TelegramProjectConfig;
   abortController: AbortController;
@@ -343,7 +344,6 @@ type SessionEntry = {
   emittedAssistantMessageIds: Set<string>;
   emittedNoticeKinds: Set<SessionProtocolTimelineNotice["kind"]>;
   finalAssistantResponse?: { messageId: string; text: string };
-  turnSequenceUnsuccessful: boolean;
   pendingClientKeys: Set<string>;
   pendingTurnNotifications: Map<string, PersistedTelegramTurnNotification>;
   emittedTurnNotificationIds: Set<string>;
@@ -616,7 +616,6 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
       emittedToolEvents: new Set(),
       emittedAssistantMessageIds: new Set(),
       emittedNoticeKinds: new Set(),
-      turnSequenceUnsuccessful: false,
       pendingClientKeys: new Set(),
       pendingTurnNotifications: new Map(),
       emittedTurnNotificationIds: new Set(),
@@ -731,6 +730,9 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
       throw new TelegramSessionManagerError("invalid_state", "message text cannot be empty");
     }
 
+    if (entry.cancelRequested) {
+      throw new TelegramSessionManagerError("invalid_state", "session is closing");
+    }
     if (entry.record.state === "failed") {
       throw new TelegramSessionManagerError(
         "invalid_state",
@@ -745,13 +747,26 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     const reason = entry.tauSession.state.unavailable[entry.tauSession.id];
     if (reason) throw new TelegramSessionManagerError("not_ready", reason);
     const requestedMode = options?.mode ?? "submit";
-    const running = entry.record.state === "running" || Boolean(entry.activeSubmit);
-    const mode = requestedMode === "auto" ? (running ? "steer" : "submit") : requestedMode;
-    if (mode !== "steer" && running) {
-      throw new TelegramSessionManagerError("busy", "session is running");
+    const busy = entry.record.state === "running" || entry.activeSubmit !== undefined;
+    if (requestedMode === "submit" && busy) {
+      throw new TelegramSessionManagerError("busy", "session is busy");
     }
 
-    void this.submitText(entry, trimmed, "user-message", options?.additionalSystemMessage, mode);
+    const payload = this.buildSubmitPayload(trimmed, options?.additionalSystemMessage);
+    const submit = this.submitText(entry, entry.tauSession, payload);
+    const tracked = Promise.allSettled([entry.activeSubmit, submit]).then(() => {
+      if (entry.activeSubmit === tracked) entry.activeSubmit = undefined;
+    });
+    entry.activeSubmit = tracked;
+    this.log(
+      entry,
+      "info",
+      requestedMode === "steer" || busy ? "steering message" : "submitting message",
+      {
+        source: "user-message",
+        text: trimmed,
+      },
+    );
     return this.toRecord(entry);
   }
 
@@ -759,7 +774,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     const entry = this.requireSession(sessionId);
     // Do not let an interrupt overtake a send that is still saving its client key.
     await entry.activeSubmit;
-    if (entry.record.state !== "running") {
+    if (entry.cancelRequested || entry.record.state !== "running") {
       return {
         session: this.toRecord(entry),
         interrupted: false,
@@ -814,6 +829,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
 
   async compactSession(sessionId: string): Promise<SessionProtocolCompactResult> {
     const entry = this.requireSession(sessionId);
+    if (entry.activeSubmit) throw new TelegramSessionManagerError("busy", "session is busy");
     if (!entry.tauSession) {
       throw new TelegramSessionManagerError("not_ready", "session is still preparing");
     }
@@ -827,7 +843,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
   ): Promise<SessionProtocolSnapshot> {
     const entry = this.requireSession(sessionId);
     if (entry.record.state === "running" || entry.activeSubmit) {
-      throw new TelegramSessionManagerError("busy", "session is running");
+      throw new TelegramSessionManagerError("busy", "session is busy");
     }
     if (!entry.tauSession) {
       throw new TelegramSessionManagerError("not_ready", "session is still preparing");
@@ -865,16 +881,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
   }
 
   async closeInactiveSessions(): Promise<TelegramSessionRecord[]> {
-    const entries = Array.from(this.sessions.values()).filter((entry) =>
-      this.isCloseableWithCloseAll(entry.record.state),
-    );
-
-    const closed: TelegramSessionRecord[] = [];
-    for (const entry of entries) {
-      closed.push(await this.closeEntry(entry, "close requested"));
-    }
-
-    return closed;
+    return await closeInactiveSessions(this);
   }
 
   async close(): Promise<void> {
@@ -932,7 +939,6 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
         emittedToolEvents: new Set(),
         emittedAssistantMessageIds: new Set(),
         emittedNoticeKinds: new Set(),
-        turnSequenceUnsuccessful: false,
         pendingClientKeys: new Set(activeTurnIds),
         pendingTurnNotifications: new Map(
           pendingTurnNotifications.map((notification) => [
@@ -1310,123 +1316,83 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     this.emit(failure);
   }
 
-  private submitText(
+  private async submitText(
     entry: SessionEntry,
-    text: string,
-    source: string,
-    additionalSystemMessage?: string,
-    mode: "submit" | "steer" = "submit",
+    tauSession: TelegramTauSession,
+    payload: string,
   ): Promise<void> {
-    if (!entry.tauSession) {
-      throw new TelegramSessionManagerError("not_ready", "session is still preparing");
-    }
-
-    if (entry.activeSubmit && mode !== "steer") {
-      throw new TelegramSessionManagerError("busy", "session is running");
-    }
-
-    if (entry.record.state !== "running") this.resetResponse(entry);
-    this.setState(entry, "running");
-    this.log(entry, "info", mode === "steer" ? "steering message" : "submitting message", {
-      source,
-      text,
-    });
-
-    const previousSubmit = entry.activeSubmit;
-    const tauSession = entry.tauSession;
-    const payload = this.buildSubmitPayload(text, additionalSystemMessage);
     const clientKey = `telegram-input-${randomUUID()}`;
     entry.pendingClientKeys.add(clientKey);
-    const submitPromise = (async () => {
+    try {
+      await this.persistSessions();
+      if (entry.cancelRequested || entry.record.state === "failed") return;
       try {
-        await this.persistSessions();
-        if (entry.cancelRequested) return;
-        try {
-          await tauSession.send(payload, { clientKey });
-        } catch (error) {
-          if (entry.cancelRequested) return;
-          let snapshot: SessionProtocolSnapshot;
-          try {
-            snapshot = tauSession.state;
-          } catch (recoveryError) {
-            this.log(entry, "warn", "failed to inspect rejected submit", {
-              clientKey,
-              cause: formatErrorDiagnostic(recoveryError),
-            });
-            throw error;
-          }
-          if (!Object.hasOwn(snapshot.clientKeys, clientKey)) {
-            this.recordTurnRejection(entry, clientKey);
-          } else {
-            this.log(entry, "warn", "send response recovered from client key", { clientKey });
-          }
-        }
-        entry.pendingClientKeys.delete(clientKey);
-        await this.persistSessions();
-        this.emitPendingTurnNotifications(entry);
+        await tauSession.send(payload, { clientKey });
       } catch (error) {
-        this.invalidateCompletedResponse(entry);
-        if (!entry.cancelRequested) {
-          const diagnostic = formatErrorDiagnostic(error);
-          entry.record.error = diagnostic;
-          this.setState(entry, "failed");
-          const data = {
-            sessionId: entry.record.id,
-            tauSessionId: tauSession.id,
-            source,
-            cause: diagnostic,
-          };
-          this.log(entry, "error", "submit failed", data);
-          this.onLog?.({ level: "error", message: "telegram session submit failed", data });
-          try {
-            await this.persistSessions();
-          } catch (persistenceError) {
-            this.onLog?.({
-              level: "error",
-              message: "failed to persist telegram session failure",
-              data: {
-                ...data,
-                persistenceCause: formatErrorDiagnostic(persistenceError),
-              },
-            });
-          }
-          await this.stopClient(entry, "submit failure cleanup");
+        if (entry.cancelRequested) return;
+        let snapshot: SessionProtocolSnapshot;
+        try {
+          snapshot = tauSession.state;
+        } catch (recoveryError) {
+          this.log(entry, "warn", "failed to inspect rejected submit", {
+            clientKey,
+            cause: formatErrorDiagnostic(recoveryError),
+          });
+          throw error;
+        }
+        if (!Object.hasOwn(snapshot.clientKeys, clientKey)) {
+          this.recordTurnRejection(entry, clientKey);
+        } else {
+          this.log(entry, "warn", "send response recovered from client key", { clientKey });
         }
       }
-    })();
-
-    const trackedSubmit = previousSubmit
-      ? Promise.all([previousSubmit, submitPromise]).then(() => undefined)
-      : submitPromise;
-    entry.activeSubmit = trackedSubmit;
-    void trackedSubmit
-      .catch(() => undefined)
-      .finally(() => {
-        if (entry.activeSubmit === trackedSubmit) {
-          entry.activeSubmit = undefined;
-          this.emitCompletedResponseIfReady(entry);
-          if (
-            !entry.cancelRequested &&
-            entry.record.state === "running" &&
-            entry.tauSession &&
-            mainAgent(entry.tauSession.state).lifecycle === "idle"
-          ) {
-            this.setState(entry, "waiting-input");
-          }
+      entry.pendingClientKeys.delete(clientKey);
+      await this.persistSessions();
+      this.emitPendingTurnNotifications(entry);
+    } catch (error) {
+      if (!entry.cancelRequested) {
+        const diagnostic = formatErrorDiagnostic(error);
+        entry.record.error = diagnostic;
+        this.setState(entry, "failed");
+        const data = {
+          sessionId: entry.record.id,
+          tauSessionId: tauSession.id,
+          source: "user-message",
+          cause: diagnostic,
+        };
+        this.log(entry, "error", "submit failed", data);
+        this.onLog?.({ level: "error", message: "telegram session submit failed", data });
+        try {
+          await this.persistSessions();
+        } catch (persistenceError) {
+          this.onLog?.({
+            level: "error",
+            message: "failed to persist telegram session failure",
+            data: {
+              ...data,
+              persistenceCause: formatErrorDiagnostic(persistenceError),
+            },
+          });
         }
-      });
-
-    return submitPromise;
+        await this.stopClient(entry, "submit failure cleanup");
+      }
+    }
   }
 
   private handleIdle(
     entry: SessionEntry,
     reason: SessionProtocolIdleReason | null,
-    revision: number,
+    snapshot: SessionProtocolSnapshot,
   ): void {
-    if (reason?.status !== "completed") this.invalidateCompletedResponse(entry);
+    // A restart after delivery but before the send returns must not report this failure again.
+    for (const key of entry.pendingClientKeys) {
+      if (Object.hasOwn(snapshot.clientKeys, key)) entry.pendingClientKeys.delete(key);
+    }
+    const response = entry.finalAssistantResponse;
+    entry.finalAssistantResponse = undefined;
+    this.setState(entry, "waiting-input");
     if (reason?.status === "failed" || reason?.status === "blocked") {
-      const historyEntryId = `telegram-idle-${revision}`;
+      const historyEntryId = `telegram-idle-${snapshot.revision}`;
       entry.pendingTurnNotifications.set(historyEntryId, {
         kind: "failed",
         historyEntryId,
@@ -1437,15 +1403,19 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
             : { status: "blocked", message: reason.message },
       });
       this.persistTurnState(entry);
-    }
-    if (!entry.activeSubmit && !entry.cancelRequested) {
-      this.emitCompletedResponseIfReady(entry);
-      this.setState(entry, "waiting-input");
+    } else if (reason?.status === "completed" && response && !entry.cancelRequested) {
+      this.emit({
+        type: "session-response-completed",
+        sessionId: entry.record.id,
+        projectId: entry.record.projectId,
+        timestamp: this.now().toISOString(),
+        messageId: response.messageId,
+        text: response.text,
+      });
     }
   }
 
   private recordTurnRejection(entry: SessionEntry, historyEntryId: string): void {
-    this.invalidateCompletedResponse(entry);
     entry.pendingTurnNotifications.set(historyEntryId, {
       kind: "rejected",
       historyEntryId,
@@ -1538,9 +1508,6 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     for (const entry of entries) {
       if (this.isActiveState(entry.record.state)) {
         this.requestCancellation(entry, "manager shutdown");
-      }
-      if (entry.record.state === "running") {
-        this.setState(entry, "waiting-input");
       }
     }
 
@@ -1637,14 +1604,8 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
 
   private requestCancellation(entry: SessionEntry, message: string): void {
     entry.cancelRequested = true;
-    this.invalidateCompletedResponse(entry);
     entry.abortController.abort();
     this.log(entry, "info", message);
-  }
-
-  private invalidateCompletedResponse(entry: SessionEntry): void {
-    entry.turnSequenceUnsuccessful = true;
-    entry.finalAssistantResponse = undefined;
   }
 
   private async stopClient(entry: SessionEntry, reason: string): Promise<void> {
@@ -1712,10 +1673,6 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
 
   private isActiveState(state: TelegramSessionState): boolean {
     return ACTIVE_STATES.has(state);
-  }
-
-  private isCloseableWithCloseAll(state: TelegramSessionState): boolean {
-    return CLOSEABLE_STATES_WITH_CLOSE_ALL.has(state);
   }
 
   private getEntryBySessionId(sessionId: string): SessionEntry | undefined {
@@ -1848,11 +1805,10 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
       if (Object.hasOwn(snapshot.clientKeys, key)) accepted = true;
       else this.recordTurnRejection(entry, key);
     }
-    const wasRunning = entry.record.state === "running" && entry.pendingClientKeys.size === 0;
+    const wasRunning = entry.record.state === "running";
     entry.pendingClientKeys.clear();
     const failObservation = (error: unknown) => {
       if (entry.cancelRequested) return;
-      this.invalidateCompletedResponse(entry);
       entry.record.error = formatErrorDiagnostic(error);
       this.setState(entry, "failed");
       void this.stopClient(entry, "session observation failed");
@@ -1862,28 +1818,28 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
       return;
     }
     if (agent.lifecycle === "idle" && (accepted || wasRunning)) {
-      this.handleIdle(entry, agent.idleReason, snapshot.revision);
+      this.handleIdle(entry, agent.idleReason, snapshot);
     } else {
       this.setState(entry, agent.lifecycle === "running" ? "running" : "waiting-input");
     }
     entry.unsubscribeClientEvents = session.subscribe((state, change) => {
-      if (!change || entry.cancelRequested) return;
+      if (!change || entry.cancelRequested || entry.record.state === "failed") return;
       const current = mainAgent(state);
       if (current.lifecycle === "running" && state.unavailable[current.id])
         return failObservation(state.unavailable[current.id]);
       if (change.type === "resync") {
-        this.handleResync(entry, mainAgent(change.previous), current, state.revision);
+        this.handleResync(entry, mainAgent(change.previous), state);
         return;
       }
       for (const event of change.events) {
         if (!("agentId" in event) || event.agentId !== current.id) continue;
         switch (event.type) {
           case "agent.started":
-            this.resetResponse(entry);
+            entry.finalAssistantResponse = undefined;
             this.setState(entry, "running");
             break;
           case "agent.idle":
-            this.handleIdle(entry, event.reason, state.revision);
+            this.handleIdle(entry, event.reason, state);
             break;
           case "notice.recorded":
             this.handleNotice(entry, event);
@@ -1903,20 +1859,15 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     }, failObservation);
   }
 
-  private resetResponse(entry: SessionEntry): void {
-    entry.turnSequenceUnsuccessful = false;
-    entry.finalAssistantResponse = undefined;
-  }
-
   private handleResync(
     entry: SessionEntry,
     previous: SessionProtocolNativeAgent,
-    current: SessionProtocolNativeAgent,
-    revision: number,
+    snapshot: SessionProtocolSnapshot,
   ): void {
+    const current = mainAgent(snapshot);
     // A resync can span a whole execution, even when both snapshots are idle.
     const started = current.execution?.revision !== previous.execution?.revision;
-    if (started) this.resetResponse(entry);
+    if (started) entry.finalAssistantResponse = undefined;
     if (current.lifecycle === "running") this.setState(entry, "running");
     this.handleSnapshotFacets(entry, current, false);
     for (const item of current.timeline.items) {
@@ -1924,7 +1875,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     }
     for (const message of allEntries(current)) this.handleAssistantMessageProgress(entry, message);
     if (current.lifecycle === "idle" && (started || previous.lifecycle === "running")) {
-      this.handleIdle(entry, current.idleReason, revision);
+      this.handleIdle(entry, current.idleReason, snapshot);
     }
   }
 
@@ -2011,31 +1962,6 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     }
   }
 
-  private emitCompletedResponseIfReady(entry: SessionEntry): void {
-    if (
-      entry.activeSubmit ||
-      entry.cancelRequested ||
-      entry.record.state === "failed" ||
-      !entry.tauSession ||
-      mainAgent(entry.tauSession.state).lifecycle !== "idle" ||
-      entry.turnSequenceUnsuccessful ||
-      !entry.finalAssistantResponse
-    ) {
-      return;
-    }
-
-    const response = entry.finalAssistantResponse;
-    entry.finalAssistantResponse = undefined;
-    this.emit({
-      type: "session-response-completed",
-      sessionId: entry.record.id,
-      projectId: entry.record.projectId,
-      timestamp: this.now().toISOString(),
-      messageId: response.messageId,
-      text: response.text,
-    });
-  }
-
   private emitProgress(entry: SessionEntry, progress: TelegramSessionProgress): void {
     this.emit({
       type: "session-progress",
@@ -2048,7 +1974,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
   }
 
   private toRecord(entry: SessionEntry): TelegramSessionRecord {
-    return { ...entry.record };
+    return { ...entry.record, sending: entry.activeSubmit !== undefined };
   }
 }
 
@@ -2074,10 +2000,19 @@ type AsyncScopedSessionManagerOptions = {
   allowedProjectIds: Set<string>;
 };
 
-const CLOSEABLE_STATES_WITH_CLOSE_ALL: Set<TelegramSessionState> = new Set([
-  "waiting-input",
-  "failed",
-]);
+async function closeInactiveSessions(
+  manager: TelegramSessionManager,
+): Promise<TelegramSessionRecord[]> {
+  const closed: TelegramSessionRecord[] = [];
+  for (const { id } of manager.listSessions()) {
+    const session = manager.getSession(id);
+    if (!session || session.sending) continue;
+    if (session.state === "waiting-input" || session.state === "failed") {
+      closed.push(await manager.closeSession(id));
+    }
+  }
+  return closed;
+}
 
 class ScopedTelegramSessionManager implements TelegramSessionManager {
   private readonly sessionManager: TelegramSessionManager;
@@ -2226,16 +2161,7 @@ class ScopedTelegramSessionManager implements TelegramSessionManager {
   }
 
   async closeInactiveSessions(): Promise<TelegramSessionRecord[]> {
-    const closeableSessions = this.listSessions().filter((session) =>
-      CLOSEABLE_STATES_WITH_CLOSE_ALL.has(session.state),
-    );
-
-    const closed: TelegramSessionRecord[] = [];
-    for (const session of closeableSessions) {
-      closed.push(await this.sessionManager.closeSession(session.id));
-    }
-
-    return closed;
+    return await closeInactiveSessions(this);
   }
 
   async close(): Promise<void> {

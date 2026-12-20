@@ -6,9 +6,9 @@ An agent starts subagents only when you or active instructions ask for delegatio
 
 ## What a subagent gets
 
-A native worker inherits its parent’s saved instructions, model and settings. With another `workingDirectory`, it gets that directory’s `AGENTS.md` files and skills. It has Tau’s built-in tools but no client tools.
+A native worker inherits its parent's saved instructions and settings. With another `workingDirectory`, it gets that directory's `AGENTS.md` files and skills. It has Tau's built-in tools but no client tools.
 
-The worker sees none of the parent’s conversation, so the launch prompt must contain what it needs.
+The worker starts with a separate conversation, so the launch prompt must contain the context it needs.
 
 ## Levels and limits
 
@@ -57,17 +57,15 @@ const { id } = await spawn("Review the session expiry checks in src/auth.", {
 
 `wait_for_agents` returns when one requested worker is idle. It reads replies from completed turns and reports any missing or unavailable reply. `completed` means the turn ended normally, not that the task succeeded.
 
-Only the main agent can wake automatically. A worker that delegates must wait for results it needs. When a direct child becomes idle, Tau notifies the main agent, unless the main agent turned this off because it waits for that result itself or the session was created with `notifications: false`. If the main agent is idle, it then starts a turn on its own, even with no client attached. A subagent you interrupt notifies the main agent the same way. After you interrupt the main agent, or after a main-agent turn fails, it does not start turns on its own until your next message.
+Only the main agent can wake automatically. A worker that delegates must wait for results it needs. By default, Tau notifies the main agent when one of its direct children stops, even if you interrupted that worker. This can start a turn with no client attached. The main agent can turn off notifications for a worker, and `notifications: false` disables them for the session.
 
-In the TUI, Alt+Down selects a running subagent and Ctrl+G interrupts it. Interrupting the main session does not interrupt subagents.
+If you interrupt the main agent, or its turn fails or gets blocked, automatic turns pause until you send another request. Workers keep running. You can [interrupt a worker separately](tui.md#commands).
 
 ## Lifetime
 
-Subagents keep running when clients detach. When Tau reopens a session, its workers come back idle under the same IDs. After a restart, native workers keep pending messages in their conversation without acting on them.
+Subagents keep running when clients detach. When Tau [reopens the session](sessions.md#what-survives), workers come back idle under the same IDs.
 
 If Tau cannot load a native worker's model or working directory, its conversation stays readable and other agents can still run. Once the model is available again, run [`/reload`](sessions.md#reload). If the directory was missing, restore it and reopen the session.
-
-[History](history.md) records each worker as a child session.
 
 ## Claude Code subagents
 

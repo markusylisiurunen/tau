@@ -20,7 +20,7 @@ import {
 } from "../core/utils/speech_to_text_keywords.js";
 import { environmentVariablesSchema } from "./environment_variables.js";
 
-export const SESSION_PROTOCOL_VERSION = 25 as const;
+export const SESSION_PROTOCOL_VERSION = 22 as const;
 export const MIN_AUTO_COMPACT_THRESHOLD_TOKENS = 50_000;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES = 16;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_CONTENT_BLOCKS = 1024;

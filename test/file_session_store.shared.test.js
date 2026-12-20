@@ -96,7 +96,7 @@ describe("FileSessionStore", () => {
         await store.commitSessionBatch(snapshot, supplied);
         const initial = await readFile(path, "utf8");
         expect(initial.trimEnd().split("\n").map(JSON.parse)).toEqual([
-          { format: "tau-session-log", version: 4, ...header },
+          { format: "tau-session-log", version: 1, ...header },
           batch,
         ]);
         await store.commitSessionBatch(header, started);
@@ -125,10 +125,11 @@ describe("FileSessionStore", () => {
       await writeFile(worker, "old worker");
       const { header, batch } = createProtocolSession();
       await store.commitSessionBatch(header, batch);
-      for (const version of [3, 5]) {
+      for (const version of [0, 2]) {
         const incompatible = createProtocolSession({ sessionId: `version-${version}` });
         const path = logPath(directory, incompatible.header.sessionId);
-        const raw = `${JSON.stringify({ format: "tau-session-log", version, ...incompatible.header })}\n{`;
+        const first = { format: "tau-session-log", version, ...incompatible.header };
+        const raw = `${JSON.stringify(first)}\n${JSON.stringify(incompatible.batch)}\n{`;
         await writeFile(path, raw);
         await chmod(path, 0o644);
         await expect(store.loadSession(incompatible.header.sessionId)).rejects.toThrow();

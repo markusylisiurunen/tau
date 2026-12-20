@@ -67,4 +67,4 @@ Inside the TUI, use `/persona:release-coder` or Ctrl+P while idle. A switch appl
 
 ## Changing a persona file
 
-Reopening a session keeps the saved persona even if you removed the file. To apply edits, run [`/reload`](sessions.md#reload) with all agents idle. If the selected persona is missing, reload fails.
+Use [`/reload`](sessions.md#reload) to refresh the instructions in an existing session. Reload keeps the selected model and reasoning. To pick up new defaults for them, select the persona again.

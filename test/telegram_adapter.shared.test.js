@@ -229,6 +229,7 @@ function createStatusSnapshot(overrides = {}) {
 function createManagedSession(overrides) {
   return {
     snapshot: createStatusSnapshot(),
+    sending: false,
     projectId: "demo",
     createdAt: "2024-01-01T00:00:00.000Z",
     updatedAt: "2024-01-01T00:00:00.000Z",
@@ -262,6 +263,7 @@ function createSessionManagerHarness(initialSessions = [], options = {}) {
         projectId,
         ...(ownerId ? { ownerId } : {}),
         state: "waiting-input",
+        sending: false,
         createdAt: now,
         updatedAt: now,
         ...(options.createSnapshot
@@ -484,6 +486,9 @@ describe("telegram adapter", () => {
 
     try {
       await waitFor(() => apiHarness.sendMessages.length === 1);
+      expect(apiHarness.chatActions).toContainEqual(
+        expect.objectContaining({ chatId, action: "typing" }),
+      );
       expect(apiHarness.sendMessages[0].text).toBe("voice responses enabled.");
       expect(projectPreferences.setTtsEnabled).toHaveBeenCalledWith(ownerId, true);
 
@@ -2224,6 +2229,7 @@ describe("telegram adapter", () => {
     const fetchImpl = createTelegramFetchStub({
       setMyCommands: async () => createJsonResponse({ ok: true, result: true }),
       getUpdates: async () => pendingTelegramCall(),
+      sendChatAction: async () => createJsonResponse({ ok: true, result: true }),
       sendRichMessage: async () => {
         sendRichMessageCalls += 1;
         return new Response("{", { status: 200 });

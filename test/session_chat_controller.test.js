@@ -98,9 +98,7 @@ class FakeSession {
   subagentActivitiesListeners = new Set();
   subagentActivities = { revision: 1, agents: {} };
   operationLog = [];
-  rejectSubmit = false;
   send = vi.fn(async (text, options = {}) => {
-    if (this.rejectSubmit) throw new Error("submit rejected");
     const messageId = `user-${this.state.revision}`;
     if (options.mode === "queue") return { messageId };
     this.publish([
@@ -119,6 +117,11 @@ class FakeSession {
       this.finishReply(`session reply to ${text}`);
     }
     return { messageId };
+  });
+  setReasoning = vi.fn(async (reasoning) => {
+    this.publish([
+      { type: "settings.changed", settings: { ...mainAgent(this.state).settings, reasoning } },
+    ]);
   });
   retry = vi.fn(async () => {
     this.beginReply();
@@ -617,21 +620,139 @@ describe("SessionChatController", () => {
     await controller.dispose();
   });
 
-  it("keeps the saved persona label and reasoning choices when the template is gone", async () => {
+  it("previews and debounces the saved persona's reasoning choices without the template", async () => {
     const session = new FakeSession(
       createProtocolSnapshot({
         catalog: { personas: [] },
-        policy: { personaLabel: "Captured", allowedReasoningLevels: ["medium", "high"] },
+        policy: { personaLabel: "Captured", allowedReasoningLevels: ["medium", "high", "max"] },
         settings: { reasoning: "medium" },
       }),
     );
-    session.setReasoning = vi.fn();
     const { controller, view } = await createControllerHarness({ session });
     controller.start();
-    expect(view.status.editor.personaName).toBe("Captured");
-    controller.getInputHandlers().onShiftTab();
-    expect(session.setReasoning).toHaveBeenCalledWith("high");
+    const { onShiftTab } = controller.getInputHandlers();
+    vi.useFakeTimers();
+    try {
+      onShiftTab();
+      await vi.advanceTimersByTimeAsync(200);
+      onShiftTab();
+      expect(view.status.editor).toMatchObject({
+        personaName: "Captured",
+        reasoning: "medium",
+        reasoningSelection: "max",
+      });
+      await vi.advanceTimersByTimeAsync(299);
+      expect(session.setReasoning).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(session.setReasoning.mock.calls).toEqual([["max"]]);
+      expect(view.status.editor.reasoning).toBe("max");
+      expect(view.status.editor.reasoningSelection).toBeUndefined();
+      onShiftTab();
+      onShiftTab();
+      onShiftTab();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(session.setReasoning).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      await controller.dispose();
+    }
+  });
+
+  it("flushes newer reasoning edits after a slow write before sending rapid inputs", async () => {
+    const { session, controller, view } = await createControllerHarness();
+    controller.start();
+    const handlers = controller.getInputHandlers();
+    const ack = deferred();
+    session.setReasoning.mockImplementationOnce(() => ack.promise);
+    session.send.mockResolvedValue({ messageId: "accepted" });
+    vi.useFakeTimers();
+    try {
+      handlers.onShiftTab();
+      await vi.advanceTimersByTimeAsync(300);
+      handlers.onShiftTab();
+      handlers.onShiftTab();
+      handlers.onSubmit("first");
+      handlers.onQueueSubmit("second");
+      session.publish([
+        {
+          type: "settings.changed",
+          settings: { ...mainAgent(session.state).settings, reasoning: "minimal" },
+        },
+      ]);
+      expect(view.status.editor).toMatchObject({
+        reasoning: "minimal",
+        reasoningSelection: "medium",
+      });
+      expect(session.setReasoning.mock.calls).toEqual([["minimal"]]);
+      expect(session.send).not.toHaveBeenCalled();
+      ack.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.setReasoning.mock.calls).toEqual([["minimal"], ["medium"]]);
+      expect(view.status.editor.reasoning).toBe("medium");
+      expect(session.send.mock.calls).toEqual([
+        ["first", { mode: "steer" }],
+        ["second", { mode: "queue" }],
+      ]);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(session.setReasoning).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      await controller.dispose();
+    }
+  });
+
+  it("restores the input ahead of newer edits when reasoning fails and flushes before retry", async () => {
+    const { session, controller, view } = await createControllerHarness();
+    controller.start();
+    const handlers = controller.getInputHandlers();
+    const ack = deferred();
+    session.setReasoning.mockImplementationOnce(() => ack.promise);
+    handlers.onShiftTab();
+    const submit = controller.onUserInput("ask");
+    handlers.onQueueSubmit("follow up");
+    expect(session.setReasoning).toHaveBeenCalledOnce();
+    view.editorText = "draft";
+    ack.reject(new Error("rejected"));
+    await submit;
+    expect(view.editorText).toBe("ask\n\nfollow up\n\ndraft");
+    expect(view.feedback.at(-1).tone).toBe("error");
+    expect(session.send).not.toHaveBeenCalled();
+    expect(view.workingIconStarts).toBe(0);
+    session.setReasoning.mockRejectedValueOnce(new Error("rejected"));
+    handlers.onShiftTab();
+    await controller.onUserInput("");
+    await controller.onUserInput("");
+    expect(session.setReasoning).toHaveBeenCalledTimes(2);
+    expect(session.retry).not.toHaveBeenCalled();
     await controller.dispose();
+  });
+
+  it("drops stale selections on model and session changes and on disposal", async () => {
+    const next = new FakeSession(createProtocolSnapshot({ sessionId: "next" }));
+    const { session, controller, view } = await createControllerHarness({
+      createSession: async () => next,
+    });
+    controller.start();
+    const { onShiftTab } = controller.getInputHandlers();
+    vi.useFakeTimers();
+    try {
+      onShiftTab();
+      session.resync(
+        createProtocolSnapshot({ model: { id: "another" }, settings: { reasoning: "high" } }),
+      );
+      expect(view.status.editor.reasoningSelection).toBeUndefined();
+      onShiftTab();
+      expect(view.status.editor.reasoningSelection).toBe("xhigh");
+      await controller.onUserInput("/new");
+      expect(view.status.editor.reasoningSelection).toBeUndefined();
+      onShiftTab();
+      await controller.dispose();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(session.setReasoning).not.toHaveBeenCalled();
+      expect(next.setReasoning).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps unavailable MCP feedback as an indented text entry", async () => {
@@ -744,6 +865,7 @@ describe("SessionChatController", () => {
     session.resync(
       createProtocolSnapshot({
         revision: 5,
+        execution: { revision: 1, startedAt: 1000, finishedAt: 8000, interruptRequested: false },
         idleReason: { status: "completed" },
         historyEntries: [{ id: messageId, message }],
       }),
@@ -753,6 +875,7 @@ describe("SessionChatController", () => {
       { id: messageId, model: { type: "assistant", message } },
     ]);
     expect(view.programStatuses).toEqual(["idle", "working", "done"]);
+    expect(view.status.footer.duration).toBe("7s");
     await controller.dispose();
   });
 
@@ -884,33 +1007,30 @@ describe("SessionChatController", () => {
     }
   });
 
-  it("stops visible running state when submit fails", async () => {
-    const session = new FakeSession();
-    session.rejectSubmit = true;
-    const view = new FakeView();
-    const { controller } = await createControllerHarness({
-      view,
-      session,
-      themeIds: ["gold"],
-    });
-
+  it("does not start a turn for a pending send or stop another client's turn on rejection", async () => {
+    const { session, controller, view } = await createControllerHarness();
+    const send = deferred();
+    session.send.mockImplementationOnce(() => send.promise);
     controller.start();
-    controller.getInputHandlers().onSubmit("hello session");
-    await flush();
-
-    expect(view.feedback).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          text: "failed to start assistant",
-          tone: "error",
-          content: ["submit rejected"],
-        }),
-      ]),
-    );
+    const pending = controller.onUserInput("hello session");
+    const handlers = controller.getInputHandlers();
+    handlers.onEscape();
+    expect(session.interrupt).not.toHaveBeenCalled();
+    expect(view.workingIconStarts).toBe(0);
+    expect(view.pendingUserMessages).toEqual([]);
+    expect(handlers.beforeSubmit("follow up")).toBe(true);
+    session.beginReply();
+    send.reject(new Error("submit rejected"));
+    await pending;
+    expect(view.feedback.at(-1)).toMatchObject({ tone: "error", content: ["submit rejected"] });
+    expect(view.editorText).toBe("hello session");
     expect(view.workingIconStarts).toBe(1);
+    expect(view.workingIconStops).toBe(0);
+    expect(view.terminalNotifications).toEqual([]);
+    session.finishReply("reply");
     expect(view.workingIconStops).toBe(1);
-    expect(controller.isStreaming).toBe(false);
-    expect(view.status.footer.type).toBe("regular");
+    expect(view.terminalNotifications).toHaveLength(1);
+    await controller.dispose();
   });
 
   it("hides leading system blocks in user messages from snapshots", async () => {
@@ -974,15 +1094,32 @@ describe("SessionChatController", () => {
     await controller.dispose();
   });
 
-  it("retains editor submissions while manual compaction is active", async () => {
-    const { session, controller } = await createControllerHarness({
-      targetLabel: "in-process",
-    });
+  it("blocks input during observed manual compaction but allows steering during automatic compaction", async () => {
+    const session = new FakeSession();
+    session.publish([
+      { type: "operation.started", operationId: "manual", kind: "manualCompaction" },
+    ]);
+    const { controller, view } = await createControllerHarness({ session });
     controller.start();
-    controller.manualCompactionInProgress = true;
-
-    expect(controller.getInputHandlers().beforeSubmit?.("keep this text")).toBe(false);
-    expect(session.send).not.toHaveBeenCalled();
+    const handlers = controller.getInputHandlers();
+    expect(view.status.footer.type).toBe("activity");
+    expect(handlers.beforeSubmit("keep this text")).toBe(false);
+    handlers.onEscape();
+    expect(session.interrupt).toHaveBeenCalledOnce();
+    session.resync(
+      createProtocolSnapshot({
+        lifecycle: "running",
+        operations: {
+          automatic: { id: "automatic", kind: "autoCompaction", status: "running", startedAt: 1 },
+        },
+      }),
+    );
+    expect(view.status.footer.type).toBe("activity");
+    expect(handlers.beforeSubmit("change direction")).toBe(true);
+    session.send.mockResolvedValueOnce({ messageId: "steer" });
+    await controller.onUserInput("change direction");
+    expect(session.send).toHaveBeenCalledWith("change direction", { mode: "steer" });
+    await controller.dispose();
   });
 
   it("preserves hidden instructions through editor restoration and queued resubmission", async () => {
@@ -1013,7 +1150,6 @@ describe("SessionChatController", () => {
       const visible =
         "change direction\n\nkeep literal <system>C</system> text\n\nexisting draft edited";
       expect(editor.getText()).toBe(visible);
-      controller.isStreaming = true;
       const submit = async (count) => {
         editor.handleInput("\x1b[13;5u");
         await waitUntil(() => session.send.mock.calls.length === count);
@@ -1042,20 +1178,6 @@ describe("SessionChatController", () => {
     } finally {
       await controller.dispose();
     }
-  });
-
-  it("routes steering through the session protocol while work is active", async () => {
-    const { session, view, controller } = await createControllerHarness({
-      targetLabel: "in-process",
-    });
-    controller.start();
-    controller.isStreaming = true;
-
-    controller.getInputHandlers().onSubmit("change direction");
-    await flush();
-
-    expect(session.send).toHaveBeenCalledWith("change direction", { mode: "steer" });
-    expect(view.feedback).toEqual([]);
   });
 
   it("restores cancelled input on Escape only in the requesting editor", async () => {
@@ -1488,7 +1610,10 @@ describe("SessionChatController", () => {
 
   it("runs a direct shell command during a turn without waiting for its output to join", async () => {
     const session = new FakeSession();
-    session.send.mockImplementationOnce(() => new Promise(() => {}));
+    session.send.mockImplementationOnce(async () => {
+      session.beginReply();
+      return { messageId: "task" };
+    });
     session.send.mockImplementationOnce(() => new Promise(() => {}));
     const view = new FakeView();
     const { controller } = await createControllerHarness({ view, session });
@@ -1502,6 +1627,7 @@ describe("SessionChatController", () => {
     expect(session.exec).toHaveBeenCalledWith("pwd", expect.anything());
     expect(session.send).toHaveBeenCalledTimes(2);
     expect(view.localToolModels.at(-1)).toMatchObject({ status: "succeeded" });
+    await controller.dispose();
   });
 
   it("keeps working while another direct shell command still runs", async () => {
@@ -1522,7 +1648,10 @@ describe("SessionChatController", () => {
     controller.getInputHandlers().onEscape();
     await flush();
 
-    expect(session.interrupt).toHaveBeenCalledTimes(1);
+    expect(view.workingIconStarts).toBe(1);
+    expect(view.workingIconStops).toBe(0);
+    expect(session.interrupt).not.toHaveBeenCalled();
+    await controller.dispose();
   });
 
   it("runs incognito direct shell commands without adding session context", async () => {
@@ -1564,38 +1693,38 @@ describe("SessionChatController", () => {
     );
   });
 
-  it("interrupts manual compaction with Escape and allows later compactions to be interrupted", async () => {
-    const session = new FakeSession();
-    let pendingCompact;
-    session.compact = vi.fn(() => {
-      pendingCompact = deferred();
-      return pendingCompact.promise;
-    });
-    session.interrupt = vi.fn(async () => {
-      pendingCompact.reject(new Error("compaction aborted"));
-      return { interrupted: true, cancelled: [] };
-    });
-    const view = new FakeView();
-    const { controller } = await createControllerHarness({
-      view,
-      session,
-    });
+  it("uses observed compaction boundaries even when the command rejects late", async () => {
+    const { session, controller, view } = await createControllerHarness();
+    const compact = deferred();
+    session.compact = vi.fn(() => compact.promise);
     controller.start();
-
-    for (const command of ["/compact", "/compact"]) {
-      controller.getInputHandlers().onSubmit(command);
-      await flush();
-      expect(view.status.footer).toEqual({ type: "activity", label: "compacting context" });
-
-      controller.getInputHandlers().onEscape();
-      controller.getInputHandlers().onEscape();
-      await flush();
+    const handlers = controller.getInputHandlers();
+    const pending = controller.onUserInput("/compact");
+    expect(view.status.footer.type).toBe("regular");
+    expect(handlers.beforeSubmit("/compact")).toBe(false);
+    handlers.onEscape();
+    expect(session.interrupt).not.toHaveBeenCalled();
+    for (const operationId of ["first", "second"]) {
+      session.publish([{ type: "operation.started", kind: "manualCompaction", operationId }]);
+      if (operationId === "second") {
+        compact.reject(new Error("first compaction aborted"));
+        await pending;
+      }
+      expect(view.status.footer.type).toBe("activity");
+      handlers.onEscape();
+      handlers.onEscape();
+      session.publish([
+        {
+          type: "operation.finished",
+          operationId,
+          outcome: { status: "cancelled", reason: "interrupted" },
+        },
+      ]);
       expect(view.status.footer.type).toBe("regular");
+      expect(handlers.beforeSubmit("next")).toBe(true);
     }
     expect(session.interrupt).toHaveBeenCalledTimes(2);
-    controller.getInputHandlers().onEscape();
-    await flush();
-    expect(session.interrupt).toHaveBeenCalledTimes(2);
+    await controller.dispose();
   });
 
   it("keeps a returned diff review uncommitted when session recording fails", async () => {

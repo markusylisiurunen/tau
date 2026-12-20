@@ -10,7 +10,7 @@ Enter submits, and Shift+Enter or Ctrl+J inserts a newline. While the agent is w
 - **Ctrl+Enter queues:** the agent takes one queued message each time it would otherwise stop.
 - **Alt+Up** brings back pending messages without interrupting the agent.
 
-**Escape** interrupts the main agent and brings back pending messages. Both Escape and Alt+Up restore steering messages first, then queued messages, then your draft, only in your terminal.
+**Escape** interrupts the main agent or a manual compaction. Both Escape and Alt+Up cancel pending messages across clients and restore them only in your editor: steering messages first, then queued messages, then your draft.
 
 Pressing Enter twice on an empty editor retries from the current history. Pressing Escape twice clears the editor.
 
@@ -31,7 +31,7 @@ Pressing Enter twice on an empty editor retries from the current history. Pressi
 | --- | --- |
 | `/new` | Start another session in the same environment. |
 | `/diff [git diff args]` | Review changes in the browser. |
-| `/compact` | Start a fresh context window while no turn is running. |
+| `/compact` | [Compact the conversation](sessions.md#compaction) while the main agent is idle. |
 | `/auto-compact [tokens\|default]` | Show or set the automatic-compaction threshold. |
 | `/reload` | [Refresh instructions and shared resources](sessions.md#reload) with all agents idle. |
 | `/persona:<id>`, `/prompt:<id>`, `/theme:<id>` | Switch persona, fill the editor from a prompt, or switch theme for this run. |
@@ -39,7 +39,9 @@ Pressing Enter twice on an empty editor retries from the current history. Pressi
 | `/export-response` | Send the last response to your Markdown service. |
 | `/listen`, `/speak`, `/auto-speak` | Speech (macOS). |
 
-Useful keys beyond those above: Ctrl+P cycles personas, Shift+Tab cycles reasoning, Ctrl+T shows thinking, Ctrl+S copies the draft and clears the editor. While subagents run, Alt+Down selects one and Ctrl+G interrupts it. Escape does not stop subagents.
+Shift+Tab cycles reasoning levels. In `medium → high`, `medium` is current and `high` is your pending choice. Tau applies the last choice when you pause, or before it sends your next message or retry.
+
+Ctrl+P cycles personas, Ctrl+T shows thinking, and Ctrl+S copies the draft and clears the editor. Alt+Down selects a running subagent and Ctrl+G interrupts it. Escape leaves subagents running.
 
 ## Diff review
 

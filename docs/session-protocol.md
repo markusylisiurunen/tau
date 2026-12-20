@@ -1,20 +1,20 @@
 # Session protocol
 
-This is the protocol that clients use to control sessions hosted by `tau serve`. Node applications can use the [SDK](sdk.md) instead. This page explains the model and lists the methods. For exact field types, read `@markusylisiurunen/tau/sdk` or `src/protocol/session_protocol.ts` in the [source](https://github.com/markusylisiurunen/tau).
+Clients use this WebSocket protocol to control sessions on `tau serve`. Node applications can use the [SDK](sdk.md) instead. For exact field types, see `src/protocol/session_protocol.ts` in the [source](https://github.com/markusylisiurunen/tau).
 
 ## Messages
 
 Each WebSocket text message is one JSON object. Authentication and deployment are in [remote sessions](remote-sessions.md). The server speaks first, and the versions must match exactly:
 
 ```json
-{ "version": 25, "type": "ready", "methods": ["initialize", "session.create"] }
+{ "version": 22, "type": "ready", "methods": ["initialize", "session.create"] }
 ```
 
 Check `version` before sending `initialize`, optionally advertising client tools:
 
 ```json
 {
-  "version": 25,
+  "version": 22,
   "type": "request",
   "id": "init-1",
   "method": "initialize",
@@ -22,11 +22,16 @@ Check `version` before sending `initialize`, optionally advertising client tools
 }
 ```
 
-Responses echo the request ID. A request can stay open while other messages arrive, so route responses by `id` and streamed messages by `sessionId`.
+Route responses by request `id` and updates by `sessionId`. Updates can arrive before a request returns. A response carries either `ok: true` and a `result`, or `ok: false` and an `error`:
 
 ```json
-{ "version": 25, "type": "response", "id": "req-42", "ok": true, "result": {} }
-{ "version": 25, "type": "response", "id": "req-42", "ok": false, "error": { "code": "busy", "message": "..." } }
+{
+  "version": 22,
+  "type": "response",
+  "id": "req-42",
+  "ok": false,
+  "error": { "code": "busy", "message": "..." }
+}
 ```
 
 Error codes are `parse_error`, `invalid_request`, `method_not_found`, `invalid_params`, `not_found`, `busy`, `cancelled`, and `internal_error`. Branch on the code, never on the message.
@@ -35,7 +40,7 @@ Error codes are `parse_error`, `invalid_request`, `method_not_found`, `invalid_p
 
 ```ts
 // session.create
-params: {
+type CreateParams = {
   executionEnvironment:
     | { kind: "local"; cwd: string; env?: Record<string, string> }
     | { kind: "fly-sprite"; spriteName: string; cwd: string };
@@ -44,29 +49,27 @@ params: {
   reasoning?: Reasoning;
   autoCompactThresholdTokens?: number | null;
   notifications?: boolean; // default true
-}
-result: { sessionId: string }
+};
+type CreateResult = { sessionId: string };
 ```
 
-With `notifications`, subagents and [background code jobs](code-mode.md#background-programs) can wake the main agent while it is idle. Set it to `false` for automations that need the agent to wait for results before it stops.
+By default, workers and [background code jobs](code-mode.md#background-programs) can wake the main agent. Set `notifications: false` if your automation needs the agent to wait for results before it stops.
 
-`session.create` does not observe a session. `session.observe` starts updates on this connection. Install the returned `snapshot` and `subagentActivities` before processing later messages. Several connections can observe and change one session.
+After `session.create`, call `session.observe` to start updates. Install the returned `snapshot` and `subagentActivities` before processing later messages. Several clients can change the same session, so render observed state instead of predicting the effect of commands.
 
-The snapshot holds one `revision`, the shared `catalog`, `costTotal`, `clientKeys` and an `agents` map. The main agent is `snapshot.agents[snapshot.sessionId]`. Its `parentId` is `null`. A worker’s `parentId` identifies the agent that started it.
+The main agent is `snapshot.agents[snapshot.sessionId]`. Its `parentId` is `null`. Each worker's `parentId` identifies the agent that started it. Each agent has its own `model`, `settings`, `lifecycle`, `idleReason`, and `pendingUserMessages`.
 
-Each agent has its own `model`, `settings`, `lifecycle`, `idleReason` and `pendingUserMessages`. An idle main agent can have running workers. `unavailable[agentId]` explains why an agent cannot run.
+`snapshot.unavailable[agentId]` explains why an agent cannot run. If the host cannot save the final state, the agent can be unavailable while still marked `"running"`. Stop waiting for `agent.idle` and [reopen the session](sessions.md#what-survives).
 
-For `runtime: "native"`, the last of the agent's `windows` is current. Each window holds `entries` of the form `{ id, message }`. The `prompt` and streaming `draft` are separate. External workers keep their conversations outside Tau.
-
-Render native conversations in `timeline.items` order, including earlier windows. Resolve message IDs against the entries and draft. Hide [leading system blocks](instructions-and-skills.md#hidden-system-blocks) in user text.
+For `runtime: "native"`, the last window is current. Render `timeline.items` in order, looking up messages in `windows[].entries` and the streaming `draft`. Look up tools and operations in `tools` and `operations`. Hide [leading system blocks](instructions-and-skills.md#hidden-system-blocks) in user text. External workers keep their conversations outside Tau.
 
 ## Applying updates
 
-Ignore deltas already covered by your revision. If `fromRevision` differs from your revision, fetch `session.snapshot` to replace your state. Otherwise apply `events` in order as one batch, then advance to `toRevision`. Timestamps are Unix milliseconds, not a sort key.
+Ignore a `session.delta` if `toRevision` is at or below your snapshot's `revision`. When `fromRevision` matches, apply `events` in order as one batch and advance to `toRevision`. Timestamps are Unix milliseconds, not a sort key.
 
 ```json
 {
-  "version": 25,
+  "version": 22,
   "type": "session.delta",
   "sessionId": "...",
   "fromRevision": 8,
@@ -84,7 +87,11 @@ Ignore deltas already covered by your revision. If `fromRevision` differs from y
 }
 ```
 
-`assistant.preview` can append to or replace draft text and thinking independently. `assistant.completed` gives the final block order and can reference earlier `assistant.textCompleted` and `tool.called` blocks by index. A `tool.completed` result can arrive during streaming. `tool.recorded` places it after the assistant message.
+If `fromRevision` differs from your revision or a batch fails to apply, buffer incoming deltas while you request `session.snapshot`. Reject a snapshot older than the triggering `toRevision`. Skip deltas it already covers and apply the rest in order. Fetch again on another gap. Show the replacement only when caught up.
+
+`assistant.preview` can append to or replace draft text and thinking independently. `assistant.completed` gives the final block order and can reference earlier `assistant.textCompleted` and `tool.called` blocks by index.
+
+A `tool.completed` result can arrive before the assistant finishes. Use `tools[toolCallId].status` for the outcome. Normally `tool.recorded` adds the result after the assistant message. If the assistant response failed or was interrupted, `toolRecovery.recorded` instead groups the results in `recoveredResults` on a recovery entry. For a cancelled call, `cancellation` distinguishes `notStarted` from `mayHaveRun`.
 
 `context.compacted` closes the current window at `throughMessageId`. The new window starts with the handoff, followed by any entries after that boundary.
 
@@ -97,7 +104,7 @@ Two channels carry live updates outside the snapshot:
 
 ```json
 {
-  "version": 25,
+  "version": 22,
   "type": "request",
   "id": "req-43",
   "method": "session.send",
@@ -110,15 +117,17 @@ Two channels carry live updates outside the snapshot:
 }
 ```
 
-The host saves the input and sends the update to observers before it returns `{ messageId }`. If you lose the response, resend with the same optional `clientKey` in the same session. You get the original ID, even after cancellation, compaction, or restart. Use a new key for new input.
+The host saves new input and publishes it before returning `{ messageId }`. A `clientKey` is optional. If you lose the response, resend with the same key in the same session. `snapshot.clientKeys` maps each accepted key to its original ID, even after cancellation, compaction, or restart. Use a new key for new input.
 
 - `steer` adds all waiting instructions to the next model call.
 - `queue` takes one message when the agent would otherwise stop.
-- `record` adds text to the conversation without starting work. During a run it waits for the next boundary and stays in the conversation even if you cancel pending input.
+- `record` adds text without starting work. During a run, the agent records it before the next model call or when the run ends.
 
-Both `steer` and `queue` start an idle agent. `input.accepted` saves input as text blocks. `input.recorded` refers to it by ID and supplies `content` only if the model receives different text. Pending and cancelled messages have `{ id, mode, content }`.
+Both `steer` and `queue` start an idle agent. `input.accepted` adds `{ id, mode, content }` to `pendingUserMessages.messages`, with `content` as text blocks. `input.recorded` moves the message into the native conversation by ID and supplies `content` only if it changed.
 
-When `lifecycle` is `idle`, `idleReason` reports why the agent stopped: `completed`, `interrupted`, `failed` or `blocked`. It is `null` before the first run and while running. The reason applies to the agent, not to an individual message.
+`input.cancelled` removes messages by ID. Interrupt and cancellation return only the steering and queued messages they removed. Notes sent with `record` stay in the conversation.
+
+`idleReason.status` reports why the agent stopped: `completed`, `interrupted`, `failed`, or `blocked`. The reason applies to the agent, not an individual message. `idleReason` is `null` before the first run and while running. An idle main agent can have running workers or a `manualCompaction` in `operations`.
 
 ## Client tools
 
@@ -148,8 +157,8 @@ Every request has `params`, even if empty. All `session.*` methods take `session
 | `session.setRetention` | Set or clear the retention period. |
 | `session.collect` | Unload the session if nothing holds it, and report `disposed`. |
 | `session.send` | Save `text` with a `mode` and optional `clientKey`. |
-| `session.cancelPendingMessages` | Remove and return pending input without interrupting work. |
-| `session.retry` | Resume from current history while idle. |
+| `session.cancelPendingMessages` | Cancel and return pending steering and queued messages. |
+| `session.retry` | Continue from the current conversation while idle. |
 | `session.interrupt` | Interrupt the main agent or compaction and return cancelled input. |
 | `session.exec` | Run a command in the execution environment, outside the conversation. |
 | `session.cancelExec` | Cancel one running command. |

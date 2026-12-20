@@ -99,7 +99,7 @@ type Project = { description?: string } & (
 }
 ```
 
-If you omit `presets`, `/persona` offers every persona in the workspace. A preset changes model, tools, and reasoning together and keeps the conversation. `/new` returns to `startup`.
+If you omit `presets`, `/persona` offers every persona in the workspace. Applying a preset changes the model, instructions, and settings but keeps the conversation. `/new` returns to `startup`.
 
 ## Access
 
@@ -150,9 +150,9 @@ A repository can include an executable `.tau/scripts/provision` with a shebang. 
 | `/status` | Show session state, project, model, reasoning, context use, and cost. |
 | `/persona [key]` | Apply a persona or preset while idle, keeping the conversation. |
 | `/effort [level]` | Set reasoning from the next model call, even while Tau is working. |
-| `/prompt [id]` | Add a saved prompt to the conversation without starting a turn. |
+| `/prompt [id]` | While idle, add a saved prompt without starting a turn. |
 | `/auto_compact [tokens\|default]` | Show or set the compaction threshold. |
-| `/compact` | Compact the session while no turn is running. |
+| `/compact` | Compact the conversation while the main agent is idle. |
 | `/interrupt` | Interrupt the main agent and cancel pending input. |
 | `/tts_on`, `/tts_off` | Turn voice replies on or off. |
 

@@ -21,8 +21,9 @@ Tau has not reached v1, so it changes contracts freely to keep them clean. Break
 - Local development and test state is disposable. When it becomes incompatible, developers reset it from the current schema and fixtures. Do not add migrations or upgrade steps solely to preserve old local state. Shared migrations can still initialize a fresh database, as they do for `history:dev`.
 - Make a field required when every caller can provide it. Use optional fields only when absence is a real domain state, and test how consumers handle it. Keep types narrow so invalid states cannot be represented.
 - When required data cannot be produced, fail at the owning boundary instead of silently leaving it out.
+- Increment each protocol or file format version at most once per PR, relative to the base branch. Start new formats at version 1.
 
-**Saved sessions are user data.** The switch to the v4 JSONL log is a one-time break with all earlier formats. Leave unsupported files untouched and out of session listings. Handle future format changes at load time so the reducer only sees current events.
+**Saved sessions are user data.** Leave unsupported files, including old session snapshots, untouched and out of session listings. Handle future log format changes at load time so the reducer sees only current events.
 
 ## Working in the repository
 
@@ -125,7 +126,7 @@ Remote sessions shape the architecture: client, host, and execution environment 
 | Execution environment | Everything the agent can see: paths, `cwd`, home, repository, project config, `AGENTS.md`, skills, `PATH`, files, commands |
 | Telegram runner | Polling, routing, attachments, prepared workspaces, and runner state, as a client of in-process sessions |
 
-- Every client (TUI, WebSocket attach, SDK, Telegram) gets the full session snapshot through the protocol transport, then incremental events. Fetch a fresh snapshot on a revision gap.
+- Clients render only the host state they observe through the protocol: a snapshot, then incremental events. Fetch a fresh snapshot on a revision gap. Keep drafts and in-flight requests local. Never predict a command's effect, because the host can reject it or another client can act first.
 - Everything the agent can see goes through `ExecutionEnvironment` and `ToolExecutionBackend`, also locally. Client and host code do not inspect execution-environment paths, except for narrow pre-creation metadata from an environment the client manages itself.
 - The host sets the `machine` and `cwd` creation attributes. Clients own the others, and nothing infers, normalizes, or changes them, including recovery.
 - Tau's own temporary paths come from `tmpdir()` locally and from target capabilities on an execution environment, never from a hard-coded `/tmp`.
@@ -137,7 +138,9 @@ Remote sessions shape the architecture: client, host, and execution environment 
 
 ## Agent runtime
 
-`src/core/agent/agent_runtime.ts` is the one runtime for main sessions, native subagents, and ephemeral threads. Subturns, retries, compaction, steering, and recovery live there, and a new mode reuses them instead of getting its own runner.
+`AgentRuntime` runs turns for the main agent, native workers, and ephemeral threads. Reuse its model loop, tool execution, retries, and compaction in every mode.
+
+The main agent and each native worker have an `AgentScheduler`. It serializes input decisions, selects messages for the next model call, and decides when the agent goes idle. Read pending input from session state, because a second queue can diverge on cancellation or a failed write.
 
 - Reopen native agents with their saved instructions, model and settings, even if the persona template is gone. Check current resource access separately. Built-in tools follow the installed Tau. Bind tools per model call and keep those bindings until its tools finish.
 - Read reasoning and the compaction threshold before each model call. Persona and model changes require idle. `/reload` requires **all** agents idle at admission and commit. Refresh the main agent and shared resources, including MCP, together. Preserve user overrides and existing workers' configurations. On failure keep the old bindings and configuration.
@@ -148,7 +151,7 @@ Remote sessions shape the architecture: client, host, and execution environment 
 - Workers are general-purpose, without named types or definitions. Only the launch-model allowlist is configurable.
 - Agents manage descendants through `@tau/agents` and wait with `wait_for_agents`. Bind the caller's identity in Tau. In `@tau/transcript`, omitting `agentId` reads the caller's own conversation even without delegation. Check every supplied ID against the caller's descendants.
 - Native children inherit their immediate parent's saved instructions, policy, model and settings. Resolve directory-dependent context afresh only for a different directory. Each child gets its own identity and capabilities.
-- Worker runtimes implement one contract, `src/core/subagents/runtime.ts`, so a new runtime adds an adapter that feeds the history recorder in `src/core/history/recorder.ts` and answers transcript requests from its own conversation. An adapter records input only after the worker consumes it, and never invents a result for a tool call that did not finish, because history must show only what the worker did. The supervisor owns queued input, and a runtime only delivers steering into its active turn.
+- For external workers, the supervisor delivers queued input and the runtime handles steering during a turn. Runtime adapters implement `src/core/subagents/runtime.ts` and answer transcript requests from their own conversation. Record only input the worker consumed and results it produced, because history must show only what the worker did.
 - Only input from an ancestor wakes an idle worker. Its jobs, notifications, and finishing children do not.
 - Read replies from the worker's conversation. Never duplicate them in run state or substitute a previous reply for a missing one.
 - External workers own their conversations, instructions, credentials and tools on the execution environment. Never copy their credentials to the host or forward Tau's MCP connections to them.
@@ -159,7 +162,7 @@ Remote sessions shape the architecture: client, host, and execution environment 
 
 - **Events.** The host, clients and JSONL replay apply ordered event batches with one deterministic reducer. Record facts, never snapshot diffs. The main agent and native workers share one state shape and log.
 - **Display.** Render from `timeline.items` and read tool outcomes from snapshot status. React to events such as `context.compacted` for the relevant agent, explicit SDK resyncs and notice kinds. Never infer transitions from text, IDs, counts or timing.
-- **Input.** Persist accepted input before starting work. A client key identifies one message for the life of the session, even after cancellation. Idle requires empty queues, and the idle reason describes the agent, not an individual request.
+- **Input.** Persist accepted input before starting work. A client key identifies one message for the life of the session, even after cancellation. Idle requires empty queues, and the idle reason describes the agent, not an individual request. If the idle write fails, the agent can be unavailable while still marked running. Stop waiting without inventing an idle event.
 - **Durable writes.** Serialize mutations per session. Commit related facts in one batch before publishing or acknowledging. Chain stored batches from the last durable revision, even across live updates. Roll back failed writes.
 - **Recovery.** Reopen idle and move pending input into the conversation. Never repeat an admitted tool call: it may already have acted. Keep saved results and distinguish unknown outcomes from calls that never started.
 - **Streaming.** Publish previews through deltas only. Persist completed blocks, calls and starts before execution, never partial arguments. Live activity stays out of the log. Searchable history cannot recover a session.

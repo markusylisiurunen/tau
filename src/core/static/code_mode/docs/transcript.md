@@ -1,6 +1,8 @@
 # @tau/transcript
 
-Omit `agentId` to read your own conversation across context windows. To check a worker’s messages and tool results, pass its `agentId` on every call. Only your descendants in this session are accessible by ID.
+Omit `agentId` to read your own conversation across context windows. Use `get(id)` for an entry cited in a handoff.
+
+To inspect a worker's conversation, pass its `agentId` on every call. Only your descendants in this session are accessible by ID.
 
 ```js
 import { input, printText } from "@tau/core";
@@ -58,7 +60,7 @@ type Block =
 
 `read()` returns the latest matches in chronological order. Page back with `before` and the first entry’s ID, or forward with `after` and the last ID. Pass only one anchor. It is excluded and need not match your filters. `hasEarlier` and `hasLater` indicate whether more entries match in each direction.
 
-`toolName` matches assistant messages that call the tool and the corresponding results. Pair a `toolCall` block’s `id` with the result’s `toolCallId`. Use the entry ID for lookups.
+`toolName` matches assistant messages that call the tool and the corresponding results. Pair a `toolCall` block's `id` with the result's `toolCallId`. Use the entry ID for lookups.
 
 For entries over 4,096 JSON bytes, `read` replaces `content` with a preview. `get` returns the full entry and `readContent` just its blocks. `readText` joins only text blocks in order without separators, returning `""` if there are none.
 

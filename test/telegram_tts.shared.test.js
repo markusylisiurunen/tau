@@ -1,8 +1,7 @@
-import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { generateTelegramVoice, sweepStaleTelegramTtsTempDirs } from "../dist/core/telegram/tts.js";
+import { generateTelegramVoice } from "../dist/core/telegram/tts.js";
 
 function createWaveAudio(pcm) {
   const header = Buffer.alloc(44);
@@ -23,15 +22,6 @@ function createWaveAudio(pcm) {
 }
 
 describe("telegram TTS", () => {
-  it("removes stale Telegram TTS directories", async () => {
-    const staleDirectory = await mkdtemp(join(tmpdir(), "tau-telegram-tts-"));
-    await writeFile(join(staleDirectory, "speech.wav"), Buffer.from("assistant audio"));
-
-    await sweepStaleTelegramTtsTempDirs();
-
-    await expect(stat(staleDirectory)).rejects.toMatchObject({ code: "ENOENT" });
-  });
-
   it("writes ordered speech WAV chunks and encodes one Ogg Opus voice note", async () => {
     const waves = [
       createWaveAudio(Buffer.from([1, 2, 3, 4])),

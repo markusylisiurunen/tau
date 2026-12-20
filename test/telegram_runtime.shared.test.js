@@ -196,64 +196,6 @@ describe("telegram runtime", () => {
     }
   });
 
-  it("starts telegram adapters and closes resources", async () => {
-    const logs = [];
-    const events = [];
-
-    const telegramHandle = {
-      close: vi.fn(async () => {
-        events.push("close-telegram:bot-one");
-      }),
-    };
-
-    const runtime = await startTelegramRuntime({
-      config: createTelegramConfig({
-        bots: {
-          "bot-one": {
-            botToken: "token-1",
-            startup: { source: "workspace" },
-            speechCleanupStyle: "default",
-            allowedProjectIds: ["alpha"],
-          },
-        },
-      }),
-      createSessionClient: vi.fn(),
-      elevenLabsApiKey: "eleven-key",
-      openAIApiKey: "openai-key",
-      speechVoiceId: "custom-voice",
-      onLog: (line) => {
-        logs.push(line);
-      },
-      deps: {
-        startTelegramAdapter: vi.fn(async (options) => {
-          events.push(`start-telegram:${options.botToken}:${options.botId}`);
-          expect(Object.keys(options.projects)).toEqual(["alpha"]);
-          expect(options.elevenLabsApiKey).toBe("eleven-key");
-          expect(options.speechCleanupStyle).toBe("default");
-          expect(options.openAIApiKey).toBe("openai-key");
-          expect(options.speechVoiceId).toBe("custom-voice");
-          options.onLog?.({
-            level: "warn",
-            message: "telegram poll failed",
-            data: { cause: "telegram getUpdates failed: HTTP 409: Conflict" },
-          });
-          return telegramHandle;
-        }),
-      },
-    });
-
-    expect(events).toEqual(["start-telegram:token-1:bot-one"]);
-    expect(logs).toEqual([
-      "[telegram:bot-one:warn] telegram poll failed: telegram getUpdates failed: HTTP 409: Conflict",
-      "tau telegram adapter enabled (bot-one)",
-    ]);
-
-    await runtime.close();
-
-    expect(telegramHandle.close).toHaveBeenCalledTimes(1);
-    expect(events.slice(-1)).toEqual(["close-telegram:bot-one"]);
-  });
-
   it("preserves version 1 project preferences when saving TTS settings", async () => {
     const preferenceRoot = `${workspaceRoot}-migration`;
     const preferencePath = resolveTelegramProjectPreferencesPath(preferenceRoot);

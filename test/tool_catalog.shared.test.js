@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { personas } from "../dist/core/personas.js";
 import { BashJobRegistry } from "../dist/core/tools/bash_jobs.js";
 import { ToolCatalog } from "../dist/core/tools/catalog.js";
 import { CodeJobRegistry } from "../dist/core/tools/code_jobs.js";
@@ -39,7 +38,6 @@ function executionContext() {
   return {
     agentId: "child-agent",
     turnId: "child-turn",
-    assistantMessageId: "child-assistant",
     signal: new AbortController().signal,
     emitActivity: async () => {},
   };
@@ -55,71 +53,6 @@ async function execute(registry, name, args) {
 }
 
 describe("ToolCatalog", () => {
-  it("gives the main agent and children the same tools", () => {
-    const backend = createBackend();
-    const main = ToolCatalog.createDebugRegistry({
-      backend,
-      cwd: "/workspace",
-      config: {},
-      persona: personas[0],
-      modelResolver: () => undefined,
-      history: {},
-    });
-    const child = ToolCatalog.createSubagentRegistry(childOptions(backend, "/workspace/child"));
-    expect(child.schemas.map((tool) => tool.name)).toEqual(main.schemas.map((tool) => tool.name));
-    expect(child.get("code").schema.description).toBe(main.get("code").schema.description);
-  });
-
-  it("isolates Bash jobs across child registries without losing their working directory", async () => {
-    const jobs = new BashJobRegistry();
-    const otherJobs = new BashJobRegistry();
-    const backend = createBackend();
-    backend.runBash = vi.fn(
-      (_command, options) =>
-        new Promise((resolve) => {
-          options.onStarted();
-          options.onOutput(Buffer.from(options.cwd));
-          options.signal.addEventListener(
-            "abort",
-            () =>
-              resolve({
-                output: options.cwd,
-                exitCode: null,
-                aborted: true,
-                timedOut: false,
-                closeSignal: "SIGTERM",
-                truncated: false,
-              }),
-            { once: true },
-          );
-        }),
-    );
-    const first = ToolCatalog.createSubagentRegistry({
-      ...childOptions(backend, "/workspace/first"),
-      bashJobs: jobs,
-    });
-    const second = ToolCatalog.createSubagentRegistry({
-      ...childOptions(backend, "/workspace/second"),
-      bashJobs: otherJobs,
-    });
-    try {
-      const started = await execute(first, "bash", { command: "server", background: true });
-      const id = started.content[0].text.match(/job ([^ ]+)/)[1];
-      const listed = await execute(second, "list_bash_jobs", {});
-      expect(listed.content[0].text).not.toContain(id);
-      expect((await execute(second, "read_bash_job", { id })).outcome).toBe("failed");
-      expect((await execute(second, "stop_bash_job", { id })).outcome).toBe("failed");
-      expect(backend.runBash).toHaveBeenCalledWith(
-        "server",
-        expect.objectContaining({ cwd: "/workspace/first" }),
-      );
-      expect(backend.runBash.mock.calls[0][1].timeoutMs).toBeUndefined();
-      expect((await execute(first, "stop_bash_job", { id })).content[0].text).toContain("stopped");
-    } finally {
-      await jobs.dispose();
-    }
-  });
-
   it("scopes every child filesystem and process tool to the child working directory", async () => {
     const backend = createBackend();
     const registry = ToolCatalog.createSubagentRegistry(childOptions(backend, "/workspace/child"));

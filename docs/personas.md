@@ -63,8 +63,8 @@ tau --persona release-coder:xhigh
 { "defaultPersona": "release-coder:high" }
 ```
 
-Inside the TUI, use `/persona:release-coder` or Ctrl+P while idle. A switch applies to later turns and keeps the conversation. Shift+Tab changes reasoning, which applies from the next turn.
+Inside the TUI, use `/persona:release-coder` or Ctrl+P while idle. A switch applies to later turns and keeps the conversation. Shift+Tab changes reasoning, which applies to the next model call.
 
 ## Changing a persona file
 
-Run `/reload` while idle. If the current ID still exists, Tau applies its new definition and keeps the session's reasoning and service tier. Otherwise Tau selects the first available persona. Running subagents keep the setup they started with.
+Use [`/reload`](sessions.md#reload) to refresh the instructions in an existing session. Reload keeps the selected model and reasoning. To pick up new defaults for them, select the persona again.

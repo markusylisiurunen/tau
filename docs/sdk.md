@@ -1,6 +1,6 @@
 # Node SDK
 
-The SDK is a typed client for creating and controlling Tau sessions from Node, without handling the [wire protocol](session-protocol.md). This page gives an overview. The exported types describe every option and result, and the [source](https://github.com/markusylisiurunen/tau) is the reference for details.
+The Node SDK creates and controls Tau sessions over the [session protocol](session-protocol.md). See the exported types for all options and results.
 
 ```sh
 npm install @markusylisiurunen/tau
@@ -19,15 +19,21 @@ try {
     executionEnvironment: { kind: "local", cwd: process.cwd() },
     attributes: { source: "my-app" },
   });
-  const result = await session.submit("Summarize the current changes.");
-  const snapshot = await session.snapshot();
-  console.log(result.turn.status, snapshot.revision);
+  const { messageId } = await session.send("Summarize the current changes.");
+  const reason = await session.waitForIdle();
+  console.log(messageId, reason?.status);
 } finally {
   await client.close();
 }
 ```
 
-`cwd` must be an absolute path in the execution environment, which can also be `{ kind: "fly-sprite", spriteName, cwd }`. A successful call does not mean the turn succeeded, so check `result.turn.status`, which is `completed`, `failed`, `aborted`, or `blocked`.
+`cwd` must be an absolute path in the execution environment, which can also be `{ kind: "fly-sprite", spriteName, cwd }`.
+
+Await `send()` before `waitForIdle()`. A send resolves once Tau saves the input. Until then, the main agent may still be idle, so the wait can return immediately with the previous idle reason.
+
+`waitForIdle()` reports why the main agent stopped, not the outcome of one message. It returns `null` before the first run. Otherwise `reason.status` is `completed`, `interrupted`, `failed`, or `blocked`. Failures and blocks include a `message`.
+
+Workers can still be running when the wait ends. [`reload()`](sessions.md#reload) requires all agents to be idle.
 
 ## Choose a client
 
@@ -37,19 +43,19 @@ try {
 | `createTauSdkWebSocketClient({ url, authToken?, ... })` | `tau serve` | You share a long-running host. Closing only ends the connection. |
 | `createTauSdkClientFromTransport(transport)` | Your choice | You bring your own `SessionProtocolTransport`. |
 
-The in-process client accepts `persona`, `reasoning`, `noAgentContextFiles`, `refreshModelCatalog`, `clientTools`, and `onDiagnostic`. Sessions read their configuration from their own execution environment. The host never writes diagnostics to stdout or stderr. They arrive through `onDiagnostic`, including configuration warnings and history failures.
+Sessions read configuration from their execution environment. Pass `onDiagnostic` to the in-process client for configuration warnings and history failures. The host does not write them to stdout or stderr.
 
 ## Use a session
 
-`client.sessions` has `create`, `list`, `observe`, `setRetention`, and `collect`. A session object has these groups of methods:
+`client.sessions.create(input)` and `client.sessions.observe(id)` both return an observed session. Use `client.sessions.list()` to find IDs.
 
-| Purpose | Methods |
+| Purpose | Members |
 | --- | --- |
-| Send input | `submit`, `queue`, `steer`, `record`, `retry`, `cancelPendingMessages` |
+| Send input | `send`, `retry`, `cancelPendingMessages` |
 | Stop work | `interrupt`, `interruptSubagent` |
-| Read state | `snapshot`, `pendingUserMessages`, `subagentActivities` |
+| Read state | `state`, `subscribe`, `waitForIdle`, `subagentActivities` |
 | Change settings | `setPersona`, `setReasoning`, `setAutoCompactThreshold`, `reload` |
-| Manage context | `compact`, `rewindToHistoryEntryId` |
+| Manage context | `compact` |
 | Use the environment | `exec`, `autocompletePaths`, `resolvePrompt` |
 | Call a model | `sample`, `createEphemeralContext`, `submitEphemeralThread`, `closeEphemeralContext` |
 | Finish | `unobserve` |
@@ -60,19 +66,38 @@ The in-process client accepts `persona`, `reasoning`, `noAgentContextFiles`, `re
 const result = await session.exec("git status --short", { timeoutMs: 10_000 });
 ```
 
-`sample` runs a standalone model call with the session's model and only the context you pass, and it never changes the session. Ephemeral contexts run separate agent threads that are not saved, for side tasks such as answering a question about a diff.
+`sample` runs a standalone call with the main agent's model and only the context you pass, and it never changes the session. Ephemeral contexts run separate agent threads that are not saved, for side tasks such as answering a question about a diff.
 
-`submit`, `queue`, and `record` accept a `historyEntryId`. `getTauSdkSessionTurnRecord(snapshot, id)` tells you whether an accepted turn is unknown, running, or finished, which helps after a reconnect.
+`session.send(text)` steers the agent before its next model call. Use `{ mode: "queue" }` for a separate request. Both start work when idle. `{ mode: "record" }` adds text without starting work. See [sending input](session-protocol.md#sending-input) for cancellation and delivery rules.
+
+If you might need to retry a send after a disconnect, pass a key on the first attempt: `session.send(text, { clientKey: "workflow-123" })`. Reuse it in the same session to get the original `messageId` if Tau accepted the input, even after cancellation or restart.
 
 ## Follow live state
 
+Render from the read-only `session.state`. Keep sends in flight separate from input the host has accepted but not yet used, in `mainAgent(state).pendingUserMessages.messages`. `subscribe` calls you immediately and on each change:
+
 ```ts
-const stop = session.onDelta((delta) => render(delta));
+import { mainAgent } from "@markusylisiurunen/tau/sdk";
+
+const session = await client.sessions.observe(id);
+const stop = session.subscribe((state, change) => {
+  const main = mainAgent(state);
+  console.log(main.lifecycle, main.settings, change?.type);
+});
 ```
 
-Apply deltas to your snapshot with `applySessionProtocolDelta`, and fetch `session.snapshot()` if a revision is missing. `onPendingUserMessages` and `onSubagentActivities` send their current state right away and then each change. `onEphemeral` carries live notices that are not guaranteed to arrive. The [session protocol](session-protocol.md) explains these channels.
+`change` is `null` at subscription. Later calls include `previous` and a `type`:
 
-Before showing user text from a snapshot, use `getTauUserDisplayText`, which removes Tau metadata and hidden `<system>` blocks.
+- `"events"`: `change.events` is the ordered batch that produced `state`.
+- `"resync"`: the SDK replaced the snapshot after a gap. Rebuild your view from `state` because events may be missing.
+
+`state.unavailable[agentId]` explains why an agent cannot run. If the main agent becomes unavailable while marked `"running"`, `waitForIdle()` rejects but you can still read `state`. [Reopen the session](sessions.md#what-survives) to recover.
+
+A lost connection or failed resync ends the observation. Pass a second callback to `subscribe` to handle that error. `stop()` removes just that listener. Observing the same ID twice on one client returns the same session, so `unobserve()` ends both observations.
+
+`onSubagentActivities` sends the current activity state and each update. `onEphemeral` carries temporary feedback and thread updates that can be missed.
+
+For [display](session-protocol.md#session-state), use `getTauUserDisplayText` to hide leading `<system>` blocks in user text.
 
 ## Provide client tools
 
@@ -150,6 +175,6 @@ The server listens on loopback and has no authentication, so put it behind a pro
 
 Errors extend `TauSessionClientError`. `TauSessionProtocolResponseError` means the host returned an error, so branch on its `code`. `TauTransportError` means the connection failed.
 
-Most methods take no `AbortSignal`, so call `session.interrupt()` to stop work on the host. `session.exec` accepts a signal for that command. Always call `client.close()` in `finally`. It rejects open requests and waits for running client tool handlers.
+Use `session.interrupt()` for the main agent or manual compaction, `interruptSubagent(id)` for a worker, and an `AbortSignal` for `session.exec`. Always call `client.close()` in `finally`. It rejects open requests and waits for running client tool handlers.
 
-To keep a session loaded without clients, or to confirm it is unloaded before deleting its files, see [session protocol](session-protocol.md).
+Before deleting a session's workspace, use `client.sessions.setRetention` and `client.sessions.collect` to [confirm the session is unloaded](session-protocol.md#keeping-a-session-loaded).

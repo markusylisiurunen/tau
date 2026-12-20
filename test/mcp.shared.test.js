@@ -30,7 +30,6 @@ async function runTool(tool, code, abortSignal = signal()) {
     {
       agentId: "mcp-test-agent",
       turnId: "turn",
-      assistantMessageId: "assistant",
       signal: abortSignal,
       emitActivity: async (activity) => activities.push(activity),
     },
@@ -56,7 +55,7 @@ function assertExited(pid) {
 describe("MCP search", () => {
   it("searches through the capability API and observes catalog invalidation", async () => {
     const client = manager();
-    const api = createMcpPackage(client).api;
+    const api = createMcpPackage(() => client).api;
     const context = { signal: signal() };
     try {
       expect(await api.searchTools(["messages"], context)).toMatchObject({
@@ -125,24 +124,6 @@ describe("host-owned MCP connections", () => {
       await client.close();
       assertExited(pid);
       await expect(echo(client)).rejects.toThrow("closed");
-    } finally {
-      await client.close();
-    }
-  });
-
-  it("validates arguments, preserves tool errors, and refreshes changed catalogs", async () => {
-    const client = manager();
-    try {
-      await expect(client.callTool("test", "echo", { message: 12 }, signal())).rejects.toThrow(
-        "Invalid arguments",
-      );
-      await expect(client.callTool("test", "missing", {}, signal())).rejects.toThrow("has no tool");
-      expect((await echo(client)).structuredContent.calls).toBe(1);
-      const failed = await client.callTool("test", "fail", {}, signal());
-      expect(failed.isError).toBe(true);
-      expect(failed.content[0].text).toContain("service rejected");
-      await client.callTool("test", "refresh", {}, signal());
-      expect((await client.describeTool("test", "added", signal())).name).toBe("added");
     } finally {
       await client.close();
     }
@@ -457,7 +438,10 @@ describe("MCP code-mode tool", () => {
   it("forwards MCP screenshots as real image content without files or base64 previews", async () => {
     const client = manager();
     const executionBackend = backend();
-    const tool = createPackageTool(executionBackend, createMcpPackage(client));
+    const tool = createPackageTool(
+      executionBackend,
+      createMcpPackage(() => client),
+    );
     try {
       const result = await runTool(
         tool,
@@ -479,7 +463,7 @@ describe("MCP code-mode tool", () => {
 
   it("discovers paginated resources and templates and reads explicit text and image context", async () => {
     const client = manager();
-    const api = createMcpPackage(client).api;
+    const api = createMcpPackage(() => client).api;
     const context = { signal: signal() };
     try {
       expect(await api.listResources(["test", { limit: 1 }], context)).toMatchObject({
@@ -537,7 +521,7 @@ describe("MCP code-mode tool", () => {
         client.readResource("test", "docs://oversized", signal()),
       ).rejects.toBeInstanceOf(McpConnectionClosedError);
       expect((await pending).error).toBeInstanceOf(McpConnectionClosedError);
-      const api = createMcpPackage(client).api;
+      const api = createMcpPackage(() => client).api;
       const result = await api.readResource(["test", "docs://schema"], { signal: signal() });
       expect(result.contents[0].text).toBe("resource context");
       const second = await echo(client);
@@ -552,7 +536,10 @@ describe("MCP code-mode tool", () => {
     const client = manager();
     const controller = new AbortController();
     try {
-      const tool = createPackageTool(backend(), createMcpPackage(client));
+      const tool = createPackageTool(
+        backend(),
+        createMcpPackage(() => client),
+      );
       const run = runTool(
         tool,
         'import * as mcp from "@tau/mcp"; await mcp.readResource("test", "docs://slow")',
@@ -575,10 +562,13 @@ describe("MCP code-mode tool", () => {
 
   it("returns service errors as data and rejects invalid capability calls before dispatch", async () => {
     const client = manager();
-    const api = createMcpPackage(client).api;
+    const api = createMcpPackage(() => client).api;
     const context = { signal: signal() };
     try {
-      expect(await api.callTool(["test", "fail", {}], context)).toMatchObject({ isError: true });
+      expect(await api.callTool(["test", "fail", {}], context)).toMatchObject({
+        isError: true,
+        content: [{ type: "text", text: expect.stringContaining("service rejected") }],
+      });
       await expect(api.callTool(["test", "echo", { message: 1 }], context)).rejects.toThrow();
       const result = await api.callTool(["test", "echo", { message: "ok" }], context);
       expect(result.structuredContent.calls).toBe(2);

@@ -10,10 +10,8 @@ export type Command = (
   | { type: "copyCode" }
   | { type: "exit" }
   | { type: "new" }
-  | { type: "rewind" }
   | { type: "diff"; argsText: string }
-  | { type: "compactSummaryOnly" }
-  | { type: "compactSummaryAndLast" }
+  | { type: "compact" }
   | { type: "reload" }
   | { type: "autoCompact"; input: string }
   | { type: "listen"; action: "record" | "retry" | "discard" }
@@ -51,10 +49,8 @@ export interface CommandDispatchContext {
   copyCode: () => Promise<void>;
   exit: () => void;
   newSession: () => Promise<void>;
-  rewind: () => void;
   diff: (argsText: string) => Promise<void> | void;
-  compactSummaryOnly: (extra?: string) => Promise<void>;
-  compactSummaryAndLast: (extra?: string) => Promise<void>;
+  compact: () => Promise<void>;
   reload: () => Promise<void>;
   autoCompact: (input: string) => Promise<void>;
   listen: (action: "record" | "retry" | "discard") => Promise<void> | void;
@@ -233,20 +229,6 @@ export function createCommandRegistry(): CommandRegistry<CommandDispatchContext>
   });
 
   registry.register({
-    id: "rewind",
-    usage: "/rewind",
-    description: "rewind context to an earlier user message",
-    autocompleteDescription: "choose an earlier user message",
-    argument: "none",
-    parse: (raw) => {
-      const { command, extra } = splitCommandInput(raw);
-      if (command !== "/rewind") return null;
-      return { type: "rewind", extra };
-    },
-    run: (ctx) => ctx.rewind(),
-  });
-
-  registry.register({
     id: "diff",
     usage: "/diff [git diff args...]",
     description: "open the local diff review tool for the session diff",
@@ -275,31 +257,12 @@ export function createCommandRegistry(): CommandRegistry<CommandDispatchContext>
   });
 
   registry.register({
-    id: "compactSummaryOnly",
-    usage: "/compact-all",
-    description: "summarize and start new session",
-    autocompleteDescription: "replace all history with a summary",
+    id: "compact",
+    usage: "/compact",
+    description: "start a fresh context window in this session",
     argument: "none",
-    parse: (raw) => {
-      const { command, extra } = splitCommandInput(raw);
-      if (command !== "/compact-all") return null;
-      return { type: "compactSummaryOnly", extra };
-    },
-    run: (ctx, command) => ctx.compactSummaryOnly(command.extra),
-  });
-
-  registry.register({
-    id: "compactSummaryAndLast",
-    usage: "/compact-keep-last",
-    description: "summarize and include previous last assistant message",
-    autocompleteDescription: "summarize history and retain the last response",
-    argument: "none",
-    parse: (raw) => {
-      const { command, extra } = splitCommandInput(raw);
-      if (command !== "/compact-keep-last") return null;
-      return { type: "compactSummaryAndLast", extra };
-    },
-    run: (ctx, command) => ctx.compactSummaryAndLast(command.extra),
+    parse: (raw) => (raw.trim() === "/compact" ? { type: "compact" } : null),
+    run: (ctx) => ctx.compact(),
   });
 
   registry.register({

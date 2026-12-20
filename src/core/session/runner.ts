@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type {
   Api,
   AssistantMessage,
@@ -5,10 +6,17 @@ import type {
   AssistantMessageEventStream,
   Context,
   Model,
+  TextContent,
   ToolCall,
   ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import type { AgentEvent, AgentFeedback } from "../agent/events.js";
+import type {
+  AgentEvent,
+  AgentFeedback,
+  BlockedToolRun,
+  CompletedToolRun,
+} from "../agent/events.js";
+import { cancelledToolRun } from "../agent/tool_recovery.js";
 import type { ToolActivity } from "../tools/activity.js";
 import { buildToolRunPresentation } from "../tools/presentation.js";
 import type {
@@ -34,7 +42,7 @@ type ToolActivityAgentEvent = {
 type ToolRunAgentEvent = Extract<
   AgentEvent,
   {
-    type: "tool_run_queued" | "tool_run_blocked" | "tool_run_started" | "tool_run_finished";
+    type: "tool_run_queued" | "tool_run_started" | "tool_run_finished";
   }
 >;
 type AcknowledgedToolRunnerEvent = (ToolActivityAgentEvent | ToolRunAgentEvent) & {
@@ -55,27 +63,20 @@ type RunnerToolCallDiscardedEvent = {
   toolCallId: string;
   contentIndex: number;
 };
-type RunnerToolResultEvent = {
-  type: "tool_result";
-  message: ToolResultMessage;
-};
+type RunnerToolResultEvent = { type: "tool_result"; alreadyBuffered: boolean } & CompletedToolRun;
 
 type ModelRunnerEvent =
   | FeedbackEvent
   | ModelRetryEvent
   | RunnerAssistantPartialEvent
+  | Omit<Extract<AgentEvent, { type: "assistant_text_completed" }>, "historyEntryId">
+  | { type: "tool_call_completed"; contentIndex: number; toolCall: ToolCall }
   | RunnerToolCallStreamingEvent
   | RunnerToolCallDiscardedEvent;
-type ToolRunnerEvent =
-  | FeedbackEvent
-  | ToolActivityAgentEvent
-  | ToolRunAgentEvent
-  | AcknowledgedToolRunnerEvent
-  | RunnerToolResultEvent;
+type ToolRunnerEvent = AcknowledgedToolRunnerEvent | RunnerToolResultEvent;
 type RetryOptions = {
   feedback?: AgentFeedback;
   shouldRetryAfterError?: (args: { error: unknown; model: Model<Api> }) => boolean;
-  onRetry?: () => void;
   maxRetries?: number;
   delayMs?: number;
 };
@@ -136,15 +137,15 @@ export async function* runModelSubturn(
   ): AsyncGenerator<ModelRunnerEvent, AssistantMessage, void> {
     let stream: AssistantMessageEventStream;
     try {
-      stream = streamModel(context, attemptOptions);
+      stream = streamModel(structuredClone(context), attemptOptions);
     } catch (error) {
       throw new ProviderStreamError(error);
     }
     const accumulator = emitPartials ? new MessageAccumulator() : undefined;
     let lastPartialEmittedAt = 0;
     let hasPendingPartial = false;
-    let emittedCompletedToolCallCount = 0;
     const toolCallOrder: number[] = [];
+    const completedCallIds = new Set<string>();
     const completedToolCalls = new Map<
       number,
       Extract<AssistantMessageEvent, { type: "toolcall_end" }>
@@ -208,10 +209,6 @@ export async function* runModelSubturn(
       if (!snapshot.hasTextStarted && !snapshot.hasAnyThinking && snapshot.toolCalls.length === 0) {
         return;
       }
-      if (snapshot.toolCalls.length > emittedCompletedToolCallCount) {
-        hasEmittedCompletedToolCall = true;
-        emittedCompletedToolCallCount = snapshot.toolCalls.length;
-      }
       yield { type: "assistant_partial", snapshot };
       lastPartialEmittedAt = Date.now();
     };
@@ -270,8 +267,15 @@ export async function* runModelSubturn(
 
         if (event.type === "text_end") {
           if (accumulator) {
+            // Pi shares the mutable partial across events. Capture this block before yielding.
+            const partial = event.partial.content[event.contentIndex];
+            const block: TextContent =
+              partial?.type === "text"
+                ? structuredClone({ ...partial, text: event.content })
+                : { type: "text", text: event.content };
             hasPendingPartial = true;
             yield* emitPartialIfPending();
+            yield { type: "assistant_text_completed", contentIndex: event.contentIndex, block };
           }
           continue;
         }
@@ -300,7 +304,9 @@ export async function* runModelSubturn(
             yield streamingEvent;
           }
           if (toolCallOrder.includes(event.contentIndex)) {
-            throw new Error(`model stream started tool call index ${event.contentIndex} twice`);
+            throw new ProviderStreamError(
+              `model stream started tool call index ${event.contentIndex} twice`,
+            );
           }
           toolCallOrder.push(event.contentIndex);
           toolCallOrder.sort((left, right) => left - right);
@@ -327,11 +333,14 @@ export async function* runModelSubturn(
             yield streamingEvent;
           }
           if (!toolCallOrder.includes(event.contentIndex)) {
-            throw new Error(
+            throw new ProviderStreamError(
               `model stream completed tool call at index ${event.contentIndex} without starting it`,
             );
           }
-          completedToolCalls.set(event.contentIndex, event);
+          completedToolCalls.set(event.contentIndex, {
+            ...event,
+            toolCall: structuredClone(event.toolCall),
+          });
 
           while (toolCallOrder.length > 0) {
             const contentIndex = toolCallOrder[0]!;
@@ -339,9 +348,19 @@ export async function* runModelSubturn(
             if (!completed) {
               break;
             }
+            const { id } = completed.toolCall;
+            if (!id.trim())
+              throw new ProviderStreamError("model returned a tool call with an empty ID");
+            if (!completed.toolCall.name.trim())
+              throw new ProviderStreamError("model returned a tool call with an empty name");
+            if (completedCallIds.has(id))
+              throw new ProviderStreamError(`model returned duplicate tool call ID '${id}'`);
+            completedCallIds.add(id);
             toolCallOrder.shift();
             completedToolCalls.delete(contentIndex);
             streamingToolCalls.delete(contentIndex);
+            hasEmittedCompletedToolCall = true;
+            yield { type: "tool_call_completed", contentIndex, toolCall: completed.toolCall };
             accumulator.processEvent(completed);
             hasPendingPartial = true;
             yield* emitPartialIfPending();
@@ -378,73 +397,37 @@ export async function* runModelSubturn(
   const maxRetries = retry?.maxRetries ?? 1;
   const delayMs = retry?.delayMs ?? 0;
 
-  const waitForRetry = async () => {
-    if (delayMs <= 0 || signal.aborted) {
-      return;
-    }
-    await new Promise<void>((resolve) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const onAbort = () => {
-        if (timer) {
-          clearTimeout(timer);
-        }
-        signal.removeEventListener("abort", onAbort);
-        resolve();
-      };
-      timer = setTimeout(() => {
-        signal.removeEventListener("abort", onAbort);
-        resolve();
-      }, delayMs);
-      signal.addEventListener("abort", onAbort);
-    });
-  };
-
-  let attempt = 0;
-
-  while (true) {
+  for (let attempt = 0; ; attempt++) {
+    let result: AssistantMessage | ProviderStreamError;
     try {
-      const result = yield* runAttempt(streamOptions);
-      if (
-        !hasEmittedCompletedToolCall &&
-        attempt < maxRetries &&
-        retry?.shouldRetryAfterError?.({ error: result, model })
-      ) {
-        attempt += 1;
-        retry?.onRetry?.();
-        yield { type: "model_retry_scheduled", attempt, delayMs };
-        if (retryFeedback) {
-          yield retryFeedback;
-        }
-        await waitForRetry();
-        if (signal.aborted) {
-          throw new Error("Request was aborted");
-        }
-        yield { type: "model_retry_started", attempt };
-        continue;
-      }
-      return result;
+      result = yield* runAttempt(streamOptions);
     } catch (error) {
-      if (
-        error instanceof ProviderStreamError &&
-        !hasEmittedCompletedToolCall &&
-        attempt < maxRetries &&
-        retry?.shouldRetryAfterError?.({ error: error.providerError, model })
-      ) {
-        attempt += 1;
-        retry?.onRetry?.();
-        yield { type: "model_retry_scheduled", attempt, delayMs };
-        if (retryFeedback) {
-          yield retryFeedback;
-        }
-        await waitForRetry();
-        if (signal.aborted) {
-          throw new Error("Request was aborted");
-        }
-        yield { type: "model_retry_started", attempt };
-        continue;
-      }
-      throw error;
+      if (!(error instanceof ProviderStreamError)) throw error;
+      result = error;
     }
+    if (
+      signal.aborted ||
+      hasEmittedCompletedToolCall ||
+      attempt >= maxRetries ||
+      !retry?.shouldRetryAfterError?.({
+        error: result instanceof ProviderStreamError ? result.providerError : result,
+        model,
+      })
+    ) {
+      if (result instanceof ProviderStreamError) throw result;
+      return result;
+    }
+    yield { type: "model_retry_scheduled", attempt: attempt + 1, delayMs };
+    if (retryFeedback) yield retryFeedback;
+    if (delayMs > 0) {
+      try {
+        await delay(delayMs, undefined, { signal });
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      }
+    }
+    if (signal.aborted) throw new ProviderStreamError("Request was aborted");
+    yield { type: "model_retry_started", attempt: attempt + 1 };
   }
 }
 
@@ -454,68 +437,23 @@ type SequentialToolCallRunnerOptions = {
   now?: () => number;
 };
 
-type PreparedToolCall =
-  | {
-      type: "ready";
-      toolCall: ToolCall;
-      definition: AgentTool;
-    }
-  | {
-      type: "rejected";
-      toolCall: ToolCall;
-      message: string;
-    };
+type ToolAdmission = { start(): void } & (
+  | { blocked: BlockedToolRun }
+  | { lifecycleEvent: ToolRunAgentEvent; activityEvent: ToolActivityAgentEvent }
+);
 
-function prepareToolCall(
-  toolCall: ToolCall,
-  options: SequentialToolCallRunnerOptions,
-): PreparedToolCall {
-  if (toolCall.argumentsError !== undefined) {
-    return { type: "rejected", toolCall, message: toolCall.argumentsError };
-  }
-
-  const definition = options.toolRegistry.get(toolCall.name);
-  if (!definition) {
-    return {
-      type: "rejected",
-      toolCall,
-      message: `tool '${toolCall.name}' is not available for this turn`,
-    };
-  }
-
-  return { type: "ready", toolCall, definition };
-}
-
-function createToolQueuedEvent(
-  prepared: Extract<PreparedToolCall, { type: "ready" }>,
-): ToolActivityAgentEvent {
-  const { toolCall, definition } = prepared;
+function blockedActivity(toolCall: ToolCall, reason: string): ToolActivity {
+  const toolName = toolCall.name.replace(/\s+/g, " ").trim();
   return {
-    type: "tool_activity",
-    activity: {
-      type: "tool_call_queued",
-      toolCallId: toolCall.id,
-      toolName: toolCall.name,
-      ...definition.describe(toolCall),
-    },
-  };
-}
-
-function createToolBlockedEvent(toolCall: ToolCall, reason: string): ToolActivityAgentEvent {
-  const toolName = toolCall.name.replace(/\s+/g, " ").trim() || "(invalid tool name)";
-  return {
-    type: "tool_activity",
-    activity: {
-      type: "tool_call_blocked",
-      toolCallId: toolCall.id,
+    type: "tool_call_blocked",
+    toolCallId: toolCall.id,
+    toolName,
+    presentation: buildToolRunPresentation({
       toolName,
-      presentation: buildToolRunPresentation({
-        toolName,
-        subject: toolName,
-        details: [{ text: reason }],
-      }),
-      reason,
-    },
+      subject: toolName,
+      details: [{ text: reason }],
+    }),
+    reason,
   };
 }
 
@@ -538,112 +476,73 @@ export class SequentialToolCallRunner implements AsyncIterable<ToolRunnerEvent> 
     private readonly signal: AbortSignal,
   ) {}
 
-  prepare(toolCall: ToolCall): {
-    lifecycleEvent: ToolRunAgentEvent;
-    activityEvent: ToolActivityAgentEvent;
-    start: () => void;
-  } {
-    return this.prepareAdmission(prepareToolCall(toolCall, this.options));
-  }
-
-  prepareRejected(
-    toolCall: ToolCall,
-    message: string,
-  ): {
-    lifecycleEvent: ToolRunAgentEvent;
-    activityEvent: ToolActivityAgentEvent;
-    start: () => void;
-  } {
-    return this.prepareAdmission({ type: "rejected", toolCall, message });
-  }
-
-  private prepareAdmission(prepared: PreparedToolCall): {
-    lifecycleEvent: ToolRunAgentEvent;
-    activityEvent: ToolActivityAgentEvent;
-    start: () => void;
-  } {
+  prepare(toolCall: ToolCall): ToolAdmission {
     const timestamp = this.options.now?.() ?? Date.now();
+    const definition = this.options.toolRegistry.get(toolCall.name);
+    if (toolCall.argumentsError !== undefined || !definition) {
+      const reason =
+        toolCall.argumentsError ?? `tool '${toolCall.name}' is not available for this turn`;
+      const blocked: BlockedToolRun = {
+        outcome: "blocked",
+        message: toolResultMessage(
+          toolCall,
+          { content: [{ type: "text", text: reason }], outcome: "blocked" },
+          timestamp,
+        ),
+        activity: blockedActivity(toolCall, reason),
+      };
+      // Admission saves the rejection immediately. Only its place in the conversation waits for earlier calls.
+      return {
+        blocked,
+        start: () =>
+          this.enqueue(async () => {
+            this.publish({ type: "tool_result", alreadyBuffered: true, ...blocked });
+          }),
+      };
+    }
+    const identity = { toolCallId: toolCall.id, toolName: toolCall.name };
+    const queued: ToolActivity = {
+      type: "tool_call_queued",
+      ...identity,
+      ...definition.describe(toolCall),
+    };
     return {
-      lifecycleEvent:
-        prepared.type === "ready"
-          ? {
-              type: "tool_run_queued",
-              toolCallId: prepared.toolCall.id,
-              toolName: prepared.toolCall.name,
-              timestamp,
-            }
-          : {
-              type: "tool_run_blocked",
-              toolCallId: prepared.toolCall.id,
-              toolName: prepared.toolCall.name,
-              reason: prepared.message,
-              timestamp,
+      lifecycleEvent: { type: "tool_run_queued", ...identity, timestamp },
+      activityEvent: { type: "tool_activity", activity: queued },
+      start: () =>
+        this.enqueue(async () => {
+          const now = this.options.now ?? Date.now;
+          if (!this.signal.aborted) {
+            await this.publishAwaited({ type: "tool_run_started", ...identity, timestamp: now() });
+          }
+          let activity: ToolActivity = queued;
+          const result = await runPreparedToolCall(
+            toolCall,
+            definition,
+            {
+              ...this.options.executionContext,
+              signal: this.signal,
+              emitActivity: async (next) => {
+                await this.publishAwaited({ type: "tool_activity", activity: next });
+                activity = next;
+              },
             },
-      activityEvent:
-        prepared.type === "ready"
-          ? createToolQueuedEvent(prepared)
-          : createToolBlockedEvent(prepared.toolCall, prepared.message),
-      start: () => this.enqueuePrepared(prepared),
+            now,
+          );
+          await this.publishAwaited({
+            type: "tool_run_finished",
+            ...identity,
+            outcome: result.outcome,
+            timestamp: result.message.timestamp,
+          });
+          this.publish({ type: "tool_result", alreadyBuffered: false, ...result, activity });
+        }),
     };
   }
 
-  private enqueuePrepared(prepared: PreparedToolCall): void {
-    if (this.finished) {
-      throw new Error("cannot enqueue a tool call after finishing the runner");
-    }
-
-    this.execution = this.execution.then(async () => {
-      if (prepared.type === "ready" && this.signal.aborted) {
-        const completed = completeToolRun(
-          prepared.toolCall,
-          {
-            content: [{ type: "text", text: "Tool execution was cancelled before it started." }],
-            outcome: "cancelled",
-          },
-          this.options.now?.() ?? Date.now(),
-        );
-        await this.publishAwaited({
-          type: "tool_run_finished",
-          toolCallId: prepared.toolCall.id,
-          toolName: prepared.toolCall.name,
-          outcome: completed.outcome,
-          timestamp: completed.message.timestamp,
-        });
-        this.publish({ type: "tool_result", message: completed.message });
-        return;
-      }
-      if (prepared.type === "ready") {
-        await this.publishAwaited({
-          type: "tool_run_started",
-          toolCallId: prepared.toolCall.id,
-          toolName: prepared.toolCall.name,
-          timestamp: this.options.now?.() ?? Date.now(),
-        });
-      }
-      const execution = runPreparedToolCall(
-        prepared,
-        this.signal,
-        this.options.executionContext,
-        this.options.now,
-      );
-      while (true) {
-        const next = await execution.next();
-        if (next.done) {
-          if (prepared.type === "ready") {
-            await this.publishAwaited({
-              type: "tool_run_finished",
-              toolCallId: prepared.toolCall.id,
-              toolName: prepared.toolCall.name,
-              outcome: next.value.outcome,
-              timestamp: next.value.message.timestamp,
-            });
-          }
-          this.publish({ type: "tool_result", message: next.value.message });
-          return;
-        }
-        this.publish(next.value);
-      }
-    });
+  private enqueue(run: () => Promise<void>): void {
+    if (this.finished) throw new Error("cannot enqueue a tool call after finishing the runner");
+    this.execution = this.execution.then(run);
     void this.execution.catch((error: unknown) => {
       this.failure = { error };
       for (const waiter of this.waiters.splice(0)) {
@@ -652,39 +551,27 @@ export class SequentialToolCallRunner implements AsyncIterable<ToolRunnerEvent> 
     });
   }
 
-  private async publishAwaited(event: ToolRunAgentEvent): Promise<void> {
-    let acknowledge: (error?: Error) => void = () => {};
-    const acknowledged = new Promise<void>((resolve, reject) => {
-      acknowledge = (error) => (error ? reject(error) : resolve());
-    });
+  private async publishAwaited(event: ToolRunAgentEvent | ToolActivityAgentEvent): Promise<void> {
+    if (this.acknowledgementFailure) throw this.acknowledgementFailure;
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const acknowledge = (error?: Error) => {
+      if (!this.pendingAcknowledgements.delete(acknowledge)) return;
+      if (error) {
+        this.acknowledgementFailure = error;
+        reject(error);
+      } else resolve();
+    };
+    this.pendingAcknowledgements.add(acknowledge);
     this.publish({ ...event, acknowledge });
-    await acknowledged;
+    await promise;
   }
 
   cancelPendingAcknowledgements(error: Error): void {
     this.acknowledgementFailure = error;
-    for (const acknowledge of [...this.pendingAcknowledgements]) {
-      acknowledge(error);
-    }
+    for (const acknowledge of this.pendingAcknowledgements) acknowledge(error);
   }
 
   private publish(event: ToolRunnerEvent): void {
-    if ("acknowledge" in event) {
-      const originalAcknowledge = event.acknowledge;
-      let acknowledged = false;
-      const acknowledge = (error?: Error) => {
-        if (acknowledged) return;
-        acknowledged = true;
-        this.pendingAcknowledgements.delete(acknowledge);
-        originalAcknowledge(error);
-      };
-      this.pendingAcknowledgements.add(acknowledge);
-      event = { ...event, acknowledge };
-      if (this.acknowledgementFailure) {
-        acknowledge(this.acknowledgementFailure);
-      }
-    }
-
     const waiter = this.waiters.shift();
     if (waiter) {
       waiter.resolve({ done: false, value: event });
@@ -727,26 +614,18 @@ export class SequentialToolCallRunner implements AsyncIterable<ToolRunnerEvent> 
   }
 }
 
-type CompletedToolRun = {
-  message: ToolResultMessage;
-  outcome: ToolExecutionOutcome["outcome"];
-};
-
-function completeToolRun(
+function toolResultMessage(
   toolCall: ToolCall,
   outcome: ToolExecutionOutcome,
   timestamp: number,
-): CompletedToolRun {
+): ToolResultMessage {
   return {
-    message: {
-      role: "toolResult",
-      toolCallId: toolCall.id,
-      toolName: toolCall.name,
-      content: structuredClone(outcome.content),
-      isError: outcome.outcome !== "succeeded",
-      timestamp,
-    },
-    outcome: outcome.outcome,
+    role: "toolResult",
+    toolCallId: toolCall.id,
+    toolName: toolCall.name,
+    content: structuredClone(outcome.content),
+    isError: outcome.outcome !== "succeeded",
+    timestamp,
   };
 }
 
@@ -775,126 +654,44 @@ function createDefaultResultActivity(
       };
 }
 
-async function* runPreparedToolCall(
-  prepared: PreparedToolCall,
-  signal: AbortSignal,
-  executionContext: Omit<ToolExecutionContext, "signal" | "emitActivity">,
-  now: () => number = Date.now,
-): AsyncGenerator<ToolRunnerEvent, CompletedToolRun, void> {
-  if (prepared.type === "rejected") {
-    yield {
-      type: "feedback",
-      tone: "error",
-      title: "tool is unavailable",
-      content: [prepared.message],
-      presentation: "transcript",
-    };
-    return completeToolRun(
-      prepared.toolCall,
-      { content: [{ type: "text", text: prepared.message }], outcome: "blocked" },
-      now(),
-    );
-  }
-
-  const { toolCall, definition } = prepared;
+async function runPreparedToolCall(
+  toolCall: ToolCall,
+  definition: AgentTool,
+  context: ToolExecutionContext,
+  now: () => number,
+): Promise<CompletedToolRun> {
+  const { signal } = context;
+  if (signal.aborted) return cancelledToolRun(toolCall, "notStarted", now());
+  let reportedActivity = false;
+  let outcome: ToolExecutionOutcome;
   try {
-    const activities: Array<{
-      activity: ToolActivity;
-      resolve: () => void;
-      reject: (error: Error) => void;
-    }> = [];
-    let wake: (() => void) | undefined;
-    let outcome: Awaited<ReturnType<AgentTool["execute"]>> | undefined;
-    let executionError: unknown;
-    let settled = false;
-    let reportedActivity = false;
-    const execution = definition
-      .execute(toolCall, {
-        ...executionContext,
-        signal,
-        emitActivity: (activity) =>
-          new Promise<void>((resolve, reject) => {
-            activities.push({ activity, resolve, reject });
-            wake?.();
-          }),
-      })
-      .then(
-        (result) => {
-          outcome = result;
-        },
-        (error: unknown) => {
-          executionError = error;
-        },
-      )
-      .finally(() => {
-        settled = true;
-        wake?.();
-      });
-
-    try {
-      while (!settled || activities.length > 0) {
-        const next = activities.shift();
-        if (next) {
-          reportedActivity = true;
-          let acknowledge: (error?: Error) => void = () => {};
-          const acknowledged = new Promise<void>((resolve, reject) => {
-            acknowledge = (error) => (error ? reject(error) : resolve());
-          });
-          yield { type: "tool_activity", activity: next.activity, acknowledge };
-          try {
-            await acknowledged;
-            next.resolve();
-          } catch (error) {
-            next.reject(error instanceof Error ? error : new Error(String(error)));
-            throw error;
-          }
-          continue;
-        }
-        await new Promise<void>((resolve) => {
-          wake = resolve;
-          if (settled || activities.length > 0) resolve();
-        });
-        wake = undefined;
-      }
-      await execution;
-    } finally {
-      const error = new Error(`tool activity for '${toolCall.name}' was cancelled`);
-      for (const pending of activities.splice(0)) pending.reject(error);
-    }
-
-    if (executionError) throw executionError;
-    if (!outcome) throw new Error(`tool '${toolCall.name}' returned no outcome`);
-    if (!reportedActivity) {
-      let acknowledge: (error?: Error) => void = () => {};
-      const acknowledged = new Promise<void>((resolve, reject) => {
-        acknowledge = (error) => (error ? reject(error) : resolve());
-      });
-      yield {
-        type: "tool_activity",
-        activity: createDefaultResultActivity(toolCall, definition, outcome),
-        acknowledge,
-      };
-      await acknowledged;
-    }
-    return completeToolRun(toolCall, outcome, now());
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    yield {
-      type: "feedback",
-      tone: "error",
-      title: "tool execution failed",
-      content: [`tool: ${toolCall.name}`, errorMessage, `tool call id: ${toolCall.id}`],
-      presentation: "transcript",
-    };
-    return completeToolRun(
-      toolCall,
-      {
-        content: [
-          { type: "text", text: `tool '${toolCall.name}' execution failed: ${errorMessage}` },
-        ],
-        outcome: signal.aborted ? "cancelled" : "failed",
+    outcome = await definition.execute(toolCall, {
+      ...context,
+      emitActivity: async (activity) => {
+        await context.emitActivity(activity);
+        reportedActivity = true;
       },
-      now(),
-    );
+    });
+    if (!outcome) throw new Error(`tool '${toolCall.name}' returned no outcome`);
+  } catch (error) {
+    if (
+      (signal.aborted && error === signal.reason) ||
+      (error instanceof Error && error.name === "AbortError")
+    ) {
+      return cancelledToolRun(toolCall, "mayHaveRun", now());
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    outcome = {
+      content: [{ type: "text", text: `tool '${toolCall.name}' execution failed: ${message}` }],
+      outcome: "failed",
+    };
+    reportedActivity = false;
   }
+  if (!reportedActivity) {
+    await context.emitActivity(createDefaultResultActivity(toolCall, definition, outcome));
+  }
+  const message = toolResultMessage(toolCall, outcome, now());
+  return outcome.outcome === "cancelled"
+    ? { message, outcome: "cancelled", cancellation: "mayHaveRun" }
+    : { message, outcome: outcome.outcome };
 }

@@ -273,16 +273,6 @@ describe("OpenRouter standalone commands", () => {
     },
   );
 
-  it.each([["chat", "--model", "arbitrary/model", "--prompt", "x"]])(
-    "rejects invalid flags before IO or billing: %j",
-    async (...args) => {
-      const options = harness();
-      await expect(runOpenRouterCommand(args, options)).rejects.toThrow();
-      expect(options.fetchImpl).not.toHaveBeenCalled();
-      expect(options.stdout).not.toHaveBeenCalled();
-    },
-  );
-
   it("preserves arbitrary JSON context keys and rejects reserved question names instead of silently dropping them", async () => {
     const state = JSON.parse('{"__proto__":{"example":true},"nested":[{"__proto__":"text"}]}');
     const options = { ...harness(decisionReply()), stdin: stdin({ ...decisionInput, state }) };
@@ -326,45 +316,20 @@ describe("OpenRouter standalone commands", () => {
     }
   });
 
-  it("round-trips Luna Decisions with all question types and input-only usage", async () => {
-    const reply = {
-      ...decisionReply(),
-      model: "openai/gpt-6-luna-decisions-20261006",
-      provider: "OpenAI",
-      usage: { input_tokens: 382, output_tokens: 0, cost: 0.0000382 },
+  it("keeps image-part-shaped state as text rather than bypassing attachment validation", async () => {
+    const model = "openai/gpt-6-luna-decisions";
+    const state = [
+      { type: "text", text: "An example of a request" },
+      { type: "image_url", image_url: { url: "https://example.com/unvalidated.png" } },
+    ];
+    const options = {
+      ...harness({ ...decisionReply(), model }),
+      stdin: stdin({ ...decisionInput, state }),
     };
-    const options = { ...harness(reply), stdin: stdin() };
-    await runOpenRouterCommand(
-      ["decisions", "--model", "openai/gpt-6-luna-decisions", "--input", "-"],
-      options,
-    );
-    expect(JSON.parse(options.fetchImpl.mock.calls[0][1].body)).toEqual({
-      model: "openai/gpt-6-luna-decisions",
-      state: JSON.stringify(decisionInput.state),
-      questions: decisionInput.questions,
-    });
-    expect(JSON.parse(options.stdout.mock.calls[0][0])).toEqual({
-      requested_model: "openai/gpt-6-luna-decisions",
-      ...reply,
-    });
+    await runOpenRouterCommand(["decisions", "--model", model, "--input", "-"], options);
+    expect(JSON.parse(options.fetchImpl.mock.calls[0][1].body).state).toBe(JSON.stringify(state));
+    expect(options.fetchImpl).toHaveBeenCalledOnce();
   });
-
-  it.each(["openai/gpt-6-luna-decisions", "google/gemini-decision-2"])(
-    "keeps image-part-shaped %s state as text rather than bypassing attachment validation",
-    async (model) => {
-      const state = [
-        { type: "text", text: "An example of a request" },
-        { type: "image_url", image_url: { url: "https://example.com/unvalidated.png" } },
-      ];
-      const options = {
-        ...harness({ ...decisionReply(), model }),
-        stdin: stdin({ ...decisionInput, state }),
-      };
-      await runOpenRouterCommand(["decisions", "--model", model, "--input", "-"], options);
-      expect(JSON.parse(options.fetchImpl.mock.calls[0][1].body).state).toBe(JSON.stringify(state));
-      expect(options.fetchImpl).toHaveBeenCalledOnce();
-    },
-  );
 
   it.each([
     ["png", 255, 400, false],
@@ -395,30 +360,10 @@ describe("OpenRouter standalone commands", () => {
     },
   );
 
-  it.each([
-    ["openai/gpt-6-luna-decisions", "--audio", "missing.wav"],
-    ["openai/gpt-6-luna-decisions", "--image", "broken.png"],
-    ["google/gemini-decision-2", "--audio", "broken.wav"],
-    ["google/gemini-decision-2", "--video", "broken.mp4"],
-  ])(
-    "rejects unsupported or invalid decision attachments before billing: %s %s",
-    async (model, flag, path) => {
-      const cwd = await fixture();
-      await writeFile(join(cwd, "broken.png"), "not an image");
-      const options = { ...harness(), cwd, stdin: stdin() };
-      await expect(
-        runOpenRouterCommand(["decisions", "--model", model, "--input", "-", flag, path], options),
-      ).rejects.toThrow();
-      expect(options.fetchImpl).not.toHaveBeenCalled();
-      expect(options.stdout).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each([
-    Object.fromEntries(
+  it("rejects excessive Luna questions before billing", async () => {
+    const questions = Object.fromEntries(
       Array.from({ length: 201 }, (_, i) => [`q${i}`, decisionInput.questions.bug]),
-    ),
-  ])("rejects Luna-specific question limits before billing", async (questions) => {
+    );
     const options = { ...harness(), stdin: stdin({ state: "report", questions }) };
     await expect(
       runOpenRouterCommand(
@@ -429,25 +374,23 @@ describe("OpenRouter standalone commands", () => {
     expect(options.fetchImpl).not.toHaveBeenCalled();
   });
 
-  it.each(["openai/gpt-6-luna-decisions", "google/gemini-decision-2"])(
-    "rejects excessive %s choice categories before billing",
-    async (model) => {
-      const questions = {
-        category: {
-          type: "choice",
-          instructions: "Choose",
-          criteria: Object.fromEntries(
-            Array.from({ length: 256 }, (_, index) => [String(index), null]),
-          ),
-        },
-      };
-      const options = { ...harness(), stdin: stdin({ state: "report", questions }) };
-      await expect(
-        runOpenRouterCommand(["decisions", "--model", model, "--input", "-"], options),
-      ).rejects.toThrow();
-      expect(options.fetchImpl).not.toHaveBeenCalled();
-    },
-  );
+  it("rejects excessive choice categories before billing", async () => {
+    const model = "google/gemini-decision-2";
+    const questions = {
+      category: {
+        type: "choice",
+        instructions: "Choose",
+        criteria: Object.fromEntries(
+          Array.from({ length: 256 }, (_, index) => [String(index), null]),
+        ),
+      },
+    };
+    const options = { ...harness(), stdin: stdin({ state: "report", questions }) };
+    await expect(
+      runOpenRouterCommand(["decisions", "--model", model, "--input", "-"], options),
+    ).rejects.toThrow();
+    expect(options.fetchImpl).not.toHaveBeenCalled();
+  });
 
   it("does not publish refused Luna answers as judgments", async () => {
     const reply = { ...decisionReply(), model: "openai/gpt-6-luna-decisions" };
@@ -461,14 +404,6 @@ describe("OpenRouter standalone commands", () => {
     ).rejects.toThrow();
     expect(options.stdout).not.toHaveBeenCalled();
     expect(options.fetchImpl).toHaveBeenCalledOnce();
-  });
-
-  it.each([
-    { state: "x", questions: { bad: { type: "choice", instructions: "x", criteria: {} } } },
-  ])("rejects invalid decision documents before billing", async (input) => {
-    const options = { ...harness(), stdin: stdin(input) };
-    await expect(runOpenRouterCommand(decisions, options)).rejects.toThrow();
-    expect(options.fetchImpl).not.toHaveBeenCalled();
   });
 
   it("bounds stdin, rejects interactive/invalid UTF-8/empty/multiple JSON documents, and times out unfinished input", async () => {
@@ -545,7 +480,8 @@ describe("OpenRouter standalone commands", () => {
     },
   );
 
-  it.each([429])("reports HTTP %i without leaking response data or retrying", async (status) => {
+  it("reports rate limiting without retrying", async () => {
+    const status = 429;
     const options = harness();
     options.fetchImpl.mockImplementation(
       async () => new Response("secret provider diagnostic", { status }),

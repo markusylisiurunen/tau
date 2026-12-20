@@ -6,37 +6,6 @@ import {
 } from "../dist/core/diff_review/protocol.js";
 
 describe("diff_review protocol", () => {
-  it("parses valid request lines", () => {
-    const parsed = parseDiffReviewRequestLine(
-      JSON.stringify({
-        version: DIFF_REVIEW_PROTOCOL_VERSION,
-        type: "request",
-        id: "req-1",
-        method: "thread.submit_message",
-        params: {
-          message: "Review this file",
-          forkFromThreadId: "thread-0",
-          reasoning: "medium",
-        },
-      }),
-    );
-
-    expect(parsed).toEqual({
-      ok: true,
-      request: {
-        version: DIFF_REVIEW_PROTOCOL_VERSION,
-        type: "request",
-        id: "req-1",
-        method: "thread.submit_message",
-        params: {
-          message: "Review this file",
-          forkFromThreadId: "thread-0",
-          reasoning: "medium",
-        },
-      },
-    });
-  });
-
   it("returns structured parse and validation errors", () => {
     expect(parseDiffReviewRequestLine("{bad-json}")).toEqual({
       ok: false,

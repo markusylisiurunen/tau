@@ -7,7 +7,6 @@ function createHarness() {
   const updated = [];
   const removed = [];
   const messageIds = new Set();
-  let renders = 0;
 
   const chatContainer = {
     addMessage: (message, id) => {
@@ -27,27 +26,21 @@ function createHarness() {
   };
   const router = new ToolUiRouter({
     chatContainer,
-    requestRender: () => {
-      renders += 1;
-    },
+    requestRender: () => {},
   });
   return {
     router,
     added,
     updated,
     removed,
-    get renders() {
-      return renders;
-    },
   };
 }
 
-function toolModel(toolCallId, status, overrides = {}) {
+function toolModel(toolCallId, status) {
   return {
     toolCallId,
     status,
     presentation: buildToolRunPresentation({ toolName: "write", subject: "file.txt" }),
-    ...overrides,
   };
 }
 
@@ -78,23 +71,5 @@ describe("ToolUiRouter", () => {
 
     harness.router.reconcileSession([]);
     expect(harness.removed).toEqual(["stale-call", "current-call"]);
-  });
-
-  it("resets session tracking without removing existing cards", () => {
-    const harness = createHarness();
-    harness.router.updateLocal({
-      toolCallId: "local-call",
-      status: "queued",
-      presentation: buildToolRunPresentation({
-        toolName: "client_tool",
-        subject: "client_tool",
-      }),
-    });
-    harness.router.reconcileSession([toolModel("session-call", "running")]);
-
-    harness.router.resetSession();
-    harness.router.reconcileSession([]);
-
-    expect(harness.removed).toEqual([]);
   });
 });

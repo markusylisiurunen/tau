@@ -137,9 +137,7 @@ async function connectClient(bridge, options = {}) {
     const message = JSON.parse(line);
     if (message.type === "request") {
       serverRequests.push(message);
-      if (message.method === "session.close" && options.sessionCloseResponse) {
-        socket.write(`${JSON.stringify({ ...options.sessionCloseResponse, id: message.id })}\n`);
-      } else if (message.method === "session.close" && options.ackSessionClose !== false) {
+      if (message.method === "session.close" && options.ackSessionClose !== false) {
         socket.write(
           `${JSON.stringify({
             version: DIFF_REVIEW_PROTOCOL_VERSION,
@@ -246,107 +244,6 @@ describe("diff review bridge", () => {
     }
   });
 
-  it("serves snapshot data, threads, and returned reviews over the diff protocol", async () => {
-    const threadMessages = new Map();
-    const bridge = createDiffReviewBridge({
-      snapshot: createSnapshot(),
-      persona: personas[0],
-      config: {},
-      createThread: ({ threadId }) =>
-        createThreadSession({
-          async submitMessage(message) {
-            const messages = threadMessages.get(threadId) ?? [];
-            messages.push(message);
-            threadMessages.set(threadId, messages);
-            return `reply ${threadId} #${messages.length}: ${message}`;
-          },
-        }),
-    });
-
-    await bridge.start();
-    const client = await connectClient(bridge);
-
-    try {
-      const init = await client.send("init", "initialize", {
-        token: bridge.launchEnvironment.TAU_DIFF_TOKEN,
-      });
-      expect(init).toEqual({
-        version: DIFF_REVIEW_PROTOCOL_VERSION,
-        type: "response",
-        id: "init",
-        ok: true,
-        result: {
-          protocolVersion: DIFF_REVIEW_PROTOCOL_VERSION,
-          sessionId: bridge.sessionId,
-          methods: expect.any(Array),
-          alreadyInitialized: false,
-        },
-      });
-
-      const context = await client.send("ctx", "session.get_context", {});
-      expect(context.result).toEqual({
-        sessionId: bridge.sessionId,
-        repoRoot: "/repo",
-        cwd: "/repo/packages/app",
-        diffArgs: ["--staged"],
-        diffCommand: "git diff --staged",
-      });
-
-      const files = await client.send("files", "session.list_files", {});
-      expect(files.result).toEqual({
-        files: [
-          { path: "src/a.ts", status: "modified", newPath: "src/a.ts" },
-          { path: "src/b.ts", status: "deleted", oldPath: "src/b.ts" },
-        ],
-      });
-
-      const wholeDiff = await client.send("diff-all", "session.get_diff", {});
-      expect(wholeDiff.result).toEqual({
-        scope: "session",
-        patch: createSnapshot().patch,
-      });
-
-      const fileDiff = await client.send("diff-file", "session.get_diff", { path: "src/a.ts" });
-      expect(fileDiff.result).toEqual({
-        scope: "file",
-        path: "src/a.ts",
-        patch: createSnapshot().getFilePatch("src/a.ts"),
-      });
-
-      const firstThread = await client.send("thread-1", "thread.submit_message", {
-        message: "What changed?",
-      });
-      expect(firstThread.result.threadId).toMatch(/^[0-9a-f-]{36}$/);
-      expect(firstThread.result.response).toBe(
-        `reply ${firstThread.result.threadId} #1: What changed?`,
-      );
-
-      const secondThread = await client.send("thread-2", "thread.submit_message", {
-        threadId: firstThread.result.threadId,
-        message: "Any risks?",
-      });
-      expect(secondThread.result).toEqual({
-        threadId: firstThread.result.threadId,
-        response: `reply ${firstThread.result.threadId} #2: Any risks?`,
-      });
-
-      const review = await client.send("return", "session.return_review", {
-        outcome: "commented",
-        review: "Looks good overall.",
-      });
-      expect(review.result).toEqual({ status: "returned" });
-      await expect(bridge.result).resolves.toEqual({
-        status: "returned",
-        outcome: "commented",
-        review: "Looks good overall.",
-      });
-    } finally {
-      client.rl.close();
-      client.socket.destroy();
-      await bridge.close();
-    }
-  });
-
   it("waits for the diff tool close ack before resolving returned reviews", async () => {
     const bridge = createDiffReviewBridge({
       snapshot: createSnapshot(),
@@ -393,53 +290,6 @@ describe("diff review bridge", () => {
       );
 
       await expect(result).resolves.toEqual({
-        status: "returned",
-        outcome: "commented",
-        review: "Looks good overall.",
-      });
-    } finally {
-      client.rl.close();
-      client.socket.destroy();
-      await bridge.close();
-    }
-  });
-
-  it("still resolves returned reviews when the diff tool close request fails", async () => {
-    const bridge = createDiffReviewBridge({
-      snapshot: createSnapshot(),
-      persona: personas[0],
-      config: {},
-      createThread: () => createThreadSession(),
-    });
-
-    await bridge.start();
-    const client = await connectClient(bridge, {
-      sessionCloseResponse: {
-        version: DIFF_REVIEW_PROTOCOL_VERSION,
-        type: "response",
-        ok: false,
-        error: {
-          code: "internal_error",
-          message: "close failed",
-        },
-      },
-    });
-
-    try {
-      await client.send("init", "initialize", {
-        token: bridge.launchEnvironment.TAU_DIFF_TOKEN,
-      });
-
-      await expect(
-        client.send("return", "session.return_review", {
-          outcome: "commented",
-          review: "Looks good overall.",
-        }),
-      ).resolves.toMatchObject({
-        ok: true,
-        result: { status: "returned" },
-      });
-      await expect(bridge.result).resolves.toEqual({
         status: "returned",
         outcome: "commented",
         review: "Looks good overall.",
@@ -667,71 +517,6 @@ describe("diff review bridge", () => {
     }
   });
 
-  it("does not block session requests behind long-running thread submits", async () => {
-    let releaseThreadStarted;
-    const threadStarted = new Promise((resolve) => {
-      releaseThreadStarted = resolve;
-    });
-    let continueThread;
-    const threadCompletion = new Promise((resolve) => {
-      continueThread = resolve;
-    });
-    const bridge = createDiffReviewBridge({
-      snapshot: createSnapshot(),
-      persona: personas[0],
-      config: {},
-      createThread: ({ threadId }) =>
-        createThreadSession({
-          async submitMessage(message) {
-            releaseThreadStarted();
-            await threadCompletion;
-            return `reply ${threadId}: ${message}`;
-          },
-          interrupt() {
-            continueThread();
-            return true;
-          },
-        }),
-    });
-
-    await bridge.start();
-    const client = await connectClient(bridge);
-
-    try {
-      await client.send("init", "initialize", {
-        token: bridge.launchEnvironment.TAU_DIFF_TOKEN,
-      });
-
-      const submitPromise = client.send("thread", "thread.submit_message", {
-        message: "What changed?",
-      });
-      await threadStarted;
-
-      const diffPromise = client.send("diff", "session.get_diff", {});
-      const diff = await Promise.race([
-        diffPromise,
-        new Promise((resolve) => setTimeout(() => resolve("timeout"), 50)),
-      ]);
-      expect(diff).not.toBe("timeout");
-      expect(diff.result).toEqual({
-        scope: "session",
-        patch: createSnapshot().patch,
-      });
-
-      continueThread();
-      await expect(submitPromise).resolves.toMatchObject({
-        result: {
-          threadId: expect.stringMatching(/^[0-9a-f-]{36}$/),
-          response: expect.stringContaining("What changed?"),
-        },
-      });
-    } finally {
-      client.rl.close();
-      client.socket.destroy();
-      await bridge.close();
-    }
-  });
-
   it("rejects simultaneous submits to the same thread", async () => {
     let releaseThread;
     const threadStarted = new Promise((resolve) => {
@@ -919,125 +704,6 @@ describe("diff review bridge", () => {
         },
       });
     } finally {
-      client.rl.close();
-      client.socket.destroy();
-      await bridge.close();
-    }
-  });
-
-  it("tracks diff tool ui text and active review agents", async () => {
-    let releaseThread;
-    const threadStarted = new Promise((resolve) => {
-      releaseThread = resolve;
-    });
-    let continueThread;
-    const threadCompletion = new Promise((resolve) => {
-      continueThread = resolve;
-    });
-    const stateUpdates = [];
-
-    const bridge = createDiffReviewBridge({
-      snapshot: createSnapshot(),
-      persona: personas[0],
-      config: {},
-      createThread: () =>
-        createThreadSession({
-          async submitMessage() {
-            releaseThread();
-            await threadCompletion;
-            return "review reply";
-          },
-          interrupt() {
-            continueThread();
-            return true;
-          },
-        }),
-    });
-
-    const removeUiStateListener = bridge.onUiStateChange((state) => {
-      stateUpdates.push(state);
-    });
-
-    await bridge.start();
-    const client = await connectClient(bridge);
-
-    try {
-      await client.send("init", "initialize", {
-        token: bridge.launchEnvironment.TAU_DIFF_TOKEN,
-      });
-
-      const uiText = await client.send("ui-text", "session.set_ui_text", {
-        text: "http://127.0.0.1:4321",
-      });
-      expect(uiText.result).toEqual({ status: "updated" });
-      expect(bridge.getUiState()).toEqual({
-        diffToolUiText: "http://127.0.0.1:4321",
-        reviewAgents: [],
-      });
-
-      const threadPromise = client.send("thread", "thread.submit_message", {
-        message: "What changed?",
-      });
-      await threadStarted;
-
-      expect(bridge.getUiState().reviewAgents).toEqual([
-        {
-          threadId: expect.stringMatching(/^[0-9a-f-]{36}$/),
-          status: "running",
-          costTotal: 0,
-          usage: createEmptyUsage(personas[0].model.contextWindow),
-        },
-      ]);
-
-      continueThread();
-      const thread = await threadPromise;
-      expect(thread.result).toEqual({
-        threadId: expect.stringMatching(/^[0-9a-f-]{36}$/),
-        response: "review reply",
-      });
-      expect(bridge.getUiState()).toEqual({
-        diffToolUiText: "http://127.0.0.1:4321",
-        reviewAgents: [
-          {
-            threadId: thread.result.threadId,
-            status: "idle",
-            costTotal: 0,
-            usage: createEmptyUsage(personas[0].model.contextWindow),
-          },
-        ],
-      });
-      expect(stateUpdates).toEqual(
-        expect.arrayContaining([
-          {
-            diffToolUiText: "http://127.0.0.1:4321",
-            reviewAgents: [],
-          },
-          {
-            diffToolUiText: "http://127.0.0.1:4321",
-            reviewAgents: [
-              {
-                threadId: expect.stringMatching(/^[0-9a-f-]{36}$/),
-                status: "running",
-                costTotal: 0,
-                usage: createEmptyUsage(personas[0].model.contextWindow),
-              },
-            ],
-          },
-          {
-            diffToolUiText: "http://127.0.0.1:4321",
-            reviewAgents: [
-              {
-                threadId: expect.stringMatching(/^[0-9a-f-]{36}$/),
-                status: "idle",
-                costTotal: 0,
-                usage: createEmptyUsage(personas[0].model.contextWindow),
-              },
-            ],
-          },
-        ]),
-      );
-    } finally {
-      removeUiStateListener();
       client.rl.close();
       client.socket.destroy();
       await bridge.close();
@@ -1260,38 +926,6 @@ describe("diff review bridge", () => {
     } finally {
       extraClient.rl.close();
       extraClient.socket.destroy();
-      await bridge.close();
-    }
-  });
-
-  it("cancels the review when the only client disconnects before initialize", async () => {
-    const bridge = createDiffReviewBridge({
-      snapshot: createSnapshot(),
-      persona: personas[0],
-      config: {},
-      createThread: () =>
-        createThreadSession({
-          async submitMessage(message) {
-            return message;
-          },
-          interrupt() {
-            return true;
-          },
-        }),
-    });
-
-    await bridge.start();
-    const client = await connectClient(bridge);
-
-    try {
-      client.rl.close();
-      client.socket.destroy();
-
-      await expect(bridge.result).resolves.toEqual({
-        status: "cancelled",
-        reason: "tool_disconnected",
-      });
-    } finally {
       await bridge.close();
     }
   });

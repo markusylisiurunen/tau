@@ -17,10 +17,9 @@ import type { SessionRuntimeSettings } from "../core/config/index.js";
 import type { HistoryQuery } from "../core/history/types.js";
 import type { McpManager } from "../core/mcp/manager.js";
 import { resolveAgentModel } from "../core/runtime/agent_model.js";
-import type { ChatRuntimePromptContext } from "../core/runtime/chat_runtime.js";
 import { createDefaultCoreDeps } from "../core/runtime/deps.js";
-import { composeSessionPrompts } from "../core/runtime/session_prompt_composer.js";
-import { createAutoCompactionArchiver } from "../core/session/auto_compaction_archive.js";
+import { composeAgentInstructions } from "../core/runtime/session_prompt_composer.js";
+import { Transcript } from "../core/session/transcript.js";
 import type { AgentJobRegistry, AgentJobs } from "../core/tools/agent_jobs.js";
 import { ToolCatalog } from "../core/tools/catalog.js";
 import { ToolRegistry } from "../core/tools/registry.js";
@@ -38,10 +37,12 @@ import {
   getToolResultFirstLine,
 } from "../core/utils/subagent_utils.js";
 import type { ExecutionEnvironment } from "../execution/execution_environment.js";
-import type {
-  SessionProtocolEphemeralAgentThreadUpdateEvent,
-  SessionProtocolEphemeralSubmitParams,
-  SessionProtocolEphemeralSubmitResult,
+import {
+  agentSystemPrompt,
+  type SessionProtocolEphemeralAgentThreadUpdateEvent,
+  type SessionProtocolEphemeralSubmitParams,
+  type SessionProtocolEphemeralSubmitResult,
+  type SessionProtocolPrompt,
 } from "../protocol/session_protocol.js";
 import { EphemeralThreadBusyError } from "./session_host.js";
 
@@ -61,23 +62,23 @@ type EphemeralAgentThreadUpdate = {
 };
 
 type EphemeralAgentThreadForkSource = {
+  transcript: Transcript;
   spec: AgentSpec;
   state: AgentState;
   usageBaseline: EphemeralAgentUsageSnapshot;
 };
 
 export type HostedEphemeralAgentSessionOptions = {
-  promptContext: ChatRuntimePromptContext;
+  cwd: string;
+  prompt: Pick<SessionProtocolPrompt, "shared" | "environment">;
   jobs: AgentJobRegistry;
   contextId: string;
-  sessionId: string;
-  sessionStartedAt: number;
   persona: Persona;
   config: SessionRuntimeSettings;
   executionEnvironment: ExecutionEnvironment;
   instructions: string;
   history: HistoryQuery;
-  mcp: McpManager;
+  mcp: () => McpManager;
   reasoning: ReasoningEffort;
   emitUpdate: (
     threadId: string,
@@ -97,32 +98,27 @@ export class HostedEphemeralAgentSession {
   ) {}
 
   static create(options: HostedEphemeralAgentSessionOptions): HostedEphemeralAgentSession {
-    const { promptContext } = options;
-    const composition = composeSessionPrompts({
-      persona: options.persona,
-      capabilities: ephemeralCapabilities(options.config),
-      sessionId: options.sessionId,
-      cwd: promptContext.cwd,
-      repoRoot: promptContext.repoRoot,
-      repository: promptContext.repository,
-      sessionStartedAt: new Date(options.sessionStartedAt).toISOString(),
-      platform: promptContext.platform,
-      skillsBlock: promptContext.skillsBlock,
-      projectContextBlock: promptContext.projectContextBlock,
-      mcpServers: options.mcp.listServers(),
+    const prompt = agentSystemPrompt({
+      identity: "",
+      ...options.prompt,
+      agent: composeAgentInstructions(options.persona, ephemeralCapabilities(options.config)),
     });
-    const systemPrompt = [composition.baseSystemPrompt, options.instructions].join("\n\n");
+    const systemPrompt = [prompt, options.instructions].join("\n\n");
     const spec = createAgentSpec({
       autoCompactThresholdTokens: options.persona.autoCompactThresholdTokens ?? null,
       ...resolveAgentModel(
         createEphemeralPersona(options.persona, systemPrompt, options.reasoning),
         options.config,
-        { includeModelNotice: false, deps: createDefaultCoreDeps() },
+        { deps: createDefaultCoreDeps() },
       ),
       systemPrompt,
       tools: new ToolRegistry([]),
     });
     return new HostedEphemeralAgentSession(options, spec);
+  }
+
+  get running(): boolean {
+    return this.activeThreadIds.size > 0;
   }
 
   async submitThreadMessage(
@@ -194,25 +190,26 @@ export class HostedEphemeralAgentSession {
   ): Promise<EphemeralAgentThread> {
     const jobs = this.options.jobs.create();
     const spec = forkFrom?.spec ?? this.spec;
+    const transcript = forkFrom?.transcript ?? new Transcript();
     return new EphemeralAgentThread({
-      threadId,
+      transcript,
       jobs,
       spec: {
         ...spec,
         tools: ToolCatalog.createSubagentRegistry({
           backend: this.options.executionEnvironment.getToolExecutionBackend(),
-          cwd: this.options.promptContext.cwd,
+          cwd: this.options.cwd,
           config: this.options.config,
           bashJobs: jobs.bashJobs,
           codeJobs: jobs.codeJobs,
           history: this.options.history,
+          transcript: () => transcript,
           mcp: this.options.mcp,
           notifications: new NotificationInbox(),
           capabilities: ephemeralCapabilities(this.options.config),
         }),
       },
       deps: createDefaultCoreDeps(),
-      backend: this.options.executionEnvironment.getToolExecutionBackend(),
       ...(forkFrom ? { forkFrom } : {}),
       onUpdate: (update) => this.options.emitUpdate(threadId, update),
       ...(this.options.recordUsage ? { recordUsage: this.options.recordUsage } : {}),
@@ -225,11 +222,10 @@ export class HostedEphemeralAgentSession {
 }
 
 type EphemeralAgentThreadOptions = {
-  threadId: string;
+  transcript: Transcript;
   jobs: AgentJobs;
   spec: AgentSpec;
   deps: ReturnType<typeof createDefaultCoreDeps>;
-  backend: ReturnType<ExecutionEnvironment["getToolExecutionBackend"]>;
   forkFrom?: EphemeralAgentThreadForkSource;
   onUpdate?: (update: EphemeralAgentThreadUpdate) => void;
   recordUsage?: UsageRecorder;
@@ -238,6 +234,7 @@ type EphemeralAgentThreadOptions = {
 class EphemeralAgentThread {
   private readonly jobs: AgentJobs;
   private readonly runtime: AgentRuntime;
+  private readonly transcript: Transcript;
   private readonly onUpdate?: (update: EphemeralAgentThreadUpdate) => void;
   private readonly recordUsage: UsageRecorder;
   private costTotal = 0;
@@ -247,6 +244,7 @@ class EphemeralAgentThread {
   constructor(options: EphemeralAgentThreadOptions) {
     const spec = options.spec;
     this.jobs = options.jobs;
+    this.transcript = options.transcript;
     this.onUpdate = options.onUpdate;
     this.recordUsage = options.recordUsage ?? appendUsageLogEntry;
     this.usage = options.forkFrom?.usageBaseline ?? {
@@ -260,14 +258,23 @@ class EphemeralAgentThread {
     const state = options.forkFrom
       ? {
           ...options.forkFrom.state,
-          agentId: `ephemeral-${options.threadId}-${randomUUID()}`,
+          agentId: randomUUID(),
         }
       : undefined;
     this.runtime = new AgentRuntime({
       spec,
-      eventSink: async (event) => this.handleEvent(event),
+      eventSink: async (event) => {
+        this.transcript.observeTool(event);
+        if ("revision" in event)
+          this.transcript.update(
+            this.runtime.rawHistoryEntriesSnapshot,
+            event.type === "compaction_end" && event.outcome === "compacted"
+              ? event.result.through
+              : undefined,
+          );
+        await this.handleEvent(event);
+      },
       clock: options.deps.clock,
-      archiveAutoCompaction: createAutoCompactionArchiver(options.backend),
       ...(state ? { state } : {}),
     });
     if (options.forkFrom) {
@@ -312,6 +319,7 @@ class EphemeralAgentThread {
 
   createForkSource(): EphemeralAgentThreadForkSource {
     return {
+      transcript: this.transcript.fork(),
       spec: this.runtime.spec as AgentSpec,
       state: this.runtime.snapshot(),
       usageBaseline: {

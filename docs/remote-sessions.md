@@ -59,9 +59,7 @@ Tau does not create the Sprite or prepare its repository. Project configuration 
 
 ## Disconnecting and reconnecting
 
-A client disconnecting leaves work running, and you can reattach with the same session ID. The host unloads a session from memory after the last client has left and work has finished, and keeps it saved.
-
-Shutting down `tau serve` interrupts running work and saves sessions. They come back idle after a restart, with their subagents but without pending messages. See [sessions](sessions.md).
+Disconnecting leaves work running. Reattach with the same session ID. If you shut down `tau serve`, agents reopen idle after the restart. You can still read the conversation if the execution environment is offline. See [what survives](sessions.md#what-survives).
 
 ## Several clients
 

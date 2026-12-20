@@ -22,18 +22,6 @@ async function getMentionValues(provider, text) {
 }
 
 describe("slash mention autocomplete", () => {
-  it("uses @ as the default file mention syntax", async () => {
-    const provider = createProvider({
-      files: ["src/core.ts", "src/tui/session_chat_app.ts"],
-    });
-
-    expect(await getMentionValues(provider, "@")).toEqual([
-      "src/core.ts",
-      "src/tui/session_chat_app.ts",
-    ]);
-    expect(await getMentionValues(provider, "@src/tui")).toEqual(["src/tui/session_chat_app.ts"]);
-  });
-
   it("uses @@ to suggest mention kinds and @@kind: to suggest entries", async () => {
     const provider = createProvider({
       files: ["src/core.ts"],

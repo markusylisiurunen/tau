@@ -1,6 +1,16 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
+import type {
+  SessionProtocolAgentConfig,
+  SessionProtocolAgentRun,
+  SessionProtocolAgentRunFailure,
+  SessionProtocolIdleReason,
+  SessionProtocolNativeAgentConfig,
+  SessionProtocolPendingUserMessage,
+  SessionProtocolPrompt,
+} from "../../protocol/session_protocol.js";
+import type { AgentEvent } from "../agent/events.js";
 import type { ToolCardLine, ToolCardWrap } from "../tools/presentation.js";
-import type { Persona, PersonaSettings, ReasoningEffort } from "../types.js";
+import type { ReasoningEffort } from "../types.js";
 import type { AntigravityEffort, AntigravityModel } from "./antigravity_models.js";
 import type { ClaudeCodeEffort, ClaudeCodeModel } from "./claude_code_models.js";
 
@@ -10,73 +20,9 @@ export type SubagentLaunchModel = (
   | { kind: "antigravity"; model: AntigravityModel; reasoning: AntigravityEffort }
 ) & { normalized: string };
 
-export type SubagentUsageSnapshot = {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  contextWindowUsageTokens: number;
-  contextWindow: number;
-};
-
-export type SubagentRunFailure =
-  | { kind: "interrupted"; message: string }
-  | {
-      kind: "auto-compaction-failed" | "model-subturn-limit" | "runtime-error";
-      message: string;
-    }
-  | {
-      kind: "provider-error";
-      message: string;
-      stopReason: string;
-    };
-
-type SubagentFailedRunFailure = Exclude<SubagentRunFailure, { kind: "interrupted" }>;
-type SubagentInterruptedRunFailure = Extract<SubagentRunFailure, { kind: "interrupted" }>;
-
-type SubagentRunSnapshotBase = {
-  revision: number;
-  startedAt: number;
-  interruptRequested: boolean;
-};
-
-export type SubagentRunSnapshot =
-  | (SubagentRunSnapshotBase & { status: "running" })
-  | (SubagentRunSnapshotBase & {
-      status: "succeeded";
-      finishedAt: number;
-      response: string;
-    })
-  | (SubagentRunSnapshotBase & {
-      status: "failed";
-      finishedAt: number;
-      failure: SubagentFailedRunFailure;
-    })
-  | (SubagentRunSnapshotBase & {
-      status: "interrupted";
-      finishedAt: number;
-      failure: SubagentInterruptedRunFailure;
-    });
-
-export type SubagentStateSnapshot = {
-  id: string;
-  parentId: string;
-  depth: number;
-  title: string;
-  availability: "running" | "idle";
-  model: {
-    provider: string;
-    id: string;
-    reasoning: ReasoningEffort;
-  };
-  workingDirectory: string;
-  createdAt: number;
-  originHistoryEntryId: string;
-  externalSessionId?: string;
-  run: SubagentRunSnapshot;
-  costTotal: number;
-  usage: SubagentUsageSnapshot;
-};
+export type SubagentStateSnapshot = SessionProtocolAgentRun;
+export type SubagentUsageSnapshot = SessionProtocolAgentRun["usage"];
+export type SubagentRunFailure = SessionProtocolAgentRunFailure;
 
 export type SubagentCapacitySnapshot = {
   running: number;
@@ -109,25 +55,45 @@ export type SubagentActivity =
     };
 
 export type SubagentEvent =
-  | { type: "subagent_spawned"; state: SubagentStateSnapshot }
-  | { type: "subagent_run_started"; state: SubagentStateSnapshot }
-  | { type: "subagent_updated"; state: SubagentStateSnapshot }
+  | { type: "subagent_event"; state: SubagentStateSnapshot; event: AgentEvent }
+  | { type: "subagent_usage"; state: SubagentStateSnapshot }
+  | { type: "subagent_session_bound"; state: SubagentStateSnapshot & { externalSessionId: string } }
+  | {
+      type: "subagent_spawned";
+      state: SubagentStateSnapshot;
+      config: SessionProtocolAgentConfig;
+      recordedInput?: string;
+    }
+  | {
+      type: "subagent_run_started";
+      state: SubagentStateSnapshot;
+      input?: SessionProtocolPendingUserMessage;
+      recordedInput?: string;
+    }
+  | {
+      type: "subagent_updated";
+      state: SubagentStateSnapshot;
+      input?: SessionProtocolPendingUserMessage;
+      recordedInput?: string;
+    }
   | {
       type: "subagent_activity";
       state: SubagentStateSnapshot;
       activity: SubagentActivity;
     }
-  | { type: "subagent_interrupt_requested"; state: SubagentStateSnapshot }
-  | { type: "subagent_finished"; state: SubagentStateSnapshot };
+  | { type: "subagent_unavailable"; state: SubagentStateSnapshot; reason: string }
+  | { type: "subagent_interrupt_requested"; state: SubagentStateSnapshot; cancelled: string[] }
+  | { type: "subagent_finished"; state: SubagentStateSnapshot; reason: SessionProtocolIdleReason };
 
-export type NativeSubagentConfig = {
+export type InheritedPrompt = Pick<SessionProtocolPrompt, "shared" | "environment" | "modelNotice">;
+
+export type NativeSubagentConfig = Pick<
+  SessionProtocolNativeAgentConfig,
+  "workingDirectory" | "settings" | "policy"
+> & {
   kind: "native";
-  autoCompactThresholdTokens: number;
-  systemPrompt: string;
   model: Model<Api>;
-  settings: PersonaSettings;
-  workingDirectory: string;
-};
+} & ({ base: InheritedPrompt } | { prompt: SessionProtocolPrompt });
 
 export type ClaudeCodeSubagentConfig = {
   kind: "claude-code";
@@ -148,7 +114,10 @@ export type AntigravitySubagentConfig = {
 export type SubagentRuntimeConfig =
   NativeSubagentConfig | ClaudeCodeSubagentConfig | AntigravitySubagentConfig;
 
-export type ResolveSubagentPrompt = (options: { cwd: string; persona: Persona }) => Promise<string>;
+export type ResolveSubagentPrompt = (options: {
+  cwd: string;
+  includeAgentContext: boolean;
+}) => Promise<string>;
 
 export type SubagentConversationState = {
   id: string;

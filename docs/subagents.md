@@ -6,9 +6,9 @@ An agent starts subagents only when you or active instructions ask for delegatio
 
 ## What a subagent gets
 
-A native subagent works like a main agent of the same persona in its working directory, with the same prompt, skills, and project instructions. It sees none of the parent's conversation, so the launch prompt must contain what it needs.
+A native worker inherits its parent's saved instructions and settings. With another `workingDirectory`, it gets that directory's `AGENTS.md` files and skills. It has Tau's built-in tools but no client tools.
 
-It inherits its parent's model and settings, has the same tools as every agent, and never gets client tools. With another `workingDirectory`, it uses the `AGENTS.md` files and skills of that directory.
+The worker starts with a separate conversation, so the launch prompt must contain the context it needs.
 
 ## Levels and limits
 
@@ -41,11 +41,11 @@ By default, a subagent uses its parent's model and reasoning. An agent can choos
 
 The nearest list replaces broader ones. Each entry is an exact `<provider>/<model>:<effort>` combination. Agents omit the model unless you or active instructions ask for one.
 
-A subagent without an override uses its parent's compaction threshold. With an override, it uses the persona's `subagentAutoCompactThresholdTokens` entry for that model, or the model's default.
+Each native worker compacts independently. A subagent without an override uses its parent's compaction threshold. With an override, it uses the persona's `subagentAutoCompactThresholdTokens` entry for that model, or the model's default.
 
 ## Managing subagents
 
-Agents use `@tau/agents` inside [`code`](code-mode.md), and the `wait_for_agents` tool. With the package they start, steer, interrupt, and wait for subagents and read what they said and did. They read the reference with `docs("@tau/agents")` from `@tau/core`.
+In [code mode](code-mode.md), agents use `@tau/agents` to manage workers and read their latest replies. With `@tau/transcript` they can inspect their own messages and those of their descendants, including tool calls and results from failed or interrupted turns.
 
 ```js
 import { spawn } from "@tau/agents";
@@ -55,17 +55,17 @@ const { id } = await spawn("Review the session expiry checks in src/auth.", {
 });
 ```
 
-`wait_for_agents` returns as soon as one requested subagent is idle, with its last response. A `completed` status means the turn ended normally, so the parent still has to read the answer to know whether the task succeeded.
+`wait_for_agents` returns when one requested worker is idle. It reads replies from completed turns and reports any missing or unavailable reply. `completed` means the turn ended normally, not that the task succeeded.
 
-When a subagent that the main agent started becomes idle, Tau notifies the main agent, unless the main agent turned this off because it waits for that result itself or the session was created with `notifications: false`. If the main agent is idle, it then starts a turn on its own, even with no client attached. A subagent you interrupt notifies the main agent the same way. After you interrupt the main agent, or after a main-agent turn fails, it does not start turns on its own until your next message.
+Only the main agent can wake automatically. A worker that delegates must wait for results it needs. By default, Tau notifies the main agent when one of its direct children stops, even if you interrupted that worker. This can start a turn with no client attached. The main agent can turn off notifications for a worker, and `notifications: false` disables them for the session.
 
-In the TUI, Alt+Down selects a running subagent and Ctrl+G interrupts it. Interrupting the main session does not interrupt subagents.
+If you interrupt the main agent, or its turn fails or gets blocked, automatic turns pause until you send another request. Workers keep running. You can [interrupt a worker separately](tui.md#commands).
 
 ## Lifetime
 
-Subagents are saved with their session. They keep running when clients detach, and after the host unloads the session or restarts they come back idle with their conversation, so the main agent can send a follow-up to the same ID. A restart interrupts a running subagent turn and drops its pending messages. If a subagent's model or project instructions cannot be loaded, the session does not open until that is fixed. Rewind removes subagents started by the removed messages, and it is refused while a subagent is running.
+Subagents keep running when clients detach. When Tau [reopens the session](sessions.md#what-survives), workers come back idle under the same IDs.
 
-Running subagents keep their setup after `/reload`. Subagents are recorded in [history](history.md) as child sessions.
+If Tau cannot load a native worker's model or working directory, its conversation stays readable and other agents can still run. Once the model is available again, run [`/reload`](sessions.md#reload). If the directory was missing, restore it and reopen the session.
 
 ## Claude Code subagents
 

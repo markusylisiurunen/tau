@@ -1,5 +1,10 @@
 import { StringDecoder } from "node:string_decoder";
 import type { HistoryRecordSink } from "../history/recorder.js";
+import type {
+  LocatedEntry,
+  TranscriptAnswers,
+  TranscriptRequest,
+} from "../session/transcript_query.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import { AgentRequestError, runtimeFailure } from "./errors.js";
 import type { SubagentRuntimeEvent } from "./events.js";
@@ -14,7 +19,6 @@ import type {
   SubagentRuntimeOutcome,
   SubagentRuntimeSettlement,
 } from "./runtime.js";
-import { answerTraceRequest, type TraceAnswers, type TraceRequest } from "./trace.js";
 import type { SubagentStateSnapshot } from "./types.js";
 
 const MAX_EVENT_BYTES = 8 * 1024 * 1024;
@@ -91,7 +95,7 @@ export type ExternalSubagentRuntimeOptions<
   runnerSource: () => string;
   parseEvent: (raw: unknown) => ExternalSharedEvent | TProviderEvent;
   buildRunInput: (prompt: string, sessionId: string | undefined) => unknown;
-  buildReadInput: (request: TraceRequest, sessionId: string) => unknown;
+  buildReadInput: (request: TranscriptRequest, sessionId: string) => unknown;
   isResult: (event: ExternalSharedEvent | TProviderEvent) => event is TResult;
 };
 
@@ -143,13 +147,52 @@ export abstract class ExternalSubagentRuntime<
     return this.pending.length;
   }
 
-  async readTrace<R extends TraceRequest>(
+  // Only bounded pages and individual entries cross the runner boundary. Fix the end
+  // at the first page so an active worker can't keep extending the scan.
+  private async scanTranscript(epoch = 1, signal?: AbortSignal) {
+    const entries: LocatedEntry[] = [];
+    let total: number | undefined;
+    while (true) {
+      signal?.throwIfAborted();
+      const page = await this.readTranscript(
+        { type: "read", options: { epoch, from: entries.length + 1, to: total, limit: 50 } },
+        signal,
+      );
+      total ??= page.entries[0]?.total ?? 0;
+      for (const item of page.entries) {
+        const entry =
+          "truncated" in item
+            ? await this.readTranscript({ type: "get", id: item.id }, signal)
+            : item;
+        if (entry.id !== item.id || entry.index !== entries.length + 1 || entry.epoch !== epoch)
+          throw new AgentRequestError("unavailable", "Worker transcript changed during the scan.");
+        entries.push({ ...entry, total });
+      }
+      if (!page.hasLater || !page.entries.length) break;
+    }
+    if (entries.length !== total)
+      throw new AgentRequestError("unavailable", "Incomplete worker transcript.");
+    return entries;
+  }
+
+  async readTranscript<R extends TranscriptRequest>(
     request: R,
     signal?: AbortSignal,
-  ): Promise<TraceAnswers[R["type"]]> {
-    if (!this.sessionId) return answerTraceRequest([], request);
+  ): Promise<TranscriptAnswers[R["type"]]>;
+  async readTranscript(
+    request: TranscriptRequest,
+    signal?: AbortSignal,
+  ): Promise<TranscriptAnswers[TranscriptRequest["type"]]> {
+    if (request.type === "scan") return this.scanTranscript(request.epoch, signal);
+    if (!this.sessionId)
+      throw new AgentRequestError(
+        "unavailable",
+        `${this.runtimeOptions.label} has not reported its session ID.`,
+      );
     const input = this.runtimeOptions.buildReadInput(request, this.sessionId);
-    let reply: Extract<ExternalBaseEvent, { type: "trace_answer" | "trace_error" }> | undefined;
+    let reply:
+      | Extract<ExternalBaseEvent, { type: "transcriptAnswer" | "transcriptError" }>
+      | undefined;
     let error: string | undefined;
     let buffer = "";
     const decoder = new StringDecoder("utf8");
@@ -158,7 +201,7 @@ export abstract class ExternalSubagentRuntime<
       const event = this.runtimeOptions.parseEvent(
         JSON.parse(line.slice(this.runtimeOptions.eventPrefix.length)),
       );
-      if (event.type === "trace_answer" || event.type === "trace_error") reply = event;
+      if (event.type === "transcriptAnswer" || event.type === "transcriptError") reply = event;
       else if (event.type === "error") error = event.message;
     };
     const result = await this.runtimeOptions.backend.runNodeScript(this.bootstrap, [], {
@@ -185,19 +228,22 @@ export abstract class ExternalSubagentRuntime<
             buffer = buffer.slice(newline + 1);
             newline = buffer.indexOf("\n");
           }
+          if (Buffer.byteLength(buffer) > MAX_EVENT_BYTES)
+            throw new Error(`${this.runtimeOptions.label} event exceeds the output limit`);
         } catch (cause) {
           error = cause instanceof Error ? cause.message : String(cause);
         }
       },
     });
     signal?.throwIfAborted();
-    if (error) throw new Error(error);
+    if (error) throw new AgentRequestError("unavailable", error);
     if (result.exitCode !== 0 || result.timedOut || result.aborted || !reply)
-      throw new Error(
+      throw new AgentRequestError(
+        "unavailable",
         `${this.runtimeOptions.label} conversation could not be read. ${result.stderr.slice(-2048)}`,
       );
-    if (reply.type === "trace_error") throw new AgentRequestError(reply.code, reply.message);
-    return reply.answer as TraceAnswers[R["type"]];
+    if (reply.type === "transcriptError") throw new AgentRequestError(reply.code, reply.message);
+    return reply.answer as TranscriptAnswers[TranscriptRequest["type"]];
   }
 
   private async deliverInput(message: string): Promise<boolean> {
@@ -286,12 +332,12 @@ export abstract class ExternalSubagentRuntime<
             ? {
                 status: "failed",
                 failure: {
-                  kind: "provider-error",
+                  kind: "providerError",
                   message: completion.result.response,
                   stopReason: "error",
                 },
               }
-            : { status: "succeeded", response: completion.result.response };
+            : { status: "succeeded" };
     } catch (error) {
       outcome = runtimeFailure(error);
     } finally {
@@ -417,13 +463,13 @@ export abstract class ExternalSubagentRuntime<
       case "unconsumed_input":
         if (!this.interrupted) this.pending.push({ prompt: event.message });
         return;
-      case "trace_answer":
-      case "trace_error":
+      case "transcriptAnswer":
+      case "transcriptError":
         return;
       case "session":
         if (this.sessionId !== event.id) {
-          this.sessionId = event.id;
           await this.emitRuntimeEvent({ type: "external_session", id: event.id });
+          this.sessionId = event.id;
         }
         return;
       case "history":

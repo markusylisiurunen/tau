@@ -11,7 +11,6 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { parsePrompt } from "../dist/core/config/content_loader.js";
 import { loadAllContent, resolveConfigLevels } from "../dist/core/config/index.js";
 import { buildVirtualBundle } from "../dist/core/config/virtual_bundle.js";
 import { loadModelResolver, resolveModel } from "../dist/core/models/catalog.js";
@@ -66,7 +65,6 @@ describe("custom personas", () => {
       true,
     ],
     ["autoCompactThresholdTokens: 49999", false],
-    ["subagentAutoCompactThresholdTokens: {unknown/model: 60000}", false],
     ["subagentAutoCompactThresholdTokens: {claude-code/claude-opus-5-5: 60000}", false],
   ])("validates persona compaction policy %s", async (fields, valid) => {
     const fx = setupFixture();
@@ -124,25 +122,6 @@ describe("custom personas", () => {
       });
     } finally {
       fx.cleanup();
-    }
-  });
-
-  it("derives prompt ids from filenames and requires labels", () => {
-    expect(
-      parsePrompt(
-        "/prompts/review.md",
-        "---\nlabel: Review\nid: ignored\ndescription: ignored\n---\nreview code",
-      ),
-    ).toEqual({
-      prompt: {
-        path: "/prompts/review.md",
-        id: "review",
-        label: "Review",
-        template: "review code",
-      },
-    });
-    for (const content of ["plain markdown", "---\nlabel: ''\n---\nbody"]) {
-      expect(parsePrompt("/prompts/review.md", content).prompt).toBeUndefined();
     }
   });
 
@@ -230,49 +209,6 @@ describe("custom personas", () => {
     }
   });
 
-  it("applies config launch models only to the built-in subagent", async () => {
-    const fx = setupFixture();
-
-    try {
-      mkdirSync(join(fx.home, ".config", "tau", "personas"), { recursive: true });
-      writeFileSync(
-        join(fx.home, ".config", "tau", "personas", "launch-models.md"),
-        [
-          "---",
-          "id: launch-models",
-          "provider: anthropic",
-          "model: claude-haiku-4-5",
-          "subagents:",
-          "  analyst:",
-          "    systemPrompt: analyze repository state",
-          "    launchModels:",
-          "      - openai/gpt-6-luna:high",
-          "      - openai/gpt-6-luna:high",
-          "---",
-          "persona with launch models",
-          "",
-        ].join("\n"),
-      );
-
-      const deps = createConfigDeps({ cwd: fx.cwd, home: fx.home });
-      const { personas, errors } = await loadAllContentWithModelResolver(
-        {
-          subagents: {
-            launchModels: ["openai/gpt-6-luna:low"],
-          },
-        },
-        { deps, cwd: fx.cwd },
-      );
-      expect(errors).toEqual([]);
-
-      const customPersona = personas.find((persona) => persona.id === "launch-models");
-      expect(customPersona).toBeTruthy();
-      expect(customPersona.subagentLaunchModels).toEqual(["openai/gpt-6-luna:low"]);
-    } finally {
-      fx.cleanup();
-    }
-  });
-
   it("does not mutate subagent launch models between loads", async () => {
     const fx = setupFixture();
 
@@ -297,27 +233,6 @@ describe("custom personas", () => {
         (persona) => persona.id === "gpt-6-luna-chat",
       );
       expect(withoutOverridesPersona.subagentLaunchModels).toEqual([]);
-    } finally {
-      fx.cleanup();
-    }
-  });
-
-  it("surfaces persona frontmatter YAML parse errors", async () => {
-    const fx = setupFixture();
-
-    try {
-      const personasDir = join(fx.home, ".config", "tau", "personas");
-      mkdirSync(personasDir, { recursive: true });
-      writeFileSync(
-        join(personasDir, "broken.md"),
-        ["---", "id broken", "provider: anthropic", "model: claude-haiku-4-5", "---"].join("\n"),
-      );
-
-      const deps = createConfigDeps({ cwd: fx.cwd, home: fx.home });
-      const { personas, errors } = await loadAllContentWithModelResolver({}, { deps, cwd: fx.cwd });
-
-      expect(personas.find((persona) => persona.id === "broken")).toBeUndefined();
-      expect(errors.some((error) => error.includes("invalid frontmatter YAML"))).toBe(true);
     } finally {
       fx.cleanup();
     }

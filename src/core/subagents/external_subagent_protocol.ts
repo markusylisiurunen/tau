@@ -1,5 +1,6 @@
+import type { JsonValue } from "@earendil-works/pi-ai";
 import { z } from "zod";
-import type { TraceRequest } from "./trace.js";
+import type { TranscriptRequest } from "../session/transcript_query.js";
 
 export const externalTokenCountSchema = z.number().finite().nonnegative();
 
@@ -11,6 +12,8 @@ export const externalTokenUsageSchema = z.object({
 });
 
 export type ExternalTokenUsage = z.infer<typeof externalTokenUsageSchema>;
+
+const externalJson: z.ZodType<JsonValue> = z.json();
 
 export const externalHistoryEventSchema = z.discriminatedUnion("type", [
   z.object({
@@ -29,14 +32,14 @@ export const externalHistoryEventSchema = z.discriminatedUnion("type", [
     callId: z.string(),
     sourceId: z.string(),
     name: z.string(),
-    arguments: z.json(),
+    arguments: externalJson,
   }),
   z
     .object({
       type: z.literal("toolResult"),
       callId: z.string(),
       sourceId: z.string(),
-      result: z.json(),
+      result: externalJson,
       outcome: z.enum(["succeeded", "failed", "blocked", "cancelled"]),
     })
     .strict(),
@@ -49,8 +52,8 @@ export const externalBaseEventSchemas = [
   z.object({ type: z.literal("history"), event: externalHistoryEventSchema }),
   z.object({ type: z.literal("control"), path: z.string().min(1) }),
   z.object({ type: z.literal("unconsumed_input"), message: z.string() }),
-  z.object({ type: z.literal("trace_answer"), answer: z.json().optional() }),
-  z.object({ type: z.literal("trace_error"), code: z.string(), message: z.string().max(8192) }),
+  z.object({ type: z.literal("transcriptAnswer"), answer: externalJson.optional() }),
+  z.object({ type: z.literal("transcriptError"), code: z.string(), message: z.string().max(8192) }),
   z.object({ type: z.literal("assistant"), text: z.string().max(8192) }),
   z.object({
     type: z.literal("tool"),
@@ -80,8 +83,7 @@ export function createExternalReadInputSchema<TSessionId extends z.ZodType<strin
   return z.object({
     cwd: z.string(),
     sessionId,
-    // A TraceRequest, which the trace functions validate as they answer it.
-    request: z.custom<TraceRequest>((value) => typeof value === "object" && value !== null),
+    request: z.custom<TranscriptRequest>((value) => typeof value === "object" && value !== null),
   });
 }
 

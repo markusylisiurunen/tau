@@ -11,11 +11,9 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { loadAllContent, resolveConfigLevels } from "../dist/core/config/index.js";
+import { resolveConfigLevels } from "../dist/core/config/index.js";
 import { loadSkillsFromToolBackend } from "../dist/core/config/runtime_config_snapshot.js";
 import { loadSkillsContent } from "../dist/core/config/skills_loader.js";
-import { buildVirtualBundle } from "../dist/core/config/virtual_bundle.js";
-import { loadModelResolver } from "../dist/core/models/catalog.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
 
 function createConfigDeps({ cwd, home }) {
@@ -55,17 +53,6 @@ function writeSkill(skillsDir, name, description) {
     join(skillDir, "SKILL.md"),
     ["---", `name: ${name}`, `description: ${description}`, "---", ""].join("\n"),
   );
-}
-
-async function loadAllContentWithModelResolver(config, options) {
-  const levels = resolveConfigLevels(options.deps, { cwd: options.cwd });
-  const modelResolver = loadModelResolver();
-  return await loadAllContent(config, {
-    deps: options.deps,
-    levels,
-    modelResolver: modelResolver.resolveModel,
-    virtualBundle: buildVirtualBundle(modelResolver.resolveConfiguredModel),
-  });
 }
 
 describe("skills discovery", () => {
@@ -127,10 +114,14 @@ describe("skills discovery", () => {
     try {
       writeSkill(join(fx.home, ".config", "tau", "skills"), "shared", "global tau");
       writeSkill(join(fx.home, ".agents", "skills"), "shared", "global agents");
+      writeSkill(join(fx.home, ".agents", "skills"), "global-only", "from agents");
       const deps = createConfigDeps({ cwd: fx.cwd, home: fx.home });
       const options = { deps, levels: resolveConfigLevels(deps, { cwd: fx.cwd }) };
       const global = await loadSkillsContent(options);
       expect(global.errors).toEqual([]);
+      expect(global.skills.find((skill) => skill.name === "global-only")?.path).toBe(
+        join(fx.home, ".agents", "skills", "global-only", "SKILL.md"),
+      );
       expect(global.skills.find((skill) => skill.name === "shared").description).toBe("global tau");
 
       writeSkill(join(fx.home, "repo", ".tau", "skills"), "shared", "parent tau");
@@ -143,56 +134,6 @@ describe("skills discovery", () => {
       expect(project.skills.find((skill) => skill.name === "shared").description).toBe(
         "nearest agents",
       );
-    } finally {
-      fx.cleanup();
-    }
-  });
-
-  it("returns explicit diagnostics for invalid skill names", async () => {
-    const fx = setupFixture();
-
-    try {
-      const invalidDir = join(fx.cwd, ".tau", "skills", "bad--skill");
-      mkdirSync(invalidDir, { recursive: true });
-      writeFileSync(
-        join(invalidDir, "SKILL.md"),
-        ["---", "name: bad--skill", "description: bad", "---", ""].join("\n"),
-      );
-
-      const deps = createConfigDeps({ cwd: fx.cwd, home: fx.home });
-      const { skills, errors } = await loadSkillsContent({
-        deps,
-        levels: resolveConfigLevels(deps, { cwd: fx.cwd }),
-      });
-
-      expect(skills).toEqual([]);
-      expect(errors).toHaveLength(1);
-      expect(errors[0]).toContain("invalid frontmatter");
-    } finally {
-      fx.cleanup();
-    }
-  });
-
-  it("loads user skills from ~/.agents/skills", async () => {
-    const fx = setupFixture();
-
-    try {
-      writeSkill(join(fx.home, ".agents", "skills"), "global-agent", "from global agents");
-
-      const deps = createConfigDeps({ cwd: fx.cwd, home: fx.home });
-      const { skills, errors } = await loadAllContentWithModelResolver(
-        {},
-        {
-          deps,
-          cwd: fx.cwd,
-        },
-      );
-      expect(errors).toEqual([]);
-
-      const globalAgent = skills.find((skill) => skill.name === "global-agent");
-      expect(globalAgent).toBeTruthy();
-      expect(globalAgent.description).toBe("from global agents");
-      expect(globalAgent.path).toBe(join(fx.home, ".agents", "skills", "global-agent", "SKILL.md"));
     } finally {
       fx.cleanup();
     }

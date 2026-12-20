@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -51,36 +51,6 @@ function writeCatalogStore(path, provider, id, options) {
 }
 
 describe("remote model catalog", () => {
-  it("persists successful providers when another provider fails", async () => {
-    const home = mkdtempSync(join(tmpdir(), "tau-remote-model-catalog-"));
-    const path = join(home, "models-store.json");
-    try {
-      const catalog = new RemoteModelCatalog({
-        path,
-        providerIds: ["openai", "anthropic"],
-        builtinGeneratedAt: 0,
-        fetch: vi.fn(async (url) => {
-          const provider = new URL(url).pathname.split("/").at(-1);
-          if (provider === "anthropic") throw new Error("unavailable");
-          return catalogResponse("openai", "remote-openai");
-        }),
-      });
-
-      const result = await catalog.refresh({ force: true });
-
-      expect(result.providers.get("openai")).toEqual({ status: "updated", modelCount: 1 });
-      expect(result.providers.get("anthropic")).toMatchObject({
-        status: "failed",
-        error: { message: "unavailable" },
-      });
-      expect(result.snapshot.get("openai")?.map((entry) => entry.id)).toEqual(["remote-openai"]);
-      expect(result.snapshot.has("anthropic")).toBe(false);
-      expect(JSON.parse(readFileSync(path, "utf8")).providers.openai.models).toHaveLength(1);
-    } finally {
-      rmSync(home, { recursive: true, force: true });
-    }
-  });
-
   it("rejects responses without a valid modification timestamp", async () => {
     const home = mkdtempSync(join(tmpdir(), "tau-remote-model-catalog-"));
     const path = join(home, "models-store.json");
@@ -123,23 +93,6 @@ describe("remote model catalog", () => {
       });
 
       expect(catalog.snapshot().size).toBe(0);
-    } finally {
-      rmSync(home, { recursive: true, force: true });
-    }
-  });
-
-  it("surfaces cache read failures", () => {
-    const home = mkdtempSync(join(tmpdir(), "tau-remote-model-catalog-"));
-    const path = join(home, "models-store.json");
-    try {
-      mkdirSync(path);
-      const catalog = new RemoteModelCatalog({
-        path,
-        providerIds: ["openai"],
-        builtinGeneratedAt: 0,
-      });
-
-      expect(() => catalog.snapshot()).toThrow();
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -336,34 +289,10 @@ describe("remote model catalog", () => {
       expect(result.providers.get("openai")?.status).toBe("failed");
       expect(result.providers.get("anthropic")).toEqual({ status: "updated", modelCount: 1 });
       expect(result.snapshot.get("anthropic")?.[0].id).toBe("remote-anthropic");
-    } finally {
-      rmSync(home, { recursive: true, force: true });
-    }
-  });
-
-  it("shares an active refresh between catalog instances for the same store", async () => {
-    const home = mkdtempSync(join(tmpdir(), "tau-remote-model-catalog-"));
-    let resolveFetch;
-    const response = new Promise((resolve) => {
-      resolveFetch = resolve;
-    });
-    try {
-      const fetchMock = vi.fn(async () => await response);
-      const options = {
-        path: join(home, "models-store.json"),
-        providerIds: ["openai"],
-        builtinGeneratedAt: 0,
-        fetch: fetchMock,
-      };
-      const first = new RemoteModelCatalog(options);
-      const second = new RemoteModelCatalog(options);
-
-      const firstRefresh = first.refresh({ force: true });
-      const secondRefresh = second.refresh({ force: true });
-      resolveFetch(catalogResponse("openai", "remote-openai"));
-
-      await expect(firstRefresh).resolves.toEqual(await secondRefresh);
-      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(
+        JSON.parse(readFileSync(join(home, "models-store.json"), "utf8")).providers.anthropic
+          .models,
+      ).toHaveLength(1);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

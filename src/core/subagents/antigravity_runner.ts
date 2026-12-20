@@ -14,20 +14,21 @@ import {
 import {
   type AccumulatedToolCall,
   acpTextFromContent,
-  createReplayTraceBuilder,
+  createAcpTranscript,
   ToolCallAccumulator,
-} from "./antigravity_acp_trace.js";
+} from "./antigravity_acp_transcript.js";
 import {
   type AntigravityEvent,
   type AntigravityInput,
   antigravityInputSchema,
   antigravityReadInputSchema,
 } from "./antigravity_protocol.js";
-import { AgentRequestError } from "./errors.js";
 import { externalWorkerSystemPromptAppend } from "./external_subagent_protocol.js";
-import { answerTraceRequest, boundedHistoryText, boundedHistoryValue } from "./trace.js";
-
-export { antigravityTraceItems } from "./antigravity_acp_trace.js";
+import {
+  boundedHistoryText,
+  EXTERNAL_CONTENT_TOO_LARGE,
+  externalTranscriptAnswer,
+} from "./external_transcript.js";
 
 function asNonNegativeNumber(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
@@ -144,8 +145,11 @@ export async function runAntigravity(
         type: "toolCall",
         callId: call.callId,
         sourceId: call.callId,
-        name: call.name,
-        arguments: boundedHistoryValue(call.argumentsValue),
+        name: call.name ?? "tool",
+        arguments:
+          call.argumentsValue === undefined
+            ? { unavailable: EXTERNAL_CONTENT_TOO_LARGE }
+            : call.argumentsValue,
       },
     });
   };
@@ -178,7 +182,12 @@ export async function runAntigravity(
           outcome: failed ? "failed" : "succeeded",
         },
       });
-      emit({ type: "tool", name: call.name, subject: call.subject, failed });
+      emit({
+        type: "tool",
+        name: call.name?.slice(0, 256) ?? "tool",
+        subject: call.subject,
+        failed,
+      });
       toolCalls.releasePayload(call.callId);
     }
   };
@@ -206,7 +215,7 @@ export async function runAntigravity(
       const messageId =
         typeof update.messageId === "string" && update.messageId
           ? update.messageId
-          : (currentAssistant?.id ?? `assistant-${randomUUID()}`);
+          : (currentAssistant?.id ?? randomUUID());
       if (currentAssistant && currentAssistant.id !== messageId) flushAssistant();
       if (!currentAssistant) currentAssistant = { id: messageId, text };
       else currentAssistant.text += text;
@@ -413,18 +422,15 @@ export async function runAntigravity(
   }
 }
 
-/** Answers a trace request by replaying the saved Antigravity session via ACP session/load. */
+/** ACP replays the saved conversation as updates during session/load. */
 export async function readAntigravityConversation(
   raw: unknown,
   emit: (event: AntigravityEvent) => void,
 ): Promise<void> {
   const input = antigravityReadInputSchema.parse(raw);
   const client = new AcpClient(input.cwd);
-  const replyOnly = input.request.type === "reply";
-  const builder = createReplayTraceBuilder({ replyOnly });
-  client.setUpdateHandler((update) => {
-    builder.push(update);
-  });
+  const transcript = createAcpTranscript(input.request.type === "reply");
+  client.setUpdateHandler(transcript.push);
   try {
     await client.call("initialize", { protocolVersion: 1, clientCapabilities: {} });
     try {
@@ -438,17 +444,7 @@ export async function readAntigravityConversation(
         `Antigravity session ${input.sessionId} could not be loaded: ${formatAcpError(error).message}`,
       );
     }
-    const items = builder.finish();
-    let answer: unknown;
-    try {
-      answer = answerTraceRequest(items, input.request);
-    } catch (error) {
-      if (!(error instanceof AgentRequestError)) throw error;
-      emit({ type: "trace_error", code: error.code, message: error.message.slice(0, 8192) });
-      return;
-    }
-    type Answer = Extract<AntigravityEvent, { type: "trace_answer" }>["answer"];
-    emit({ type: "trace_answer", ...(answer === undefined ? {} : { answer: answer as Answer }) });
+    emit(externalTranscriptAnswer(transcript.entries, input.request));
   } finally {
     await client.close();
   }

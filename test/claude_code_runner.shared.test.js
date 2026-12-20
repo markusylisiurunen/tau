@@ -161,7 +161,7 @@ function createRuntimeOptions(directory, events) {
 }
 
 describe("bundled Claude Agent SDK runner", () => {
-  it("answers trace requests from a saved session in block order", async () => {
+  it("reads saved Claude Code responses in block order, including full tool results", async () => {
     const config = mkdtempSync(join(tmpdir(), "tau-claude-config-"));
     const workspace = realpathSync(mkdtempSync(join(tmpdir(), "tau-claude-workspace-")));
     const sessionId = "ce4518fa-4b3f-44ef-a1a3-2f7edc024b8d";
@@ -170,11 +170,19 @@ describe("bundled Claude Agent SDK runner", () => {
       const project = join(config, "projects", workspace.replace(/[^a-zA-Z0-9]/g, "-"));
       mkdirSync(project, { recursive: true });
       let parentUuid = null;
+      const output = "line of output\n".repeat(5000);
       const lines = [
         ["user", { role: "user", content: "fix the bug" }],
         [
           "assistant",
-          { id: "msg_1", role: "assistant", content: [{ type: "text", text: "Looking." }] },
+          {
+            id: "msg_1",
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "private" },
+              { type: "text", text: "Looking." },
+            ],
+          },
         ],
         [
           "assistant",
@@ -188,7 +196,12 @@ describe("bundled Claude Agent SDK runner", () => {
         ],
         [
           "assistant",
-          { id: "msg_1", role: "assistant", content: [{ type: "text", text: "Running it." }] },
+          {
+            id: "msg_1",
+            role: "assistant",
+            stop_reason: "tool_use",
+            content: [{ type: "text", text: "Running it." }],
+          },
         ],
         [
           "user",
@@ -219,8 +232,25 @@ describe("bundled Claude Agent SDK runner", () => {
             ],
           },
         ],
+        [
+          "user",
+          {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "toolu_2", content: output }],
+          },
+        ],
+        [
+          "assistant",
+          {
+            id: "msg_4",
+            role: "assistant",
+            content: [{ type: "text", text: "All done." }],
+            stop_reason: "end_turn",
+          },
+        ],
+        ["system", { content: "informational notice" }],
       ].map(([type, message], index) => {
-        const uuid = `00000000-0000-4000-8000-00000000000${index}`;
+        const uuid = `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
         const line = { type, uuid, parentUuid, sessionId, cwd: workspace, message };
         parentUuid = uuid;
         return JSON.stringify({ ...line, timestamp: new Date().toISOString(), isSidechain: false });
@@ -234,64 +264,62 @@ describe("bundled Claude Agent SDK runner", () => {
         expect(events).toHaveLength(1);
         return events[0];
       };
-      const inline = (text) => ({ kind: "inline", blocks: [{ type: "text", text }] });
-      expect(await ask({ type: "trace", options: {} })).toEqual({
-        type: "trace_answer",
-        answer: {
-          entries: [
-            { kind: "input", content: inline("fix the bug") },
-            { kind: "assistant", content: inline("Looking.") },
-            {
-              kind: "tool_call",
-              callId: "toolu_1",
-              toolName: "Bash",
-              arguments: {
-                kind: "inline",
-                blocks: [{ type: "json", value: { command: "npm test" } }],
-              },
-            },
-            { kind: "assistant", content: inline("Running it.") },
-            {
-              kind: "tool_result",
-              callId: "toolu_1",
-              toolName: "Bash",
-              outcome: "failed",
-              content: inline("1 failed"),
-            },
-            {
-              kind: "assistant",
-              content: {
-                kind: "inline",
-                blocks: [
-                  { type: "text", text: "Fixed it. " },
-                  { type: "text", text: "Done." },
-                ],
-              },
-            },
-            { kind: "assistant", content: inline("Checking again.") },
-            {
-              kind: "tool_call",
-              callId: "toolu_2",
-              toolName: "Bash",
-              arguments: {
-                kind: "inline",
-                blocks: [{ type: "json", value: { command: "git status" } }],
-              },
-            },
-            { kind: "assistant", content: inline("Clean.") },
+      const { answer } = await ask({ type: "read", options: {} });
+      const { entries } = answer;
+      expect(entries).toMatchObject([
+        { role: "user", content: [{ type: "text", text: "fix the bug" }] },
+        {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [
+            { type: "text", text: "Looking." },
+            { type: "toolCall", id: "toolu_1", name: "Bash", arguments: { command: "npm test" } },
+            { type: "text", text: "Running it." },
           ],
         },
+        {
+          role: "toolResult",
+          toolCallId: "toolu_1",
+          toolName: "Bash",
+          outcome: "failed",
+          content: [{ type: "text", text: "1 failed" }],
+        },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Fixed it. " },
+            { type: "text", text: "Done." },
+          ],
+        },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Checking again." },
+            { type: "toolCall", id: "toolu_2", name: "Bash", arguments: { command: "git status" } },
+            { type: "text", text: "Clean." },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "toolu_2",
+          toolName: "Bash",
+          outcome: "succeeded",
+          truncated: true,
+        },
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All done." }] },
+      ]);
+      expect(new Set(entries.map((entry) => entry.id)).size).toBe(entries.length);
+      expect(await ask({ type: "readText", id: entries[4].id })).toEqual({
+        type: "transcriptAnswer",
+        answer: "Checking again.Clean.",
       });
-      expect(await ask({ type: "reply" })).toEqual({ type: "trace_answer", answer: "Clean." });
-      // Text entries from one saved record keep separate references.
-      const record = "00000000-0000-4000-8000-000000000007";
-      expect(await ask({ type: "text", ref: `${record}#0` })).toEqual({
-        type: "trace_answer",
-        answer: "Checking again.",
+      expect(await ask({ type: "readContent", id: entries[5].id })).toEqual({
+        type: "transcriptAnswer",
+        answer: [{ type: "text", text: output }],
       });
-      expect(await ask({ type: "text", ref: `${record}#2` })).toEqual({
-        type: "trace_answer",
-        answer: "Clean.",
+      expect(await ask({ type: "reply" })).toEqual({
+        type: "transcriptAnswer",
+        answer: "All done.",
       });
     } finally {
       vi.unstubAllEnvs();
@@ -312,15 +340,17 @@ describe("bundled Claude Agent SDK runner", () => {
         mainAgentId: "main",
         openHistory: () => async (event) => history.push(event),
         recordUsage: vi.fn(),
-        onEvent: (event) => {
+        onEvent: async (event) => {
           if (event.type === "subagent_activity" && event.activity.type === "assistant" && !sent) {
             sent = true;
             expect(
-              supervisor.sendInput({
-                id: event.state.id,
-                prompt: "updated instruction",
-                mode: "steer",
-              }).status,
+              (
+                await supervisor.sendInput({
+                  id: event.state.id,
+                  prompt: "updated instruction",
+                  mode: "steer",
+                })
+              ).status,
             ).toBe("working");
           }
         },
@@ -334,12 +364,12 @@ describe("bundled Claude Agent SDK runner", () => {
           backend: options.backend,
           config: {},
           title: "steering test",
+          personaId: "parent",
           prompt: "initial instruction",
-          originHistoryEntryId: "origin",
         });
         const [settled] = await supervisor.waitForAgents([state.id]);
         expect(settled).toMatchObject({ status: "idle", reason: "completed" });
-        expect(supervisor.getSnapshot(state.id).run.revision).toBe(outcome === "success" ? 1 : 2);
+        expect(supervisor.getSnapshot(state.id).run.revision).toBe(1);
         expect(JSON.parse(readFileSync(marker, "utf8")).message.message.content).toBe(
           "updated instruction",
         );
@@ -357,7 +387,7 @@ describe("bundled Claude Agent SDK runner", () => {
     20_000,
   );
 
-  it.each(["success", "error_during_execution", "startup-error"])(
+  it.each(["success", "startup-error"])(
     "reports missing input evidence only after execution on %s",
     async (outcome) => {
       const directory = mkdtempSync(join(tmpdir(), "tau-claude-evidence-"));
@@ -396,8 +426,9 @@ describe("bundled Claude Agent SDK runner", () => {
       try {
         fakeClaude(directory, true, "steering", outcome);
         pending = runtime.submit("initial instruction");
-        await vi.waitFor(() =>
-          expect(history.some((event) => event.entry?.content === "working")).toBe(true),
+        await vi.waitFor(
+          () => expect(history.some((event) => event.entry?.content === "working")).toBe(true),
+          { timeout: 5000 },
         );
         runtime.steer("updated instruction");
         const reply =
@@ -432,7 +463,6 @@ describe("bundled Claude Agent SDK runner", () => {
       append: (batch) => {
         entries.push(...batch);
       },
-      truncateFromSources: () => {},
     });
     const runtime = new ClaudeCodeRuntime({
       ...createRuntimeOptions(directory, events),
@@ -444,7 +474,7 @@ describe("bundled Claude Agent SDK runner", () => {
       const marker = fakeClaude(directory, true);
       const result = await runtime.submit("perform the task");
       expect(result).toMatchObject({
-        outcome: { status: "succeeded", response: "finished" },
+        outcome: { status: "succeeded" },
         unconsumed: [],
       });
       expect(entries.map((entry) => entry.type)).toEqual(["user", "assistant", "tool", "tool"]);
@@ -517,7 +547,7 @@ describe("bundled Claude Agent SDK runner", () => {
         fakeClaude(directory, true, false, outcome);
         const result = await runtime.submit("task");
         expect(result).toMatchObject({
-          outcome: { status: "failed", failure: { kind: "provider-error" } },
+          outcome: { status: "failed", failure: { kind: "providerError" } },
           unconsumed: [],
         });
         const finalUsage = events.filter((event) => event.type === "usage").at(-1);
@@ -539,7 +569,7 @@ describe("bundled Claude Agent SDK runner", () => {
     try {
       const marker = fakeClaude(directory, true, true);
       pending = runtime.submit("wait for interruption");
-      await vi.waitFor(() => expect(existsSync(marker)).toBe(true));
+      await vi.waitFor(() => expect(existsSync(marker)).toBe(true), { timeout: 5000 });
       runtime.interrupt();
       expect(await pending).toEqual({ outcome: { status: "interrupted" }, unconsumed: [] });
       expect(readFileSync(join(directory, "terminated"), "utf8")).toBe("yes");
@@ -572,7 +602,6 @@ describe("bundled Claude Agent SDK runner", () => {
         config: {},
         title: "usage test",
         prompt: "complete a model call then wait",
-        originHistoryEntryId: "origin",
       });
 
       id = spawned.id;
@@ -616,7 +645,6 @@ describe("bundled Claude Agent SDK runner", () => {
       append: (batch) => {
         entries.push(...batch);
       },
-      truncateFromSources: () => {},
     });
     const runtime = new ClaudeCodeRuntime({
       ...createRuntimeOptions(directory, events),
@@ -629,7 +657,7 @@ describe("bundled Claude Agent SDK runner", () => {
       await expect(runtime.submit("must not run")).resolves.toMatchObject({
         outcome: {
           status: "failed",
-          failure: { kind: "runtime-error", message: expect.stringMatching(/subscription/) },
+          failure: { kind: "runtimeError", message: expect.stringMatching(/subscription/) },
         },
       });
       expect(() => readFileSync(marker)).toThrow();

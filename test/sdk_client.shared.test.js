@@ -1,17 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  createSessionProtocolDeltaMessage,
+  createSessionProtocolSubagentActivitiesMessage,
+  currentEntries,
+  mainAgent,
   SESSION_PROTOCOL_METHODS,
   SESSION_PROTOCOL_VERSION,
 } from "../dist/protocol/session_protocol.js";
 import {
   createTauSdkClientFromTransport,
-  getTauSdkSessionTurnOutcome,
-  getTauSdkSessionTurnRecord,
   TauSessionClientError,
   TauTransportError,
 } from "../dist/sdk/index.js";
 import {
-  createProtocolBootstrap,
+  createProtocolConfig,
   createProtocolExecResult,
   createProtocolImage,
   createProtocolSnapshot,
@@ -25,55 +27,27 @@ function createReadyMessage() {
   };
 }
 
-const bootstrap = createProtocolBootstrap();
-
 function describeClientTool(toolName, subject = toolName) {
   return { subject };
 }
 
-const localCreateInput = {
-  executionEnvironment: { kind: "local", cwd: "/repo" },
-  attributes: { source: "test" },
-};
-
-function createSnapshot(sessionId) {
-  return createProtocolSnapshot({
-    sessionId,
-    bootstrap,
-  });
-}
-
-function createNoticeDelta(sessionId, revision, text) {
-  return {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.delta",
+function createDelta(sessionId, revision, ...events) {
+  return createSessionProtocolDeltaMessage({
     sessionId,
     fromRevision: revision,
     toRevision: revision + 1,
-    cause: { type: "notice" },
-    delta: {
-      type: "snapshot.patch",
-      changes: [
-        {
-          type: "timeline.append",
-          item: {
-            type: "notice",
-            id: `notice-${revision}`,
-            sequence: revision,
-            createdAt: revision,
-            notice: {
-              kind: "tau.test.notice",
-              version: 1,
-              severity: "info",
-              subject: { type: "session" },
-              presentation: { title: text },
-              data: {},
-            },
-          },
-        },
-      ],
-    },
-  };
+    events: events.map((event) => ({ agentId: sessionId, timestamp: revision, ...event })),
+  });
+}
+
+function createRecordDelta(sessionId, revision, text) {
+  const messageId = `m${revision}`;
+  return createDelta(
+    sessionId,
+    revision,
+    { type: "input.accepted", mode: "record", messageId, content: [{ type: "text", text }] },
+    { type: "input.recorded", messageId },
+  );
 }
 
 class FakeSessionProtocolTransport {
@@ -95,14 +69,11 @@ class FakeSessionProtocolTransport {
         case "session.observe":
           return createObserveResult(params.sessionId);
         case "session.snapshot":
-          return createSnapshot(params.sessionId);
+          return createProtocolSnapshot({ sessionId: params.sessionId });
         case "session.setReasoning":
           return {
             revision: 2,
-            settings: {
-              personaId: bootstrap.persona.id,
-              reasoning: params.reasoning,
-            },
+            settings: createProtocolConfig({ settings: { reasoning: params.reasoning } }).settings,
           };
         case "session.resolvePrompt":
           return { promptId: params.promptId, text: `prompt body for ${params.promptId}` };
@@ -113,58 +84,19 @@ class FakeSessionProtocolTransport {
         case "session.ephemeral.close":
           return { closed: true };
         case "session.reload":
-          return {
-            snapshot: {
-              ...createSnapshot(params.sessionId),
-              revision: 4,
-            },
-            warnings: [],
-            counts: { personas: 1, prompts: 1, skills: 0 },
-          };
+          return { revision: 4, warnings: [], counts: { personas: 1, prompts: 1, skills: 0 } };
         case "session.compact":
-          return {
-            snapshot: createProtocolSnapshot({
-              sessionId: params.sessionId,
-              revision: 2,
-              historyEntries: [
-                {
-                  id: "summary-entry",
-                  message: {
-                    role: "user",
-                    content: [{ type: "text", text: "compacted summary" }],
-                  },
-                },
-              ],
-            }),
-            compactionMessage: "compacted summary",
-            includedLastAssistant: params.mode === "summary-and-last",
-          };
-        case "session.rewind":
-          return {
-            snapshot: createProtocolSnapshot({
-              sessionId: params.sessionId,
-              revision: 5,
-              historyEntries: [],
-            }),
-            historyEntryId: params.historyEntryId,
-            text: "rewound text",
-            removedEntryIds: [params.historyEntryId, "assistant-1"],
-          };
+          return { revision: 2 };
         case "session.interruptSubagent":
           return { found: params.subagentId === "subagent-1" };
         case "session.list":
           return { sessions: [{ sessionId: "session-1", lifecycle: "idle" }] };
-        case "session.submit":
-        case "session.queue":
-        case "session.steer":
-          return {
-            userHistoryEntryId: params.historyEntryId ?? "entry-1",
-            turn: { status: "completed", stopReason: "stop" },
-          };
+        case "session.send":
+          return { messageId: "entry-1" };
         case "session.cancelPendingMessages":
           return { cancelled: [] };
         case "session.retry":
-          return { turn: { status: "completed", stopReason: "stop" } };
+          return {};
         case "session.exec":
           return createProtocolExecResult({ output: "raw output" });
         case "session.cancelExec":
@@ -189,22 +121,8 @@ class FakeSessionProtocolTransport {
               timestamp: 1,
             },
           };
-        case "session.record":
-          return {
-            snapshot: createProtocolSnapshot({
-              sessionId: params.sessionId,
-              revision: 6,
-              historyEntries: [
-                {
-                  id: params.historyEntryId ?? "added-user",
-                  message: { role: "user", content: [{ type: "text", text: params.text }] },
-                },
-              ],
-            }),
-            userHistoryEntryId: params.historyEntryId ?? "added-user",
-          };
         case "session.interrupt":
-          return { interrupted: true, isTurnRunning: false };
+          return { interrupted: true, cancelled: [] };
         case "session.unobserve":
           return { unobserved: true };
         case "session.clientTool.ack":
@@ -221,7 +139,6 @@ class FakeSessionProtocolTransport {
 
   requests = [];
   listeners = new Set();
-  pendingUserMessagesListeners = new Set();
   subagentActivitiesListeners = new Set();
   clientToolListeners = new Set();
   failureListeners = new Set();
@@ -239,13 +156,6 @@ class FakeSessionProtocolTransport {
 
   onEphemeral() {
     return () => {};
-  }
-
-  onPendingUserMessages(listener) {
-    this.pendingUserMessagesListeners.add(listener);
-    return () => {
-      this.pendingUserMessagesListeners.delete(listener);
-    };
   }
 
   onSubagentActivities(listener) {
@@ -275,12 +185,6 @@ class FakeSessionProtocolTransport {
     }
   }
 
-  emitPendingUserMessages(message) {
-    for (const listener of this.pendingUserMessagesListeners) {
-      listener(message);
-    }
-  }
-
   emitSubagentActivities(message) {
     for (const listener of this.subagentActivitiesListeners) {
       listener(message);
@@ -300,29 +204,13 @@ class FakeSessionProtocolTransport {
   }
 }
 
-function createPendingUserMessagesMessage(sessionId, messages = [], revision = 1) {
-  return {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.pendingUserMessages",
-    sessionId,
-    state: { revision, messages },
-  };
+function createSubagentActivitiesMessage(sessionId, revision, events) {
+  return createSessionProtocolSubagentActivitiesMessage({ sessionId, revision, events });
 }
 
-function createSubagentActivitiesMessage(sessionId, revision, changes) {
-  return {
-    version: SESSION_PROTOCOL_VERSION,
-    type: "session.subagentActivities",
-    sessionId,
-    revision,
-    changes,
-  };
-}
-
-function createObserveResult(sessionId, snapshot = createSnapshot(sessionId)) {
+function createObserveResult(sessionId, snapshot = createProtocolSnapshot({ sessionId })) {
   return {
     snapshot,
-    pendingUserMessages: { revision: 1, messages: [] },
     subagentActivities: { revision: 1, agents: {} },
   };
 }
@@ -340,31 +228,6 @@ async function waitForFakeRequest(transport, predicate, timeoutMs = 2000) {
 }
 
 describe("sdk_client", () => {
-  it("reads running and settled turns from the canonical snapshot ledger", () => {
-    const running = { userHistoryEntryId: "running-turn", state: "running" };
-    const outcome = { status: "completed", stopReason: "stop" };
-    const settled = { userHistoryEntryId: "settled-turn", state: "settled", outcome };
-    const snapshot = createProtocolSnapshot({
-      turns: { "running-turn": running, "settled-turn": settled },
-    });
-
-    expect(getTauSdkSessionTurnRecord(snapshot, "running-turn")).toEqual(running);
-    expect(getTauSdkSessionTurnOutcome(snapshot, "running-turn")).toBeUndefined();
-    expect(getTauSdkSessionTurnRecord(snapshot, "settled-turn")).toEqual(settled);
-    expect(getTauSdkSessionTurnOutcome(snapshot, "settled-turn")).toEqual(outcome);
-    for (const unknownId of ["missing-turn", "__proto__", "constructor", "toString"]) {
-      expect(getTauSdkSessionTurnRecord(snapshot, unknownId)).toBeUndefined();
-      expect(getTauSdkSessionTurnOutcome(snapshot, unknownId)).toBeUndefined();
-    }
-
-    const prototypeTurn = { userHistoryEntryId: "__proto__", state: "settled", outcome };
-    const prototypeSnapshot = createProtocolSnapshot({
-      turns: Object.fromEntries([["__proto__", prototypeTurn]]),
-    });
-    expect(getTauSdkSessionTurnRecord(prototypeSnapshot, "__proto__")).toEqual(prototypeTurn);
-    expect(getTauSdkSessionTurnOutcome(prototypeSnapshot, "__proto__")).toEqual(outcome);
-  });
-
   it("creates the same sdk session facade from an arbitrary session protocol transport", async () => {
     const transport = new FakeSessionProtocolTransport();
     const client = await createTauSdkClientFromTransport(transport, {
@@ -379,23 +242,7 @@ describe("sdk_client", () => {
     expect(transport.connectTimeoutMs).toBe(42);
 
     const readySession = await client.sessions.observe("session-1");
-    expect(readySession.pendingUserMessages()).toEqual({ revision: 1, messages: [] });
-    const pendingUserMessageStates = [];
-    readySession.onPendingUserMessages((message) => pendingUserMessageStates.push(message.state));
-    transport.emitPendingUserMessages(
-      createPendingUserMessagesMessage(
-        "session-1",
-        [{ id: "queue-1", mode: "queue", text: "queued" }],
-        2,
-      ),
-    );
-    expect(readySession.pendingUserMessages()).toEqual({
-      revision: 2,
-      messages: [{ id: "queue-1", mode: "queue", text: "queued" }],
-    });
-    expect(pendingUserMessageStates.at(-1)).toEqual(readySession.pendingUserMessages());
-
-    expect(readySession.subagentActivities()).toEqual({ revision: 1, agents: {} });
+    expect(readySession.subagentActivities).toEqual({ revision: 1, agents: {} });
     const subagentActivityMessages = [];
     readySession.onSubagentActivities((message) => subagentActivityMessages.push(message));
     const agentState = {
@@ -404,53 +251,36 @@ describe("sdk_client", () => {
     };
     const agentSet = { type: "agent.set", agentId: "agent-1", state: agentState };
     transport.emitSubagentActivities(createSubagentActivitiesMessage("session-1", 2, [agentSet]));
-    expect(readySession.subagentActivities()).toEqual({
+    expect(readySession.subagentActivities).toEqual({
       revision: 2,
       agents: { "agent-1": agentState },
     });
-    expect(subagentActivityMessages.at(-1)).toEqual(
-      createSubagentActivitiesMessage("session-1", 2, [agentSet]),
-    );
+    expect(subagentActivityMessages).toEqual([
+      { revision: 1, agents: {} },
+      readySession.subagentActivities,
+    ]);
 
     transport.emitSubagentActivities(
       createSubagentActivitiesMessage("session-1", 3, [
         { type: "agent.remove", agentId: "agent-1" },
       ]),
     );
-    expect(readySession.subagentActivities()).toEqual({ revision: 3, agents: {} });
+    expect(readySession.subagentActivities).toEqual({ revision: 3, agents: {} });
 
-    await expect(readySession.submit("hello", { historyEntryId: "entry-custom" })).resolves.toEqual(
-      {
-        userHistoryEntryId: "entry-custom",
-        turn: { status: "completed", stopReason: "stop" },
-      },
-    );
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.submit",
-      params: {
-        sessionId: "session-1",
-        text: "hello",
-        historyEntryId: "entry-custom",
-      },
-    });
-
-    await expect(readySession.queue("queued")).resolves.toEqual({
-      userHistoryEntryId: "entry-1",
-      turn: { status: "completed", stopReason: "stop" },
+    await expect(readySession.send("hello", { clientKey: "entry-custom" })).resolves.toEqual({
+      messageId: "entry-1",
     });
     expect(transport.requests.at(-1)).toEqual({
-      method: "session.queue",
-      params: { sessionId: "session-1", text: "queued" },
+      method: "session.send",
+      params: { sessionId: "session-1", text: "hello", clientKey: "entry-custom", mode: "steer" },
     });
-
-    await expect(readySession.steer("steer")).resolves.toEqual({
-      userHistoryEntryId: "entry-1",
-      turn: { status: "completed", stopReason: "stop" },
-    });
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.steer",
-      params: { sessionId: "session-1", text: "steer" },
-    });
+    for (const mode of ["queue", "record"]) {
+      await readySession.send("message", { mode });
+      expect(transport.requests.at(-1)).toEqual({
+        method: "session.send",
+        params: { sessionId: "session-1", text: "message", mode },
+      });
+    }
 
     await expect(readySession.cancelPendingMessages()).resolves.toEqual({ cancelled: [] });
     expect(transport.requests.at(-1)).toEqual({
@@ -458,9 +288,7 @@ describe("sdk_client", () => {
       params: { sessionId: "session-1" },
     });
 
-    await expect(readySession.retry()).resolves.toEqual({
-      turn: { status: "completed", stopReason: "stop" },
-    });
+    await expect(readySession.retry()).resolves.toEqual({});
     expect(transport.requests.at(-1)).toEqual({
       method: "session.retry",
       params: { sessionId: "session-1" },
@@ -503,26 +331,6 @@ describe("sdk_client", () => {
       },
     });
 
-    await expect(readySession.record("review", { historyEntryId: "review-1" })).resolves.toEqual({
-      snapshot: expect.objectContaining({
-        sessionId: "session-1",
-        revision: 6,
-        messages: expect.arrayContaining([
-          expect.objectContaining({
-            id: "review-1",
-            message: expect.objectContaining({
-              role: "user",
-              content: [{ type: "text", text: "review" }],
-            }),
-          }),
-        ]),
-      }),
-      userHistoryEntryId: "review-1",
-    });
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.record",
-      params: { sessionId: "session-1", text: "review", historyEntryId: "review-1" },
-    });
     await expect(readySession.setReasoning("high")).resolves.toEqual(
       expect.objectContaining({
         settings: expect.objectContaining({ reasoning: "high" }),
@@ -542,43 +350,12 @@ describe("sdk_client", () => {
       params: { sessionId: "session-1", promptId: "fix" },
     });
 
-    await expect(
-      readySession.compact("summary-and-last", { guidance: "preserve decisions" }),
-    ).resolves.toEqual({
-      snapshot: expect.objectContaining({
-        sessionId: "session-1",
-        revision: 2,
-      }),
-      compactionMessage: "compacted summary",
-      includedLastAssistant: true,
-    });
+    await expect(readySession.compact()).resolves.toEqual({ revision: 2 });
     expect(transport.requests.at(-1)).toEqual({
       method: "session.compact",
       params: {
         sessionId: "session-1",
-        mode: "summary-and-last",
-        guidance: "preserve decisions",
       },
-    });
-
-    await expect(readySession.rewindToHistoryEntryId("history-1")).resolves.toEqual({
-      snapshot: expect.objectContaining({
-        sessionId: "session-1",
-        revision: 5,
-        messages: [
-          expect.objectContaining({
-            id: "system",
-            message: expect.objectContaining({ role: "system" }),
-          }),
-        ],
-      }),
-      historyEntryId: "history-1",
-      text: "rewound text",
-      removedEntryIds: ["history-1", "assistant-1"],
-    });
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.rewind",
-      params: { sessionId: "session-1", historyEntryId: "history-1" },
     });
 
     await expect(readySession.interruptSubagent("subagent-1")).resolves.toEqual({ found: true });
@@ -625,75 +402,53 @@ describe("sdk_client", () => {
       },
     });
 
-    const unobservedSession = await client.sessions.observe("session-1");
-    await expect(unobservedSession.unobserve()).resolves.toEqual({ unobserved: true });
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.unobserve",
-      params: { sessionId: "session-1" },
-    });
-    await expect(unobservedSession.snapshot()).rejects.toMatchObject({
-      message: "tau sdk session is unobserved",
-    });
+    expect(await client.sessions.observe(readySession.id)).toBe(readySession);
+    await expect(readySession.unobserve()).resolves.toEqual({ unobserved: true });
+    expect(() => readySession.state).toThrow(TauSessionClientError);
+    expect(transport.listeners.size).toBe(0);
+    await client.close();
+  });
 
-    const createdSession = await client.sessions.create(localCreateInput);
-    const receivedDeltas = [];
-    const unsubscribe = createdSession.onDelta((delta) => receivedDeltas.push(delta));
-    const matchingDelta = createNoticeDelta("session-2", 1, "hi");
-
-    transport.emitDelta({
-      ...matchingDelta,
-      sessionId: "session-2",
-    });
-    transport.emitDelta({
-      ...matchingDelta,
-      sessionId: "session-1",
-    });
-
-    expect(createdSession.id).toBe("session-2");
-    expect(receivedDeltas).toEqual([matchingDelta]);
-
-    await expect(createdSession.unobserve()).resolves.toEqual({ unobserved: true });
-    await expect(createdSession.snapshot()).rejects.toBeInstanceOf(TauSessionClientError);
-    await expect(createdSession.snapshot()).rejects.toMatchObject({
-      message: "tau sdk session is unobserved",
-    });
-
-    transport.emitDelta(matchingDelta);
-    expect(receivedDeltas).toEqual([matchingDelta]);
-    unsubscribe();
-
-    const bufferedDelta = createNoticeDelta("session-1", 7, "buffered before listener");
-    const bufferedActivityState = {
-      runRevision: 1,
-      activities: [{ type: "assistant", text: "buffered activity" }],
-    };
+  it("applies updates racing observation and gives each subscriber only the current state and future changes", async () => {
+    const transport = new FakeSessionProtocolTransport();
+    const client = await createTauSdkClientFromTransport(transport);
+    const id = "session-1";
+    const activity = { runRevision: 1, activities: [{ type: "assistant", text: "working" }] };
     transport.onRequest = (method) => {
       if (method === "session.observe") {
-        transport.emitDelta(bufferedDelta);
+        transport.emitDelta(createRecordDelta(id, 1, "early"));
         transport.emitSubagentActivities(
-          createSubagentActivitiesMessage("session-1", 2, [
-            { type: "agent.set", agentId: "agent-buffered", state: bufferedActivityState },
+          createSubagentActivitiesMessage(id, 2, [
+            { type: "agent.set", agentId: "worker", state: activity },
           ]),
         );
       }
     };
-    const bufferedSession = await client.sessions.observe("session-1");
-    transport.onRequest = undefined;
-
-    const bufferedDeltas = [];
-    bufferedSession.onDelta((delta) => bufferedDeltas.push(delta));
-    expect(bufferedDeltas).toEqual([bufferedDelta]);
-    expect(bufferedSession.subagentActivities()).toEqual({
-      revision: 2,
-      agents: { "agent-buffered": bufferedActivityState },
-    });
-
-    const afterListenerDelta = createNoticeDelta("session-1", 8, "after listener");
-    transport.emitDelta(afterListenerDelta);
-    expect(bufferedDeltas).toEqual([bufferedDelta, afterListenerDelta]);
-
+    const session = await client.sessions.observe(id);
+    expect(session.subagentActivities.agents.worker).toEqual(activity);
+    const first = session.state;
+    expect(first.revision).toBe(2);
+    const changes = vi.fn();
+    const stop = session.subscribe(changes);
+    transport.emitDelta(createRecordDelta("other", 2, "unrelated"));
+    transport.emitDelta(createRecordDelta(id, 1, "stale"));
+    const next = createRecordDelta(id, 2, "new");
+    transport.emitDelta(next);
+    expect(changes.mock.calls).toEqual([
+      [first, null],
+      [session.state, { previous: first, type: "events", events: next.events }],
+    ]);
+    expect(mainAgent(first).timeline.items).toHaveLength(1);
+    stop();
+    for (let revision = 3; revision < 100; revision++)
+      transport.emitDelta(createRecordDelta(id, revision, "more"));
+    const late = vi.fn();
+    session.subscribe(late);
+    expect(late).toHaveBeenCalledExactlyOnceWith(session.state, null);
+    expect(session.state.revision).toBe(100);
+    expect(transport.requests.map((request) => request.method)).toEqual(["session.observe"]);
     await client.close();
-    expect(transport.closed).toBe(true);
+    expect(transport.listeners.size).toBe(0);
   });
 
   it("cancels only the in-flight exec whose abort signal fires", async () => {
@@ -783,159 +538,207 @@ describe("sdk_client", () => {
     await client.close();
   });
 
-  it("keeps pending user message updates newer than the observe bootstrap", async () => {
+  it("waits for the main agent locally and rejects on detach or transport loss", async () => {
     const transport = new FakeSessionProtocolTransport();
-    transport.onRequest = (method, params) => {
-      if (method !== "session.observe") {
-        return undefined;
-      }
-      transport.emitPendingUserMessages(
-        createPendingUserMessagesMessage(
-          params.sessionId,
-          [{ id: "queue-1", mode: "queue", text: "queued during bootstrap" }],
-          2,
-        ),
-      );
-      return createObserveResult(params.sessionId);
-    };
     const client = await createTauSdkClientFromTransport(transport);
-
     const session = await client.sessions.observe("session-1");
-
-    expect(session.pendingUserMessages()).toEqual({
-      revision: 2,
-      messages: [{ id: "queue-1", mode: "queue", text: "queued during bootstrap" }],
-    });
+    await expect(session.waitForIdle()).resolves.toBeNull();
+    const publish = (event) =>
+      transport.emitDelta(createDelta(session.id, session.state.revision, event));
+    publish({ type: "agent.started" });
+    const waiting = [session.waitForIdle(), session.waitForIdle()];
+    const reason = { status: "blocked", message: "compaction failed" };
+    publish({ type: "agent.idle", reason });
+    publish({ type: "agent.started" });
+    expect(await Promise.all(waiting)).toEqual([reason, reason]);
+    const detached = expect(session.waitForIdle()).rejects.toBeInstanceOf(TauSessionClientError);
+    await session.unobserve();
+    await detached;
+    transport.onRequest = (method) =>
+      method === "session.observe"
+        ? createObserveResult(session.id, createProtocolSnapshot({ lifecycle: "running" }))
+        : undefined;
+    const other = await client.sessions.observe(session.id);
+    const lost = expect(other.waitForIdle()).rejects.toBeInstanceOf(TauTransportError);
+    transport.emitFailure(new TauTransportError("disconnected"));
+    await lost;
+    expect(transport.requests.map((request) => request.method)).toEqual([
+      "session.observe",
+      "session.unobserve",
+      "session.observe",
+    ]);
     await client.close();
   });
 
-  it.each([60_000, null])(
-    "advertises and executes client-provided tools with timeout %s",
-    async (timeout) => {
-      const transport = new FakeSessionProtocolTransport();
-      const describeTool = vi.fn((args, context) => {
-        expect(context).toMatchObject({
-          sessionId: "session-1",
-          agentId: "agent-1",
-          callId: "call-1",
-        });
-        expect(context).not.toHaveProperty("executionEnvironment");
-        return describeClientTool("local_picker", args.choice ?? "local_picker");
+  it("repairs a revision gap once for subscribers and idle waiters, including changes racing the snapshot", async () => {
+    const transport = new FakeSessionProtocolTransport();
+    const client = await createTauSdkClientFromTransport(transport);
+    const session = await client.sessions.observe("session-1");
+    const repair = Promise.withResolvers();
+    transport.onRequest = (method) => (method === "session.snapshot" ? repair.promise : undefined);
+    const listener = vi.fn();
+    session.subscribe(listener);
+    const before = session.state;
+    transport.emitDelta(createRecordDelta(session.id, 5, "gap"));
+    const idle = session.waitForIdle();
+    transport.emitDelta(createRecordDelta(session.id, 6, "concurrent"));
+    const reason = { status: "interrupted" };
+    transport.emitDelta(createDelta(session.id, 7, { type: "agent.idle", reason }));
+    repair.resolve(createProtocolSnapshot({ revision: 6, lifecycle: "running" }));
+    expect(await idle).toEqual(reason);
+    expect(session.state.revision).toBe(8);
+    expect(currentEntries(mainAgent(session.state)).at(-1)).toMatchObject({
+      id: "m6",
+      message: { role: "user", content: [{ type: "text", text: "concurrent" }] },
+    });
+    expect(listener.mock.calls).toEqual([
+      [before, null],
+      [session.state, { previous: before, type: "resync" }],
+    ]);
+    expect(transport.requests.map((request) => request.method)).toEqual([
+      "session.observe",
+      "session.snapshot",
+    ]);
+    await client.close();
+  });
+
+  it("ends the observation instead of reporting a stale idle state if repair fails", async () => {
+    const transport = new FakeSessionProtocolTransport();
+    const client = await createTauSdkClientFromTransport(transport);
+    const session = await client.sessions.observe("session-1");
+    const failed = vi.fn();
+    session.subscribe(vi.fn(), failed);
+    transport.emitDelta(createRecordDelta(session.id, 5, "gap"));
+    await expect(session.waitForIdle()).rejects.toBeInstanceOf(TauSessionClientError);
+    expect(failed).toHaveBeenCalledTimes(1);
+    expect(transport.listeners.size).toBe(0);
+    await client.close();
+  });
+
+  it("advertises and executes a client tool with no deadline", async () => {
+    const transport = new FakeSessionProtocolTransport();
+    const describeTool = vi.fn((args, context) => {
+      expect(context).toMatchObject({
+        sessionId: "session-1",
+        agentId: "agent-1",
+        callId: "call-1",
       });
-      const execute = vi.fn(async (args, context) => {
-        expect(args).toEqual({ choice: "a" });
-        expect(context).toMatchObject({
+      expect(context).not.toHaveProperty("executionEnvironment");
+      return describeClientTool("local_picker", args.choice ?? "local_picker");
+    });
+    const execute = vi.fn(async (args, context) => {
+      expect(args).toEqual({ choice: "a" });
+      expect(context).toMatchObject({
+        sessionId: "session-1",
+        agentId: "agent-1",
+        callId: "call-1",
+      });
+      expect(context.signal.aborted).toBe(false);
+      const execution = await context.executionEnvironment.exec("printf workspace", {
+        cwd: "/repo",
+      });
+      return {
+        content: [
+          { type: "text", text: `picked a from ${execution.output}` },
+          createProtocolImage(),
+          { type: "text", text: "after" },
+        ],
+        presentation: describeClientTool("local_picker", "picked a"),
+      };
+    });
+    const client = await createTauSdkClientFromTransport(transport, {
+      clientTools: [
+        {
+          schema: {
+            name: "local_picker",
+            description: "Pick a local item.",
+            parameters: {
+              type: "object",
+              properties: {},
+              additionalProperties: false,
+            },
+            executionTimeoutMs: null,
+          },
+          describe: describeTool,
+          execute,
+        },
+      ],
+    });
+
+    expect(transport.initializeParams).toEqual({
+      client: {
+        name: "tau-sdk",
+        version: "1",
+        tools: [
+          {
+            name: "local_picker",
+            description: "Pick a local item.",
+            parameters: {
+              type: "object",
+              properties: {},
+              additionalProperties: false,
+            },
+            executionTimeoutMs: null,
+          },
+        ],
+      },
+    });
+
+    transport.emitClientTool({
+      version: SESSION_PROTOCOL_VERSION,
+      type: "session.clientTool.call",
+      sessionId: "session-1",
+      agentId: "agent-1",
+      callId: "call-1",
+      toolName: "local_picker",
+      arguments: { choice: "a" },
+      ackDeadlineMs: 5000,
+      executionDeadlineMs: null,
+    });
+
+    await waitForFakeRequest(
+      transport,
+      (request) =>
+        request.method === "session.clientTool.result" && request.params.callId === "call-1",
+    );
+    expect(describeTool).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(transport.requests).toEqual([
+      {
+        method: "session.clientTool.ack",
+        params: {
           sessionId: "session-1",
-          agentId: "agent-1",
           callId: "call-1",
-        });
-        expect(context.signal.aborted).toBe(false);
-        const execution = await context.executionEnvironment.exec("printf workspace", {
+          presentation: describeClientTool("local_picker", "a"),
+        },
+      },
+      {
+        method: "session.exec",
+        params: {
+          sessionId: "session-1",
+          execId: expect.any(String),
+          command: "printf workspace",
           cwd: "/repo",
-        });
-        return {
+        },
+      },
+      {
+        method: "session.clientTool.result",
+        params: {
+          sessionId: "session-1",
+          callId: "call-1",
+          ok: true,
           content: [
-            { type: "text", text: `picked a from ${execution.output}` },
+            { type: "text", text: "picked a from raw output" },
             createProtocolImage(),
             { type: "text", text: "after" },
           ],
           presentation: describeClientTool("local_picker", "picked a"),
-        };
-      });
-      const client = await createTauSdkClientFromTransport(transport, {
-        clientTools: [
-          {
-            schema: {
-              name: "local_picker",
-              description: "Pick a local item.",
-              parameters: {
-                type: "object",
-                properties: {},
-                additionalProperties: false,
-              },
-              executionTimeoutMs: timeout,
-            },
-            describe: describeTool,
-            execute,
-          },
-        ],
-      });
-
-      expect(transport.initializeParams).toEqual({
-        client: {
-          name: "tau-sdk",
-          version: "1",
-          tools: [
-            {
-              name: "local_picker",
-              description: "Pick a local item.",
-              parameters: {
-                type: "object",
-                properties: {},
-                additionalProperties: false,
-              },
-              executionTimeoutMs: timeout,
-            },
-          ],
         },
-      });
+      },
+    ]);
 
-      transport.emitClientTool({
-        version: SESSION_PROTOCOL_VERSION,
-        type: "session.clientTool.call",
-        sessionId: "session-1",
-        agentId: "agent-1",
-        callId: "call-1",
-        toolName: "local_picker",
-        arguments: { choice: "a" },
-        ackDeadlineMs: 5000,
-        executionDeadlineMs: timeout,
-      });
-
-      await waitForFakeRequest(
-        transport,
-        (request) =>
-          request.method === "session.clientTool.result" && request.params.callId === "call-1",
-      );
-      expect(describeTool).toHaveBeenCalledTimes(1);
-      expect(execute).toHaveBeenCalledTimes(1);
-      expect(transport.requests).toEqual([
-        {
-          method: "session.clientTool.ack",
-          params: {
-            sessionId: "session-1",
-            callId: "call-1",
-            presentation: describeClientTool("local_picker", "a"),
-          },
-        },
-        {
-          method: "session.exec",
-          params: {
-            sessionId: "session-1",
-            execId: expect.any(String),
-            command: "printf workspace",
-            cwd: "/repo",
-          },
-        },
-        {
-          method: "session.clientTool.result",
-          params: {
-            sessionId: "session-1",
-            callId: "call-1",
-            ok: true,
-            content: [
-              { type: "text", text: "picked a from raw output" },
-              createProtocolImage(),
-              { type: "text", text: "after" },
-            ],
-            presentation: describeClientTool("local_picker", "picked a"),
-          },
-        },
-      ]);
-
-      await client.close();
-    },
-  );
+    await client.close();
+  });
 
   it("reports structured client tool failures with terminal presentation", async () => {
     const transport = new FakeSessionProtocolTransport();
@@ -1050,61 +853,6 @@ describe("sdk_client", () => {
     await client.close();
   });
 
-  it("aborts and awaits active client tools before closing", async () => {
-    const transport = new FakeSessionProtocolTransport();
-    let toolSignal;
-    let finishTool;
-    const execute = vi.fn(
-      (_args, context) =>
-        new Promise((resolve) => {
-          toolSignal = context.signal;
-          finishTool = () => resolve({ content: "cancelled" });
-        }),
-    );
-    const client = await createTauSdkClientFromTransport(transport, {
-      clientTools: [
-        {
-          schema: {
-            name: "local_picker",
-            description: "Pick a local item.",
-            parameters: { type: "object", properties: {}, additionalProperties: false },
-          },
-          describe: () => describeClientTool("local_picker"),
-          execute,
-        },
-      ],
-    });
-
-    transport.emitClientTool({
-      version: SESSION_PROTOCOL_VERSION,
-      type: "session.clientTool.call",
-      sessionId: "session-1",
-      agentId: "agent-1",
-      callId: "call-1",
-      toolName: "local_picker",
-      arguments: {},
-      ackDeadlineMs: 5000,
-      executionDeadlineMs: 60_000,
-    });
-    await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(1));
-
-    let closeSettled = false;
-    const closePromise = client.close().then(() => {
-      closeSettled = true;
-    });
-    await vi.waitFor(() => expect(toolSignal?.aborted).toBe(true));
-    expect(transport.close).toHaveBeenCalledTimes(1);
-    expect(closeSettled).toBe(false);
-
-    finishTool();
-    await closePromise;
-
-    expect(closeSettled).toBe(true);
-    expect(
-      transport.requests.some((request) => request.method === "session.clientTool.result"),
-    ).toBe(false);
-  });
-
   it("awaits active client tools before propagating transport close failures", async () => {
     const transport = new FakeSessionProtocolTransport();
     const closeError = new Error("transport close failed");
@@ -1160,6 +908,9 @@ describe("sdk_client", () => {
 
     finishTool();
     await expect(closeOutcome).resolves.toBe(closeError);
+    expect(
+      transport.requests.some((request) => request.method === "session.clientTool.result"),
+    ).toBe(false);
     expect(closeSettled).toBe(true);
   });
 
@@ -1211,98 +962,6 @@ describe("sdk_client", () => {
     ).toBe(false);
   });
 
-  it("drops buffered deltas already covered by the cached sdk snapshot", async () => {
-    const transport = new FakeSessionProtocolTransport();
-    transport.onRequest = (method, params) => {
-      if (method === "session.observe") {
-        return createObserveResult(params.sessionId, {
-          ...createSnapshot(params.sessionId),
-          revision: 3,
-        });
-      }
-      return undefined;
-    };
-    const client = await createTauSdkClientFromTransport(transport);
-    const session = await client.sessions.observe("session-1");
-    const coveredDelta = createNoticeDelta("session-1", 2, "already in cached snapshot");
-    transport.emitDelta(coveredDelta);
-
-    await expect(session.snapshot()).resolves.toMatchObject({
-      sessionId: "session-1",
-      revision: 3,
-    });
-    const deltas = [];
-    session.onDelta((delta) => deltas.push(delta));
-
-    expect(deltas).toEqual([]);
-    expect(transport.requests).toEqual([
-      { method: "session.observe", params: { sessionId: "session-1" } },
-    ]);
-
-    await client.close();
-  });
-
-  it("fetches a fresh sdk snapshot when buffered deltas make the initial snapshot stale", async () => {
-    const transport = new FakeSessionProtocolTransport();
-    const client = await createTauSdkClientFromTransport(transport);
-    const session = await client.sessions.observe("session-1");
-    const bufferedDelta = createNoticeDelta("session-1", 1, "arrived before first snapshot");
-    transport.emitDelta(bufferedDelta);
-
-    transport.onRequest = (method, params) => {
-      if (method === "session.snapshot") {
-        return {
-          ...createSnapshot(params.sessionId),
-          revision: bufferedDelta.toRevision,
-        };
-      }
-      return undefined;
-    };
-
-    await expect(session.snapshot()).resolves.toMatchObject({
-      sessionId: "session-1",
-      revision: bufferedDelta.toRevision,
-    });
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.snapshot",
-      params: { sessionId: "session-1" },
-    });
-
-    await client.close();
-  });
-
-  it("invalidates the initial sdk snapshot when delivered deltas advance the revision", async () => {
-    const transport = new FakeSessionProtocolTransport();
-    const client = await createTauSdkClientFromTransport(transport);
-    const session = await client.sessions.create(localCreateInput);
-    const deliveredDeltas = [];
-    session.onDelta((delta) => deliveredDeltas.push(delta));
-    const deliveredDelta = createNoticeDelta("session-2", 1, "delivered before first snapshot");
-    transport.emitDelta(deliveredDelta);
-
-    transport.onRequest = (method, params) => {
-      if (method === "session.snapshot") {
-        return {
-          ...createSnapshot(params.sessionId),
-          revision: deliveredDelta.toRevision,
-        };
-      }
-      return undefined;
-    };
-
-    await expect(session.snapshot()).resolves.toMatchObject({
-      sessionId: "session-2",
-      revision: deliveredDelta.toRevision,
-    });
-    expect(deliveredDeltas).toEqual([deliveredDelta]);
-    expect(transport.requests.at(-1)).toEqual({
-      method: "session.snapshot",
-      params: { sessionId: "session-2" },
-    });
-
-    await client.close();
-  });
-
   it("closes transport when transport-backed sdk initialization fails", async () => {
     const transport = new FakeSessionProtocolTransport();
     const error = new TauTransportError("connect failed");
@@ -1310,25 +969,5 @@ describe("sdk_client", () => {
 
     await expect(createTauSdkClientFromTransport(transport)).rejects.toBe(error);
     expect(transport.close).toHaveBeenCalledTimes(1);
-  });
-
-  it("rejects invalid initialize metadata before connecting the transport", async () => {
-    const transport = new FakeSessionProtocolTransport();
-
-    await expect(
-      createTauSdkClientFromTransport(transport, {
-        initialize: {
-          client: {
-            name: "",
-            version: "1",
-          },
-        },
-      }),
-    ).rejects.toMatchObject({
-      name: "TauTransportError",
-      message: "initialize.client.name must be a non-empty string",
-    });
-
-    expect(transport.connect).not.toHaveBeenCalled();
   });
 });

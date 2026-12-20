@@ -1,16 +1,16 @@
+import { agentSystemPrompt, type SessionProtocolPrompt } from "../../protocol/session_protocol.js";
 import { type AgentCapabilities, formatCapabilitiesForPrompt } from "../agent/capabilities.js";
 import type { McpServerSummary } from "../mcp/manager.js";
 import { formatSubagentsForPrompt } from "../subagents/registry.js";
 import type { Persona } from "../types.js";
 import {
-  buildBaseSystemPrompt,
   buildEnvironmentTag,
   buildMcpServersBlock,
-} from "../utils/context.js";
+  TAU_HARNESS_PROMPT,
+} from "../utils/context_builder.js";
 import { formatModelPromptNotes } from "./model_prompt_notes.js";
 
-type PromptSourceArgs = {
-  persona: Persona;
+type EnvironmentArgs = {
   sessionId?: string;
   cwd: string;
   repoRoot?: string;
@@ -22,56 +22,58 @@ type PromptSourceArgs = {
   mcpServers: readonly McpServerSummary[];
 };
 
-export type ComposeSessionPromptsArgs = PromptSourceArgs & {
-  /** The capabilities of the agent the base prompt is for. Workers describe their own. */
+export type ComposeSessionPromptsArgs = EnvironmentArgs & {
+  persona: Persona;
   capabilities: AgentCapabilities;
+  modelNotice?: string;
 };
 
-export type SessionPromptComposition = {
-  environmentTag: string;
-  baseSystemPrompt: string;
-  subagentSystemPrompt: string;
-};
-
-function promptContext(args: PromptSourceArgs) {
-  const environmentTag = buildEnvironmentTag({
-    sessionId: args.sessionId,
-    cwd: args.cwd,
-    repoRoot: args.repoRoot,
-    repository: args.repository,
-    sessionStartedAt: args.sessionStartedAt,
-    platform: args.platform,
-  });
-
-  return {
-    personaSystemPrompt: args.persona.systemPrompt,
-    skillsBlock: args.skillsBlock,
-    mcpServersBlock: buildMcpServersBlock(args.mcpServers),
-    projectContextBlock: args.projectContextBlock,
-    environmentTag,
-  };
+function sections(...parts: (string | undefined)[]): string {
+  return parts
+    .map((part) => part?.trim())
+    .filter(Boolean)
+    .join("\n\n");
 }
 
-/** The shared prompt a native worker builds on, without the main agent's own sections. */
-export function composeSubagentSystemPrompt(args: PromptSourceArgs): string {
-  return buildBaseSystemPrompt(promptContext(args));
+export function composeEnvironment(args: EnvironmentArgs): string {
+  return sections(
+    args.skillsBlock,
+    buildMcpServersBlock(args.mcpServers),
+    buildEnvironmentTag(args),
+    args.projectContextBlock,
+  );
+}
+
+export function composeAgentInstructions(
+  persona: Persona,
+  capabilities: AgentCapabilities,
+): string {
+  return sections(
+    capabilities.delegation.available ? formatSubagentsForPrompt(persona) : undefined,
+    formatCapabilitiesForPrompt(capabilities),
+    formatModelPromptNotes(persona.model),
+  );
+}
+
+export type SessionPromptComposition = {
+  prompt: SessionProtocolPrompt;
+  baseSystemPrompt: string;
+};
+
+export function composeMainPrompt(
+  args: Pick<ComposeSessionPromptsArgs, "persona" | "capabilities" | "modelNotice">,
+  environment: string,
+): SessionProtocolPrompt {
+  return {
+    identity: "",
+    shared: sections(args.persona.systemPrompt, TAU_HARNESS_PROMPT),
+    environment,
+    agent: composeAgentInstructions(args.persona, args.capabilities),
+    ...(args.modelNotice && { modelNotice: args.modelNotice }),
+  };
 }
 
 export function composeSessionPrompts(args: ComposeSessionPromptsArgs): SessionPromptComposition {
-  const context = promptContext(args);
-  const baseSystemPrompt = buildBaseSystemPrompt({
-    ...context,
-    subagentsBlock: args.capabilities.delegation.available
-      ? formatSubagentsForPrompt(args.persona)
-      : undefined,
-    capabilitiesBlock: formatCapabilitiesForPrompt(args.capabilities),
-    modelNotes: formatModelPromptNotes(args.persona.model),
-  });
-
-  return {
-    environmentTag: context.environmentTag,
-    baseSystemPrompt,
-    // A subagent may run on another model, so it adds the notes for its own model itself.
-    subagentSystemPrompt: buildBaseSystemPrompt(context),
-  };
+  const prompt = composeMainPrompt(args, composeEnvironment(args));
+  return { prompt, baseSystemPrompt: agentSystemPrompt(prompt) };
 }

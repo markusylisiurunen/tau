@@ -10,14 +10,14 @@ This is the manual for the Tau version it ships with, for people and agents who 
 ## Use Tau
 
 - [TUI](tui.md): the commands and keys worth knowing.
-- [Sessions](sessions.md): turns, compaction, rewind, reload, recovery, and usage.
+- [Sessions](sessions.md): input, compaction, reload, recovery, and usage.
 - [Troubleshooting](troubleshooting.md): how to find out why something does not apply.
 
 ## Set up the agent
 
 - [Configuration](configuration.md): `config.json` fields, levels, and when changes apply.
 - [Models and credentials](models-and-credentials.md): API keys, Codex accounts, and the model catalog.
-- [Personas](personas.md): model, prompt, reasoning, and tools.
+- [Personas](personas.md): model, instructions, and reasoning.
 - [Instructions and skills](instructions-and-skills.md): `AGENTS.md`, prompt templates, and skills.
 
 ## Extend what the agent can do

@@ -1,40 +1,9 @@
 import type {
-  SessionProtocolClientToolMessage,
-  SessionProtocolDeltaMessage,
-  SessionProtocolEphemeralMessage,
   SessionProtocolOutgoingParseFailure,
   SessionProtocolParsedResponseMessage,
-  SessionProtocolPendingUserMessagesMessage,
-  SessionProtocolSubagentActivitiesMessage,
 } from "../protocol/session_protocol.js";
 import { TauTransportError } from "./errors.js";
 import type { PendingSessionProtocolRequests } from "./pending_session_protocol_requests.js";
-import type {
-  SessionProtocolClientToolListener,
-  SessionProtocolDeltaListener,
-  SessionProtocolEphemeralListener,
-  SessionProtocolFailureListener,
-  SessionProtocolPendingUserMessagesListener,
-  SessionProtocolSubagentActivitiesListener,
-} from "./session_transport.js";
-
-type Deferred<T> = {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason?: unknown) => void;
-};
-
-export function createDeferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-
-  return { promise, resolve, reject };
-}
 
 export function withTimeout<T>(
   promise: Promise<T>,
@@ -66,107 +35,15 @@ export async function waitForPromiseOrTimeout(
   await Promise.race([promise, delay(timeoutMs)]);
 }
 
-export function notifySessionProtocolDeltaListeners(
-  listeners: ReadonlySet<SessionProtocolDeltaListener>,
-  message: SessionProtocolDeltaMessage,
-  options: { ignoreListenerErrors?: boolean } = {},
-): void {
-  for (const listener of [...listeners]) {
-    if (!options.ignoreListenerErrors) {
-      listener(message);
-      continue;
-    }
-
-    try {
-      listener(message);
-    } catch {
-      // listener failures must not break transport processing
-    }
-  }
-}
-
-export function notifySessionProtocolClientToolListeners(
-  listeners: Set<SessionProtocolClientToolListener>,
-  message: SessionProtocolClientToolMessage,
-  options: { ignoreListenerErrors?: boolean } = {},
-): void {
-  for (const listener of listeners) {
-    try {
-      listener(message);
-    } catch (error) {
-      if (!options.ignoreListenerErrors) {
-        throw error;
-      }
-    }
-  }
-}
-
-export function notifySessionProtocolFailureListeners(
-  listeners: ReadonlySet<SessionProtocolFailureListener>,
-  error: Error,
+export function notifyListeners<Args extends unknown[]>(
+  listeners: Iterable<(...args: Args) => void>,
+  ...args: Args
 ): void {
   for (const listener of [...listeners]) {
     try {
-      listener(error);
+      listener(...args);
     } catch {
-      // listener failures must not break transport processing
-    }
-  }
-}
-
-export function notifySessionProtocolEphemeralListeners(
-  listeners: ReadonlySet<SessionProtocolEphemeralListener>,
-  message: SessionProtocolEphemeralMessage,
-  options: { ignoreListenerErrors?: boolean } = {},
-): void {
-  for (const listener of [...listeners]) {
-    if (!options.ignoreListenerErrors) {
-      listener(message);
-      continue;
-    }
-
-    try {
-      listener(message);
-    } catch {
-      // listener failures must not break transport processing
-    }
-  }
-}
-
-export function notifySessionProtocolPendingUserMessagesListeners(
-  listeners: ReadonlySet<SessionProtocolPendingUserMessagesListener>,
-  message: SessionProtocolPendingUserMessagesMessage,
-  options: { ignoreListenerErrors?: boolean } = {},
-): void {
-  for (const listener of [...listeners]) {
-    if (!options.ignoreListenerErrors) {
-      listener(message);
-      continue;
-    }
-
-    try {
-      listener(message);
-    } catch {
-      // listener failures must not break transport processing
-    }
-  }
-}
-
-export function notifySessionProtocolSubagentActivitiesListeners(
-  listeners: ReadonlySet<SessionProtocolSubagentActivitiesListener>,
-  message: SessionProtocolSubagentActivitiesMessage,
-  options: { ignoreListenerErrors?: boolean } = {},
-): void {
-  for (const listener of [...listeners]) {
-    if (!options.ignoreListenerErrors) {
-      listener(message);
-      continue;
-    }
-
-    try {
-      listener(message);
-    } catch {
-      // listener failures must not break transport processing
+      // A listener must not interrupt delivery to other observers.
     }
   }
 }

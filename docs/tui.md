@@ -4,13 +4,15 @@
 
 ## Sending input
 
-Enter submits, and Shift+Enter or Ctrl+J inserts a newline. While a turn is running:
+Enter submits, and Shift+Enter or Ctrl+J inserts a newline. While the agent is working:
 
-- **Enter steers:** the running turn takes the message at its next safe point.
-- **Ctrl+Enter queues:** the message starts its own turn when the session is idle.
-- **Alt+Up** cancels pending messages and puts their text back in the editor.
+- **Enter steers:** the agent reads all steering messages before its next model call.
+- **Ctrl+Enter queues:** the agent takes one queued message each time it would otherwise stop.
+- **Alt+Up** brings back pending messages without interrupting the agent.
 
-Escape interrupts the session, and Ctrl+C does not. Pressing Enter twice on an empty editor retries from the current history. Pressing Escape twice clears the editor.
+**Escape** interrupts the main agent or a manual compaction. Both Escape and Alt+Up cancel pending messages across clients and restore them only in your editor: steering messages first, then queued messages, then your draft.
+
+Pressing Enter twice on an empty editor retries from the current history. Pressing Escape twice clears the editor.
 
 `@src/main.ts` mentions a file and `@@skill:code-review` activates a skill. Tab completes both. Piped input becomes the first message: `printf 'summarize the changes' | tau`.
 
@@ -28,18 +30,18 @@ Escape interrupts the session, and Ctrl+C does not. Pressing Enter twice on an e
 | Command | Behavior |
 | --- | --- |
 | `/new` | Start another session in the same environment. |
-| `/rewind` | Remove an earlier message and everything after it. |
 | `/diff [git diff args]` | Review changes in the browser. |
-| `/compact-all [guidance]` | Replace the model's context with a summary. |
-| `/compact-keep-last [guidance]` | Same, keeping the last response word for word. |
+| `/compact` | [Compact the conversation](sessions.md#compaction) while the main agent is idle. |
 | `/auto-compact [tokens\|default]` | Show or set the automatic-compaction threshold. |
-| `/reload` | Reload configuration and content from the execution environment. |
+| `/reload` | [Refresh instructions and shared resources](sessions.md#reload) with all agents idle. |
 | `/persona:<id>`, `/prompt:<id>`, `/theme:<id>` | Switch persona, fill the editor from a prompt, or switch theme for this run. |
 | `/copy-text`, `/copy-code` | Copy from the last response. |
 | `/export-response` | Send the last response to your Markdown service. |
 | `/listen`, `/speak`, `/auto-speak` | Speech (macOS). |
 
-Useful keys beyond those above: Ctrl+P cycles personas, Shift+Tab cycles reasoning, Ctrl+T shows thinking, Ctrl+S copies the draft and clears the editor. While subagents run, Alt+Down selects one and Ctrl+G interrupts it. Escape does not stop subagents.
+Shift+Tab cycles reasoning levels. In `medium → high`, `medium` is current and `high` is your pending choice. Tau applies the last choice when you pause, or before it sends your next message or retry.
+
+Ctrl+P cycles personas, Ctrl+T shows thinking, and Ctrl+S copies the draft and clears the editor. Alt+Down selects a running subagent and Ctrl+G interrupts it. Escape leaves subagents running.
 
 ## Diff review
 

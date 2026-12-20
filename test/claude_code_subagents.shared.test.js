@@ -5,13 +5,14 @@ import { personas } from "../dist/core/personas.js";
 import { AgentSupervisor } from "../dist/core/subagents/agent_supervisor.js";
 import { claudeCodeOptions } from "../dist/core/subagents/claude_code_runner.js";
 import { ClaudeCodeRuntime } from "../dist/core/subagents/claude_code_runtime.js";
-import { parseSubagentLaunchModel } from "../dist/core/subagents/launch_model.js";
-import { createMemorySubagentStateStore } from "../dist/core/subagents/state_store.js";
 import {
-  answerTraceRequest,
   boundedHistoryText,
   boundedHistoryValue,
-} from "../dist/core/subagents/trace.js";
+  externalTranscriptAnswer,
+} from "../dist/core/subagents/external_transcript.js";
+import { parseSubagentLaunchModel } from "../dist/core/subagents/launch_model.js";
+import { createMemorySubagentStateStore } from "../dist/core/subagents/state_store.js";
+import { savedWorker } from "./helpers/saved_worker.js";
 
 const sessionId = "ce4518fa-4b3f-44ef-a1a3-2f7edc024b8d";
 const prefix = "tau-claude-code:";
@@ -47,7 +48,7 @@ function emit(options, event) {
   options.onOutput(Buffer.from(`${prefix}${JSON.stringify(event)}\n`));
 }
 
-function fixture(run, { conversation = [] } = {}) {
+function fixture(run, { conversation = [], onEvent } = {}) {
   const calls = [];
   const reads = [];
   const events = [];
@@ -57,8 +58,7 @@ function fixture(run, { conversation = [] } = {}) {
       const { entry, input } = JSON.parse(options.stdin);
       if (entry === "readClaudeCodeConversation") {
         reads.push(input);
-        const answer = answerTraceRequest(conversation, input.request);
-        emit(options, { type: "trace_answer", ...(answer === undefined ? {} : { answer }) });
+        emit(options, externalTranscriptAnswer(conversation, input.request));
         return ok;
       }
       calls.push({ input, options, script, args });
@@ -70,7 +70,10 @@ function fixture(run, { conversation = [] } = {}) {
   const supervisor = new AgentSupervisor({
     store: createMemorySubagentStateStore(),
     mainAgentId: "main",
-    onEvent: (event) => events.push(event),
+    onEvent: async (event) => {
+      await onEvent?.(event);
+      events.push(event);
+    },
     onCompletion,
     recordUsage,
     openHistory,
@@ -90,7 +93,7 @@ function fixture(run, { conversation = [] } = {}) {
       },
       prompt: "first task",
       title: "claude task",
-      originHistoryEntryId: "origin",
+      personaId: personas[0].id,
       config: {},
       backend,
     });
@@ -175,7 +178,8 @@ describe("Claude Code supervised lifecycle", () => {
     const id = spawned.id;
     const [first] = await f.supervisor.waitForAgents([id]);
     expect(first).toMatchObject({ status: "idle", reason: "completed" });
-    expect(f.supervisor.getSnapshot(id).run.response).toBe("answer 1");
+    await expect(f.supervisor.getLastResponse(id)).resolves.toBeUndefined();
+    expect(f.reads).toHaveLength(1);
     expect(f.calls[0].input).toMatchObject({
       cwd: "/remote/workspace",
       prompt: "first task",
@@ -185,6 +189,10 @@ describe("Claude Code supervised lifecycle", () => {
     expect(f.calls[0].input).not.toHaveProperty("contextWindow");
     expect(spawned.usage.contextWindow).toBe(0);
     expect(first.usage.contextWindow).toBe(1_000_000);
+    expect(
+      f.events.find((event) => event.type === "subagent_session_bound").state.externalSessionId,
+    ).toBe(sessionId);
+    expect(f.events.find((event) => event.type === "subagent_usage").state.usage.input).toBe(10);
     expect(f.calls[0].options.cwd).toBe("/remote/workspace");
     expect(f.events).toContainEqual(
       expect.objectContaining({
@@ -192,12 +200,12 @@ describe("Claude Code supervised lifecycle", () => {
         activity: expect.objectContaining({ type: "tool", outcome: "failed", toolName: "Bash" }),
       }),
     );
-    expect(f.supervisor.sendInput({ mode: "queue", id, prompt: "follow up" }).status).toBe(
+    expect((await f.supervisor.sendInput({ mode: "queue", id, prompt: "follow up" })).status).toBe(
       "working",
     );
     const [second] = await f.supervisor.waitForAgents([id]);
     expect(second).toMatchObject({ status: "idle", reason: "completed" });
-    expect(f.supervisor.getSnapshot(id).run).toMatchObject({ revision: 2, response: "answer 2" });
+    expect(f.supervisor.getSnapshot(id).run).toMatchObject({ revision: 2, status: "succeeded" });
     expect(f.calls[1].input).toMatchObject({ sessionId, prompt: "follow up" });
     expect(second.usage.input).toBe(20);
     expect(second.usage.contextTokens).toBe(20);
@@ -213,6 +221,88 @@ describe("Claude Code supervised lifecycle", () => {
     f.supervisor.dispose();
   });
 
+  it.each(["handoff", "idle", "usage"])(
+    "settles a rejected %s write without repeating an external action",
+    async (stage) => {
+      const gate = Promise.withResolvers();
+      let rejected = false;
+      const f = fixture(
+        async (_input, options) => {
+          await gate.promise;
+          emit(options, result());
+          return ok;
+        },
+        {
+          onEvent(event) {
+            const target =
+              stage === "idle"
+                ? event.type === "subagent_finished"
+                : stage === "usage"
+                  ? event.type === "subagent_usage"
+                  : event.type === "subagent_updated" && event.recordedInput;
+            if (target && !rejected) {
+              rejected = true;
+              throw new Error("write rejected");
+            }
+          },
+        },
+      );
+      try {
+        const { id } = f.spawn();
+        if (stage === "handoff")
+          await f.supervisor.sendInput({ id, mode: "queue", prompt: "not dispatched" });
+        gate.resolve();
+        await f.supervisor.waitForIdle();
+        expect(f.supervisor.read(id)).toMatchObject({
+          status: "idle",
+          reason: "failed",
+          pending: { queue: 0, steer: 0 },
+        });
+        expect(f.events.at(-1)).toMatchObject({
+          type: "subagent_finished",
+          reason: { status: "failed" },
+        });
+        await f.supervisor.sendInput({ id, mode: "queue", prompt: "fresh task" });
+        await f.supervisor.waitForIdle();
+        expect(f.calls.map(({ input }) => input.prompt)).toEqual(["first task", "fresh task"]);
+        expect(f.supervisor.read(id).usage).toMatchObject({ input: 10, cost: 0.1 });
+      } finally {
+        gate.resolve();
+        f.supervisor.dispose();
+      }
+    },
+  );
+
+  it("reserves capacity while concurrent external restarts commit", async () => {
+    const gate = Promise.withResolvers();
+    const f = fixture(
+      async (_input, options) => {
+        emit(options, result());
+        return ok;
+      },
+      { onEvent: (event) => (event.type === "subagent_run_started" ? gate.promise : undefined) },
+    );
+    try {
+      const { limit } = f.supervisor.getCapacity();
+      const ids = Array.from({ length: limit }, () => f.spawn().id);
+      await f.supervisor.waitForIdle();
+      ids.push(f.spawn().id);
+      await f.supervisor.waitForIdle();
+      const sends = ids.map((id) =>
+        f.supervisor.sendInput({ id, mode: "queue", prompt: "resume" }),
+      );
+      const results = Promise.allSettled(sends);
+      await vi.waitFor(() => expect(f.supervisor.getActiveCount()).toBe(limit));
+      gate.resolve();
+      expect((await results).filter((result) => result.status === "rejected")).toHaveLength(1);
+      await f.supervisor.waitForIdle();
+      expect(f.calls.filter(({ input }) => input.prompt === "resume")).toHaveLength(limit);
+    } finally {
+      gate.resolve();
+      f.supervisor.dispose();
+    }
+  });
+
   it("reopens its Claude session and reads the reply from it without counting usage twice", async () => {
     const first = fixture(async (_input, options) => {
       emit(options, { type: "session", id: sessionId });
@@ -221,13 +311,13 @@ describe("Claude Code supervised lifecycle", () => {
     });
     const { id } = first.spawn();
     await first.supervisor.waitForIdle();
-    const saved = first.supervisor.getSnapshot(id);
+    const saved = savedWorker(first.events, id);
     expect(saved.externalSessionId).toBe(sessionId);
     first.supervisor.dispose();
 
     const conversation = [
-      { key: "u1", kind: "input", content: [{ type: "text", text: "first task" }] },
-      { key: "a1", kind: "assistant", content: [{ type: "text", text: "first answer" }] },
+      { id: "u1", role: "user", content: [{ type: "text", text: "first task" }] },
+      { id: "a1", role: "assistant", content: [{ type: "text", text: "first answer" }] },
     ];
     // Claude Code reports totals for the whole resumed session.
     const reopened = fixture(
@@ -237,10 +327,10 @@ describe("Claude Code supervised lifecycle", () => {
       },
       { conversation },
     );
-    const restored = await reopened.supervisor.restore(reopened.agents, [saved], {
+    await reopened.supervisor.restore(reopened.agents, [saved], {
+      resolveRestoredModel: resolveModel,
       notifyOnCompletion: false,
     });
-    expect(restored.map((state) => state.id)).toEqual([id]);
     expect(reopened.supervisor.read(id)).toMatchObject({ status: "idle", reason: "completed" });
     await expect(reopened.supervisor.getLastResponse(id)).resolves.toBe("first answer");
     expect(reopened.reads).toEqual([
@@ -248,7 +338,7 @@ describe("Claude Code supervised lifecycle", () => {
     ]);
     expect(reopened.calls).toEqual([]);
 
-    reopened.supervisor.sendInput({ id, prompt: "follow up", mode: "queue" });
+    await reopened.supervisor.sendInput({ id, prompt: "follow up", mode: "queue" });
     await reopened.supervisor.waitForIdle();
     expect(reopened.calls[0].input).toMatchObject({ sessionId, prompt: "follow up" });
     expect(reopened.supervisor.read(id).usage).toMatchObject({ input: 25, cost: 0.25 });
@@ -261,12 +351,15 @@ describe("Claude Code supervised lifecycle", () => {
     const first = fixture(async () => ({ ...ok, exitCode: 1 }));
     const { id } = first.spawn();
     await first.supervisor.waitForIdle();
-    const saved = first.supervisor.getSnapshot(id);
+    const saved = savedWorker(first.events, id);
     first.supervisor.dispose();
     const reopened = fixture(async () => ok);
     await expect(
-      reopened.supervisor.restore(reopened.agents, [saved], { notifyOnCompletion: false }),
-    ).resolves.toEqual([]);
+      reopened.supervisor.restore(reopened.agents, [saved], {
+        resolveRestoredModel: resolveModel,
+        notifyOnCompletion: false,
+      }),
+    ).resolves.toMatchObject({ unavailable: { [id]: expect.any(String) } });
   });
 
   it("deduplicates message usage across blocks, interruption, and resumed results", async () => {
@@ -296,9 +389,9 @@ describe("Claude Code supervised lifecycle", () => {
     const [interrupted] = await f.supervisor.waitForAgents([id]);
     expect(interrupted.reason).toBe("interrupted");
     expect(interrupted.usage).toMatchObject({ input: 5, output: 3, contextTokens: 8 });
-    f.supervisor.sendInput({ mode: "queue", id, prompt: "continue" });
+    await f.supervisor.sendInput({ mode: "queue", id, prompt: "continue" });
     await f.supervisor.waitForAgents([id]);
-    f.supervisor.sendInput({ mode: "queue", id, prompt: "continue again" });
+    await f.supervisor.sendInput({ mode: "queue", id, prompt: "continue again" });
     const [finished] = await f.supervisor.waitForAgents([id]);
     expect(finished.usage).toMatchObject({ input: 15, output: 15 });
     expect(
@@ -336,11 +429,13 @@ describe("Claude Code supervised lifecycle", () => {
     });
     const id = f.spawn().id;
     await ready;
-    expect(f.supervisor.sendInput({ mode: "queue", id, prompt: "queued" }).status).toBe("working");
+    expect((await f.supervisor.sendInput({ mode: "queue", id, prompt: "queued" })).status).toBe(
+      "working",
+    );
     const stopped = await f.supervisor.interrupt(id);
     expect(stopped.reason).toBe("interrupted");
     expect(f.calls[0].options.signal.aborted).toBe(true);
-    expect(f.supervisor.sendInput({ mode: "queue", id, prompt: "continue" }).status).toBe(
+    expect((await f.supervisor.sendInput({ mode: "queue", id, prompt: "continue" })).status).toBe(
       "working",
     );
     expect((await f.supervisor.waitForAgents([id]))[0].reason).toBe("completed");
@@ -348,7 +443,7 @@ describe("Claude Code supervised lifecycle", () => {
     f.supervisor.dispose();
   });
 
-  it("disposes running Claude children when their origins are removed", async () => {
+  it("disposes running Claude children when the supervisor shuts down", async () => {
     let started;
     const ready = new Promise((resolve) => {
       started = resolve;
@@ -362,7 +457,7 @@ describe("Claude Code supervised lifecycle", () => {
     });
     f.spawn();
     await ready;
-    f.supervisor.retainOrigins(new Set());
+    f.supervisor.dispose();
     expect(f.calls[0].options.signal.aborted).toBe(true);
     expect(f.supervisor.list()).toEqual([]);
   });
@@ -370,10 +465,7 @@ describe("Claude Code supervised lifecycle", () => {
   it.each([
     "runner",
     "malformed",
-    { type: "rewind", sourceIds: ["answer"] },
     { type: "endTurn" },
-    { type: "toolCall", callId: "call", sourceId: "answer", name: "Bash" },
-    { type: "toolResult", callId: "call", sourceId: "result", outcome: "succeeded" },
     {
       type: "message",
       entry: {
@@ -383,14 +475,6 @@ describe("Claude Code supervised lifecycle", () => {
         content: "future",
         timestamp: 1e15,
       },
-    },
-    {
-      type: "toolResult",
-      callId: "call",
-      sourceId: "result",
-      result: null,
-      outcome: "succeeded",
-      timestamp: 1e15,
     },
   ])("records accepted history before rejecting %j", async (kind) => {
     const startedAt = Date.now();
@@ -435,7 +519,6 @@ describe("Claude Code supervised lifecycle", () => {
       append: (batch) => {
         entries.push(...batch);
       },
-      truncateFromSources: () => {},
     });
     const f = fixture(async (_input, options, turn) => {
       emit(options, {
@@ -468,7 +551,7 @@ describe("Claude Code supervised lifecycle", () => {
     const id = f.spawn().id;
     await f.supervisor.waitForAgents([id]);
     expect(entries).toEqual([]);
-    f.supervisor.sendInput({ id, prompt: "resume", mode: "queue" });
+    await f.supervisor.sendInput({ id, prompt: "resume", mode: "queue" });
     await f.supervisor.waitForAgents([id]);
     expect(entries).toEqual([
       expect.objectContaining({ id: "call", arguments: { command: "task" }, result: "done" }),
@@ -478,13 +561,8 @@ describe("Claude Code supervised lifecycle", () => {
     f.supervisor.dispose();
   });
 
-  it.each(["malformed", "exit"])("fails closed on %s results", async (kind) => {
-    const f = fixture(async (_input, options) => {
-      if (kind === "malformed") options.onOutput(Buffer.from(`${prefix}{bad}\n`));
-      if (kind === "truncated") options.onOutput(Buffer.from(`${prefix}{`));
-      if (kind === "provider") emit(options, { ...result("provider rejected"), failed: true });
-      return kind === "exit" ? { ...ok, exitCode: 1 } : ok;
-    });
+  it("fails closed when the runner exits without a result", async () => {
+    const f = fixture(async () => ({ ...ok, exitCode: 1 }));
     const id = f.spawn().id;
     const [state] = await f.supervisor.waitForAgents([id]);
     expect(state.reason).toBe("failed");
@@ -513,8 +591,8 @@ describe("Claude Code supervised lifecycle", () => {
     try {
       const id = f.spawn().id;
       await ready;
-      f.supervisor.sendInput({ id, prompt: "queued task", mode: "queue" });
-      f.supervisor.sendInput({ id, prompt: "uncertain steering", mode: "steer" });
+      await f.supervisor.sendInput({ id, prompt: "queued task", mode: "queue" });
+      await f.supervisor.sendInput({ id, prompt: "uncertain steering", mode: "steer" });
       const [state] = await f.supervisor.waitForAgents([id]);
       expect(state.reason).toBe("completed");
       expect(f.calls.filter((call) => call.input).map((call) => call.input.prompt)).toEqual([
@@ -529,13 +607,17 @@ describe("Claude Code supervised lifecycle", () => {
 
   it("decodes split UTF-8 events without relying on the truncated capture tail", async () => {
     const f = fixture(async (_input, options) => {
-      const bytes = Buffer.from(`${prefix}${JSON.stringify(result("valmista: ää 漢"))}\n`);
+      const bytes = Buffer.from(
+        `${prefix}${JSON.stringify({ type: "assistant", text: "valmista: ää 漢" })}\n${prefix}${JSON.stringify(result())}\n`,
+      );
       for (const byte of bytes) options.onOutput(Buffer.from([byte]));
       return { ...ok, truncated: true };
     });
     const id = f.spawn().id;
     await f.supervisor.waitForAgents([id]);
-    expect(f.supervisor.getSnapshot(id).run.response).toBe("valmista: ää 漢");
+    expect(f.events.find((event) => event.type === "subagent_activity").activity.text).toBe(
+      "valmista: ää 漢",
+    );
     f.supervisor.dispose();
   });
 });

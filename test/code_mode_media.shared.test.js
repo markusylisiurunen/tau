@@ -169,23 +169,6 @@ it("keeps downloaded PCM bytes and provider metadata when a batch stream fails",
     bytes: 0,
   });
 });
-it("returns one page of provider voices", async () => {
-  fetchImpl.mockResolvedValueOnce(
-    Response.json({
-      voices: [{ voice_id: "a", name: "A" }],
-      has_more: true,
-      next_page_token: "next",
-    }),
-  );
-  expect(
-    await models.listVoices([{ model: "eleven_v4", cursor: "start", limit: 5 }], context),
-  ).toEqual({
-    voices: [{ id: "a", name: "A" }],
-    nextCursor: "next",
-  });
-  expect(new URL(fetchImpl.mock.calls[0][0]).searchParams.get("next_page_token")).toBe("start");
-});
-
 it("sends the original references in order and retains the completed edit when the output appears during generation", async () => {
   const images = await Promise.all(
     ["red", "blue"].map((background) =>

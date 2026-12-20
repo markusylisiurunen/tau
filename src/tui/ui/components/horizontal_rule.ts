@@ -1,5 +1,5 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { truncateFromEndByWidth } from "./one_line_segments.js";
+import { truncateFromEndByWidth, truncateFromEndByWidthPreserveAnsi } from "./one_line_segments.js";
 
 export function renderHorizontalRule(
   width: number,
@@ -19,7 +19,7 @@ export function renderHorizontalRule(
     left = truncateFromEndByWidth(left, Math.max(0, width - labelWidth(right) - 1));
   }
   if (labelWidth(left) + labelWidth(right) > width) {
-    right = truncateFromEndByWidth(right, Math.max(0, width - labelWidth(left) - 1));
+    right = truncateFromEndByWidthPreserveAnsi(right, Math.max(0, width - labelWidth(left) - 1));
   }
 
   const leftSegment = left ? `${left} ` : "";

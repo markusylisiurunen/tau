@@ -107,36 +107,6 @@ export function buildMcpServersBlock(
   ].join("\n");
 }
 
-export function buildBaseSystemPrompt(args: {
-  personaSystemPrompt: string;
-  skillsBlock?: string;
-  mcpServersBlock?: string;
-  projectContextBlock?: string;
-  environmentTag: string;
-  subagentsBlock?: string;
-  capabilitiesBlock?: string;
-  modelNotes?: string;
-}): string {
-  // Project instructions come after Tau's own sections because their content is
-  // user-written. Native subagents append their subagents and capabilities blocks and model notes after
-  // this prompt, so the main prompt ends with them too and both read in the same order.
-  const parts = [
-    args.personaSystemPrompt,
-    TAU_HARNESS_PROMPT,
-    args.skillsBlock,
-    args.mcpServersBlock,
-    args.environmentTag,
-    args.projectContextBlock,
-    args.subagentsBlock,
-    args.capabilitiesBlock,
-    args.modelNotes,
-  ];
-  return parts
-    .map((part) => part?.trim())
-    .filter((part): part is string => Boolean(part))
-    .join("\n\n");
-}
-
 export function buildProjectContextBlock(args: {
   agentsFiles: string[];
   childAgentsFiles: string[];

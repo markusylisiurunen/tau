@@ -93,9 +93,8 @@ An invalid value produces a warning and is skipped, so a broader value may stay 
 
 | Change | How to apply |
 | --- | --- |
-| `subagents`, `modelSystemNotices`, `speech.vocabulary` in a project | `/reload` while idle |
+| `subagents`, `modelSystemNotices`, `mcpServers`, project `speech.vocabulary` | [`/reload`](sessions.md#reload) with all agents idle |
 | `defaultPersona` | Applies to new sessions |
-| `mcpServers` | New session, or reopen the session after the host unloads it |
 | `defaultTheme`, `voiceId`, `recordingShortcut`, `cleanupStyle`, `markdownExport`, client tools | Restart the client |
 | `apiKeys`, `history`, `flySprites`, host environment variables | Restart the host |
 | Telegram configuration | Restart the runner |

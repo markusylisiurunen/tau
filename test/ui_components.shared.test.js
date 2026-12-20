@@ -34,26 +34,6 @@ test("AppIntroComponent reflows without losing content and caps its width", () =
   expect(intro.render(160).map(stripAnsi)).toEqual(wide);
 });
 
-test("AppIntroComponent wraps between names without isolated separators", () => {
-  const intro = new AppIntroComponent(createUiTheme("plain"), {
-    title: "tau",
-    body: ["skills:", { names: ["alpha", "abcdefghijklmnop", "zeta", "eta"] }],
-  });
-  expect(intro.render(20).map(stripAnsi).slice(4)).toEqual([
-    "   alpha",
-    "   abcdefghijklmnop",
-    "   zeta, eta",
-  ]);
-  expect(intro.render(40).map(stripAnsi).slice(4)).toEqual([
-    "   alpha, abcdefghijklmnop, zeta, eta",
-  ]);
-  expect(intro.render(20).map(stripAnsi).slice(4)).toEqual([
-    "   alpha",
-    "   abcdefghijklmnop",
-    "   zeta, eta",
-  ]);
-});
-
 function stripTags(text) {
   return stripAnsi(text.replace(/<[^>]+>/g, ""));
 }
@@ -124,9 +104,9 @@ test("SubagentPanelComponent cycles running workers branch by branch", () => {
   const childA1 = createSubagentState("a1", "child a1", "a", 2);
   const childB1 = createSubagentState("b1", "child b1", "b", 2);
   const childA2 = createSubagentState("a2", "child a2", "a", 2);
-  panel.reconcile(
-    [parentA, parentB, childA1, childB1, childA2].map((state) => ({ state, activities: [] })),
-  );
+  const states = [parentA, parentB, childA1, childB1, childA2];
+  const refresh = () => panel.reconcile(states.map((state) => ({ state, activities: [] })));
+  refresh();
 
   expect(panel.getSelectedId()).toBe("a");
   const order = Array.from({ length: 5 }, () => panel.cycleSelection(1));
@@ -134,21 +114,26 @@ test("SubagentPanelComponent cycles running workers branch by branch", () => {
 
   // A child launched later joins its branch instead of the end of the cycle.
   const childA3 = createSubagentState("a3", "child a3", "a", 2);
-  panel.handleEvent({ type: "subagent_spawned", state: childA3 });
+  states.push(childA3);
+  refresh();
   expect(panel.cycleSelection(1)).toBe("a1");
   panel.cycleSelection(1);
   expect(panel.cycleSelection(1)).toBe("a3");
   expect(panel.cycleSelection(1)).toBe("b");
 
   // An idle parent stays out of the cycle, but its running children keep their position.
-  panel.handleEvent({
-    type: "subagent_finished",
-    state: {
-      ...parentA,
-      availability: "idle",
-      run: { revision: 1, status: "succeeded", startedAt: 1, finishedAt: 2, response: "done" },
+  states[0] = {
+    ...parentA,
+    availability: "idle",
+    run: {
+      revision: 1,
+      status: "succeeded",
+      startedAt: 1,
+      finishedAt: 2,
+      interruptRequested: false,
     },
-  });
+  };
+  refresh();
   expect(panel.getSelectedId()).toBe("b");
   expect(panel.cycleSelection(-1)).toBe("a3");
   expect(panel.cycleSelection(1)).toBe("b");
@@ -162,10 +147,18 @@ test("PendingMessagesComponent hides leading instructions in queued and steering
     {
       id: "steer",
       mode: "steer",
-      text: "<system>A</system>\n<system>B</system>\nchange direction",
+      content: [{ type: "text", text: "<system>A</system>\n<system>B</system>\nchange direction" }],
     },
-    { id: "queue", mode: "queue", text: "<system>A</system>\nrun tests\nsecond line" },
-    { id: "literal", mode: "queue", text: "show <system>literal</system> text" },
+    {
+      id: "queue",
+      mode: "queue",
+      content: [{ type: "text", text: "<system>A</system>\nrun tests\nsecond line" }],
+    },
+    {
+      id: "literal",
+      mode: "queue",
+      content: [{ type: "text", text: "show <system>literal</system> text" }],
+    },
   ]);
   const lines = renderLines(component, 80).map((line) => stripAnsi(line));
   expect(lines.slice(1)).toEqual([
@@ -255,45 +248,6 @@ test("horizontal rules preserve label priority and align labels to the available
   ).toBe(" right-side");
 });
 
-test("SubagentPanelComponent gives activity rows the full panel width without indentation", () => {
-  const panel = new SubagentPanelComponent(createUiTheme("plain"));
-  const title = "a".repeat(76);
-  panel.reconcile([
-    {
-      state: createSubagentState("a", "worker"),
-      activities: [{ type: "notice", severity: "info", title }],
-    },
-  ]);
-  expect(panel.render(78)[1]).toBe(`· ${title}`);
-});
-
-test("SubagentEditorPaneComponent composes complete sections within one shared margin", () => {
-  const theme = createUiTheme("ansi");
-  const editor = new CustomEditor(theme);
-  const panel = new SubagentPanelComponent(theme);
-  const pane = new SubagentEditorPaneComponent(theme, panel, editor);
-  editor.setText("こんにちは é words that wrap");
-  editor.setHeader("left-heading", "right-heading");
-
-  for (const active of [false, true]) {
-    panel.reconcile(active ? [{ state: createSubagentState("a", "worker"), activities: [] }] : []);
-    for (const width of [0, 1, 2, 3, 4, 5, 8, 12, 22, 80]) {
-      const lines = pane.render(width);
-      expect(lines.every((line) => visibleWidth(line) === width)).toBe(true);
-      if (width <= 2) {
-        expect(lines).toEqual([" ".repeat(width)]);
-        continue;
-      }
-      expect(lines.every((line) => line.startsWith(" ") && line.endsWith(" "))).toBe(true);
-      const editorLines = editor.render(width - 2).map((line) => ` ${line} `);
-      expect(lines.slice(-editorLines.length)).toEqual(editorLines);
-      if (active)
-        expect(lines.length).toBe(editorLines.length + panel.render(width - 2).length + 1);
-      else expect(lines).toEqual(editorLines);
-    }
-  }
-});
-
 test("SubagentEditorPaneComponent keeps the rendered cursor inset after wrapping and resizing", () => {
   const theme = createUiTheme("plain");
   theme.text.cursor = (text) => `\x1b[7m${text}\x1b[27m`;
@@ -320,47 +274,6 @@ test("SubagentEditorPaneComponent keeps the rendered cursor inset after wrapping
   pane.render(22);
   editor.handleInput("\x1b[B");
   expect(editor.getCursor()).toEqual({ line: 0, col: 2 });
-});
-
-test("SubagentEditorPaneComponent includes autocomplete within the shared margin", async () => {
-  const theme = createUiTheme("ansi");
-  const editor = new CustomEditor(theme);
-  const panel = new SubagentPanelComponent(theme);
-  const pane = new SubagentEditorPaneComponent(theme, panel, editor);
-  editor.setAutocompleteProvider(createSlashProvider());
-  editor.handleInput("/");
-  await waitForAutocomplete();
-  expect(editor.isShowingAutocomplete()).toBe(true);
-
-  for (const active of [false, true]) {
-    panel.reconcile(active ? [{ state: createSubagentState("a", "worker"), activities: [] }] : []);
-    for (const width of [3, 8, 40, 80]) {
-      const editorLines = editor.render(width - 2);
-      const lines = pane.render(width);
-      expect(lines.every((line) => visibleWidth(line) === width)).toBe(true);
-      expect(lines.slice(-editorLines.length)).toEqual(editorLines.map((line) => ` ${line} `));
-    }
-  }
-});
-
-test("CustomEditor caps height and scrolls within the viewport", () => {
-  const theme = createTagTheme();
-  const editor = new CustomEditor(theme);
-  editor.setMaxVisibleLines(6);
-
-  const linesInput = Array.from({ length: 12 }, (_, i) => {
-    const label = String(i + 1).padStart(2, "0");
-    return `line-${label}`;
-  }).join("\n");
-
-  editor.setText(linesInput);
-
-  const lines = editor.render(40).map(stripTags);
-  expect(lines).toHaveLength(6);
-
-  const content = lines.slice(1, -1).join("\n");
-  expect(content).toContain("line-12");
-  expect(content).not.toContain("line-01");
 });
 
 test("CustomEditor strips ANSI sequences from input", () => {

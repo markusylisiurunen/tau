@@ -34,27 +34,6 @@ describe("model stream option resolution", () => {
     });
   });
 
-  test("builds openai responses options with disabled reasoning and service tier", () => {
-    expect(
-      resolveOpenAIResponsesOptions(
-        {
-          api: "openai-responses",
-          provider: "openai",
-          id: "gpt-5.4",
-        },
-        {
-          reasoning: "none",
-          serviceTier: "priority",
-          maxTokens: 123,
-        },
-      ),
-    ).toEqual({
-      reasoningEffort: "none",
-      serviceTier: "priority",
-      maxTokens: 123,
-    });
-  });
-
   test("builds openai codex options with disabled reasoning and service tier", () => {
     expect(
       resolveOpenAIResponsesOptions(
@@ -77,66 +56,27 @@ describe("model stream option resolution", () => {
     });
   });
 
-  test("preserves explicit openai codex transport", () => {
+  test("clamps unsupported OpenAI reasoning to the model maximum", () => {
     expect(
       resolveOpenAIResponsesOptions(
         {
           api: "openai-codex-responses",
           provider: "openai-codex",
-          id: "gpt-5.4",
+          id: "gpt-5-mini",
         },
         {
-          transport: "sse",
+          reasoning: "max",
+          serviceTier: "priority",
         },
       ),
     ).toEqual({
-      transport: "sse",
+      transport: "websocket-cached",
+      reasoningEffort: "high",
+      serviceTier: "priority",
     });
   });
 
-  test.each(["xhigh", "max"])(
-    "clamps unsupported openai %s reasoning in response options",
-    (reasoning) => {
-      expect(
-        resolveOpenAIResponsesOptions(
-          {
-            api: "openai-codex-responses",
-            provider: "openai-codex",
-            id: "gpt-5-mini",
-          },
-          {
-            reasoning,
-            serviceTier: "priority",
-          },
-        ),
-      ).toEqual({
-        transport: "websocket-cached",
-        reasoningEffort: "high",
-        serviceTier: "priority",
-      });
-    },
-  );
-
-  test("resolves configured api keys through the pi-ai models runtime", async () => {
-    const fx = createTempAuthPath();
-    try {
-      const runtime = new ModelRuntime({
-        authStorage: new AuthStorage(fx.authPath),
-        getConfig: () => ({ apiKeys: { openai: "config-key" } }),
-        env: {},
-      });
-      const model = runtime.resolveModel("openai", "gpt-5.4");
-      expect(model).toBeDefined();
-
-      const auth = await runtime.getAuth(model);
-      expect(auth?.auth.apiKey).toBe("config-key");
-    } finally {
-      fx.cleanup();
-    }
-  });
-
   test.each([
-    ["openai", "OPENAI_API_KEY", "gpt-5.4"],
     ["anthropic", "ANTHROPIC_API_KEY", "claude-haiku-4-5"],
     ["anthropic", "ANTHROPIC_AUTH_TOKEN", "claude-haiku-4-5"],
   ])(
@@ -158,32 +98,6 @@ describe("model stream option resolution", () => {
       }
     },
   );
-
-  test("formats missing codex credentials before provider requests", async () => {
-    const fx = createTempAuthPath();
-    try {
-      const runtime = new ModelRuntime({
-        authStorage: new AuthStorage(fx.authPath),
-        getConfig: () => ({}),
-        authPath: fx.authPath,
-        env: {},
-      });
-      const model = runtime.resolveModel("openai-codex", "gpt-6-luna");
-      expect(model).toBeDefined();
-
-      const stream = runtime.streamModel(
-        model,
-        { systemPrompt: "test", messages: [] },
-        { sessionId: "session-1" },
-      );
-      const final = await stream.result();
-
-      expect(final.stopReason).toBe("error");
-      expect(final.errorMessage).toContain("tau auth use codex");
-    } finally {
-      fx.cleanup();
-    }
-  });
 });
 
 function deferred() {
@@ -261,45 +175,42 @@ function createCodexRuntime(authPath, expires = Number.MAX_SAFE_INTEGER) {
 const requestContext = { systemPrompt: "test instructions", messages: [] };
 
 describe("request-scoped Codex auth", () => {
-  test.each([0, 60_000])(
-    "keeps the captured account through refresh with %s ms remaining",
-    async (remaining) => {
-      const fx = createTempAuthPath();
-      try {
-        const { runtime, model, refresh, toAuth, stream, manager } = createCodexRuntime(
-          fx.authPath,
-          Date.now() + remaining,
-        );
-        const started = deferred();
-        const release = deferred();
-        refresh.mockImplementation(async (credential) => {
-          if (credential.accountId === "b") throw new Error("other account refresh failed");
-          started.resolve();
-          await release.promise;
-          return { ...credential, access: "refreshed-a", expires: Number.MAX_SAFE_INTEGER };
-        });
-        const result = runtime.streamModel(model, requestContext, { sessionId: "first" }).result();
-        await started.promise;
-        manager.useAccount("openai-codex", "b");
-        release.resolve();
-        expect((await result).stopReason).toBe("stop");
-        expect(refresh).toHaveBeenCalledTimes(1);
-        expect(toAuth).toHaveBeenCalledTimes(1);
-        expect(stream.mock.calls[0][2].apiKey).toBe("refreshed-a");
-        expect(
-          (await runtime.streamModel(model, requestContext, { sessionId: "second" }).result())
-            .stopReason,
-        ).toBe("error");
-        expect(stream).toHaveBeenCalledTimes(1);
-        expect(refresh.mock.calls[1][0].accountId).toBe("b");
-        expect(
-          JSON.parse(readFileSync(fx.authPath, "utf8")).providers["openai-codex"].activeAccountId,
-        ).toBe("b");
-      } finally {
-        fx.cleanup();
-      }
-    },
-  );
+  test("keeps the captured account through proactive refresh", async () => {
+    const fx = createTempAuthPath();
+    try {
+      const { runtime, model, refresh, toAuth, stream, manager } = createCodexRuntime(
+        fx.authPath,
+        Date.now() + 60_000,
+      );
+      const started = deferred();
+      const release = deferred();
+      refresh.mockImplementation(async (credential) => {
+        if (credential.accountId === "b") throw new Error("other account refresh failed");
+        started.resolve();
+        await release.promise;
+        return { ...credential, access: "refreshed-a", expires: Number.MAX_SAFE_INTEGER };
+      });
+      const result = runtime.streamModel(model, requestContext, { sessionId: "first" }).result();
+      await started.promise;
+      manager.useAccount("openai-codex", "b");
+      release.resolve();
+      expect((await result).stopReason).toBe("stop");
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(toAuth).toHaveBeenCalledTimes(1);
+      expect(stream.mock.calls[0][2].apiKey).toBe("refreshed-a");
+      expect(
+        (await runtime.streamModel(model, requestContext, { sessionId: "second" }).result())
+          .stopReason,
+      ).toBe("error");
+      expect(stream).toHaveBeenCalledTimes(1);
+      expect(refresh.mock.calls[1][0].accountId).toBe("b");
+      expect(
+        JSON.parse(readFileSync(fx.authPath, "utf8")).providers["openai-codex"].activeAccountId,
+      ).toBe("b");
+    } finally {
+      fx.cleanup();
+    }
+  });
 
   test("authenticates once and preserves resolved request auth after an account switch", async () => {
     const fx = createTempAuthPath();

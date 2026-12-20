@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { buildToolRunPresentation } from "../dist/core/tools/presentation.js";
 import {
+  allEntries,
+  applySessionBatch,
   applySessionProtocolDelta,
   applySessionProtocolSubagentActivitiesMessage,
   createSessionProtocolDeltaMessage,
@@ -9,6 +10,9 @@ import {
   createSessionProtocolReadyMessage,
   createSessionProtocolSubagentActivitiesMessage,
   createSessionProtocolSuccessResponse,
+  currentEntries,
+  durableSessionBatch,
+  mainAgent,
   parseSessionProtocolOutgoingLine,
   parseSessionProtocolRequestLine,
   projectSessionProtocolNoticePresentation,
@@ -24,19 +28,52 @@ import {
   SESSION_PROTOCOL_MAX_SUBAGENT_TOOL_SUBJECT_BYTES,
   SESSION_PROTOCOL_METHODS,
   SESSION_PROTOCOL_VERSION,
+  sessionProtocolSnapshotSchema,
+  storedSessionBatchSchema,
   validateSessionProtocolParams,
   validateSessionProtocolResult,
+  workerRuns,
 } from "../dist/protocol/session_protocol.js";
 import {
-  createProtocolBootstrap,
-  createProtocolCatalog,
+  createProtocolConfig,
   createProtocolExecResult,
   createProtocolImage,
+  createProtocolSession,
   createProtocolSnapshot,
 } from "./helpers/session_protocol_fixtures.js";
 
-const bootstrap = createProtocolBootstrap();
-const catalog = createProtocolCatalog();
+function delta(snapshot, ...events) {
+  return createSessionProtocolDeltaMessage({
+    sessionId: snapshot.sessionId,
+    fromRevision: snapshot.revision,
+    toRevision: snapshot.revision + 1,
+    events: events.map((event) => ({
+      agentId: snapshot.sessionId,
+      timestamp: snapshot.revision + 1,
+      ...event,
+    })),
+  });
+}
+function apply(snapshot, ...events) {
+  return applySessionProtocolDelta(snapshot, delta(snapshot, ...events));
+}
+const text = (value) => [{ type: "text", text: value }];
+const metadata = {
+  role: "assistant",
+  api: "openai-responses",
+  provider: "openai",
+  model: "gpt-5.5",
+  timestamp: 1,
+  stopReason: "stop",
+  usage: {
+    input: 7,
+    output: 2,
+    cacheRead: 3,
+    cacheWrite: 1,
+    totalTokens: 13,
+    cost: { input: 0, output: 1, cacheRead: 0, cacheWrite: 0, total: 1 },
+  },
+};
 
 describe("session_protocol", () => {
   it("validates bounded retention and non-loading collection", () => {
@@ -222,6 +259,8 @@ describe("session_protocol", () => {
           name: "lookup_ticket",
           arguments: {},
           argumentsError: "Invalid JSON",
+          namespace: "tickets",
+          thoughtSignature: "opaque",
         },
       ],
       api: "openai-responses",
@@ -230,12 +269,18 @@ describe("session_protocol", () => {
       responseModel: "gpt-6.2-sol-2026-07-01",
       responseId: "response-1",
       providerThinkingLevel: "high",
+      thinkingLevel: "high",
+      rawStopReason: "end_turn",
+      endTurn: true,
+      durationMs: 147,
+      providerExtension: { nested: [{ kind: "extra" }] },
       diagnostics: [
         {
           type: "provider-retry",
           timestamp: 1,
           error: { name: "Error", message: "retryable", code: 429 },
           details: { attempt: 1 },
+          providerState: { wait: 1 },
         },
       ],
       stopReason: "stop",
@@ -253,6 +298,8 @@ describe("session_protocol", () => {
           cacheRead: 0,
           cacheWrite: 0,
           total: 0.0003,
+          totalFromProvider: true,
+          extraCost: { amount: 1 },
         },
       },
       timestamp: 1,
@@ -379,18 +426,18 @@ describe("session_protocol", () => {
       }),
     });
 
-    const invalidSubmit = parseSessionProtocolRequestLine(
+    const invalidSend = parseSessionProtocolRequestLine(
       JSON.stringify({
         version: SESSION_PROTOCOL_VERSION,
         type: "request",
-        id: "req-invalid-submit",
-        method: "session.submit",
-        params: { sessionId: "session-1", text: 123 },
+        id: "req-invalid-send",
+        method: "session.send",
+        params: { sessionId: "session-1", text: 123, mode: "steer" },
       }),
     );
-    expect(invalidSubmit).toEqual({
+    expect(invalidSend).toEqual({
       ok: false,
-      id: "req-invalid-submit",
+      id: "req-invalid-send",
       error: expect.objectContaining({
         code: SESSION_PROTOCOL_ERROR_CODES.invalidParams,
       }),
@@ -401,8 +448,8 @@ describe("session_protocol", () => {
         version: SESSION_PROTOCOL_VERSION,
         type: "request",
         id: "req-unsupported",
-        method: "session.submit",
-        params: { sessionId: "session-1", text: "hello" },
+        method: "session.send",
+        params: { sessionId: "session-1", text: "hello", mode: "steer" },
         legacy: true,
       }),
     );
@@ -412,8 +459,8 @@ describe("session_protocol", () => {
         version: SESSION_PROTOCOL_VERSION,
         type: "request",
         id: "req-unsupported",
-        method: "session.submit",
-        params: { sessionId: "session-1", text: "hello" },
+        method: "session.send",
+        params: { sessionId: "session-1", text: "hello", mode: "steer" },
       },
     });
 
@@ -567,43 +614,40 @@ describe("session_protocol", () => {
     });
   });
 
-  it.each([null, 60_000, -1])(
-    "validates client tool deadline %s in definitions and calls",
-    (timeout) => {
-      const valid = timeout === null || timeout === 60_000;
-      expect(
-        validateSessionProtocolParams("initialize", {
-          client: {
-            name: "test",
-            version: "1",
-            tools: [
-              {
-                name: "review",
-                description: "Review",
-                parameters: {},
-                executionTimeoutMs: timeout,
-              },
-            ],
-          },
-        }).ok,
-      ).toBe(valid);
-      const parsed = parseSessionProtocolOutgoingLine(
-        JSON.stringify({
-          version: SESSION_PROTOCOL_VERSION,
-          type: "session.clientTool.call",
-          sessionId: "session-1",
-          agentId: "main",
-          callId: "call-1",
-          toolName: "review",
-          arguments: {},
-          ackDeadlineMs: 5000,
-          executionDeadlineMs: timeout,
-        }),
-      );
-      expect(parsed.ok).toBe(valid);
-      if (valid) expect(parsed.message.executionDeadlineMs).toBe(timeout);
-    },
-  );
+  it.each([null, -1])("validates client tool deadline %s in definitions and calls", (timeout) => {
+    const valid = timeout === null;
+    expect(
+      validateSessionProtocolParams("initialize", {
+        client: {
+          name: "test",
+          version: "1",
+          tools: [
+            {
+              name: "review",
+              description: "Review",
+              parameters: {},
+              executionTimeoutMs: timeout,
+            },
+          ],
+        },
+      }).ok,
+    ).toBe(valid);
+    const parsed = parseSessionProtocolOutgoingLine(
+      JSON.stringify({
+        version: SESSION_PROTOCOL_VERSION,
+        type: "session.clientTool.call",
+        sessionId: "session-1",
+        agentId: "main",
+        callId: "call-1",
+        toolName: "review",
+        arguments: {},
+        ackDeadlineMs: 5000,
+        executionDeadlineMs: timeout,
+      }),
+    );
+    expect(parsed.ok).toBe(valid);
+    if (valid) expect(parsed.message.executionDeadlineMs).toBe(timeout);
+  });
 
   it("validates per-method params", () => {
     for (const [method, value] of [
@@ -830,41 +874,27 @@ describe("session_protocol", () => {
       });
     }
 
-    expect(
-      validateSessionProtocolParams("session.record", {
-        sessionId: "session-1",
-        text: "review",
-        historyEntryId: " history-1 ",
-      }),
-    ).toEqual({
-      ok: true,
-      value: {
-        sessionId: "session-1",
-        text: "review",
-        historyEntryId: "history-1",
-      },
-    });
-
-    expect(
-      validateSessionProtocolParams("session.rewind", {
-        sessionId: "session-1",
-        historyEntryId: " history-1 ",
-      }),
-    ).toEqual({
-      ok: true,
-      value: { sessionId: "session-1", historyEntryId: "history-1" },
-    });
-
-    for (const method of ["session.queue", "session.steer"]) {
-      expect(
-        validateSessionProtocolParams(method, {
-          sessionId: "session-1",
-          text: "   ",
-        }),
-      ).toMatchObject({
-        ok: false,
-        error: { code: SESSION_PROTOCOL_ERROR_CODES.invalidParams },
+    for (const mode of ["steer", "queue", "record"]) {
+      const params = { sessionId: "session-1", text: "review", mode, clientKey: "job-1" };
+      expect(validateSessionProtocolParams("session.send", params)).toEqual({
+        ok: true,
+        value: params,
       });
+    }
+    for (const invalid of [
+      { text: "   " },
+      { clientKey: "   " },
+      { mode: "unknown" },
+      { mode: undefined },
+    ]) {
+      expect(
+        validateSessionProtocolParams("session.send", {
+          sessionId: "session-1",
+          mode: "steer",
+          text: "review",
+          ...invalid,
+        }),
+      ).toMatchObject({ ok: false, error: { code: SESSION_PROTOCOL_ERROR_CODES.invalidParams } });
     }
 
     for (const workingDirectory of ["", "   ", 42, null]) {
@@ -879,19 +909,6 @@ describe("session_protocol", () => {
         error: { code: SESSION_PROTOCOL_ERROR_CODES.invalidParams },
       });
     }
-
-    const submitWithEmptyHistoryId = validateSessionProtocolParams("session.submit", {
-      sessionId: "session-1",
-      text: "hello",
-      historyEntryId: "",
-    });
-    expect(submitWithEmptyHistoryId).toEqual({
-      ok: false,
-      error: expect.objectContaining({
-        code: SESSION_PROTOCOL_ERROR_CODES.invalidParams,
-        message: "session.submit params.historyEntryId must be a non-empty string when provided",
-      }),
-    });
 
     expect(
       validateSessionProtocolParams("session.ephemeral.create", {
@@ -1087,62 +1104,8 @@ describe("session_protocol", () => {
       }),
     });
 
-    const snapshot = createProtocolSnapshot({ sessionId: "session-1", bootstrap });
-
-    expect(validateSessionProtocolResult("session.observe", snapshot)).toEqual({
-      ok: false,
-      error: expect.objectContaining({
-        code: SESSION_PROTOCOL_ERROR_CODES.invalidRequest,
-      }),
-    });
-
-    expect(
-      validateSessionProtocolResult("session.retry", {
-        userHistoryEntryId: "history-user",
-        turn: { status: "completed", stopReason: "stop" },
-      }),
-    ).toEqual({
-      ok: true,
-      value: { turn: { status: "completed", stopReason: "stop" } },
-    });
-
-    const tieredSnapshot = createProtocolSnapshot({
-      bootstrap: {
-        ...bootstrap,
-        model: {
-          ...bootstrap.persona.model,
-          cost: {
-            ...bootstrap.persona.model.cost,
-            tiers: [
-              {
-                inputTokensAbove: 272000,
-                input: 2,
-                output: 9,
-                cacheRead: 0.2,
-                cacheWrite: 2.5,
-              },
-            ],
-          },
-          thinkingLevelMap: { xhigh: "xhigh", max: "max" },
-        },
-      },
-    });
-
-    const recordSnapshot = createProtocolSnapshot({
-      revision: 2,
-      historyEntries: [
-        {
-          id: "history-1",
-          message: {
-            role: "user",
-            content: [{ type: "text", text: "review" }],
-          },
-        },
-      ],
-    });
-
-    const reloadSnapshot = createProtocolSnapshot();
-
+    const snapshot = createProtocolSnapshot();
+    expect(validateSessionProtocolResult("session.observe", snapshot).ok).toBe(false);
     const flySnapshot = createProtocolSnapshot({
       executionEnvironment: {
         kind: "fly-sprite",
@@ -1151,282 +1114,16 @@ describe("session_protocol", () => {
         home: "/home/sprite",
       },
     });
-
-    const promptSnapshot = createProtocolSnapshot({
-      bootstrap: {
-        ...bootstrap,
-        prompt: {
-          environmentTag: "\n<environment></environment>\n",
-          subagentSystemPrompt: "\nsubagent prompt\n",
-        },
-      },
-      executionEnvironment: {
-        kind: "local",
-        cwd: "/repo with spaces",
-        home: "/home/user",
-      },
-    });
-
-    const runningDraftSnapshot = createProtocolSnapshot({
-      lifecycle: "running",
-      messages: [
-        ...createProtocolSnapshot().messages,
-        {
-          id: "assistant-entry-1",
-          state: "draft",
-          modelVisible: false,
-          message: {
-            role: "assistant",
-            timestamp: 1,
-            content: [
-              { type: "thinking", thinking: "checking" },
-              { type: "text", text: "working" },
-            ],
-          },
-        },
-      ],
-    });
-
-    const hiddenMessageSnapshot = createProtocolSnapshot({
-      messages: [
-        ...createProtocolSnapshot().messages,
-        {
-          id: "model-only-1",
-          state: "committed",
-          modelVisible: true,
-          message: {
-            role: "user",
-            content: [{ type: "text", text: "hidden from default timeline" }],
-            timestamp: 0,
-          },
-        },
-      ],
-      timeline: [],
-    });
-
-    const interruptedSnapshot = createProtocolSnapshot({
-      messages: [
-        ...createProtocolSnapshot().messages,
-        {
-          id: "assistant-entry-1",
-          state: "interrupted",
-          modelVisible: true,
-          message: {
-            role: "assistant",
-            api: "openai-responses",
-            provider: "openai",
-            model: "gpt-5.5",
-            stopReason: "aborted",
-            content: [{ type: "text", text: "partial response kept" }],
-            usage: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              totalTokens: 0,
-              cost: {
-                input: 0,
-                output: 0,
-                cacheRead: 0,
-                cacheWrite: 0,
-                total: 0,
-              },
-            },
-            timestamp: 1,
-          },
-        },
-      ],
-    });
-
-    expect(
-      validateSessionProtocolResult("session.snapshot", {
-        ...createProtocolSnapshot(),
-        status: "running",
-      }),
-    ).toEqual({
-      ok: true,
-      value: createProtocolSnapshot(),
-    });
-
-    expect(
-      validateSessionProtocolResult("session.snapshot", {
-        ...createProtocolSnapshot(),
-        runtimeConfig: {},
-      }),
-    ).toEqual({
-      ok: true,
-      value: createProtocolSnapshot(),
-    });
-
-    const snapshotWithUnknownModelFields = validateSessionProtocolResult(
-      "session.snapshot",
-      createProtocolSnapshot({
-        bootstrap: {
-          ...bootstrap,
-          model: {
-            ...bootstrap.persona.model,
-            headers: { authorization: "Bearer secret", "x-custom": "secret" },
-          },
-        },
-      }),
-    );
-    expect(snapshotWithUnknownModelFields.ok).toBe(true);
-    if (snapshotWithUnknownModelFields.ok) {
-      expect(snapshotWithUnknownModelFields.value.bootstrap.model).not.toHaveProperty("headers");
-    }
-
-    expect(
-      validateSessionProtocolResult("session.snapshot", {
-        sessionId: "session-1",
-      }),
-    ).toEqual({
-      ok: false,
-      error: expect.objectContaining({
-        code: SESSION_PROTOCOL_ERROR_CODES.invalidRequest,
-        message: expect.stringContaining("session.snapshot result is invalid"),
-      }),
-    });
-
-    expect(
-      validateSessionProtocolResult("session.snapshot", {
-        ...createProtocolSnapshot(),
-        history: [{ role: "alien", content: [] }],
-      }),
-    ).toEqual({
-      ok: true,
-      value: createProtocolSnapshot(),
-    });
-
-    expect(
-      validateSessionProtocolResult("session.snapshot", {
-        ...createProtocolSnapshot(),
-        messages: [
-          ...createProtocolSnapshot().messages,
-          {
-            id: "entry-1",
-            state: "committed",
-            modelVisible: true,
-            message: {
-              role: "user",
-              content: [{ type: "text", text: "one" }],
-              timestamp: 0,
-            },
-          },
-          {
-            id: "entry-1",
-            state: "committed",
-            modelVisible: true,
-            message: {
-              role: "user",
-              content: [{ type: "text", text: "two" }],
-              timestamp: 0,
-            },
-          },
-        ],
-      }),
-    ).toEqual({
-      ok: false,
-      error: expect.objectContaining({
-        code: SESSION_PROTOCOL_ERROR_CODES.invalidRequest,
-        message: expect.stringContaining("duplicate message id 'entry-1'"),
-      }),
-    });
-
-    expect(
-      validateSessionProtocolResult("session.snapshot", {
-        ...createProtocolSnapshot(),
-        timeline: {
-          epoch: 1,
-          sequence: 1,
-          items: [
-            {
-              type: "message",
-              id: "timeline-missing",
-              sequence: 1,
-              createdAt: 0,
-              messageId: "missing-message",
-            },
-          ],
-        },
-      }),
-    ).toEqual({
-      ok: false,
-      error: expect.objectContaining({
-        code: SESSION_PROTOCOL_ERROR_CODES.invalidRequest,
-        message: expect.stringContaining(
-          "timeline message item 'timeline-missing' references unknown message 'missing-message'",
-        ),
-      }),
-    });
-
-    expect(
-      validateSessionProtocolResult("session.snapshot", {
-        ...createProtocolSnapshot(),
-        timeline: {
-          epoch: 1,
-          sequence: 1,
-          items: [
-            {
-              type: "notice",
-              id: "notice-missing",
-              sequence: 1,
-              createdAt: 1,
-              notice: {
-                kind: "tau.test.notice",
-                version: 1,
-                severity: "error",
-                subject: { type: "message", id: "missing-message" },
-                presentation: {
-                  title: "model request failed",
-                  content: ["provider error"],
-                },
-                data: {},
-              },
-            },
-          ],
-        },
-      }),
-    ).toEqual({
-      ok: false,
-      error: expect.objectContaining({
-        code: SESSION_PROTOCOL_ERROR_CODES.invalidRequest,
-        message: expect.stringContaining(
-          "timeline notice 'notice-missing' references an unknown message subject",
-        ),
-      }),
-    });
-
-    expect(
-      validateSessionProtocolResult("session.snapshot", {
-        ...createProtocolSnapshot(),
-        bootstrap: {
-          ...createProtocolSnapshot().bootstrap,
-          prompt: {
-            ...createProtocolSnapshot().bootstrap.prompt,
-            baseSystemPrompt: "old inline prompt",
-          },
-        },
-      }),
-    ).toEqual({
-      ok: true,
-      value: createProtocolSnapshot(),
-    });
     for (const [method, value] of [
       ["session.create", { sessionId: "session-1" }],
       [
         "session.observe",
         {
           snapshot,
-          pendingUserMessages: { revision: 1, messages: [] },
           subagentActivities: { revision: 1, agents: {} },
         },
       ],
-      [
-        "session.retry",
-        {
-          turn: { status: "completed", stopReason: "stop" },
-        },
-      ],
+      ["session.retry", {}],
       ["session.exec", createProtocolExecResult({ command: "pwd" })],
       ["session.cancelExec", { cancelled: true }],
       [
@@ -1440,22 +1137,13 @@ describe("session_protocol", () => {
         {
           revision: 2,
           settings: {
-            ...createProtocolSnapshot().settings,
+            ...mainAgent(snapshot).settings,
             personaId: "default",
             reasoning: "high",
           },
         },
       ],
-      ["session.snapshot", createProtocolSnapshot({ bootstrap, catalog })],
-      [
-        "session.rewind",
-        {
-          snapshot: createProtocolSnapshot({ bootstrap, catalog, revision: 2 }),
-          historyEntryId: "history-1",
-          text: "rewound text",
-          removedEntryIds: ["history-1", "assistant-1"],
-        },
-      ],
+      ["session.snapshot", snapshot],
       [
         "session.interruptSubagent",
         {
@@ -1494,27 +1182,18 @@ describe("session_protocol", () => {
           closeSignal: null,
         },
       ],
-      [
-        "session.record",
-        {
-          snapshot: recordSnapshot,
-          userHistoryEntryId: "history-1",
-        },
-      ],
+      ["session.send", { messageId: "history-1" }],
+      ["session.compact", { revision: 2 }],
+      ["session.setPersona", { revision: 3 }],
       [
         "session.reload",
         {
-          snapshot: reloadSnapshot,
+          revision: snapshot.revision,
           warnings: ["config warning"],
           counts: { personas: 1, prompts: 1, skills: 0 },
         },
       ],
-      ["session.snapshot", tieredSnapshot],
       ["session.snapshot", flySnapshot],
-      ["session.snapshot", promptSnapshot],
-      ["session.snapshot", runningDraftSnapshot],
-      ["session.snapshot", hiddenMessageSnapshot],
-      ["session.snapshot", interruptedSnapshot],
     ]) {
       const expected = structuredClone(value);
       expect(validateSessionProtocolResult(method, value), method).toEqual({
@@ -1524,295 +1203,201 @@ describe("session_protocol", () => {
     }
   });
 
-  it("round-trips intermediate system metadata and rejects unsupported capabilities", () => {
-    const message = {
-      role: "system",
-      content: "native instruction",
-      timestamp: 1,
-      metadata: { type: "instruction", version: 1 },
-    };
-    const entry = { id: "native-1", state: "committed", modelVisible: true, message };
-    const snapshot = createProtocolSnapshot();
-    const next = {
-      ...snapshot,
-      revision: snapshot.revision + 1,
-      messages: [...snapshot.messages, entry],
-    };
-    expect(validateSessionProtocolResult("session.snapshot", next)).toEqual({
-      ok: true,
-      value: next,
-    });
-    const delta = createSessionProtocolDeltaMessage({
-      sessionId: snapshot.sessionId,
-      fromRevision: snapshot.revision,
-      toRevision: next.revision,
-      cause: { type: "system-message" },
-      delta: { type: "snapshot.patch", changes: [{ type: "message.append", message: entry }] },
-    });
-    expect(applySessionProtocolDelta(snapshot, delta)).toEqual(next);
-    expect(
-      validateSessionProtocolParams("session.sample", {
-        sessionId: snapshot.sessionId,
-        context: { systemPrompt: "persona", messages: [message] },
-        options: {},
-      }).ok,
-    ).toBe(true);
-    for (const invalid of [
-      { ...message, content: [{ type: "text", text: "instruction" }] },
-      { ...message, metadata: { type: "instruction", version: 2 } },
-      { ...message, metadata: { type: "unknown", version: 1 } },
-      { ...message, metadata: undefined },
-      { ...message, sections: { policy: "replacement" } },
-      { ...message, toolsAdded: [] },
-      { ...message, toolsRemoved: [] },
-    ]) {
-      const invalidEntry = { ...entry, message: invalid };
-      const previous = structuredClone(snapshot);
-      for (const type of ["message.append", "message.replace"]) {
-        expect(() => {
-          const invalidDelta = createSessionProtocolDeltaMessage({
-            ...delta,
-            delta: { type: "snapshot.patch", changes: [{ type, message: invalidEntry }] },
-          });
-          applySessionProtocolDelta(snapshot, invalidDelta);
-        }).toThrow();
-        expect(snapshot).toEqual(previous);
-      }
-      expect(
-        validateSessionProtocolResult("session.snapshot", {
-          ...next,
-          messages: [...snapshot.messages, invalidEntry],
-        }).ok,
-      ).toBe(false);
-      expect(
-        validateSessionProtocolParams("session.sample", {
-          sessionId: snapshot.sessionId,
-          context: { systemPrompt: "persona", messages: [invalid] },
-          options: {},
-        }).ok,
-      ).toBe(false);
-    }
-  });
-
-  it("rejects semantically mismatched snapshot projections", () => {
-    const messages = [
-      ...createProtocolSnapshot().messages,
+  it("captures Pi model fields without request headers and rejects unknown Tau configuration", () => {
+    const config = createProtocolConfig();
+    config.model.headers = { authorization: "private" };
+    config.model.cost.tiers = [
       {
-        id: "user-1",
-        state: "committed",
-        modelVisible: true,
-        message: {
-          role: "user",
-          content: [{ type: "text", text: "run it" }],
-          timestamp: 1,
-        },
-      },
-      {
-        id: "assistant-1",
-        state: "draft",
-        modelVisible: false,
-        message: {
-          role: "assistant",
-          content: [
-            { type: "toolCall", id: "tool-1", name: "bash", arguments: { command: "pwd" } },
-          ],
-          timestamp: 2,
-        },
-      },
-      {
-        id: "result-1",
-        state: "committed",
-        modelVisible: true,
-        message: {
-          role: "toolResult",
-          toolCallId: "tool-1",
-          toolName: "bash",
-          content: [{ type: "text", text: "/repo" }],
-          isError: false,
-          timestamp: 3,
-        },
+        inputTokensAbove: 272000,
+        input: 2,
+        output: 9,
+        cacheRead: 0.2,
+        cacheWrite: 2.5,
+        extension: { id: 123 },
       },
     ];
-    const tool = {
-      id: "tool-1",
-      toolCallId: "tool-1",
-      toolName: "bash",
-      call: { messageId: "assistant-1", contentIndex: 0 },
-      resultMessageId: "result-1",
-      status: "succeeded",
-      facetIds: [],
-    };
-    const agent = {
-      id: "agent-1",
+    config.model.thinkingLevelMap = { xhigh: "xhigh", max: "max" };
+    config.model.samplingParams = { nested: { preserved: true } };
+    const { header, batch, snapshot } = createProtocolSession({ config });
+    const { headers: _, ...expected } = config.model;
+    expect(mainAgent(snapshot).model).toEqual(expected);
+    expect(JSON.stringify(batch)).not.toContain("private");
+    expect(
+      applySessionBatch(header, storedSessionBatchSchema.parse(JSON.parse(JSON.stringify(batch)))),
+    ).toEqual(snapshot);
+    expect(() =>
+      applySessionBatch(header, { ...batch, events: batch.events.slice(0, 1) }),
+    ).toThrow();
+    expect(() => applySessionBatch(header, { ...batch, toRevision: 2 })).toThrow();
+    expect(() => applySessionBatch({ ...header, sessionId: "other" }, batch)).toThrow();
+    expect(() => createProtocolSession({ config: { ...config, headers: {} } })).toThrow();
+    const changed = delta(snapshot, { type: "model.changed", model: config.model });
+    expect(changed.events[0].model).toEqual(expected);
+    const response = createSessionProtocolSuccessResponse("id", "session.snapshot", snapshot);
+    expect(response.result).toEqual(snapshot);
+    expect(
+      validateSessionProtocolResult("session.snapshot", { ...snapshot, runtimeConfig: {} }).ok,
+    ).toBe(false);
+    expect(() =>
+      delta(snapshot, {
+        type: "input.accepted",
+        messageId: "u",
+        mode: "steer",
+        content: [createProtocolImage()],
+      }),
+    ).toThrow();
+  });
 
-      title: "research",
-      parentId: "main",
-      depth: 1,
-      availability: "idle",
-      model: { provider: "anthropic", id: "claude-opus-4-8", reasoning: "medium" },
-      workingDirectory: "/repo",
-      createdAt: 1,
-      originHistoryEntryId: "origin",
+  it("keeps intermediate Pi instructions and unprocessed input across windows", () => {
+    const system = {
+      role: "system",
+      timestamp: 1,
+      content: text("instruction"),
+      sections: { extra: "more" },
+      toolsRemoved: [{ name: "lookup" }],
+    };
+    const initial = apply(
+      createProtocolSnapshot(),
+      { type: "system.recorded", messageId: "instruction", message: system },
+      { type: "input.accepted", mode: "steer", messageId: "u0", content: text("start") },
+      { type: "agent.started" },
+      { type: "input.recorded", messageId: "u0" },
+      { type: "assistant.started", messageId: "a0" },
+      { type: "assistant.completed", messageId: "a0", metadata, content: text("ready") },
+      { type: "agent.idle", reason: { status: "completed" } },
+      { type: "input.accepted", mode: "steer", messageId: "u1", content: text("ask") },
+      { type: "agent.started" },
+      { type: "input.recorded", messageId: "u1" },
+      { type: "assistant.started", messageId: "a2" },
+      { type: "assistant.completed", messageId: "a2", metadata, content: text("done") },
+      { type: "agent.idle", reason: { status: "completed" } },
+      { type: "input.accepted", mode: "record", messageId: "u3", content: text("note") },
+      { type: "input.recorded", messageId: "u3", content: text("changed note") },
+      { type: "operation.started", operationId: "compact", kind: "manualCompaction" },
+    );
+    const handoff = {
+      type: "context.compacted",
+      throughMessageId: "a2",
+      messageId: "summary",
+      content: [...text("<system>continue</system>"), ...text("handoff")],
+    };
+    const finish = {
+      type: "operation.finished",
+      operationId: "compact",
+      outcome: { status: "succeeded" },
+    };
+    for (const throughMessageId of ["u3", "missing"]) {
+      expect(() => apply(initial, { ...handoff, throughMessageId }, finish)).toThrow();
+    }
+    const earlier = apply(initial, { ...handoff, throughMessageId: "a0" }, finish);
+    expect(currentEntries(mainAgent(earlier)).map((entry) => entry.id)).toEqual([
+      "summary",
+      "u1",
+      "a2",
+      "u3",
+    ]);
+    const failed = apply(initial, { ...finish, outcome: { status: "failed", error: "failure" } });
+    expect(mainAgent(failed).windows).toBe(mainAgent(initial).windows);
+    const next = apply(initial, handoff, finish);
+    const agent = mainAgent(next);
+    expect(agent.windows.map((w) => w.entries.map((entry) => entry.id))).toEqual([
+      ["instruction", "u0", "a0", "u1", "a2"],
+      ["summary", "u3"],
+    ]);
+    expect(allEntries(agent)[0].message).toEqual(system);
+    expect(currentEntries(agent)[1]).toBe(currentEntries(mainAgent(initial)).at(-1));
+    expect(currentEntries(agent)[1].message.content).toEqual(text("changed note"));
+    expect(agent.usageCheckpoint).toBeUndefined();
+    expect(mainAgent(initial).usageCheckpoint.tokens).toBe(13);
+    expect(sessionProtocolSnapshotSchema.parse(next)).toEqual(next);
+    expect(
+      validateSessionProtocolParams("session.sample", {
+        sessionId: initial.sessionId,
+        context: { systemPrompt: "base", messages: [system] },
+        options: {},
+      }).value.context.messages,
+    ).toEqual([system]);
+    for (const outcome of [
+      { status: "failed" },
+      { status: "skipped" },
+      { status: "cancelled" },
+      { status: "succeeded", error: "stale" },
+    ])
+      expect(() => delta(initial, { ...finish, outcome })).toThrow();
+  });
+
+  it("derives worker lifecycle, ancestry and aggregate external usage independently of main", () => {
+    const initial = createProtocolSnapshot();
+    const worker = {
+      type: "agent.created",
+      parentId: initial.sessionId,
+      agentId: "child",
+      title: "Review",
+      config: createProtocolConfig({ settings: { notifications: false } }),
+    };
+    const external = {
+      type: "agent.created",
+      parentId: "child",
+      agentId: "leaf",
+      title: "External",
+      config: {
+        runtime: "claudeCode",
+        workingDirectory: "/repo",
+        model: { provider: "claude-code", id: "model", contextWindow: 128000 },
+        settings: { personaId: "persona-1", reasoning: "high", relay: false },
+      },
+    };
+    const started = delta(
+      initial,
+      worker,
+      { type: "agent.started", agentId: "child" },
+      external,
+      { type: "agent.started", agentId: "leaf" },
+      { type: "externalAgent.sessionBound", agentId: "leaf", externalSessionId: "resume" },
+      { type: "agent.idle", agentId: "child", reason: { status: "completed" } },
+    );
+    const parsed = parseSessionProtocolOutgoingLine(JSON.stringify(started));
+    expect(parsed.ok).toBe(true);
+    const next = applySessionProtocolDelta(initial, parsed.message);
+    expect(mainAgent(next)).toBe(mainAgent(initial));
+    expect(workerRuns(next).map((worker) => [worker.depth, worker.run.status])).toEqual([
+      [1, "succeeded"],
+      [2, "running"],
+    ]);
+    const update = {
+      type: "externalAgent.usageReported",
+      agentId: "leaf",
+      usage: { ...next.agents.leaf.usage, input: 15 },
+      costTotal: 3,
+    };
+    const done = apply(
+      next,
+      update,
+      update,
+      { type: "agent.interruptRequested", agentId: "leaf" },
+      { type: "agent.idle", agentId: "leaf", reason: { status: "interrupted" } },
+    );
+    expect(done.costTotal).toBe(3);
+    expect(workerRuns(done)[1]).toMatchObject({
+      externalSessionId: "resume",
       run: {
         revision: 1,
-        status: "succeeded",
-        startedAt: 1,
-        finishedAt: 2,
-        interruptRequested: false,
-        response: "result",
-      },
-      costTotal: 0,
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        contextWindowUsageTokens: 0,
-        contextWindow: 1000,
-      },
-    };
-    const snapshot = createProtocolSnapshot({
-      messages,
-      timeline: [
-        {
-          type: "notice",
-          id: "notice-1",
-          notice: {
-            severity: "info",
-            title: "hi",
-            subject: { type: "session" },
-            timestamp: 1,
-          },
-        },
-      ],
-      tools: { "tool-1": tool },
-      agents: { "agent-1": agent },
-    });
-    const streamingTool = {
-      id: "streaming-tool",
-      toolCallId: "streaming-tool",
-      toolName: "write",
-      status: "streaming",
-      origin: { messageId: "assistant-1", contentIndex: 2 },
-      facetIds: [],
-    };
-    const streamingResult = validateSessionProtocolResult("session.snapshot", {
-      ...snapshot,
-      messages: messages.map((message) =>
-        message.id === "assistant-1"
-          ? { ...message, message: { ...message.message, content: [] } }
-          : message,
-      ),
-      tools: { "streaming-tool": streamingTool },
-      timeline: {
-        ...snapshot.timeline,
-        items: snapshot.timeline.items.map((item) =>
-          item.type === "tool"
-            ? { ...item, id: "timeline-tool-streaming-tool", toolId: "streaming-tool" }
-            : item,
-        ),
+        startedAt: 2,
+        finishedAt: 3,
+        status: "interrupted",
+        interruptRequested: true,
       },
     });
-    expect(streamingResult).toEqual(
-      expect.objectContaining({
-        ok: true,
-        value: expect.objectContaining({
-          tools: { "streaming-tool": streamingTool },
-        }),
-      }),
-    );
-
-    for (const ancestry of [
-      { parentId: undefined },
-      { parentId: "" },
-      { depth: undefined },
+    expect(sessionProtocolSnapshotSchema.parse(done)).toEqual(done);
+    for (const patch of [
       { depth: 0 },
-      { depth: 3 },
-      { depth: 1.5 },
+      { parentId: "unknown" },
+      { parentId: "leaf" },
+      { title: undefined },
     ]) {
-      expect(
-        validateSessionProtocolResult("session.snapshot", {
-          ...streamingResult.value,
-          agents: { "agent-1": { ...agent, ...ancestry } },
-        }).ok,
-      ).toBe(false);
-    }
-
-    for (const [overrides, message] of [
-      [
-        {
-          agentState: {
-            revision: 1,
-            modelContextKey: "current-epoch",
-            usageCheckpoint: {
-              historyEntryId: "assistant-1",
-              modelContextKey: "stale-epoch",
-              tokens: 10,
-            },
-          },
-        },
-        "usage checkpoint model context key must match agent state",
-      ],
-      [
-        {
-          agentState: {
-            revision: 1,
-            modelContextKey: "current-epoch",
-            usageCheckpoint: {
-              historyEntryId: "assistant-1",
-              modelContextKey: "current-epoch",
-              tokens: 10,
-            },
-          },
-        },
-        "usage checkpoint must reference a completed model-visible assistant response",
-      ],
-      [
-        {
-          tools: {
-            "streaming-tool": {
-              ...streamingTool,
-              origin: { messageId: "user-1", contentIndex: 0 },
-            },
-          },
-        },
-        "streaming tool 'streaming-tool' does not reference a draft assistant message",
-      ],
-      [
-        {
-          tools: {
-            "tool-1": { ...tool, call: { messageId: "assistant-1", contentIndex: 1 } },
-          },
-        },
-        "tool 'tool-1' does not match its call message content",
-      ],
-      [
-        {
-          tools: { "tool-1": { ...tool, resultMessageId: "user-1" } },
-        },
-        "tool 'tool-1' does not match its result message",
-      ],
-      [
-        {
-          facets: {
-            "operation-facet": {
-              id: "operation-facet",
-              subject: { type: "operation", id: "notice-1" },
-              kind: "test",
-              version: 1,
-              data: {},
-            },
-          },
-        },
-        "facet 'operation-facet' references unknown operation subject",
-      ],
-    ]) {
-      expect(
-        validateSessionProtocolResult("session.snapshot", { ...snapshot, ...overrides }),
-      ).toEqual({
-        ok: false,
-        error: expect.objectContaining({ message: expect.stringContaining(message) }),
-      });
+      const invalid = structuredClone(done);
+      Object.assign(invalid.agents.child, patch);
+      expect(sessionProtocolSnapshotSchema.safeParse(invalid).success).toBe(false);
     }
   });
 
@@ -1820,7 +1405,7 @@ describe("session_protocol", () => {
     const message = createSessionProtocolSubagentActivitiesMessage({
       sessionId: "session-1",
       revision: 3,
-      changes: [
+      events: [
         {
           type: "agent.set",
           agentId: "agent-1",
@@ -1862,7 +1447,7 @@ describe("session_protocol", () => {
       revision: 3,
       agents: {
         ...baseline.agents,
-        "agent-1": message.changes[0].state,
+        "agent-1": message.events[0].state,
       },
     });
     expect(
@@ -1871,19 +1456,19 @@ describe("session_protocol", () => {
         createSessionProtocolSubagentActivitiesMessage({
           sessionId: "session-1",
           revision: 4,
-          changes: [{ type: "agent.remove", agentId: "agent-0" }],
+          events: [{ type: "agent.remove", agentId: "agent-0" }],
         }),
       ),
     ).toEqual({
       revision: 4,
-      agents: { "agent-1": message.changes[0].state },
+      agents: { "agent-1": message.events[0].state },
     });
 
     const createActivityMessage = (activity) =>
       createSessionProtocolSubagentActivitiesMessage({
         sessionId: "session-1",
         revision: 4,
-        changes: [
+        events: [
           {
             type: "agent.set",
             agentId: "agent-1",
@@ -1965,7 +1550,7 @@ describe("session_protocol", () => {
       createSessionProtocolSubagentActivitiesMessage({
         sessionId: "session-1",
         revision: 4,
-        changes: [
+        events: [
           {
             type: "agent.set",
             agentId: "agent-1",
@@ -1984,7 +1569,7 @@ describe("session_protocol", () => {
       createSessionProtocolSubagentActivitiesMessage({
         sessionId: "session-1",
         revision: 4,
-        changes: [
+        events: [
           { type: "agent.remove", agentId: "agent-1" },
           { type: "agent.remove", agentId: "agent-1" },
         ],
@@ -2003,146 +1588,30 @@ describe("session_protocol", () => {
     );
     expect(ready).not.toHaveProperty("sessionId");
 
-    const delta = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: 1,
-      toRevision: 2,
-      cause: { type: "notice" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [{ type: "lifecycle.set", lifecycle: "idle" }],
-      },
-    });
-    expect(delta).toEqual({
-      version: SESSION_PROTOCOL_VERSION,
-      type: "session.delta",
-      sessionId: "session-1",
-      fromRevision: 1,
-      toRevision: 2,
-      cause: { type: "notice" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [{ type: "lifecycle.set", lifecycle: "idle" }],
-      },
-    });
-    expect(parseSessionProtocolOutgoingLine(JSON.stringify(delta))).toEqual({
+    const snapshot = createProtocolSnapshot();
+    const settings = { ...mainAgent(snapshot).settings, reasoning: "high" };
+    const message = delta(snapshot, { type: "settings.changed", settings });
+    expect(parseSessionProtocolOutgoingLine(JSON.stringify(message))).toEqual({
       ok: true,
-      message: delta,
+      message,
     });
-
-    const settingsDelta = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: 2,
-      toRevision: 3,
-      cause: { type: "configuration" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          {
-            type: "settings.set",
-            settings: {
-              ...createProtocolSnapshot().settings,
-              personaId: "default",
-              reasoning: "high",
-            },
-          },
-        ],
-      },
-    });
-    const settingsSnapshot = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 2,
-    });
-    const settingsPatchedSnapshot = applySessionProtocolDelta(settingsSnapshot, settingsDelta);
-    expect(settingsPatchedSnapshot.revision).toBe(3);
-    expect(settingsPatchedSnapshot.settings).toEqual({
-      ...createProtocolSnapshot().settings,
-      personaId: "default",
-      reasoning: "high",
-    });
-    expect(settingsPatchedSnapshot.settings).not.toBe(settingsSnapshot.settings);
-    expect(settingsPatchedSnapshot.messages).toBe(settingsSnapshot.messages);
-    expect(settingsPatchedSnapshot.timeline).toBe(settingsSnapshot.timeline);
-
-    const invalidAgentStateDelta = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: 2,
-      toRevision: 3,
-      cause: { type: "maintenance" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          {
-            type: "agent-state.set",
-            agentState: {
-              revision: 1,
-              modelContextKey: "epoch-1",
-              usageCheckpoint: {
-                historyEntryId: "missing-assistant",
-                modelContextKey: "epoch-1",
-                tokens: 10,
-              },
-            },
-          },
-        ],
-      },
-    });
+    expect(mainAgent(applySessionProtocolDelta(snapshot, message)).settings).toEqual(settings);
+    expect(mainAgent(snapshot).settings.reasoning).toBe("none");
+    expect(() => applySessionProtocolDelta(snapshot, { ...message, sessionId: "other" })).toThrow();
     expect(() =>
-      applySessionProtocolDelta(
-        createProtocolSnapshot({ sessionId: "session-1", revision: 2 }),
-        invalidAgentStateDelta,
-      ),
-    ).toThrow("session delta produced an invalid snapshot");
-
-    const checkpointSnapshot = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 2,
-      historyEntries: [
-        {
-          id: "checkpoint-assistant",
-          message: {
-            role: "assistant",
-            provider: "openai",
-            model: "gpt-5.5",
-            content: [{ type: "text", text: "done" }],
-            stopReason: "stop",
-          },
-        },
-      ],
-      agentState: {
-        revision: 1,
-        modelContextKey: "epoch-1",
-        usageCheckpoint: {
-          historyEntryId: "checkpoint-assistant",
-          modelContextKey: "epoch-1",
-          tokens: 10,
-        },
-      },
-    });
-    const invalidCheckpointTargetDelta = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: 2,
-      toRevision: 3,
-      cause: { type: "assistant-stream" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          {
-            type: "message.replace",
-            message: {
-              id: "checkpoint-assistant",
-              state: "draft",
-              modelVisible: false,
-              message: { role: "assistant", content: [], timestamp: 1 },
-            },
-          },
-        ],
-      },
-    });
-    expect(() =>
-      applySessionProtocolDelta(checkpointSnapshot, invalidCheckpointTargetDelta),
-    ).toThrow("session delta produced an invalid snapshot");
-
+      applySessionProtocolDelta(snapshot, { ...message, fromRevision: 2, toRevision: 3 }),
+    ).toThrow();
+    for (const invalid of [
+      { fromRevision: 0 },
+      { toRevision: 1 },
+      { sessionId: "" },
+      { events: [] },
+      { events: [{ ...message.events[0], unexpected: 1 }] },
+    ]) {
+      expect(parseSessionProtocolOutgoingLine(JSON.stringify({ ...message, ...invalid })).ok).toBe(
+        false,
+      );
+    }
     const ephemeral = createSessionProtocolEphemeralMessage({
       sessionId: "session-1",
       event: {
@@ -2205,341 +1674,16 @@ describe("session_protocol", () => {
       message: feedback,
     });
 
-    const contentDelta = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: 2,
-      toRevision: 3,
-      cause: { type: "assistant-stream" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          {
-            type: "message.content.append",
-            messageId: "assistant-entry-1",
-            text: " world",
-            thinking: " more",
-            timestamp: 2,
-          },
-        ],
-      },
-    });
-    const patchedSnapshot = applySessionProtocolDelta(
-      createProtocolSnapshot({
-        sessionId: "session-1",
-        revision: 2,
-        lifecycle: "running",
-        messages: [
-          ...createProtocolSnapshot().messages,
-          {
-            id: "assistant-entry-1",
-            state: "draft",
-            modelVisible: false,
-            message: {
-              role: "assistant",
-              content: [
-                { type: "thinking", thinking: "some" },
-                { type: "text", text: "hello" },
-              ],
-              timestamp: 1,
-            },
-          },
-        ],
-      }),
-      contentDelta,
-    );
-    expect(patchedSnapshot.messages[1].message).toEqual({
-      role: "assistant",
-      content: [
-        { type: "thinking", thinking: "some more" },
-        { type: "text", text: "hello world" },
-      ],
-      timestamp: 2,
-    });
-    const lateThinkingDelta = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: 2,
-      toRevision: 3,
-      cause: { type: "assistant-stream" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          {
-            type: "message.content.append",
-            messageId: "assistant-entry-1",
-            thinking: "late thought",
-            timestamp: 2,
-          },
-        ],
-      },
-    });
-    const lateThinkingSnapshot = applySessionProtocolDelta(
-      createProtocolSnapshot({
-        sessionId: "session-1",
-        revision: 2,
-        lifecycle: "running",
-        messages: [
-          ...createProtocolSnapshot().messages,
-          {
-            id: "assistant-entry-1",
-            state: "draft",
-            modelVisible: false,
-            message: {
-              role: "assistant",
-              content: [{ type: "text", text: "hello" }],
-              timestamp: 1,
-            },
-          },
-        ],
-      }),
-      lateThinkingDelta,
-    );
-    expect(lateThinkingSnapshot.messages[1].message.content).toEqual([
-      { type: "thinking", thinking: "late thought" },
-      { type: "text", text: "hello" },
-    ]);
-
-    const keyedSnapshot = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 3,
-      historyEntries: [
-        {
-          id: "assistant-entry-1",
-          message: {
-            role: "assistant",
-            api: "openai-responses",
-            provider: "openai",
-            model: "gpt-5.5",
-            stopReason: "toolUse",
-            content: [
-              {
-                type: "toolCall",
-                id: "tool-1",
-                name: "bash",
-                arguments: { command: "echo hi" },
-              },
-            ],
-          },
-        },
-      ],
-      tools: {
-        "tool-1": {
-          id: "tool-1",
-          toolCallId: "tool-1",
-          toolName: "bash",
-          call: { messageId: "assistant-entry-1", contentIndex: 0 },
-          status: "queued",
-          facetIds: [],
-        },
-      },
-      facets: {
-        "tool-ui-tool-1": {
-          id: "tool-ui-tool-1",
-          subject: { type: "tool", id: "tool-1" },
-          kind: "tau.tool-ui-events",
-          version: 1,
-          data: { events: [] },
-        },
-      },
-      agents: {},
-    });
-    const keyedDelta = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: 3,
-      toRevision: 4,
-      cause: { type: "tool-run" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          {
-            type: "tool.set",
-            tool: {
-              ...keyedSnapshot.tools["tool-1"],
-              status: "running",
-              startedAt: 10,
-              facetIds: ["tool-ui-tool-1"],
-            },
-          },
-          {
-            type: "facet.set",
-            facet: {
-              ...keyedSnapshot.facets["tool-ui-tool-1"],
-              data: {
-                events: [
-                  {
-                    type: "bash_started",
-                    toolCallId: "tool-1",
-                    command: "echo hi",
-                    presentation: buildToolRunPresentation({
-                      toolName: "bash",
-                      subject: "echo hi",
-                    }),
-                  },
-                ],
-              },
-            },
-          },
-        ],
-      },
-    });
-    const keyedPatchedSnapshot = applySessionProtocolDelta(keyedSnapshot, keyedDelta);
-    expect(keyedPatchedSnapshot).toEqual(
-      expect.objectContaining({
-        revision: 4,
-        tools: expect.objectContaining({
-          "tool-1": expect.objectContaining({
-            status: "running",
-            startedAt: 10,
-          }),
-        }),
-        facets: expect.objectContaining({
-          "tool-ui-tool-1": expect.objectContaining({
-            data: {
-              events: [
-                expect.objectContaining({
-                  type: "bash_started",
-                  toolCallId: "tool-1",
-                }),
-              ],
-            },
-          }),
-        }),
-      }),
-    );
-    expect(keyedPatchedSnapshot.messages).toBe(keyedSnapshot.messages);
-    expect(keyedPatchedSnapshot.timeline).toBe(keyedSnapshot.timeline);
-    expect(keyedPatchedSnapshot.tools).not.toBe(keyedSnapshot.tools);
-    expect(keyedPatchedSnapshot.facets).not.toBe(keyedSnapshot.facets);
-
-    const invalidToolReferenceDelta = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: 3,
-      toRevision: 4,
-      cause: { type: "tool-run" },
-      delta: {
-        type: "snapshot.patch",
-        changes: [
-          {
-            type: "tool.set",
-            tool: {
-              ...keyedSnapshot.tools["tool-1"],
-              call: { messageId: "missing-assistant", contentIndex: 0 },
-            },
-          },
-        ],
-      },
-    });
-    expect(() => applySessionProtocolDelta(keyedSnapshot, invalidToolReferenceDelta)).toThrow(
-      "session delta produced an invalid snapshot",
-    );
-
-    expect(() =>
-      applySessionProtocolDelta(
-        createProtocolSnapshot({
-          sessionId: "session-1",
-          revision: 2,
-          lifecycle: "idle",
-          messages: [
-            {
-              id: "system",
-              state: "committed",
-              modelVisible: true,
-              message: {
-                role: "system",
-                content: "system prompt",
-                timestamp: 0,
-              },
-            },
-            {
-              id: "assistant-entry-1",
-              state: "committed",
-              modelVisible: true,
-              message: {
-                role: "assistant",
-                content: [{ type: "text", text: "hello" }],
-                timestamp: 1,
-              },
-            },
-          ],
-        }),
-        contentDelta,
-      ),
-    ).toThrow("message.content.append targets non-draft message");
-    expect(() =>
-      createSessionProtocolDeltaMessage({
-        sessionId: "session-1",
-        fromRevision: 2,
-        toRevision: 3,
-        cause: { type: "assistant-stream" },
-        delta: {
-          type: "snapshot.patch",
-          changes: [
-            {
-              type: "message.content.append",
-              messageId: "assistant-entry-1",
-              timestamp: 2,
-            },
-          ],
-        },
-      }),
-    ).toThrow("message.content.append requires text or thinking");
-    expect(() =>
-      createSessionProtocolDeltaMessage({
-        sessionId: "session-1",
-        fromRevision: 2,
-        toRevision: 3,
-        cause: { type: "assistant-stream" },
-        delta: {
-          type: "snapshot.patch",
-          changes: [
-            {
-              type: "message.content.append",
-              messageId: "assistant-entry-1",
-              text: "",
-              timestamp: 2,
-            },
-          ],
-        },
-      }),
-    ).toThrow("message.content.append requires text or thinking");
-
-    expect(() =>
-      createSessionProtocolDeltaMessage({
-        sessionId: "session-1",
-        fromRevision: null,
-        toRevision: 2,
-        cause: { type: "notice" },
-        delta: { type: "snapshot.patch", changes: [] },
-      }),
-    ).toThrow("session protocol delta message is invalid");
-    expect(() =>
-      createSessionProtocolDeltaMessage({
-        sessionId: "session-1",
-        fromRevision: 2,
-        toRevision: 2,
-        cause: { type: "notice" },
-        delta: { type: "snapshot.patch", changes: [] },
-      }),
-    ).toThrow("snapshot.patch toRevision must be greater than fromRevision");
-    expect(() =>
-      createSessionProtocolDeltaMessage({
-        sessionId: "",
-        fromRevision: 1,
-        toRevision: 2,
-        cause: { type: "notice" },
-        delta: { type: "snapshot.patch", changes: [] },
-      }),
-    ).toThrow("session protocol delta message is invalid");
-
     const successResponse = createSessionProtocolSuccessResponse("req-1", "session.interrupt", {
       interrupted: false,
-      isTurnRunning: false,
+      cancelled: [],
     });
     expect(successResponse).toEqual({
       version: SESSION_PROTOCOL_VERSION,
       type: "response",
       id: "req-1",
       ok: true,
-      result: { interrupted: false, isTurnRunning: false },
+      result: { interrupted: false, cancelled: [] },
     });
     expect(
       createSessionProtocolSuccessResponse("req-2", "session.unobserve", {
@@ -2560,7 +1704,7 @@ describe("session_protocol", () => {
     expect(() =>
       createSessionProtocolSuccessResponse("", "session.interrupt", {
         interrupted: false,
-        isTurnRunning: false,
+        cancelled: [],
       }),
     ).toThrow("session protocol success response is invalid");
 
@@ -2584,192 +1728,35 @@ describe("session_protocol", () => {
     ).toThrow("session protocol error response is invalid");
   });
 
-  it("shares unaffected snapshot records across ordered message and timeline patches", () => {
-    const snapshot = createProtocolSnapshot({
-      historyEntries: [{ id: "old", message: { role: "user", content: "old", timestamp: 1 } }],
-    });
-    const original = structuredClone(snapshot);
-    const freeze = (value) => {
-      if (!value || typeof value !== "object") return;
-      Object.freeze(value);
-      for (const child of Object.values(value)) freeze(child);
+  it("orders steers before queues and keeps client keys after cancellation", () => {
+    const initial = createProtocolSnapshot();
+    const accepted = {
+      type: "input.accepted",
+      messageId: "queue",
+      mode: "queue",
+      content: text("next"),
+      clientKey: "__proto__",
     };
-    freeze(snapshot);
-    const message = (id, text) => ({
-      id,
-      state: "committed",
-      modelVisible: true,
-      message: { role: "user", content: [{ type: "text", text }], timestamp: 2 },
-    });
-    const item = (id, sequence) => ({
-      type: "message",
-      id: `timeline-${id}`,
-      messageId: id,
-      sequence,
-      createdAt: 2,
-    });
-    const changes = [
-      { type: "message.append", message: message("new", "draft") },
-      { type: "message.replace", message: message("new", "final") },
-      { type: "message.replace", message: message("missing", "inserted") },
-      { type: "timeline.advance", epoch: snapshot.timeline.epoch, sequence: 2 },
-      { type: "timeline.append", item: item("new", 3) },
-      { type: "timeline.append", item: item("missing", 4) },
-      { type: "cost.set", costTotal: 0.1 },
-    ];
-    const delta = (changes) =>
-      createSessionProtocolDeltaMessage({
-        sessionId: snapshot.sessionId,
-        fromRevision: snapshot.revision,
-        toRevision: snapshot.revision + 1,
-        cause: { type: "user-message" },
-        delta: { type: "snapshot.patch", changes },
-      });
-    const patch = delta(changes);
-    const next = applySessionProtocolDelta(snapshot, patch);
-    expect(snapshot).toEqual(original);
-    expect(next.messages).not.toBe(snapshot.messages);
-    expect(next.messages.slice(2)).toEqual([
-      message("new", "final"),
-      message("missing", "inserted"),
+    expect(() => apply(initial, accepted)).toThrow();
+    const running = apply(
+      initial,
+      accepted,
+      { type: "agent.started" },
+      { type: "input.accepted", messageId: "steer", mode: "steer", content: text("now") },
+    );
+    expect(mainAgent(running).pendingUserMessages.messages.map((input) => input.id)).toEqual([
+      "steer",
+      "queue",
     ]);
-    expect(next.messages[0]).toBe(snapshot.messages[0]);
-    expect(next.messages[1]).toBe(snapshot.messages[1]);
-    expect(next.timeline).not.toBe(snapshot.timeline);
-    expect(next.timeline.items[0]).toBe(snapshot.timeline.items[0]);
-    expect(next.timeline.items.slice(1)).toEqual([item("new", 3), item("missing", 4)]);
-    expect(next.timeline.sequence).toBe(4);
-    expect(next.costTotal).toBe(0.1);
-    for (const key of [
-      "tools",
-      "operations",
-      "agents",
-      "facets",
-      "turns",
-      "bootstrap",
-      "catalog",
-    ]) {
-      expect(next[key]).toBe(snapshot[key]);
-    }
-    patch.delta.changes[1].message.message.content[0].text = "mutated";
-    patch.delta.changes[4].item.id = "mutated";
-    expect(next.messages[2].message.content[0].text).toBe("final");
-    expect(next.timeline.items[1].id).toBe("timeline-new");
-
-    for (const invalid of [
-      { type: "timeline.append", item: item("new", 4) },
-      { type: "timeline.append", item: item("unknown", 5) },
-      { type: "timeline.advance", epoch: snapshot.timeline.epoch + 1, sequence: 5 },
-    ]) {
-      expect(() => applySessionProtocolDelta(snapshot, delta([...changes, invalid]))).toThrow();
-      expect(snapshot).toEqual(original);
-    }
-
-    const replaced = applySessionProtocolDelta(
-      snapshot,
-      delta([{ type: "message.replace", message: message("old", "replaced") }]),
-    );
-    expect(replaced.timeline).toBe(snapshot.timeline);
-    expect(replaced.messages[1]).not.toBe(snapshot.messages[1]);
-    expect(snapshot).toEqual(original);
-
-    const fallback = applySessionProtocolDelta(
-      snapshot,
-      delta([...changes, { type: "timeline.remove", id: "timeline-new" }]),
-    );
-    expect(fallback.timeline.items.map((entry) => entry.id)).toEqual([
-      "timeline-old",
-      "timeline-missing",
-    ]);
-    expect(snapshot).toEqual(original);
-  });
-
-  it("validates and applies durable turn record deltas", () => {
-    const snapshot = createProtocolSnapshot({ sessionId: "session-1", revision: 1 });
-    const running = {
-      userHistoryEntryId: "turn-1",
-      state: "running",
-    };
-    const accepted = applySessionProtocolDelta(
-      snapshot,
-      createSessionProtocolDeltaMessage({
-        sessionId: "session-1",
-        fromRevision: 1,
-        toRevision: 2,
-        cause: { type: "user-message" },
-        delta: { type: "snapshot.patch", changes: [{ type: "turn.set", turn: running }] },
-      }),
-    );
-    expect(accepted.turns).toEqual({ "turn-1": running });
-    expect(accepted.messages).toBe(snapshot.messages);
-    expect(accepted.timeline).toBe(snapshot.timeline);
-
-    const settled = {
-      userHistoryEntryId: "turn-1",
-      state: "settled",
-      outcome: { status: "completed", stopReason: "stop" },
-    };
-    expect(
-      applySessionProtocolDelta(
-        accepted,
-        createSessionProtocolDeltaMessage({
-          sessionId: "session-1",
-          fromRevision: 2,
-          toRevision: 3,
-          cause: { type: "assistant-message" },
-          delta: { type: "snapshot.patch", changes: [{ type: "turn.set", turn: settled }] },
-        }),
-      ).turns,
-    ).toEqual({ "turn-1": settled });
-
-    const prototypeTurn = {
-      userHistoryEntryId: "__proto__",
-      state: "running",
-    };
-    const prototypeAccepted = applySessionProtocolDelta(
-      snapshot,
-      createSessionProtocolDeltaMessage({
-        sessionId: "session-1",
-        fromRevision: 1,
-        toRevision: 2,
-        cause: { type: "user-message" },
-        delta: { type: "snapshot.patch", changes: [{ type: "turn.set", turn: prototypeTurn }] },
-      }),
-    );
-    expect(Object.hasOwn(prototypeAccepted.turns, "__proto__")).toBe(true);
-    expect(Object.entries(prototypeAccepted.turns)).toEqual([["__proto__", prototypeTurn]]);
-    expect(JSON.parse(JSON.stringify(prototypeAccepted.turns))).toEqual(
-      Object.fromEntries([["__proto__", prototypeTurn]]),
-    );
-
+    const idle = { type: "agent.idle", reason: { status: "interrupted" } };
+    expect(() => apply(running, idle)).toThrow();
+    const done = apply(running, { type: "input.cancelled", messageIds: ["steer", "queue"] }, idle);
+    const parsed = sessionProtocolSnapshotSchema.parse(JSON.parse(JSON.stringify(done)));
+    expect(Object.entries(parsed.clientKeys)).toEqual([["__proto__", "queue"]]);
     expect(() =>
-      applySessionProtocolDelta(
-        { ...accepted, turns: { "turn-1": settled } },
-        createSessionProtocolDeltaMessage({
-          sessionId: "session-1",
-          fromRevision: 2,
-          toRevision: 3,
-          cause: { type: "user-message" },
-          delta: { type: "snapshot.patch", changes: [{ type: "turn.set", turn: running }] },
-        }),
-      ),
-    ).toThrow("settled turn 'turn-1' cannot be changed");
-
-    expect(
-      validateSessionProtocolResult("session.snapshot", {
-        ...snapshot,
-        turns: {
-          "turn-1": { userHistoryEntryId: "different-turn", state: "running" },
-        },
-      }),
-    ).toEqual({
-      ok: false,
-      error: expect.objectContaining({
-        message: expect.stringContaining(
-          "turn map key 'turn-1' does not match embedded user history entry id 'different-turn'",
-        ),
-      }),
-    });
+      apply(parsed, { ...accepted, messageId: "another" }, { type: "agent.started" }),
+    ).toThrow();
+    expect(initial.clientKeys).toEqual({});
   });
 
   it("bounds notice presentation before it enters the protocol", () => {
@@ -2796,226 +1783,345 @@ describe("session_protocol", () => {
     ).toThrow("session protocol ephemeral message is invalid");
 
     expect(() =>
-      createSessionProtocolDeltaMessage({
-        sessionId: "session-1",
-        fromRevision: 1,
-        toRevision: 2,
-        cause: { type: "notice" },
-        delta: {
-          type: "snapshot.patch",
-          changes: [
-            {
-              type: "timeline.append",
-              item: {
-                type: "notice",
-                id: "notice-1",
-                sequence: 1,
-                createdAt: 1,
-                notice: {
-                  kind: "tau.test.notice",
-                  version: 1,
-                  severity: "info",
-                  subject: { type: "session" },
-                  presentation: {
-                    title: "test notice",
-                    content: Array.from({ length: 17 }, () => "detail"),
-                  },
-                  data: {},
-                },
-              },
-            },
-          ],
-        },
+      delta(createProtocolSnapshot(), {
+        type: "notice.recorded",
+        kind: "historyUnavailable",
+        noticeId: "n",
+        severity: "info",
+        title: "test notice",
+        content: Array.from({ length: 17 }, () => "detail"),
       }),
-    ).toThrow("session protocol delta message is invalid");
+    ).toThrow();
   });
+});
 
-  it("requires canonical terminal operation fields", () => {
-    const createOperationDelta = (operation) =>
-      createSessionProtocolDeltaMessage({
-        sessionId: "session-1",
-        fromRevision: 1,
-        toRevision: 2,
-        cause: { type: "maintenance" },
-        delta: {
-          type: "snapshot.patch",
-          changes: [{ type: "operation.set", operation }],
-        },
-      });
-    const base = {
-      id: "operation-1",
-      kind: "auto-compaction",
-      startedAt: 1,
-    };
-
-    for (const operation of [
-      { ...base, status: "succeeded" },
-      { ...base, status: "failed", finishedAt: 2 },
-      { ...base, status: "skipped", finishedAt: 2 },
-      { ...base, status: "cancelled", finishedAt: 2 },
-    ]) {
-      expect(() => createOperationDelta(operation)).toThrow(
-        "session protocol delta message is invalid",
-      );
-    }
-
-    expect(
-      createOperationDelta({
-        ...base,
-        status: "running",
-        finishedAt: 2,
-        error: "stale failure",
-        summary: "stale summary",
-        data: { stale: true },
-      }).delta.changes,
-    ).toEqual([
-      {
-        type: "operation.set",
-        operation: { ...base, status: "running" },
+const call = {
+  type: "toolCall",
+  id: "call",
+  name: "search",
+  namespace: "docs",
+  thoughtSignature: "signature",
+  arguments: { query: "protocol", options: { limit: 2 } },
+  extension: { extra: "keep" },
+};
+const result = {
+  role: "toolResult",
+  toolCallId: call.id,
+  toolName: call.name,
+  content: [{ type: "text", text: "found", extension: { nested: [1] } }],
+  timestamp: 9,
+  durationMs: 3,
+  isError: false,
+  usage: metadata.usage,
+  nestedCalls: {
+    calls: [{ id: "nested", name: "fetch", status: "ok", durationMs: 2 }],
+    complete: true,
+  },
+};
+function activity(toolCallId, subject) {
+  return {
+    type: "tool_call_queued",
+    toolName: call.name,
+    toolCallId,
+    presentation: {
+      subject,
+      subjectWrap: "word",
+      metadata: [],
+      details: [],
+      actionByStatus: {
+        preparing: "prepare",
+        queued: "queue",
+        running: "run",
+        succeeded: "done",
+        failed: "fail",
+        blocked: "block",
+        cancelled: "cancel",
       },
+    },
+  };
+}
+
+describe("agent event replay", () => {
+  it("keeps attached and replayed conversations equal after retried drafts, reordered blocks and live-only cards", () => {
+    const { header, batch, snapshot } = createProtocolSession();
+    let host = snapshot;
+    let client = structuredClone(host);
+    let replay = applySessionBatch(header, batch);
+    const commit = (...events) => {
+      const message = delta(host, ...events);
+      host = applySessionProtocolDelta(host, message);
+      const parsed = parseSessionProtocolOutgoingLine(JSON.stringify(message));
+      expect(parsed.ok).toBe(true);
+      client = applySessionProtocolDelta(client, parsed.message);
+      expect(client).toEqual(host);
+      expect(sessionProtocolSnapshotSchema.parse(JSON.parse(JSON.stringify(host)))).toEqual(host);
+      const stored = durableSessionBatch(message, replay.revision);
+      if (stored)
+        replay = applySessionBatch(
+          replay,
+          storedSessionBatchSchema.parse(JSON.parse(JSON.stringify(stored))),
+        );
+    };
+    const messageId = "reply";
+    const preview = (id, index) => ({
+      type: "tool.previewed",
+      messageId,
+      contentIndex: index,
+      toolName: call.name,
+      activity: activity(id, "preview"),
+    });
+    commit({ type: "agent.started" }, { type: "assistant.started", messageId });
+    commit(
+      { type: "assistant.preview", messageId, text: { append: "abandoned" } },
+      preview("retry", 2),
+    );
+    expect(replay.revision).toBe(2);
+    commit({ type: "assistant.retried", messageId });
+    expect(host).toEqual(replay);
+    commit(
+      {
+        type: "assistant.preview",
+        messageId,
+        text: { append: "partial" },
+        thinking: { append: "thinking" },
+      },
+      preview("partial", 4),
+    );
+    commit(
+      {
+        type: "assistant.preview",
+        messageId,
+        text: { replace: "done" },
+        thinking: { append: "..." },
+      },
+      { type: "tool.discarded", toolCallId: "partial" },
+    );
+    expect(mainAgent(host).draft.message.content).toEqual([
+      { type: "thinking", thinking: "thinking..." },
+      ...text("done"),
     ]);
-  });
-
-  it("rejects timeline appends that reuse allocated sequences", () => {
-    const current = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 1,
+    const completed = { type: "text", text: "done", textSignature: "sig", extra: { id: "early" } };
+    commit(
+      { type: "assistant.textCompleted", messageId, contentIndex: 2, block: completed },
+      preview(call.id, 5),
+    );
+    commit({
+      type: "notice.recorded",
+      noticeId: "note",
+      kind: "historyUnavailable",
+      title: "test",
+      severity: "warn",
     });
-    current.timeline.sequence = 5;
-    const createAppendDelta = (sequence) =>
-      createSessionProtocolDeltaMessage({
-        sessionId: "session-1",
-        fromRevision: 1,
-        toRevision: 2,
-        cause: { type: "notice" },
-        delta: {
-          type: "snapshot.patch",
-          changes: [
-            {
-              type: "timeline.append",
-              item: {
-                type: "notice",
-                id: `notice-${sequence}`,
-                sequence,
-                createdAt: sequence,
-                notice: {
-                  kind: "tau.test.notice",
-                  version: 1,
-                  severity: "info",
-                  subject: { type: "session" },
-                  presentation: { title: "test notice" },
-                  data: {},
-                },
-              },
-            },
-          ],
-        },
-      });
-
-    for (const sequence of [2, 5]) {
-      expect(() => applySessionProtocolDelta(current, createAppendDelta(sequence))).toThrow(
-        `timeline append sequence ${sequence} must exceed current timeline sequence 5`,
-      );
-    }
-    expect(applySessionProtocolDelta(current, createAppendDelta(6)).timeline).toMatchObject({
-      sequence: 6,
-      items: [expect.objectContaining({ id: "notice-6", sequence: 6 })],
+    commit({ type: "tool.called", messageId, contentIndex: 5, call });
+    const admitted = host;
+    expect(mainAgent(host).draft.completedBlocks[5]).toEqual(call);
+    expect(mainAgent(host).draft.message.content).toHaveLength(3);
+    expect(mainAgent(host).timeline).toEqual(mainAgent(replay).timeline);
+    expect(() => apply(host, { type: "assistant.retried", messageId })).toThrow();
+    commit({ type: "tool.activity", activity: activity(call.id, "live") });
+    commit({ type: "tool.started", toolCallId: call.id });
+    commit({
+      type: "tool.completed",
+      result,
+      outcome: "succeeded",
+      activity: activity(call.id, "final"),
     });
-
-    const createAdvanceDelta = (sequence) =>
-      createSessionProtocolDeltaMessage({
-        sessionId: "session-1",
-        fromRevision: 1,
-        toRevision: 2,
-        cause: { type: "notice" },
-        delta: {
-          type: "snapshot.patch",
-          changes: [{ type: "timeline.advance", epoch: 1, sequence }],
-        },
-      });
-    for (const sequence of [2, 5]) {
-      expect(() => applySessionProtocolDelta(current, createAdvanceDelta(sequence))).toThrow(
-        `timeline advance sequence ${sequence} must exceed current timeline sequence 5`,
-      );
-    }
-    expect(applySessionProtocolDelta(current, createAdvanceDelta(6)).timeline.sequence).toBe(6);
-  });
-
-  it("validates destructive reset causes against the current timeline", () => {
-    const current = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 1,
-      historyEntries: [
-        {
-          id: "user-1",
-          message: { role: "user", content: [{ type: "text", text: "hello" }] },
-        },
+    const signed = {
+      type: "text",
+      text: "revised",
+      textSignature: "sig",
+      extra: { id: "provider" },
+    };
+    const final = {
+      ...metadata,
+      stopReason: "toolUse",
+      durationMs: 100,
+      rawStopReason: "tool_calls",
+      usage: {
+        ...metadata.usage,
+        cacheWrite1h: 1,
+        reasoning: 1,
+        providerStats: { billing: { total: 1 } },
+        cost: { ...metadata.usage.cost, totalFromProvider: true },
+      },
+    };
+    commit({
+      type: "assistant.completed",
+      messageId,
+      metadata: final,
+      content: [
+        signed,
+        { type: "reference", contentIndex: 5 },
+        { type: "reference", contentIndex: 2 },
       ],
     });
-    const nextEpochSnapshot = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 2,
+    expect(host).toEqual(replay);
+    expect(mainAgent(host).tools.call.call.contentIndex).toBe(1);
+    expect(mainAgent(host).pendingCalls[0].result).toEqual(result);
+    commit(
+      { type: "tool.recorded", messageId: "result", toolCallId: call.id },
+      { type: "agent.idle", reason: { status: "completed" } },
+    );
+    expect(host).toEqual(replay);
+    const agent = mainAgent(host);
+    expect(currentEntries(agent)).toEqual([
+      { id: messageId, message: { ...final, content: [signed, call, completed] } },
+      { id: "result", message: result },
+    ]);
+    expect(agent.timeline.items.map((item) => item.sequence)).toEqual([1, 2, 3]);
+    expect(agent.usageCheckpoint).toEqual({
+      historyEntryId: messageId,
+      modelContextKey: agent.modelContextKey,
+      tokens: 13,
     });
-    nextEpochSnapshot.timeline.epoch = 2;
+    expect(host.costTotal).toBe(1);
+    expect(mainAgent(admitted).pendingCalls[0].result).toBeUndefined();
+    for (const [state, tamper] of [
+      [admitted, (a) => delete a.draft.completedBlocks[5]],
+      [
+        admitted,
+        (a) => {
+          a.tools.call.call.contentIndex = 2;
+        },
+      ],
+      [
+        host,
+        (a) => {
+          a.tools.call.call.contentIndex = 0;
+        },
+      ],
+      [
+        host,
+        (a) => {
+          a.tools.call.resultMessageId = messageId;
+        },
+      ],
+      [
+        host,
+        (a) => {
+          a.usageCheckpoint.modelContextKey = "wrong";
+        },
+      ],
+      [
+        host,
+        (a) => {
+          a.usageCheckpoint.historyEntryId = "result";
+        },
+      ],
+      [
+        host,
+        (a) => {
+          a.facets["tool-ui-call"].subject.id = "missing";
+        },
+      ],
+      [
+        host,
+        (a) => {
+          a.windows[0].entries.push(a.windows[0].entries[0]);
+        },
+      ],
+      [
+        host,
+        (a) => {
+          a.timeline.items[0].messageId = "missing";
+        },
+      ],
+    ]) {
+      const broken = structuredClone(state);
+      tamper(mainAgent(broken));
+      expect(sessionProtocolSnapshotSchema.safeParse(broken).success).toBe(false);
+    }
+  });
 
-    const staleCompaction = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: null,
-      toRevision: 2,
-      cause: {
-        type: "compaction",
-        previousEpoch: 1,
-        epoch: 2,
-        kind: "auto",
-        cutType: "turn-boundary",
-        retainedMessageCount: 0,
+  it("retains terminal results during interrupted execution and consumes them once in admission order", () => {
+    const messageId = "assistant";
+    const blocked = { ...call, id: "blocked", arguments: {}, argumentsError: "invalid arguments" };
+    const waiting = { ...call, id: "queued" };
+    const started = apply(
+      createProtocolSnapshot(),
+      { type: "agent.started" },
+      { type: "assistant.started", messageId },
+      { type: "tool.called", messageId, contentIndex: 0, call },
+      { type: "tool.started", toolCallId: call.id },
+      { type: "tool.called", messageId, contentIndex: 1, call: blocked },
+      {
+        type: "tool.completed",
+        outcome: "blocked",
+        result: { ...result, toolCallId: blocked.id, isError: true, content: text("blocked") },
       },
-      delta: { type: "snapshot.reset", snapshot: nextEpochSnapshot },
-    });
-    expect(() => applySessionProtocolDelta(nextEpochSnapshot, staleCompaction)).toThrow(
-      "compaction delta previous epoch 1 does not match current timeline epoch 2",
+      { type: "tool.called", messageId, contentIndex: 2, call: waiting },
     );
+    expect(() => apply(started, { type: "tool.started", toolCallId: waiting.id })).toThrow();
+    expect(() =>
+      apply(started, { type: "tool.recorded", messageId: "result", toolCallId: blocked.id }),
+    ).toThrow();
+    const interrupted = apply(
+      started,
+      {
+        type: "assistant.completed",
+        messageId,
+        metadata: { ...metadata, stopReason: "aborted" },
+        content: [call, blocked, waiting],
+      },
+      {
+        type: "tool.completed",
+        outcome: "cancelled",
+        cancellation: "mayHaveRun",
+        result: { ...result, isError: true },
+      },
+      {
+        type: "tool.completed",
+        outcome: "cancelled",
+        cancellation: "notStarted",
+        result: { ...result, toolCallId: waiting.id, isError: true },
+      },
+    );
+    const recover = {
+      type: "toolRecovery.recorded",
+      messageId: "recovery",
+      toolCallIds: [call.id, blocked.id, waiting.id],
+      continueOriginalRequest: false,
+    };
+    expect(() =>
+      apply(interrupted, { ...recover, toolCallIds: recover.toolCallIds.toReversed() }),
+    ).toThrow();
+    const done = apply(interrupted, recover, {
+      type: "agent.idle",
+      reason: { status: "interrupted" },
+    });
+    const agent = mainAgent(done);
+    expect(agent.pendingCalls).toEqual([]);
+    expect(agent.tools).toMatchObject({
+      call: { cancellation: "mayHaveRun" },
+      blocked: { status: "blocked" },
+      queued: { cancellation: "notStarted" },
+    });
+    expect(currentEntries(agent).map((entry) => entry.id)).toEqual([messageId, "recovery"]);
+    expect(currentEntries(agent)[1].recoveredResults).toEqual(
+      mainAgent(interrupted).pendingCalls.map((pending) => pending.result),
+    );
+    expect(() => apply(done, recover)).toThrow();
+    expect(sessionProtocolSnapshotSchema.parse(done)).toEqual(done);
+    const incomplete = structuredClone(done);
+    currentEntries(mainAgent(incomplete))[1].recoveredResults.pop();
+    expect(sessionProtocolSnapshotSchema.safeParse(incomplete).success).toBe(false);
+  });
 
-    const wrongEpochRewind = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: null,
-      toRevision: 2,
-      cause: { type: "rewind", epoch: 2, cutoffSequence: 0 },
-      delta: { type: "snapshot.reset", snapshot: nextEpochSnapshot },
-    });
-    expect(() => applySessionProtocolDelta(current, wrongEpochRewind)).toThrow(
-      "rewind delta epoch 2 does not match current timeline epoch 1",
+  it("invalidates a measurement when a live tool binding changes during the model request", () => {
+    const before = apply(
+      createProtocolSnapshot(),
+      { type: "agent.started" },
+      { type: "assistant.started", messageId: "first" },
+      { type: "assistant.completed", messageId: "first", metadata, content: text("first") },
+      { type: "assistant.started", messageId: "next" },
     );
-
-    const rewoundSnapshot = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 2,
-    });
-    const invalidCutoffRewind = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: null,
-      toRevision: 2,
-      cause: { type: "rewind", epoch: 1, cutoffSequence: 2 },
-      delta: { type: "snapshot.reset", snapshot: rewoundSnapshot },
-    });
-    expect(() => applySessionProtocolDelta(current, invalidCutoffRewind)).toThrow(
-      "rewind delta cutoff sequence 2 exceeds current timeline sequence 1",
+    const after = apply(
+      before,
+      { type: "context.keyChanged", modelContextKey: "new" },
+      { type: "assistant.completed", messageId: "next", metadata, content: text("next") },
     );
-
-    const loweredSequenceSnapshot = createProtocolSnapshot({
-      sessionId: "session-1",
-      revision: 2,
-    });
-    loweredSequenceSnapshot.timeline.sequence = 0;
-    const loweredSequenceRewind = createSessionProtocolDeltaMessage({
-      sessionId: "session-1",
-      fromRevision: null,
-      toRevision: 2,
-      cause: { type: "rewind", epoch: 1, cutoffSequence: 0 },
-      delta: { type: "snapshot.reset", snapshot: loweredSequenceSnapshot },
-    });
-    expect(() => applySessionProtocolDelta(current, loweredSequenceRewind)).toThrow(
-      "rewind delta timeline sequence 0 does not preserve current timeline sequence 1",
-    );
+    expect(mainAgent(before).usageCheckpoint.tokens).toBe(13);
+    expect(mainAgent(after).usageCheckpoint).toBeUndefined();
+    expect(currentEntries(mainAgent(after))).toHaveLength(2);
   });
 });

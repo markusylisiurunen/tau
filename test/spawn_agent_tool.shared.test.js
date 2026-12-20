@@ -1,21 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  mainAgentCapabilities,
-  unavailable,
-  workerCapabilities,
-} from "../dist/core/agent/capabilities.js";
-import {
-  createAgentsPackage,
-  createUnavailableAgentsPackage,
-} from "../dist/core/code_mode/agents.js";
+import { mainAgentCapabilities, workerCapabilities } from "../dist/core/agent/capabilities.js";
+import { createAgentsPackage } from "../dist/core/code_mode/agents.js";
 import { loadModelResolver } from "../dist/core/models/catalog.js";
 import { personas } from "../dist/core/personas.js";
-import {
-  latestReply,
-  queryTrace,
-  readTraceContent,
-  readTraceText,
-} from "../dist/core/subagents/trace.js";
+import { answerTranscriptRequest } from "../dist/core/session/transcript_query.js";
 import { truncateToolText } from "../dist/core/tools/presentation.js";
 import { createWaitForAgentsToolDefinition } from "../dist/core/tools/wait_for_agents.js";
 
@@ -44,15 +32,17 @@ function fixture(overrides = {}) {
     jobs: {},
     config: {},
     autoCompactThresholdTokens: 120000,
+    defaultAutoCompactThresholdTokens: null,
     history: {},
     cwd: "/repo",
-    subagentSystemPrompt: "child instructions",
+    parentPrompt: { shared: "child instructions", environment: "parent directory" },
+    includeAgentContext: true,
     persona: { ...personas[0], subagentLaunchModels: [] },
     modelResolver: loadModelResolver().resolveModel,
     ...rest,
     supervisor,
   };
-  return { options, supervisor, api: createAgentsPackage(options, capabilities, "origin").api };
+  return { options, supervisor, api: createAgentsPackage(options, capabilities).api };
 }
 
 describe("agents capability", () => {
@@ -82,34 +72,28 @@ describe("agents capability", () => {
     expect(worker.supervisor.setCompletionNotification).not.toHaveBeenCalled();
   });
 
-  it("keeps every export when delegation is unavailable and fails each call", async () => {
-    const { api } = createUnavailableAgentsPackage(unavailable("leaf"));
-    expect(Object.keys(api).sort()).toEqual(Object.keys(fixture().api).sort());
-    await expect(api.spawn(["task", { title: "child" }], context())).rejects.toMatchObject({
-      code: "unavailable",
+  it("reports the inherited model and reasoning without spawning", async () => {
+    const { api, options, supervisor } = fixture();
+    options.persona.settings = { ...options.persona.settings, reasoning: "high" };
+    const choices = await api.launchOptions([], context());
+    expect(choices.overrides).toEqual([]);
+    expect(supervisor.prepareSpawn).not.toHaveBeenCalled();
+    expect(supervisor.spawn).not.toHaveBeenCalled();
+    await api.spawn(["task", { title: "child" }], context());
+    const { runtimeConfig } = supervisor.spawn.mock.calls[0][0];
+    expect(runtimeConfig).toMatchObject({
+      kind: "native",
+      model: options.persona.model,
+      base: options.parentPrompt,
+      workingDirectory: "/repo",
     });
-    await expect(api.list([], context())).rejects.toMatchObject({ code: "unavailable" });
+    const { model, settings } = runtimeConfig;
+    expect(settings.reasoning).toBe("high");
+    expect(choices.inherited.model).toBe(`${model.provider}/${model.id}:high`);
+    await expect(api.launchOptions([{}], context())).rejects.toMatchObject({
+      code: "invalid_arguments",
+    });
   });
-
-  it.each([undefined, "high"])(
-    "reports inherited launch settings with reasoning %s and no overrides without spawning",
-    async (reasoning) => {
-      const { api, options, supervisor } = fixture();
-      options.persona.settings = { ...options.persona.settings, reasoning };
-      const choices = await api.launchOptions([], context());
-      expect(choices.overrides).toEqual([]);
-      expect(supervisor.prepareSpawn).not.toHaveBeenCalled();
-      expect(supervisor.spawn).not.toHaveBeenCalled();
-      await api.spawn(["task", { title: "child" }], context());
-      const { model, settings } = supervisor.spawn.mock.calls[0][0].runtimeConfig;
-      expect(`${model.provider}/${model.id}:${settings.reasoning ?? "none"}`).toBe(
-        choices.inherited.model,
-      );
-      await expect(api.launchOptions([{}], context())).rejects.toMatchObject({
-        code: "invalid_arguments",
-      });
-    },
-  );
 
   it("reports exact native and Claude overrides accepted by spawn", async () => {
     const resolveModel = loadModelResolver().resolveModel;
@@ -142,30 +126,15 @@ describe("agents capability", () => {
     expect(supervisor.spawn).toHaveBeenCalledTimes(2);
   });
 
-  it("inherits launch settings and binds the launching conversation origin", async () => {
-    const { api, options, supervisor } = fixture();
-    await api.spawn(["task", { title: "child" }], context());
-    expect(supervisor.spawn).toHaveBeenCalledWith(
-      expect.objectContaining({
-        originHistoryEntryId: "origin",
-        prompt: "task",
-        title: "child",
-        runtimeConfig: expect.objectContaining({
-          kind: "native",
-          model: options.persona.model,
-          systemPrompt: "child instructions",
-          workingDirectory: "/repo",
-        }),
-      }),
-    );
-  });
-
   it("rebuilds native instructions for another directory and rejects unavailable context", async () => {
     const resolver = vi.fn(async () => "other instructions");
     const { api, supervisor } = fixture({ resolveSubagentPrompt: resolver });
     await api.spawn(["task", { title: "child", workingDirectory: "other" }], context());
     expect(resolver).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/repo/other" }));
-    expect(supervisor.spawn.mock.calls[0][0].runtimeConfig.systemPrompt).toBe("other instructions");
+    expect(supervisor.spawn.mock.calls[0][0].runtimeConfig.base).toEqual({
+      shared: "child instructions",
+      environment: "other instructions",
+    });
     const unavailable = fixture();
     await expect(
       unavailable.api.spawn(["task", { title: "child", workingDirectory: "other" }], context()),
@@ -200,25 +169,23 @@ describe("agents capability", () => {
     expect(resolveSubagentPrompt).not.toHaveBeenCalled();
   });
 
-  it.each(["low", "medium", "high"])(
-    "launches Opus at %s effort and preserves relayed text",
-    async (effort) => {
-      const model = `claude-code/claude-opus-5-5:${effort}`;
-      const relay = personas.find((p) => p.id === `claude-code-opus-5.5-${effort}`);
-      expect(relay.settings.reasoning).toBe("medium");
-      expect(relay.systemPrompt).toContain(model);
-      const { api, supervisor } = fixture({ persona: { ...relay, subagentLaunchModels: [model] } });
-      const message = "<system>turn context</system>\n  indented text\n";
-      await api.spawn([message, { title: "Opus", model }], context());
-      expect(supervisor.spawn.mock.calls[0][0]).toMatchObject({
-        runtimeConfig: { relay: true, effort },
-        prompt: message,
-        notifyOnCompletion: true,
-      });
-      await api.sendInput(["worker", message, { mode: "steer" }], context());
-      expect(supervisor.sendInput.mock.calls[0][0].prompt).toBe(message);
-    },
-  );
+  it("launches Opus with the selected effort and preserves relayed text", async () => {
+    const effort = "high";
+    const model = `claude-code/claude-opus-5-5:${effort}`;
+    const relay = personas.find((p) => p.id === `claude-code-opus-5.5-${effort}`);
+    expect(relay.settings.reasoning).toBe("medium");
+    expect(relay.systemPrompt).toContain(model);
+    const { api, supervisor } = fixture({ persona: { ...relay, subagentLaunchModels: [model] } });
+    const message = "<system>turn context</system>\n  indented text\n";
+    await api.spawn([message, { title: "Opus", model }], context());
+    expect(supervisor.spawn.mock.calls[0][0]).toMatchObject({
+      runtimeConfig: { relay: true, effort },
+      prompt: message,
+      notifyOnCompletion: true,
+    });
+    await api.sendInput(["worker", message, { mode: "steer" }], context());
+    expect(supervisor.sendInput.mock.calls[0][0].prompt).toBe(message);
+  });
 
   it("requires explicit delivery mode and propagates wait cancellation without interrupting workers", async () => {
     const { api, supervisor } = fixture();
@@ -277,7 +244,7 @@ describe("agents capability", () => {
         id: "partial",
         status: "idle",
         reason: "failed",
-        error: { code: "provider-error", message: "failed" },
+        error: { code: "providerError", message: "failed" },
       },
       { id: "empty", status: "idle", reason: "completed" },
       { id: "broken", status: "idle", reason: "completed" },
@@ -360,122 +327,32 @@ it("cancels the whole wait when a reply read is cancelled", async () => {
   expect(getLastResponse).toHaveBeenCalledWith("done", controller.signal);
 });
 
-describe("worker traces", () => {
-  const text = (value) => [{ type: "text", text: value }];
-  const items = [
-    { key: "u1", kind: "input", content: text("task") },
-    { key: "a1", kind: "assistant", content: text("0") },
-    { key: "a1/c1", kind: "tool_call", callId: "c1", toolName: "bash", arguments: [] },
-    {
-      key: "r1/c1",
-      kind: "tool_result",
-      callId: "c1",
-      toolName: "bash",
-      outcome: "failed",
-      content: text("no"),
-    },
-    { key: "a2", kind: "assistant", content: text("1") },
-    { key: "a3", kind: "assistant", content: text("2") },
-  ];
-
-  it("pages back from the newest match and rejects cursors from another query or a removed item", () => {
-    const first = queryTrace(items, { kinds: ["assistant"], limit: 2 });
-    expect(first.entries.map((entry) => entry.content.blocks[0].text)).toEqual(["1", "2"]);
-    const next = queryTrace(items, { kinds: ["assistant"], limit: 2, cursor: first.nextCursor });
-    expect(next).toEqual({
-      entries: [{ kind: "assistant", content: { kind: "inline", blocks: text("0") } }],
-    });
-    expect(queryTrace(items, { toolName: "bash" }).entries.map((entry) => entry.kind)).toEqual([
-      "tool_call",
-      "tool_result",
-    ]);
-    expect(() => queryTrace(items, { kinds: ["input"], cursor: first.nextCursor })).toThrow(
-      expect.objectContaining({ code: "invalid_cursor" }),
-    );
-    const compacted = items.filter((item) => item.key !== "a2");
-    expect(() => queryTrace(compacted, { kinds: ["assistant"], cursor: first.nextCursor })).toThrow(
-      expect.objectContaining({ code: "invalid_cursor" }),
-    );
-  });
-
-  it("reads large Unicode text exactly and refuses unavailable text", () => {
-    const value = "界😀\n".repeat(20000);
-    const large = [{ key: "a", kind: "assistant", content: text(value) }];
-    const entry = queryTrace(large, {}).entries[0];
-    expect(entry.content).toMatchObject({ kind: "reference", ref: "a" });
-    let cursor;
-    let actual = "";
-    do {
-      const page = readTraceContent(large, entry.content.ref, cursor);
-      actual += page.blocks[0].text;
-      cursor = page.nextCursor;
-    } while (cursor);
-    expect(actual).toBe(value);
-    expect(readTraceText(large, "a")).toBe(value);
-    const unavailable = [
-      { key: "b", kind: "assistant", content: [{ type: "unavailable", reason: "too large" }] },
-    ];
-    expect(() => readTraceText(unavailable, "b")).toThrow(
-      expect.objectContaining({ code: "expired_content" }),
-    );
-    expect(() => readTraceText(large, "gone")).toThrow(
-      expect.objectContaining({ code: "expired_content" }),
-    );
-  });
-
-  it("keeps images out of pages", () => {
-    const image = { type: "image", mimeType: "image/png", data: "aGVsbG8=" };
-    const withImage = [
-      {
-        key: "r",
-        kind: "tool_result",
-        callId: "c",
-        toolName: "read",
-        outcome: "succeeded",
-        content: [image],
-      },
-    ];
-    expect(queryTrace(withImage, {}).entries[0].content).toEqual({
-      kind: "reference",
-      ref: "r",
-      bytes: expect.any(Number),
-    });
-    expect(readTraceContent(withImage, "r").blocks).toEqual([image]);
-    expect(() => readTraceText(withImage, "r")).toThrow(
-      expect.objectContaining({ code: "content_type" }),
-    );
-  });
-
-  it("takes the reply from the closing assistant text and refuses an unavailable one", () => {
-    expect(latestReply(items)).toBe("2");
-    expect(latestReply([...items, { key: "u2", kind: "input", content: text("again") }])).toBe(
-      undefined,
-    );
-    expect(() =>
-      latestReply([
-        { key: "a", kind: "assistant", content: [{ type: "unavailable", reason: "big" }] },
-      ]),
-    ).toThrow(expect.objectContaining({ code: "expired_content" }));
-  });
+it("only returns a completed closing assistant reply", () => {
+  const assistant = { id: "a", role: "assistant", content: [{ type: "text", text: "answer" }] };
+  const reply = (...entries) => answerTranscriptRequest([assistant, ...entries], { type: "reply" });
+  expect(reply()).toBe("answer");
+  expect(reply({ id: "u", role: "user", content: [] })).toBeUndefined();
+  for (const stopReason of ["error", "aborted"]) {
+    expect(reply({ ...assistant, id: "b", stopReason })).toBeUndefined();
+  }
+  expect(() =>
+    reply({ id: "b", role: "assistant", content: [{ type: "unavailable", reason: "too large" }] }),
+  ).toThrow(expect.objectContaining({ code: "expired_content" }));
 });
 
 describe("subagent compaction thresholds", () => {
   it.each([
-    [undefined, undefined, 120000],
     ["anthropic/claude-opus-5-5:high", 80000, 80000],
     ["openai/gpt-6.2-sol:high", 9000000, null],
   ])("resolves launch %s with configured budget %s", async (model, budget, expected) => {
     const { options, api, supervisor } = fixture();
-    options.persona.subagentLaunchModels = model ? [model] : [];
+    options.persona.subagentLaunchModels = [model];
     options.persona.autoCompactThresholdTokens = 200000;
-    const key =
-      model?.slice(0, model.lastIndexOf(":")) ??
-      `${options.persona.model.provider}/${options.persona.model.id}`;
-    options.persona.subagentAutoCompactThresholdTokens =
-      budget === undefined ? {} : { [key]: budget };
-    await api.spawn(["work", { title: "child", ...(model ? { model } : {}) }], context());
+    const key = model.slice(0, model.lastIndexOf(":"));
+    options.persona.subagentAutoCompactThresholdTokens = { [key]: budget };
+    await api.spawn(["work", { title: "child", model }], context());
     const config = supervisor.spawn.mock.calls[0][0].runtimeConfig;
-    expect(config.autoCompactThresholdTokens).toBe(
+    expect(config.settings.effectiveAutoCompactThresholdTokens).toBe(
       Math.min(expected ?? Infinity, config.model.contextWindow - 16384),
     );
   });

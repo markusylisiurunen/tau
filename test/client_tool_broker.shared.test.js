@@ -19,7 +19,6 @@ async function runTool(tool, toolCall, signal = new AbortController().signal, em
   const outcome = await tool.execute(toolCall, {
     agentId: "test-agent",
     turnId: "test-turn",
-    assistantMessageId: "test-assistant",
     signal,
     emitActivity: async (activity) => {
       activities.push(activity);
@@ -34,7 +33,7 @@ async function runTool(tool, toolCall, signal = new AbortController().signal, em
 }
 
 describe("ClientToolBroker", () => {
-  it.each(["result", "interrupt", "detach", "disconnect"])(
+  it.each(["interrupt", "detach", "disconnect"])(
     "keeps TUI diff reviews open beyond 30 minutes until %s",
     async (ending) => {
       vi.useFakeTimers();
@@ -66,23 +65,14 @@ describe("ClientToolBroker", () => {
         expect(settled).not.toHaveBeenCalled();
         expect(sendCancel).not.toHaveBeenCalled();
 
-        if (ending === "result") {
-          expect(
-            broker.result(message.sessionId, message.callId, {
-              ok: true,
-              content: [{ type: "text", text: "review" }],
-            }),
-          ).toBe(true);
-        } else if (ending === "interrupt") {
+        if (ending === "interrupt") {
           abortController.abort();
         } else if (ending === "detach") {
           registration.detachSession("session-1");
         } else {
           registration.unregister();
         }
-        expect((await execution).toolResult.outcome).toBe(
-          ending === "result" ? "succeeded" : "cancelled",
-        );
+        expect((await execution).toolResult.outcome).toBe("cancelled");
         if (ending === "interrupt" || ending === "detach") {
           expect(sendCancel).toHaveBeenCalledWith(
             expect.objectContaining({
@@ -98,7 +88,8 @@ describe("ClientToolBroker", () => {
     },
   );
 
-  it.each(["code"])("rejects client tools that duplicate the %s host tool", (name) => {
+  it("rejects client tools that duplicate a host tool", () => {
+    const name = "code";
     const broker = new ClientToolBroker();
 
     expect(() =>
@@ -369,73 +360,43 @@ describe("ClientToolBroker", () => {
     expect(result.uiEvent.presentation.subject).toBe("local_picker");
   });
 
-  it("returns clear errors when client tools become unavailable", async () => {
-    const broker = new ClientToolBroker();
-    const registration = broker.registerClient({
-      tools: [
-        {
-          name: "local_picker",
-          description: "Pick a local item.",
-          parameters: { type: "object", properties: {}, additionalProperties: false },
-        },
-      ],
-      sendCall: vi.fn(),
-      sendCancel: vi.fn(),
-    });
-    registration.attachSession("session-1");
-    const definition = broker.getToolDefinitions("session-1")[0];
-    registration.detachSession("session-1");
+  it("cancels a call when the client misses the acknowledgement deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const broker = new ClientToolBroker();
+      const sendCancel = vi.fn();
+      const registration = broker.registerClient({
+        tools: [
+          {
+            name: "local_picker",
+            description: "Pick a local item.",
+            parameters: { type: "object", properties: {}, additionalProperties: false },
+          },
+        ],
+        sendCall: vi.fn(),
+        sendCancel,
+      });
+      registration.attachSession("session-1");
+      const definition = broker.getToolDefinitions("session-1")[0];
 
-    const result = await runTool(definition, createToolCall({ choice: "a" }));
+      const execution = definition.execute(createToolCall({ choice: "a" }), {
+        agentId: "test-agent",
+        turnId: "test-turn",
+        signal: new AbortController().signal,
+        emitActivity: async () => {},
+      });
+      await vi.advanceTimersByTimeAsync(5000);
+      const result = await execution;
 
-    expect(result.toolResult.outcome).toBe("blocked");
-    expect(result.toolResult.content[0].text).toBe(
-      "Client tool 'local_picker' is unavailable because its owning client detached.",
-    );
+      expect(result.outcome).toBe("blocked");
+      expect(result.content[0].text).toBe(
+        "Client tool 'local_picker' is unavailable because its owning client did not acknowledge the tool call within 5000ms.",
+      );
+      expect(sendCancel).toHaveBeenCalledWith(expect.objectContaining({ reason: "timeout" }));
+    } finally {
+      vi.useRealTimers();
+    }
   });
-
-  it.each([undefined])(
-    "enforces acknowledgement timeout with execution timeout %s",
-    async (executionTimeoutMs) => {
-      vi.useFakeTimers();
-      try {
-        const broker = new ClientToolBroker();
-        const sendCancel = vi.fn();
-        const registration = broker.registerClient({
-          tools: [
-            {
-              name: "local_picker",
-              executionTimeoutMs,
-              description: "Pick a local item.",
-              parameters: { type: "object", properties: {}, additionalProperties: false },
-            },
-          ],
-          sendCall: vi.fn(),
-          sendCancel,
-        });
-        registration.attachSession("session-1");
-        const definition = broker.getToolDefinitions("session-1")[0];
-
-        const execution = definition.execute(createToolCall({ choice: "a" }), {
-          agentId: "test-agent",
-          turnId: "test-turn",
-          assistantMessageId: "test-assistant",
-          signal: new AbortController().signal,
-          emitActivity: async () => {},
-        });
-        await vi.advanceTimersByTimeAsync(5000);
-        const result = await execution;
-
-        expect(result.outcome).toBe("blocked");
-        expect(result.content[0].text).toBe(
-          "Client tool 'local_picker' is unavailable because its owning client did not acknowledge the tool call within 5000ms.",
-        );
-        expect(sendCancel).toHaveBeenCalledWith(expect.objectContaining({ reason: "timeout" }));
-      } finally {
-        vi.useRealTimers();
-      }
-    },
-  );
 
   it("scopes client tools to attached sessions", () => {
     const broker = new ClientToolBroker();

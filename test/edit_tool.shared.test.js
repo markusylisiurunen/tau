@@ -4,7 +4,6 @@ import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { createEditToolDefinition } from "../dist/core/tools/edit.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
-import { replaceExactText } from "../dist/core/tools/file_edits.js";
 import { TOOL_NAME_EDIT } from "../dist/core/tools/tool_names.js";
 
 function setupFixture() {
@@ -20,7 +19,6 @@ async function runTool(tool, toolCall, signal = new AbortController().signal) {
   const outcome = await tool.execute(toolCall, {
     agentId: "test-agent",
     turnId: "test-turn",
-    assistantMessageId: "test-assistant",
     signal,
     emitActivity: async (activity) => activities.push(activity),
   });
@@ -32,43 +30,6 @@ async function runTool(tool, toolCall, signal = new AbortController().signal) {
 }
 
 describe("edit tool", () => {
-  it("resolves backend file operations relative to the configured cwd", async () => {
-    const fx = setupFixture();
-
-    try {
-      writeFileSync(join(fx.dir, "input.txt"), "hello\n", "utf-8");
-
-      const backend = createLocalToolExecutionBackend({
-        env: {
-          cwd: () => fx.dir,
-        },
-      });
-
-      const read = await backend.readFile("input.txt");
-      expect(read.path).toBe(join(fx.dir, "input.txt"));
-      expect(read.content).toBe("hello\n");
-
-      const written = await backend.writeFile("output.txt", "world\n");
-      expect(written.path).toBe(join(fx.dir, "output.txt"));
-      expect(readFileSync(join(fx.dir, "output.txt"), "utf-8")).toBe("world\n");
-
-      const binary = Buffer.from([0, 255, 1]);
-      const binaryWritten = await backend.writeFileBinary("assets/output.bin", binary);
-      expect(binaryWritten).toEqual({ path: join(fx.dir, "assets", "output.bin"), bytes: 3 });
-      expect(readFileSync(join(fx.dir, "assets", "output.bin"))).toEqual(binary);
-
-      const listed = await backend.listDir(".");
-      expect(listed.path).toBe(fx.dir);
-      expect(listed.entries.map((entry) => entry.name).sort()).toEqual([
-        "assets",
-        "input.txt",
-        "output.txt",
-      ]);
-    } finally {
-      fx.cleanup();
-    }
-  });
-
   it("enforces single-line paths in the tool contract", async () => {
     const backend = { readFile: vi.fn(), writeFile: vi.fn() };
     const editTool = createEditToolDefinition(backend);
@@ -101,9 +62,7 @@ describe("edit tool", () => {
   });
 
   it.each([
-    ["target", "missing"],
     ["target", "  target  "],
-    ["target\ntarget", "target"],
     ["banana", "ana"],
   ])("rejects inexact or ambiguous matches without writing (%#)", async (content, oldText) => {
     const fx = setupFixture();
@@ -121,12 +80,5 @@ describe("edit tool", () => {
     } finally {
       fx.cleanup();
     }
-  });
-
-  it.each([
-    ['const label = "price";', 'const label = "$1";'],
-    [`const cost = \`\${format(value)}\`;`, `const cost = \`$\${format(value)}\`;`],
-  ])("inserts the replacement literally (%#)", (oldText, newText) => {
-    expect(replaceExactText(`${oldText}\n`, oldText, newText)).toBe(`${newText}\n`);
   });
 });

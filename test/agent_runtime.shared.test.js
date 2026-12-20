@@ -3,9 +3,11 @@ import { describe, expect, it, vi } from "vitest";
 import { AgentRuntime, createAgentSpec } from "../dist/core/agent/agent_runtime.js";
 import { NotificationInbox } from "../dist/core/agent/notification_inbox.js";
 import { personas } from "../dist/core/personas.js";
+import { COMPACTION_CONTINUATION_GUIDANCE } from "../dist/core/session/compaction.js";
 import { buildToolRunPresentation } from "../dist/core/tools/presentation.js";
 import { ToolRegistry } from "../dist/core/tools/registry.js";
-import { splitTauUserText } from "../dist/core/utils/user_metadata.js";
+import { createWriteToolDefinition } from "../dist/core/tools/write.js";
+import { formatTauHiddenSystemBlock, splitTauUserText } from "../dist/core/utils/user_text.js";
 
 function createPersona(overrides = {}) {
   return {
@@ -114,21 +116,11 @@ function createRuntime(options = {}) {
   if (options.maxModelSubturns) spec.maxModelSubturns = options.maxModelSubturns;
   const runtime = new AgentRuntime({
     notifications: options.notifications,
+    bindTools: options.bindTools,
+    state: options.state,
     spec,
     eventSink,
     clock: options.clock ?? { now: () => Date.now() },
-    archiveAutoCompaction:
-      options.archiveAutoCompaction ??
-      (async () => ({
-        textPath: "/tmp/tau-auto-compaction-test/000001.txt",
-        jsonPath: "/tmp/tau-auto-compaction-test/000001.json",
-        documentationPath: "/tmp/tau-auto-compaction-test/README.md",
-      })),
-    ...(options.getCompactionContinuationSystemMessages
-      ? {
-          getCompactionContinuationSystemMessages: options.getCompactionContinuationSystemMessages,
-        }
-      : {}),
   });
   return { runtime, events, persona, spec };
 }
@@ -141,6 +133,20 @@ function setStreams(runtime, streams) {
   });
   runtime.spec.model.stream = streamModel;
   return streamModel;
+}
+
+function pendingInput(text) {
+  const messages = [{ historyEntryId: "initial", text }];
+  return {
+    messages,
+    peek: () => messages.slice(),
+    reserve: async (expected) => {
+      if (messages.length !== expected.length || messages.some((m, i) => m !== expected[i]))
+        return false;
+      messages.length = 0;
+      return true;
+    },
+  };
 }
 
 describe("AgentRuntime", () => {
@@ -162,17 +168,17 @@ describe("AgentRuntime", () => {
       },
       createStream([], createAssistant(persona, "continued")),
     ]);
-    const running = runtime.submit("task");
+    const inputs = pendingInput("task");
+    const running = runtime.runTurn({ pendingInput: inputs });
     await started.promise;
     notifications.add("already read");
     notifications.read(notifications.list()[0].id);
     notifications.add("second </system> injection");
     notifications.add("third");
-    const steering = runtime.steer("user correction");
+    inputs.messages.push({ historyEntryId: "correction", text: "user correction" });
     gate.resolve();
     await running;
-    await steering.result;
-    const signals = events.filter((event) => event.origin === "notification");
+    const signals = events.filter((event) => event.type === "notification_message");
     expect(signals).toHaveLength(1);
     expect(signals[0].notificationTitles).toEqual(["second </system> injection", "third"]);
     const text = signals[0].message.content[0].text;
@@ -180,9 +186,13 @@ describe("AgentRuntime", () => {
     expect(text.match(/<\/system>/g)).toHaveLength(1);
     expect(notifications.list().filter((entry) => !entry.read)).toHaveLength(2);
     expect(notifications.signal()).toBeUndefined();
-    expect(events.find((event) => event.origin === "steering").historyEntryId).toBe(
-      (await steering.applied).historyEntryId,
+    const correction = events.find(
+      (event) => event.type === "user_message" && event.historyEntryId === "correction",
     );
+    expect(splitTauUserText(correction.message.content[0].text)).toEqual({
+      displayText: "user correction",
+      hiddenSystemMessages: [expect.any(String)],
+    });
     expect(stream).toHaveBeenCalledTimes(2);
     runtime.dispose();
   });
@@ -217,91 +227,23 @@ describe("AgentRuntime", () => {
       ]);
       const result = await runtime.submit("task");
       expect(stream).toHaveBeenCalledTimes(2);
-      expect(events.filter((event) => event.type === "turn_started")).toHaveLength(1);
+      expect(events.filter((event) => event.type === "run_finished")).toHaveLength(1);
       expect(result.finalMessage.stopReason).toBe(ending === "limit" ? "toolUse" : ending);
       if (ending === "limit") {
         expect(result.limitReached.reason).toBe("model-subturn-limit");
+        expect(events.findLast((event) => event.type === "run_finished")).toMatchObject({
+          outcome: "failed",
+          failure: { reason: "model-subturn-limit" },
+        });
         expect(notifications.hasUndelivered()).toBe(true);
       } else {
         expect(result.limitReached).toBeUndefined();
       }
-      expect(result.terminalResult.finalMessage).toEqual(result.finalMessage);
       runtime.dispose();
     },
   );
 
-  it("records text during a turn so it joins the turn at the next step", async () => {
-    const gate = deferred();
-    const started = deferred();
-    const { runtime, persona } = createRuntime({ maxModelSubturns: 2 });
-    const stream = setStreams(runtime, [
-      {
-        async *[Symbol.asyncIterator]() {
-          started.resolve();
-          await gate.promise;
-          yield* [];
-        },
-        async result() {
-          return createAssistant(persona, "first");
-        },
-      },
-      createStream([], createAssistant(persona, "second")),
-    ]);
-    const running = runtime.submit("task");
-    await started.promise;
-    const recorded = runtime.record("command output");
-    gate.resolve();
-    await running;
-    const id = await recorded;
-    expect(stream).toHaveBeenCalledTimes(2);
-    expect(runtime.status).toBe("idle");
-    const roles = runtime.rawHistoryEntriesSnapshot.map((entry) => entry.message.role);
-    const index = runtime.rawHistoryEntriesSnapshot.findIndex((entry) => entry.id === id);
-    expect(roles.slice(index - 1)).toEqual(["assistant", "user", "assistant"]);
-    runtime.dispose();
-  });
-
-  it("adds text recorded while the turn's last records are saved or just after", async () => {
-    const gate = deferred();
-    const started = deferred();
-    let runtime;
-    let late;
-    let afterDrain;
-    const { runtime: created, persona } = createRuntime({
-      maxModelSubturns: 1,
-      eventSink: async (event) => {
-        if (event.type === "user_message" && event.message.content[0]?.text === "first output") {
-          late = runtime.record("second output");
-          // Runs once the final drain has found the queue empty, before the turn returns.
-          afterDrain = late.then(() => runtime.record("third output"));
-        }
-      },
-    });
-    runtime = created;
-    setStreams(runtime, [
-      {
-        async *[Symbol.asyncIterator]() {
-          started.resolve();
-          await gate.promise;
-          yield* [];
-        },
-        async result() {
-          return createAssistant(persona, "done");
-        },
-      },
-    ]);
-    const running = runtime.submit("task");
-    await started.promise;
-    const first = runtime.record("first output");
-    gate.resolve();
-    await running;
-    await expect(first).resolves.toBeTruthy();
-    await expect(late).resolves.toBeTruthy();
-    await expect(afterDrain).resolves.toBeTruthy();
-    runtime.dispose();
-  });
-
-  it("applies a lower threshold only after the active turn and steering finish", async () => {
+  it("applies live reasoning and compaction settings before the next model call", async () => {
     const gate = deferred();
     const started = deferred();
     const tool = createTool("wait", async () => {
@@ -329,112 +271,126 @@ describe("AgentRuntime", () => {
           stopReason: "toolUse",
         }),
       ),
-      createStream([], createAssistant(persona, "steered response", { usage })),
       createStream([], createAssistant(persona, "summary")),
       createStream([], createAssistant(persona, "next response")),
     ]);
     await runtime.submit(`old request ${"x".repeat(120000)}`);
-    const active = runtime.submit("use tool");
+    const inputs = pendingInput("use tool");
+    const active = runtime.runTurn({ pendingInput: inputs });
     await started.promise;
-    runtime.updateSpec({ ...runtime.spec, autoCompactThresholdTokens: 50000 });
-    const steering = runtime.steer("continue");
+    runtime.updateSpec({
+      ...runtime.spec,
+      autoCompactThresholdTokens: 50000,
+      streamOptions: { reasoning: "high" },
+      attribution: { ...runtime.spec.attribution, reasoningEffort: "high" },
+    });
+    inputs.messages.push(
+      { historyEntryId: "one", text: "change focus" },
+      { historyEntryId: "two", text: "stop after reading" },
+    );
     gate.resolve();
-    await active;
-    await steering.result;
-    expect(events.some((event) => event.type === "compaction_start")).toBe(false);
-    const result = await runtime.submit("next turn");
+    const result = await active;
     expect(result.finalMessage.content[0].text).toBe("next response");
-    expect(events.filter((event) => event.type === "compaction_start")).toHaveLength(1);
-    expect(streams).toHaveBeenCalledTimes(5);
-  });
-
-  it("commits system instructions durably, projects metadata away, and rewinds them", async () => {
-    const { runtime, events, persona } = createRuntime();
-    const firstId = await runtime.commitSystemMessage("first instruction", {
-      type: "instruction",
-      version: 1,
-    });
-    const userId = await runtime.commitUserText("request");
-    const secondId = await runtime.commitSystemMessage("second instruction", {
-      type: "instruction",
-      version: 1,
-    });
+    const compacted = events.findIndex((event) => event.type === "compaction_end");
+    expect(compacted).toBeGreaterThan(0);
     expect(
       events
-        .filter((event) => event.type === "system_message")
+        .slice(compacted)
+        .filter((event) => event.type === "user_message")
         .map((event) => event.historyEntryId),
-    ).toEqual([firstId, secondId]);
-    const state = runtime.snapshot();
-    const restored = createRuntime().runtime;
-    restored.restoreState(state);
-    const stream = setStreams(restored, [createStream([], createAssistant(persona, "done"))]);
-    await restored.runTurn();
-    const context = stream.mock.calls[0][0];
-    expect(context.systemPrompt).toBe("system");
-    expect(context.messages.map((message) => message.role)).toEqual(["system", "user", "system"]);
-    expect(context.messages[0]).toEqual({
-      role: "system",
-      content: "first instruction",
-      timestamp: state.historyEntries[0].message.timestamp,
-    });
-    expect(context.messages[2]).not.toHaveProperty("metadata");
-    expect(restored.rawHistory[0].metadata).toEqual({ type: "instruction", version: 1 });
-    await restored.rewindToHistoryEntryId(userId);
-    expect(restored.rawHistoryEntriesSnapshot.map((entry) => entry.id)).toEqual([firstId]);
+    ).toEqual(["one", "two"]);
+    expect(streams.mock.calls[2][0].messages.at(-2).role).toBe("toolResult");
+    expect(
+      streams.mock.calls[3][0].messages
+        .slice(1)
+        .map((message) => splitTauUserText(message.content[0].text).displayText),
+    ).toEqual(["change focus", "stop after reading"]);
+    expect(streams.mock.calls[3][0].messages[0].content).toEqual([
+      { type: "text", text: formatTauHiddenSystemBlock(COMPACTION_CONTINUATION_GUIDANCE) },
+      { type: "text", text: "<summary>\nsummary\n</summary>" },
+    ]);
+    expect(streams.mock.calls.map(([, options]) => options.reasoning)).toEqual([
+      "medium",
+      "medium",
+      "high",
+      "high",
+    ]);
+    expect(
+      events
+        .filter((event) => event.type === "assistant_final")
+        .map((event) => event.reasoningEffort),
+    ).toEqual(["medium", "medium", "high"]);
   });
 
-  it("blocks dependent work until system persistence and rolls back failed commits", async () => {
-    const gate = deferred();
-    const { runtime } = createRuntime({ eventSink: () => gate.promise });
-    const commit = runtime.commitSystemMessage("instruction", { type: "instruction", version: 1 });
-    await expect(runtime.submit("request")).rejects.toThrow("system message commit is pending");
-    await expect(runtime.runTurn()).rejects.toThrow("system message commit is pending");
-    await expect(
-      runtime.commitSystemMessage("another", { type: "instruction", version: 1 }),
-    ).rejects.toThrow("system message commit is pending");
-    gate.resolve();
-    await commit;
-    const error = new Error("storage unavailable");
-    const failing = createRuntime({
-      eventSink: async () => {
-        throw error;
+  it("binds tools for a whole call and ignores usage measured with a different schema", async () => {
+    const execute = vi.fn(async () => ({
+      content: [{ type: "text", text: "ok" }],
+      outcome: "succeeded",
+    }));
+    let registry = new ToolRegistry([createTool("original", execute)]);
+    const replacement = new ToolRegistry([createTool("replacement", execute)]);
+    const keys = [];
+    const { runtime, persona } = createRuntime({
+      bindTools: () => registry,
+      eventSink: async (event) => {
+        if (event.type === "assistant_start") {
+          keys.push(event.modelContextKey);
+          registry = replacement;
+        }
       },
-    }).runtime;
-    const before = failing.snapshot();
-    await expect(
-      failing.commitSystemMessage("instruction", { type: "instruction", version: 1 }),
-    ).rejects.toThrow(error);
-    expect(failing.snapshot()).toEqual(before);
-    await expect(
-      failing.commitSystemMessage("instruction", { type: "unknown", version: 1 }),
-    ).rejects.toThrow();
-    expect(failing.snapshot()).toEqual(before);
+    });
+    runtime.updateSpec({ ...runtime.spec, autoCompactThresholdTokens: 1000 });
+    const first = createAssistant(persona, [fauxToolCall("original", {}, { id: "first" })], {
+      stopReason: "toolUse",
+    });
+    first.usage.input = 2000;
+    const final = createAssistant(persona, "done");
+    Object.assign(final.usage, {
+      input: 12,
+      output: 5,
+      cacheWrite: 10,
+      cacheRead: 2,
+      reasoning: 3,
+      cacheWrite1h: 4,
+      totalTokens: 29,
+    });
+    const streams = setStreams(runtime, [createToolStream(first), createStream([], final)]);
+    await runtime.submit("use original");
+    expect(execute).toHaveBeenCalledOnce();
+    expect(streams.mock.calls.map(([context]) => context.tools[0].name)).toEqual([
+      "original",
+      "replacement",
+    ]);
+    expect(keys[0]).not.toBe(keys[1]);
+    expect(runtime.snapshot().usageCheckpoint).toEqual({
+      historyEntryId: runtime.rawHistoryEntriesSnapshot.at(-1).id,
+      modelContextKey: keys[1],
+      tokens: 29,
+    });
   });
 
-  it.each(["user", "system", "assistant"])(
+  it.each(["user", "system"])(
     "serializes %s commits against other history insertions",
     async (kind) => {
       const gate = deferred();
       const error = new Error("persistence failed");
-      const { runtime, persona } = createRuntime({
+      const { runtime } = createRuntime({
         eventSink: async () => {
           await gate.promise;
           throw error;
         },
       });
       const before = runtime.snapshot();
-      const assistant = createAssistant(persona, "interrupted", { stopReason: "aborted" });
       const pending =
         kind === "user"
-          ? runtime.commitUserText("request")
-          : kind === "system"
-            ? runtime.commitSystemMessage("instruction", { type: "instruction", version: 1 })
-            : runtime.commitInterruptedAssistant(assistant, "interrupted-1");
+          ? runtime.commitUserText("request", { historyEntryId: "user-1" })
+          : runtime.commitSystemMessage("instruction");
       const rejected = expect(pending).rejects.toThrow(error);
-      await expect(
-        runtime.commitSystemMessage("another", { type: "instruction", version: 1 }),
-      ).rejects.toThrow(`${kind} message commit is pending`);
-      await expect(runtime.commitInterruptedAssistant(assistant, "interrupted-2")).rejects.toThrow(
+      if (kind === "system") {
+        await expect(runtime.submit("request")).rejects.toThrow();
+        await expect(runtime.runTurn()).rejects.toThrow();
+      }
+      await expect(runtime.commitSystemMessage("another")).rejects.toThrow(
         `${kind} message commit is pending`,
       );
       await expect(runtime.commitUserText("another request")).rejects.toThrow(
@@ -443,70 +399,13 @@ describe("AgentRuntime", () => {
       gate.resolve();
       await rejected;
       expect(runtime.snapshot()).toEqual(before);
+      if (kind === "user") {
+        await expect(runtime.commitUserText("retry", { historyEntryId: "user-1" })).rejects.toBe(
+          error,
+        );
+      }
     },
   );
-
-  it("reports an error when the model subturn limit is exhausted", async () => {
-    const toolCall = fauxToolCall("continue", {}, { id: "continue-1" });
-    const { runtime, persona, events } = createRuntime({
-      maxModelSubturns: 1,
-      tools: [
-        createTool("continue", async () => ({
-          content: [{ type: "text", text: "continue" }],
-          outcome: "succeeded",
-        })),
-      ],
-    });
-    setStreams(runtime, [
-      createToolStream(
-        createAssistant(persona, [{ type: "text", text: "still working" }, toolCall], {
-          stopReason: "toolUse",
-        }),
-      ),
-    ]);
-
-    const result = await runtime.submit("run until the limit");
-
-    expect(result).toMatchObject({
-      aborted: false,
-      limitReached: {
-        reason: "model-subturn-limit",
-        message: "stopped after 1 model attempt without producing a final response",
-      },
-    });
-    expect(events.findLast((event) => event.type === "turn_finished")).toMatchObject({
-      outcome: "failed",
-      failure: {
-        reason: "model-subturn-limit",
-        message: "stopped after 1 model attempt without producing a final response",
-      },
-    });
-  });
-
-  it("commits user input durably and awaits its sink before model work", async () => {
-    const userEvent = deferred();
-    const events = [];
-    const { runtime, persona } = createRuntime({
-      eventSink: async (event) => {
-        events.push(event);
-        if (event.type === "user_message") await userEvent.promise;
-      },
-    });
-    const streamModel = setStreams(runtime, [createStream([], createAssistant(persona, "done"))]);
-
-    const turn = runtime.submit("hello", { historyEntryId: "user-1" });
-    await vi.waitFor(() => expect(events).toHaveLength(1));
-
-    expect(runtime.state).toMatchObject({
-      revision: 1,
-      historyEntries: [{ id: "user-1", message: { role: "user" } }],
-    });
-    expect(streamModel).not.toHaveBeenCalled();
-
-    userEvent.resolve();
-    await turn;
-    expect(streamModel).toHaveBeenCalledOnce();
-  });
 
   it("reserves submission before awaiting user input delivery", async () => {
     const userEvent = deferred();
@@ -522,6 +421,8 @@ describe("AgentRuntime", () => {
     const first = runtime.submit("first", { historyEntryId: "user-1" });
     await vi.waitFor(() => expect(events).toHaveLength(1));
 
+    expect(runtime.state.revision).toBe(1);
+    expect(streamModel).not.toHaveBeenCalled();
     await expect(runtime.submit("second", { historyEntryId: "user-2" })).rejects.toThrow(
       "agent is already running",
     );
@@ -533,24 +434,6 @@ describe("AgentRuntime", () => {
     userEvent.resolve();
     await first;
     expect(streamModel).toHaveBeenCalledOnce();
-  });
-
-  it("rolls back user input when its durable event sink fails", async () => {
-    const sinkError = new Error("user persistence failed");
-    const { runtime } = createRuntime({
-      eventSink: async (event) => {
-        if (event.type === "user_message") throw sinkError;
-      },
-    });
-
-    await expect(
-      runtime.commitUserText("do not retain", { historyEntryId: "user-1" }),
-    ).rejects.toBe(sinkError);
-
-    expect(runtime.state).toMatchObject({ revision: 0, historyEntries: [] });
-    await expect(runtime.commitUserText("retry safely", { historyEntryId: "user-1" })).rejects.toBe(
-      sinkError,
-    );
   });
 
   it("retains accepted input when the event sink fails and aborts later delivery", async () => {
@@ -616,7 +499,7 @@ describe("AgentRuntime", () => {
       expect.objectContaining({ type: "tool_call_discarded", toolCallId: "new-call" }),
     );
     expect(events).toContainEqual(
-      expect.objectContaining({ type: "turn_finished", outcome: "failed" }),
+      expect.objectContaining({ type: "run_finished", outcome: "failed" }),
     );
   });
 
@@ -678,6 +561,14 @@ describe("AgentRuntime", () => {
       ).toEqual(["first-call", "second-call"]),
     );
     expect(events.some((event) => event.type === "assistant_final")).toBe(false);
+    for (const [index, event] of events.entries()) {
+      if (event.type !== "assistant_partial") continue;
+      const admitted = events
+        .slice(0, index)
+        .filter((e) => e.type === "tool_call_admitted")
+        .map((e) => e.toolCall);
+      expect(event.snapshot.toolCalls).toEqual(admitted);
+    }
 
     firstRun.resolve();
     await secondStarted.promise;
@@ -737,38 +628,101 @@ describe("AgentRuntime", () => {
 
     await runtime.submit("use missing tool");
 
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "tool_run_blocked",
-        toolCallId: call.id,
-        toolName: call.name,
-      }),
-    );
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "tool_activity",
-        activity: expect.objectContaining({
+    const admission = events.find((event) => event.type === "tool_call_admitted");
+    expect(admission).toMatchObject({
+      toolCall: call,
+      blocked: {
+        outcome: "blocked",
+        message: { toolCallId: call.id, isError: true },
+        activity: {
           type: "tool_call_blocked",
           toolName: "missing tool",
-          presentation: expect.objectContaining({ subject: "missing tool" }),
-        }),
-      }),
-    );
-    expect(events).toContainEqual({
-      type: "feedback",
-      tone: "error",
-      title: "tool is unavailable",
-      content: [`tool '${call.name}' is not available for this turn`],
-      presentation: "transcript",
+          presentation: { subject: "missing tool" },
+        },
+      },
     });
     expect(
-      events.some((event) => event.type === "tool_run_finished" && event.toolCallId === call.id),
-    ).toBe(false);
+      events.filter((event) => event.type === "tool_result").map(({ message }) => message),
+    ).toEqual([admission.blocked.message]);
+    expect(
+      events.filter((event) =>
+        ["tool_result_buffered", "tool_run_started", "tool_run_finished", "feedback"].includes(
+          event.type,
+        ),
+      ),
+    ).toEqual([]);
     expect(runtime.rawHistory.find((message) => message.role === "toolResult")).toMatchObject({
       toolCallId: call.id,
       isError: true,
     });
   });
+
+  it.each(["toolUse", "error"])(
+    "orders a known rejection between running tools through delayed %s completion",
+    async (stopReason) => {
+      const releaseFirst = deferred();
+      const completeStream = deferred();
+      const first = fauxToolCall("first", {}, { id: "first" });
+      const blocked = fauxToolCall("missing", {}, { id: "missing" });
+      const last = fauxToolCall("last", {}, { id: "last" });
+      const { runtime, persona, events } = createRuntime({
+        tools: [
+          createTool("first", async () => {
+            await releaseFirst.promise;
+            throw new Error("failed");
+          }),
+          createTool("last", async () => ({
+            content: [{ type: "text", text: "done" }],
+            outcome: "succeeded",
+          })),
+        ],
+      });
+      const calls = [first, blocked, last];
+      const partial = createAssistant(persona, calls, { stopReason: "toolUse" });
+      const final = createAssistant(
+        persona,
+        [last, blocked, { ...first, thoughtSignature: "signed" }],
+        { stopReason },
+      );
+      const streams = setStreams(runtime, [
+        {
+          async *[Symbol.asyncIterator]() {
+            yield* createToolStream(partial);
+            await completeStream.promise;
+          },
+          async result() {
+            return final;
+          },
+        },
+        createStream([], createAssistant(persona, "done")),
+      ]);
+      const turn = runtime.submit("inspect");
+      await vi.waitFor(() => expect(events.some((e) => e.blocked)).toBe(true));
+      const rejection = events.find((e) => e.blocked).blocked;
+      expect(rejection.message.toolCallId).toBe(blocked.id);
+      releaseFirst.resolve();
+      await vi.waitFor(() =>
+        expect(events.filter((e) => e.type === "tool_result_buffered")).toHaveLength(2),
+      );
+      expect(events.filter((e) => e.type === "tool_result_buffered").map((e) => e.outcome)).toEqual(
+        ["failed", "succeeded"],
+      );
+      expect(runtime.rawHistory).toHaveLength(1);
+      completeStream.resolve();
+      await turn;
+      const results =
+        stopReason === "error"
+          ? events.find((e) => e.type === "tool_recovery").toolResults
+          : streams.mock.calls[1][0].messages.slice(2);
+      expect(results.map((result) => result.toolCallId)).toEqual(calls.map((call) => call.id));
+      expect(results[1]).toEqual(rejection.message);
+      expect(events.filter((e) => e.type === "tool_result")).toHaveLength(
+        stopReason === "error" ? 0 : 3,
+      );
+      expect(events.filter((e) => e.type === "feedback")).toEqual([]);
+      expect(runtime.rawHistory[1]).toEqual(final);
+    },
+  );
 
   it("applies event-sink backpressure to tool lifecycle and owned activity", async () => {
     const runStart = deferred();
@@ -826,32 +780,41 @@ describe("AgentRuntime", () => {
     );
   });
 
-  it("emits typed retry events and retries only before tool admission", async () => {
-    const { runtime, persona, events, spec } = createRuntime();
-    spec.retryPolicy.delayMs = 0;
-    const retryable = createAssistant(persona, "", {
-      stopReason: "error",
-      errorMessage: "rate limit exceeded",
-    });
-    setStreams(runtime, [
-      createStream([], retryable),
-      createStream([], createAssistant(persona, "recovered")),
-    ]);
-
-    await runtime.submit("retry safely");
-
-    expect(events).toContainEqual({ type: "model_retry_scheduled", attempt: 1, delayMs: 0 });
-    expect(events).toContainEqual({
-      type: "feedback",
-      tone: "default",
-      title: "retrying after transient error",
-      presentation: "footer",
-      durationMs: 3_000,
-    });
-    expect(events).toContainEqual({ type: "model_retry_started", attempt: 1 });
-    expect(runtime.rawHistory).toHaveLength(2);
-    expect(runtime.rawHistory.at(-1).content[0].text).toBe("recovered");
-  });
+  it.each(["message", "iterator"])(
+    "retries a transient %s error before tool admission",
+    async (kind) => {
+      const { runtime, persona, events, spec } = createRuntime();
+      spec.retryPolicy.delayMs = 0;
+      const retryable = createAssistant(persona, "", {
+        stopReason: "error",
+        errorMessage: "rate limit exceeded",
+      });
+      const stream = vi
+        .fn()
+        .mockImplementationOnce((context) => {
+          context.messages[0].content[0].text = "provider mutation";
+          return kind === "message"
+            ? createStream([], retryable)
+            : createStream([], undefined, new Error("connection lost"));
+        })
+        .mockImplementationOnce(() => createStream([], createAssistant(persona, "recovered")));
+      runtime.spec.model.stream = stream;
+      await runtime.submit("retry safely");
+      expect(stream.mock.calls[1][0].messages[0].content[0].text).toBe("retry safely");
+      expect(runtime.rawHistory[0].content[0].text).toBe("retry safely");
+      expect(events).toContainEqual({ type: "model_retry_scheduled", attempt: 1, delayMs: 0 });
+      expect(events).toContainEqual({
+        type: "feedback",
+        tone: "default",
+        title: "retrying after transient error",
+        presentation: "footer",
+        durationMs: 3_000,
+      });
+      expect(events).toContainEqual({ type: "model_retry_started", attempt: 1 });
+      expect(runtime.rawHistory).toHaveLength(2);
+      expect(runtime.rawHistory.at(-1).content[0].text).toBe("recovered");
+    },
+  );
 
   it.each([
     [
@@ -863,6 +826,11 @@ describe("AgentRuntime", () => {
         });
         return createToolStream(failed);
       },
+    ],
+    [
+      "a duplicate tool call ID",
+      (persona, call) =>
+        createToolStream(createAssistant(persona, [call, call], { stopReason: "toolUse" })),
     ],
     [
       "an iterator failure",
@@ -881,6 +849,7 @@ describe("AgentRuntime", () => {
       }));
       const { runtime, persona, events } = createRuntime({
         tools: [createTool("side_effect", execute)],
+        retryPolicy: { maxRetries: 0, delayMs: 0 },
       });
       setStreams(runtime, [
         failure(persona, call),
@@ -890,7 +859,11 @@ describe("AgentRuntime", () => {
       await runtime.submit("perform once");
 
       expect(execute).toHaveBeenCalledOnce();
-      expect(events.filter((event) => event.type === "tool_recovery")).toHaveLength(1);
+      expect(
+        events
+          .filter((event) => event.type === "tool_recovery")
+          .map(({ toolResults }) => toolResults.map((result) => result.toolCallId)),
+      ).toEqual([[call.id]]);
       expect(events.filter((event) => event.type === "model_retry_scheduled")).toHaveLength(0);
       expect(runtime.rawHistory.map((message) => message.role)).toEqual([
         "user",
@@ -961,7 +934,7 @@ describe("AgentRuntime", () => {
     },
   );
 
-  it("blocks a turn when required automatic compaction fails after input commit", async () => {
+  it("keeps the incoming request when automatic compaction fails", async () => {
     const model = { ...personas[0].model, contextWindow: 16_404 };
     const persona = createPersona({ model });
     const { runtime, events } = createRuntime({
@@ -989,10 +962,6 @@ describe("AgentRuntime", () => {
     expect(result).toEqual({
       aborted: false,
       blocked: { reason: "auto-compaction-failed", message: "summary unavailable" },
-      terminalResult: {
-        aborted: false,
-        blocked: { reason: "auto-compaction-failed", message: "summary unavailable" },
-      },
     });
     expect(events).toContainEqual({ type: "compaction_start", reason: "threshold" });
     expect(events).toContainEqual({
@@ -1001,7 +970,7 @@ describe("AgentRuntime", () => {
       outcome: "failed",
       errorMessage: "summary unavailable",
     });
-    expect(events.findLast((event) => event.type === "turn_finished")).toMatchObject({
+    expect(events.findLast((event) => event.type === "run_finished")).toMatchObject({
       outcome: "blocked",
       failure: { reason: "auto-compaction-failed", message: "summary unavailable" },
     });
@@ -1009,9 +978,49 @@ describe("AgentRuntime", () => {
     expect(streamModel).toHaveBeenCalledTimes(3);
   });
 
+  it("budgets for incoming text and takes all input after compaction", async () => {
+    const { runtime, persona, events } = createRuntime({ maxModelSubturns: 1 });
+    const gate = deferred();
+    const started = deferred();
+    const stream = setStreams(runtime, [
+      createStream([], createAssistant(persona, "original")),
+      {
+        async result() {
+          started.resolve();
+          await gate.promise;
+          return createAssistant(persona, "note");
+        },
+      },
+      createStream([], createAssistant(persona, "corrected")),
+    ]);
+    await runtime.submit("first");
+    runtime.updateSpec({ ...runtime.spec, autoCompactThresholdTokens: 500 });
+    const incoming = "second".repeat(500);
+    const inputs = pendingInput(incoming);
+    const turn = runtime.runTurn({ pendingInput: inputs });
+    await started.promise;
+    expect(events.filter((event) => event.type === "user_message")).toHaveLength(1);
+    inputs.messages.push({ historyEntryId: "correction", text: "wait for approval" });
+    gate.resolve();
+    const result = await turn;
+    expect(result.finalMessage.content[0].text).toBe("corrected");
+    expect(
+      events
+        .filter((event) => event.type === "user_message")
+        .slice(1)
+        .map((event) => event.historyEntryId),
+    ).toEqual(["initial", "correction"]);
+    expect(
+      stream.mock.calls[2][0].messages.map(
+        (m) => splitTauUserText(m.content.at(-1).text).displayText,
+      ),
+    ).toEqual(["<summary>\nnote\n</summary>", incoming, "wait for approval"]);
+  });
+
   it("rejects instruction insertion during manual compaction and accepts it afterwards", async () => {
     const { runtime, persona } = createRuntime();
-    await runtime.commitUserText("request");
+    setStreams(runtime, [createStream([], createAssistant(persona, "answer"))]);
+    await runtime.submit("request");
     const started = deferred();
     const gate = deferred();
     setStreams(runtime, [
@@ -1023,26 +1032,24 @@ describe("AgentRuntime", () => {
         },
       },
     ]);
-    const compact = runtime.compact({ mode: "summary-only" });
+    const compact = runtime.compact();
     await started.promise;
     const before = runtime.snapshot();
     try {
-      await expect(
-        runtime.commitSystemMessage("must not disappear", { type: "instruction", version: 1 }),
-      ).rejects.toThrow();
+      await expect(runtime.commitSystemMessage("must not disappear")).rejects.toThrow();
       expect(runtime.snapshot()).toEqual(before);
     } finally {
       gate.resolve();
       await compact;
     }
-    await runtime.commitSystemMessage("after compaction", { type: "instruction", version: 1 });
+    await runtime.commitSystemMessage("after compaction");
     expect(runtime.rawHistory.at(-1).content).toBe("after compaction");
   });
 
-  it("compacts native messages with reasoning and full tool results without exposing tools", async () => {
+  it("preserves the prompt prefix, tools, reasoning and full results for the handoff", async () => {
     const execute = vi.fn(async () => ({
       content: [{ type: "text", text: `result ${"x".repeat(60_000)}` }],
-      isError: false,
+      outcome: "succeeded",
     }));
     const { runtime, persona } = createRuntime({ tools: [createTool("inspect", execute)] });
     const assistant = createAssistant(
@@ -1063,45 +1070,117 @@ describe("AgentRuntime", () => {
       createStream([], createAssistant(persona, "checkpoint")),
     ]);
     await runtime.submit("investigate");
-    await runtime.commitSystemMessage("keep validating", { type: "instruction", version: 1 });
-    await runtime.commitSystemMessage("obsolete", {
-      type: "auto-compaction-continuation",
-      version: 1,
-    });
-    const userId = runtime.rawHistoryEntriesSnapshot[0].id;
+    await runtime.commitSystemMessage("keep validating");
+    await runtime.commitUserText("an unprocessed note");
+    const unprocessed = runtime.rawHistoryEntriesSnapshot.slice(-2);
     const before = structuredClone(runtime.rawHistory);
-    await runtime.compact({ mode: "summary-only" });
+    await runtime.compact();
     const [context, options] = stream.mock.calls[2];
     expect(context.systemPrompt).toBe("system");
-    expect(context).not.toHaveProperty("tools");
+    expect(context.tools).toEqual(stream.mock.calls[0][0].tools);
     expect(context.messages.map((message) => message.role)).toEqual([
       "user",
       "assistant",
       "toolResult",
       "assistant",
-      "system",
       "user",
     ]);
     expect(context.messages[1]).toEqual(assistant);
     expect(context.messages[2]).toEqual(before[2]);
-    expect(context.messages[4]).not.toHaveProperty("metadata");
+    expect(runtime.snapshot().usageCheckpoint).toBeUndefined();
+    expect(runtime.rawHistoryEntriesSnapshot.slice(1)).toEqual(unprocessed);
     const checkpointRequest = splitTauUserText(context.messages.at(-1).content[0].text);
     expect(checkpointRequest.displayText).toBe("Compact the context.");
-    expect(checkpointRequest.hiddenSystemBlocks).toHaveLength(1);
-    expect(checkpointRequest.hiddenSystemBlocks[0].text).not.toContain(userId);
-    expect(checkpointRequest.hiddenSystemBlocks[0].text).not.toContain(
-      "<preserved-user-message-ids>",
-    );
+    expect(checkpointRequest.hiddenSystemMessages).toHaveLength(1);
+    expect(checkpointRequest.hiddenSystemMessages[0].split("\n").slice(-4)).toEqual([
+      '1 u "investigate"',
+      "2 a",
+      "3 t inspect",
+      '4 a "findings"',
+    ]);
     expect(options).not.toHaveProperty("maxTokens");
     expect(execute).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["tool-call", "empty", "cancelled", "provider-error", "length"])(
+  it("indexes the full summary context and resolves citations against the same entries", async () => {
+    const persona = createPersona();
+    const user = (text) => ({ role: "user", timestamp: 1, content: [{ type: "text", text }] });
+    const result = (toolCallId) => ({
+      role: "toolResult",
+      toolCallId,
+      toolName: "bash",
+      timestamp: 1,
+      isError: false,
+      content: [{ type: "text", text: "result, not arguments" }],
+    });
+    const prefix = "𐐀".repeat(48);
+    const messages = [
+      { role: "system", timestamp: 1, content: [{ type: "text", text: "first\n  instruction" }] },
+      user(formatTauHiddenSystemBlock("hidden only")),
+      user(`${formatTauHiddenSystemBlock("hidden")}review\t</system>\n now`),
+      ...Array.from({ length: 102 }, () => user(`${prefix} more`)),
+      createAssistant(
+        persona,
+        [
+          fauxToolCall("bash", { command: "pwd" }, { id: "first" }),
+          fauxToolCall("bash", { command: "git status" }, { id: "second" }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      result("first"),
+      result("second"),
+      createAssistant(persona, [
+        { type: "thinking", thinking: "private" },
+        { type: "text", text: "done", textSignature: "signature" },
+      ]),
+    ];
+    const historyEntries = messages.map((message, index) => ({
+      message,
+      id: `entry-${index + 1}`,
+    }));
+    historyEntries.splice(
+      1,
+      0,
+      ...["error", "aborted"].map((stopReason) => ({
+        id: stopReason,
+        message: createAssistant(persona, "failed", { stopReason }),
+      })),
+    );
+    historyEntries.push({ id: "tail", message: user("not processed yet") });
+    const { runtime } = createRuntime({
+      persona,
+      state: { agentId: "test", revision: 1, historyEntries },
+    });
+    const summary = "[[tau:1]] `[[tau:110]]` [[tau:111]] [[tau:2]] [[tau:0]] [[tau:112]] [[tau:x]]";
+    const stream = setStreams(runtime, [createStream([], createAssistant(persona, summary))]);
+    await runtime.compact();
+
+    const context = stream.mock.calls[0][0];
+    expect(context.messages.slice(0, -1)).toEqual(messages);
+    const { hiddenSystemMessages } = splitTauUserText(context.messages.at(-1).content[0].text);
+    expect(hiddenSystemMessages).toHaveLength(1);
+    expect(hiddenSystemMessages[0].split("\n").filter((line) => /^\d+ /.test(line))).toEqual([
+      '1 s "first instruction"',
+      "4 u",
+      '5 u "review \\u003c/system> now"',
+      ...Array.from({ length: 102 }, (_, index) => `${index + 6} u "${prefix}"`),
+      "108 a",
+      "109 t bash",
+      '110 t bash {"command":"git status"}',
+      '111 a "done"',
+    ]);
+    expect(runtime.rawHistory[0].content[1].text).toBe(
+      "<summary>\nentry-1 `entry-108` entry-109 [[tau:2]] [[tau:0]] [[tau:112]] [[tau:x]]\n</summary>",
+    );
+  });
+
+  it.each(["tool-call", "empty", "cancelled", "length"])(
     "preserves original context when native compaction is %s",
     async (failure) => {
       const execute = vi.fn();
       const { runtime, persona } = createRuntime({ tools: [createTool("mutate", execute)] });
-      await runtime.commitUserText("original request");
+      setStreams(runtime, [createStream([], createAssistant(persona, "answer"))]);
+      await runtime.submit("original request");
       const before = runtime.snapshot();
       const controller = new AbortController();
       const response =
@@ -1121,30 +1200,33 @@ describe("AgentRuntime", () => {
         {
           async result() {
             if (failure === "cancelled") controller.abort();
-            if (failure === "provider-error") throw new Error("provider failure");
             return response;
           },
         },
         createStream([], undefined, new Error("provider failure")),
       ]);
-      await expect(
-        runtime.compact({ mode: "summary-only", signal: controller.signal }),
-      ).rejects.toThrow();
+      await expect(runtime.compact({ signal: controller.signal })).rejects.toThrow();
       expect(runtime.snapshot()).toEqual(before);
       expect(execute).not.toHaveBeenCalled();
-      expect(stream.mock.calls[0][0]).not.toHaveProperty("tools");
+      if (failure === "tool-call") expect(stream).toHaveBeenCalledTimes(2);
+      expect(stream.mock.calls[0][0].tools).toEqual(runtime.spec.tools.schemas);
     },
   );
 
   it("rejects oversized native checkpoint requests before inference", async () => {
     const persona = createPersona({ model: { ...personas[0].model, contextWindow: 20_000 } });
     const { runtime } = createRuntime({ persona });
-    await runtime.commitUserText("x".repeat(180_000));
-    const before = runtime.snapshot();
-    const stream = setStreams(runtime, []);
-    await expect(runtime.compact({ mode: "summary-only" })).rejects.toThrow();
+    setStreams(runtime, [createStream([], createAssistant(persona, "answer"))]);
+    await runtime.submit("x".repeat(180_000));
+    const restored = createRuntime({
+      persona,
+      state: { ...runtime.snapshot(), usageCheckpoint: undefined },
+    }).runtime;
+    const before = restored.snapshot();
+    const stream = setStreams(restored, []);
+    await expect(restored.compact()).rejects.toThrow();
     expect(stream).not.toHaveBeenCalled();
-    expect(runtime.snapshot()).toEqual(before);
+    expect(restored.snapshot()).toEqual(before);
   });
 
   it.each(["manual", "automatic"])(
@@ -1169,7 +1251,7 @@ describe("AgentRuntime", () => {
       ]);
       await runtime.submit("x".repeat(720_000));
       if (mode === "manual") {
-        await runtime.compact({ mode: "summary-only" });
+        await runtime.compact();
       } else {
         await runtime.submit("second request");
       }
@@ -1188,7 +1270,7 @@ describe("AgentRuntime", () => {
       tools: [
         createTool("inspect", async () => ({
           content: [{ type: "text", text: output }],
-          isError: false,
+          outcome: "succeeded",
         })),
       ],
     });
@@ -1218,21 +1300,18 @@ describe("AgentRuntime", () => {
       stream.mock.calls[1][0].messages.at(-1).content[0].text,
     );
     expect(checkpointRequest.displayText).toBe("Compact the context.");
-    expect(checkpointRequest.hiddenSystemBlocks).toHaveLength(1);
-    expect(stream.mock.calls[2][0].messages.map((message) => message.role)).toEqual([
-      "user",
-      "user",
-    ]);
+    expect(checkpointRequest.hiddenSystemMessages).toHaveLength(1);
+    expect(stream.mock.calls[2][0].messages.map((message) => message.role)).toEqual(["user"]);
     expect(events).toContainEqual(
       expect.objectContaining({
         type: "compaction_end",
         outcome: "compacted",
-        result: expect.objectContaining({ retainedMessageCount: 0 }),
+        result: expect.objectContaining({ through: expect.any(String) }),
       }),
     );
   });
 
-  it("does not report compaction failure after a committed success event cannot be delivered", async () => {
+  it("keeps the previous context when the sink rejects a compaction", async () => {
     const events = [];
     const { runtime, persona } = createRuntime({
       eventSink: async (event) => {
@@ -1248,250 +1327,83 @@ describe("AgentRuntime", () => {
     ]);
 
     await runtime.submit("first request");
-    await expect(runtime.compact({ mode: "summary-only" })).rejects.toThrow("sink unavailable");
+    const before = runtime.snapshot();
+    await expect(runtime.compact()).rejects.toThrow("sink unavailable");
 
     expect(events.filter((event) => event.type === "compaction_end")).toEqual([
       expect.objectContaining({ type: "compaction_end", outcome: "compacted" }),
     ]);
+    expect(runtime.snapshot()).toEqual(before);
+  });
+
+  it("does not retry the last request when pending input is cancelled during compaction", async () => {
+    const { runtime, persona } = createRuntime();
+    const inputs = pendingInput("new task");
+    const stream = setStreams(runtime, [
+      createStream([], createAssistant(persona, "first")),
+      {
+        async result() {
+          inputs.messages.length = 0;
+          return createAssistant(persona, "note");
+        },
+      },
+    ]);
+    await runtime.submit("original");
+    runtime.updateSpec({ ...runtime.spec, autoCompactThresholdTokens: 0 });
+    await expect(runtime.runTurn({ pendingInput: inputs })).resolves.toEqual({
+      aborted: false,
+      skipped: true,
+    });
+    expect(stream).toHaveBeenCalledTimes(2);
     expect(runtime.rawHistory).toHaveLength(1);
   });
 
-  it("rejects both steering promises when the active event sink fails", async () => {
-    let rejectAssistantFinal = false;
+  it("leaves pending input with its owner on provider failure and accepts an explicit retry", async () => {
+    const { runtime, persona } = createRuntime();
+    const inputs = pendingInput("original");
+    const error = createAssistant(persona, "", {
+      stopReason: "error",
+      errorMessage: "invalid credentials",
+    });
+    const stream = setStreams(runtime, [
+      {
+        async *[Symbol.asyncIterator]() {
+          inputs.messages.push({ historyEntryId: "correction", text: "wait" });
+          yield* [];
+        },
+        async result() {
+          return error;
+        },
+      },
+      createStream([], createAssistant(persona, "recovered")),
+    ]);
+    await expect(runtime.runTurn({ pendingInput: inputs })).resolves.toMatchObject({
+      finalMessage: error,
+    });
+    expect(inputs.messages).toHaveLength(1);
+    const [{ historyEntryId, text }] = inputs.messages.splice(0);
+    await runtime.commitUserText(text, { historyEntryId });
+    await runtime.runTurn({ retry: true, pendingInput: inputs });
+    expect(stream.mock.calls[1][0].messages.map((m) => m.content[0].text)).toEqual([
+      "original",
+      "wait",
+    ]);
+  });
+
+  it("does not execute a call interrupted while its start is being saved", async () => {
+    const execute = vi.fn();
     const { runtime, persona } = createRuntime({
+      tools: [createTool("write", execute)],
       eventSink: async (event) => {
-        if (rejectAssistantFinal && event.type === "assistant_final") {
-          throw new Error("sink failed");
-        }
+        if (event.type === "tool_run_started") runtime.interrupt();
       },
     });
-    const modelRun = deferred();
+    const call = fauxToolCall("write", {}, { id: "write-once" });
     setStreams(runtime, [
-      {
-        async *[Symbol.asyncIterator]() {
-          await modelRun.promise;
-          yield* [];
-        },
-        async result() {
-          return createAssistant(persona, "first");
-        },
-      },
+      createToolStream(createAssistant(persona, [call], { stopReason: "toolUse" })),
     ]);
-
-    const turn = runtime.submit("original");
-    await vi.waitFor(() => expect(runtime.status).toBe("running"));
-    const steering = runtime.steer("change direction");
-    rejectAssistantFinal = true;
-    modelRun.resolve();
-
-    await expect(turn).rejects.toThrow("sink failed");
-    await expect(steering.applied).rejects.toThrow("sink failed");
-    await expect(steering.result).rejects.toThrow("sink failed");
-  });
-
-  it("commits a provider failure after steering is applied and accepts the next turn", async () => {
-    const firstRun = deferred();
-    const { runtime, persona, events } = createRuntime({
-      retryPolicy: { maxRetries: 1, delayMs: 0 },
-    });
-    const providerError = createAssistant(persona, "", {
-      stopReason: "error",
-      errorMessage: "OpenAI rate limit exceeded",
-    });
-    const streamModel = setStreams(runtime, [
-      {
-        async *[Symbol.asyncIterator]() {
-          await firstRun.promise;
-          yield* [];
-        },
-        async result() {
-          return createAssistant(persona, "first response");
-        },
-      },
-      createStream([], undefined, providerError),
-      createStream([], undefined, providerError),
-      createStream([], createAssistant(persona, "recovered response")),
-    ]);
-
-    const turn = runtime.submit("original");
-    await vi.waitFor(() => expect(runtime.status).toBe("running"));
-    const steering = runtime.steer("change direction");
-    firstRun.resolve();
-
-    await expect(steering.applied).resolves.toEqual(
-      expect.objectContaining({ historyEntryId: expect.any(String) }),
-    );
-    const association = await steering.result;
-    await turn;
-
-    expect(association.result.finalMessage).toMatchObject({
-      stopReason: "error",
-      errorMessage: "OpenAI rate limit exceeded",
-    });
-    expect(runtime.rawHistory.at(-1)).toMatchObject({
-      role: "assistant",
-      stopReason: "error",
-      errorMessage: "OpenAI rate limit exceeded",
-    });
-    expect(events.filter((event) => event.type === "turn_finished").at(-1)).toMatchObject({
-      outcome: "failed",
-      historyEntryId: association.historyEntryId,
-    });
-    expect(events).toContainEqual({ type: "model_retry_scheduled", attempt: 1, delayMs: 0 });
-
-    await expect(runtime.submit("try again")).resolves.toMatchObject({
-      finalMessage: expect.objectContaining({ stopReason: "stop" }),
-    });
-    expect(streamModel).toHaveBeenCalledTimes(4);
-  });
-
-  it("batches steering at a boundary and retains the active turn spec", async () => {
-    const call = fauxToolCall("boundary_tool", {}, { id: "boundary-call" });
-    const toolRun = deferred();
-    const toolStarted = deferred();
-    const tool = createTool("boundary_tool", async () => {
-      toolStarted.resolve();
-      await toolRun.promise;
-      return { content: [{ type: "text", text: "done" }], outcome: "succeeded" };
-    });
-    const firstPersona = createPersona({ id: "first-persona" });
-    const secondPersona = createPersona({
-      id: "second-persona",
-      model: { ...firstPersona.model, id: `${firstPersona.model.id}-next` },
-      settings: { reasoning: "high" },
-    });
-    const { runtime, events } = createRuntime({ persona: firstPersona, tools: [tool] });
-    runtime.spec.modelNotice = "first model notice";
-    const toolMessage = createAssistant(firstPersona, [call], { stopReason: "toolUse" });
-    const models = [];
-    const contexts = [];
-    runtime.spec.model.stream = (context) => {
-      models.push(firstPersona.model.id);
-      contexts.push(context);
-      return models.length === 1
-        ? createToolStream(toolMessage)
-        : createStream([], createAssistant(firstPersona, "steered"));
-    };
-
-    const firstTurn = runtime.submit("original");
-    await toolStarted.promise;
-    const steerOne = runtime.steer("change direction");
-    const steerTwo = runtime.steer("also inspect docs");
-    const secondSpec = {
-      ...runtime.spec,
-      model: { ...runtime.spec.model, model: secondPersona.model },
-      modelNotice: "second model notice",
-      attribution: { personaId: secondPersona.id, reasoningEffort: "high" },
-      systemPrompt: "new system",
-      tools: new ToolRegistry([tool]),
-    };
-    secondSpec.model.stream = () => {
-      throw new Error("steering used the next turn spec");
-    };
-    runtime.updateSpec(secondSpec);
-    toolRun.resolve();
-
-    const initialResult = await firstTurn;
-    const [firstAssociation, secondAssociation] = await Promise.all([
-      steerOne.result,
-      steerTwo.result,
-    ]);
-
-    expect(firstAssociation).toEqual(secondAssociation);
-    expect(initialResult.finalMessage).toBe(toolMessage);
-    expect(initialResult.terminalResult.finalMessage.content[0].text).toBe("steered");
-    expect(firstAssociation.result.finalMessage.content[0].text).toBe("steered");
-    expect(models).toEqual([firstPersona.model.id, firstPersona.model.id]);
-    expect(contexts[1].systemPrompt).toBe("system");
-    const steeringMessage = runtime.rawHistoryEntriesSnapshot.find(
-      (entry) => entry.id === firstAssociation.historyEntryId,
-    ).message.content[0].text;
-    expect(steeringMessage).toContain("first model notice");
-    expect(steeringMessage).not.toContain("second model notice");
-    expect(steeringMessage).toContain("change direction");
-    expect(steeringMessage).toContain("also inspect docs");
-    expect(events.filter((event) => event.type === "turn_started")).toHaveLength(2);
-    expect(events.findLast((event) => event.type === "assistant_final")).toMatchObject({
-      personaId: "first-persona",
-      reasoningEffort: "medium",
-    });
-    expect(runtime.snapshot().usageCheckpoint).toBeUndefined();
-
-    secondSpec.model.stream = () =>
-      createStream([], createAssistant(secondPersona, "next submitted turn"));
-    const nextResult = await runtime.submit("next request");
-    expect(nextResult.finalMessage.content[0].text).toBe("next submitted turn");
-    expect(events.findLast((event) => event.type === "assistant_final")).toMatchObject({
-      personaId: "second-persona",
-      reasoningEffort: "high",
-    });
-  });
-
-  it("cancels unapplied steering and removes the pending boundary stop", async () => {
-    const modelRun = deferred();
-    const { runtime, persona, events } = createRuntime();
-    const streamModel = setStreams(runtime, [
-      {
-        async *[Symbol.asyncIterator]() {
-          await modelRun.promise;
-          yield* [];
-        },
-        async result() {
-          return createAssistant(persona, "done");
-        },
-      },
-    ]);
-
-    const turn = runtime.submit("original");
-    await vi.waitFor(() => expect(runtime.status).toBe("running"));
-    const steering = runtime.steer("cancel me");
-    expect(runtime.cancelSteering()).toEqual([{ id: steering.id, text: "cancel me" }]);
-    await expect(steering.applied).rejects.toThrow("steering submission was cancelled");
-    await expect(steering.result).rejects.toThrow("steering submission was cancelled");
-    modelRun.resolve();
-    await turn;
-
-    expect(streamModel).toHaveBeenCalledOnce();
-    expect(events.findLast((event) => event.type === "turn_finished")).toMatchObject({
-      outcome: "completed",
-    });
-  });
-
-  it("rewinds through an awaited durable event and rejects active turns", async () => {
-    const modelRun = deferred();
-    const { runtime, persona, events } = createRuntime();
-    const rewindId = await runtime.commitUserText("rewind me");
-    const result = await runtime.rewindToHistoryEntryId(rewindId);
-
-    expect(result).toEqual({
-      historyEntryId: rewindId,
-      text: "rewind me",
-      removedEntryIds: [rewindId],
-    });
-    expect(events.at(-1)).toEqual({
-      type: "history_rewound",
-      ...result,
-      revision: runtime.state.revision,
-    });
-
-    setStreams(runtime, [
-      {
-        async *[Symbol.asyncIterator]() {
-          await modelRun.promise;
-          yield* [];
-        },
-        async result() {
-          return createAssistant(persona, "done");
-        },
-      },
-    ]);
-    const turn = runtime.submit("active");
-    await vi.waitFor(() => expect(runtime.status).toBe("running"));
-    await expect(
-      runtime.rewindToHistoryEntryId(runtime.state.historyEntries[0].id),
-    ).rejects.toThrow("cannot rewind a running agent");
-    modelRun.resolve();
-    await turn;
+    await expect(runtime.submit("start")).resolves.toMatchObject({ aborted: true });
+    expect(execute).not.toHaveBeenCalled();
   });
 
   it("settles queued tools as cancelled when a turn is interrupted", async () => {
@@ -1543,53 +1455,54 @@ describe("AgentRuntime", () => {
       [firstCall.id, "cancelled"],
       [secondCall.id, "cancelled"],
     ]);
-    expect(events.find((event) => event.type === "tool_recovery").toolResults).toHaveLength(2);
-  });
-
-  it("interrupts active tool execution through the narrow execution-local context", async () => {
-    let executionContext;
-    const started = deferred();
-    const call = fauxToolCall("blocking_tool", {}, { id: "blocking-call" });
-    const tool = createTool(
-      "blocking_tool",
-      async (_toolCall, context) =>
-        await new Promise((resolve) => {
-          executionContext = context;
-          started.resolve();
-          context.signal.addEventListener(
-            "abort",
-            () =>
-              resolve({
-                content: [{ type: "text", text: "cancelled" }],
-                outcome: "failed",
-              }),
-            { once: true },
-          );
-        }),
-    );
-    const { runtime, persona, events } = createRuntime({ tools: [tool] });
-    const toolMessage = createAssistant(persona, [call], { stopReason: "toolUse" });
-    setStreams(runtime, [createToolStream(toolMessage)]);
-
-    const turn = runtime.submit("block");
-    await started.promise;
-    expect(Object.keys(executionContext).sort()).toEqual([
-      "agentId",
-      "assistantMessageId",
-      "emitActivity",
-      "signal",
-      "turnId",
+    const results = events.find((event) => event.type === "tool_recovery").toolResults;
+    expect(results.map((result) => result.toolCallId)).toEqual([firstCall.id, secondCall.id]);
+    expect(results.every((result) => result.isError)).toBe(true);
+    expect(
+      events
+        .filter((e) => e.type === "tool_result_buffered")
+        .map((e) => [e.message.toolCallId, e.cancellation]),
+    ).toEqual([
+      [firstCall.id, "mayHaveRun"],
+      [secondCall.id, "notStarted"],
     ]);
-    expect(executionContext.agentId).toBe(runtime.agentIdValue);
-    expect(executionContext.assistantMessageId).toBe(
-      events.find((event) => event.type === "assistant_start").historyEntryId,
-    );
-    expect(runtime.interrupt()).toBe(true);
-    await expect(turn).resolves.toMatchObject({ aborted: true });
-
-    expect(runtime.status).toBe("idle");
-    expect(events.findLast((event) => event.type === "turn_finished")).toMatchObject({
-      outcome: "interrupted",
-    });
   });
+
+  it.each(["succeeded", "failed"])(
+    "keeps a write that %s after the turn was interrupted",
+    async (outcome) => {
+      const writing = deferred();
+      const finish = deferred();
+      const write = createWriteToolDefinition({
+        async writeFile() {
+          writing.resolve();
+          await finish.promise;
+          if (outcome === "failed") throw new Error("disk full");
+          return { bytes: 4, lines: 1 };
+        },
+      });
+      const { runtime, persona, events } = createRuntime({ tools: [write] });
+      const call = fauxToolCall(
+        "write",
+        { path: "file.txt", content: "text" },
+        { id: "write-once" },
+      );
+      setStreams(runtime, [
+        createToolStream(createAssistant(persona, [call], { stopReason: "toolUse" })),
+      ]);
+      const turn = runtime.submit("write");
+      await writing.promise;
+      runtime.interrupt();
+      finish.resolve();
+      await expect(turn).resolves.toMatchObject({ aborted: true });
+      const result = events.find(
+        (event) => event.type === "tool_result" || event.type === "tool_result_buffered",
+      );
+      expect(result).toMatchObject({
+        outcome,
+        message: { toolCallId: call.id, isError: outcome === "failed" },
+      });
+      expect(result).not.toHaveProperty("cancellation");
+    },
+  );
 });

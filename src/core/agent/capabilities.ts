@@ -15,7 +15,7 @@ export type AgentCapabilities = {
   completionNotifications: Availability;
   /** Web search and fetch through `@tau/web`. */
   web: Availability;
-  /** Model calls through `@tau/models`. */
+  /** Chat, decisions and transcript analysis. */
   models: Availability;
 };
 
@@ -93,7 +93,7 @@ export function formatCapabilitiesForPrompt(capabilities: AgentCapabilities): st
   }
   if (!models.available) {
     lines.push(
-      `- Chat and decision calls in \`@tau/models\`: ${models.reason}. \`list\` still works.`,
+      `- Chat and decisions in \`@tau/models\`, and search and chapters in \`@tau/transcript\`: ${models.reason}. You can still list models.`,
     );
   }
   if (!lines.length) return undefined;

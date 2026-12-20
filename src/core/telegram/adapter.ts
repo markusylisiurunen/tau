@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { basename, extname } from "node:path";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { z } from "zod";
 import type {
+  SessionProtocolNativeAgent,
   SessionProtocolPersonaOverrides,
   SessionProtocolReasoningEffort,
   SessionProtocolSnapshot,
 } from "../../protocol/session_protocol.js";
+import { mainAgent } from "../../protocol/session_protocol.js";
 import { TauSessionProtocolResponseError } from "../../transport/errors.js";
 import { formatAutoCompactThreshold, parseAutoCompactThreshold } from "../commands/auto_compact.js";
 import type { TelegramBotConfig, TelegramProjectConfig } from "../config/schema.js";
@@ -20,7 +21,7 @@ import {
 } from "../utils/speech_to_text.js";
 import { collectSpeechToTextContext } from "../utils/speech_to_text_context.js";
 import { composeSpeechVocabulary } from "../utils/speech_to_text_keywords.js";
-import { formatTauUserText, splitTauUserText } from "../utils/user_metadata.js";
+import { formatTauUserText, splitTauUserText } from "../utils/user_text.js";
 import { formatZodError } from "../utils/zod.js";
 import type { TelegramProjectPreferenceStore } from "./project_preferences.js";
 import {
@@ -677,10 +678,14 @@ function formatSessionStatus(
     return `${status}${preferenceStatus}`;
   }
 
-  const model = snapshot.bootstrap.model.name || snapshot.bootstrap.model.id;
-  const reasoning = snapshot.settings.reasoning ?? "none";
-  const context = formatTelegramContextUsage(snapshot);
-  const cost = formatTelegramSessionCost(getTelegramSessionCostTotal(snapshot));
+  const unavailable = snapshot.unavailable[snapshot.sessionId];
+  if (unavailable)
+    return `your ${sessionName} cannot run. ${ensureTerminalPunctuation(unavailable)}${preferenceStatus}`;
+  const agent = mainAgent(snapshot);
+  const model = agent.model.name || agent.model.id;
+  const reasoning = agent.settings.reasoning ?? "none";
+  const context = formatTelegramContextUsage(agent);
+  const cost = formatTelegramSessionCost(snapshot.costTotal);
   return `${status} it is using ${model} with ${reasoning} reasoning. context usage is ${context}. cumulative cost is ${cost}.${preferenceStatus}`;
 }
 
@@ -693,40 +698,24 @@ function ensureTerminalPunctuation(text: string): string {
   return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
 }
 
-function formatTelegramContextUsage(snapshot: SessionProtocolSnapshot): string {
-  const lastAssistantMessage = getLastAssistantMessage(snapshot);
-  const usageTokens = getAssistantContextWindowUsage(lastAssistantMessage);
-  const windowTokens =
-    getAssistantContextWindow(lastAssistantMessage) || snapshot.bootstrap.model.contextWindow;
-  const percent = windowTokens > 0 ? (usageTokens / windowTokens) * 100 : 0;
+function formatTelegramContextUsage(agent: SessionProtocolNativeAgent): string {
+  const { model, settings, usage } = agent;
+  const windowTokens = usage.contextWindow;
+  const percent = windowTokens > 0 ? (usage.contextWindowUsageTokens / windowTokens) * 100 : 0;
   const threshold =
-    snapshot.settings.autoCompactThresholdTokens === null &&
-    snapshot.settings.effectiveAutoCompactThresholdTokens >=
-      getEffectiveAutoCompactThresholdTokens(snapshot.bootstrap.model.contextWindow, null)
+    settings.autoCompactThresholdTokens === null &&
+    settings.effectiveAutoCompactThresholdTokens >=
+      getEffectiveAutoCompactThresholdTokens(model.contextWindow, null)
       ? ""
-      : ` (${formatTokenWindow(snapshot.settings.effectiveAutoCompactThresholdTokens)})`;
+      : ` (${formatTokenWindow(settings.effectiveAutoCompactThresholdTokens)})`;
   return `${formatAdaptiveNumber(percent, 1, 3)}% of ${formatTokenWindow(windowTokens)} tokens${threshold}`;
 }
 
-function getTelegramSessionCostTotal(snapshot: SessionProtocolSnapshot): number {
-  return snapshot.costTotal;
-}
-
 function getSupportedReasoningEfforts(
-  snapshot: SessionProtocolSnapshot,
+  agent: SessionProtocolNativeAgent,
 ): (typeof TELEGRAM_REASONING_EFFORTS)[number][] {
-  if (!snapshot.bootstrap.model.reasoning) {
-    return [];
-  }
-
-  const persona = snapshot.catalog.personas.find(
-    (candidate) => candidate.id === snapshot.settings.personaId,
-  );
-  if (!persona) {
-    return [];
-  }
-
-  const allowed = persona.allowedReasoningLevels;
+  if (!agent.model.reasoning) return [];
+  const allowed = agent.policy.allowedReasoningLevels;
   return TELEGRAM_REASONING_EFFORTS.filter(
     (reasoning) => !allowed || allowed.length === 0 || allowed.includes(reasoning),
   );
@@ -734,61 +723,6 @@ function getSupportedReasoningEfforts(
 
 function formatTelegramSessionCost(total: number): string {
   return `$${formatAdaptiveNumber(total, 2, 5)}`;
-}
-
-function getLastAssistantMessage(snapshot: SessionProtocolSnapshot): AssistantMessage | undefined {
-  for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
-    const message = snapshot.messages[index];
-    if (message?.state === "committed" && isAssistantMessage(message.message)) {
-      return message.message;
-    }
-  }
-  return undefined;
-}
-
-function getAssistantContextWindowUsage(message: AssistantMessage | undefined): number {
-  if (!message?.usage) {
-    return 0;
-  }
-
-  const usage = message.usage as AssistantMessage["usage"] & {
-    contextWindowUsageTokens?: unknown;
-  };
-  if (
-    typeof usage.contextWindowUsageTokens === "number" &&
-    Number.isFinite(usage.contextWindowUsageTokens)
-  ) {
-    return usage.contextWindowUsageTokens;
-  }
-
-  return (
-    (message.usage.input ?? 0) +
-    (message.usage.cacheRead ?? 0) +
-    (message.usage.cacheWrite ?? 0) +
-    (message.usage.output ?? 0)
-  );
-}
-
-function getAssistantContextWindow(message: AssistantMessage | undefined): number {
-  const usage = message?.usage as
-    | (AssistantMessage["usage"] & {
-        contextWindow?: unknown;
-      })
-    | undefined;
-  return typeof usage?.contextWindow === "number" && Number.isFinite(usage.contextWindow)
-    ? usage.contextWindow
-    : 0;
-}
-
-function isAssistantMessage(message: unknown): message is AssistantMessage {
-  return (
-    typeof message === "object" &&
-    message !== null &&
-    "role" in message &&
-    message.role === "assistant" &&
-    "usage" in message &&
-    "stopReason" in message
-  );
 }
 
 function formatSessionHeadline(sessionId: string, label: string): string {
@@ -1480,7 +1414,7 @@ class TelegramAdapterImpl {
       },
       {
         command: "/effort",
-        description: "choose the reasoning effort for future turns",
+        description: "choose the reasoning effort for the next model call",
         handler: async (chatId, args) => this.handleEffort(chatId, args),
       },
       {
@@ -2068,9 +2002,8 @@ class TelegramAdapterImpl {
     const split = splitTauUserText(text);
     return formatTauUserText({
       text: split.displayText,
-      metadata: split.metadata,
       hiddenSystemMessages: [
-        ...split.hiddenSystemBlocks.map((block) => block.text),
+        ...split.hiddenSystemMessages,
         ...attachments.map((attachment) => this.formatAttachmentSystemMessage(attachment)),
       ],
     });
@@ -2132,7 +2065,7 @@ class TelegramAdapterImpl {
       const chatIdText = ownerId.slice(ownerPrefix.length);
       const chatId = Number(chatIdText);
       if (Number.isSafeInteger(chatId) && String(chatId) === chatIdText) {
-        this.setActiveSession(chatId, session.id);
+        this.setActiveSession(chatId, session);
       }
     }
   }
@@ -2315,7 +2248,7 @@ class TelegramAdapterImpl {
     const session = await this.requireActiveSession(chatId);
     if (!session) return;
     try {
-      const snapshot = await this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
+      const snapshot = this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
       if (!snapshot) {
         await this.reply(chatId, "the session is still preparing.");
         return;
@@ -2425,9 +2358,10 @@ class TelegramAdapterImpl {
       return;
     }
     this.personaPickers.delete(chatId);
+    const { model, settings } = mainAgent(snapshot);
     await this.sendSelectionResult(
       chatId,
-      `switched to ${persona.label}. this session is using ${snapshot.bootstrap.model.name || snapshot.bootstrap.model.id} with ${snapshot.settings.reasoning ?? "none"} reasoning.`,
+      `switched to ${persona.label}. this session is using ${model.name || model.id} with ${settings.reasoning ?? "none"} reasoning.`,
       pickerMessageId,
     );
   }
@@ -2457,7 +2391,7 @@ class TelegramAdapterImpl {
     const session = await this.requireActiveSession(chatId);
     if (!session) return;
     try {
-      const snapshot = await this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
+      const snapshot = this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
       if (!snapshot) {
         await this.reply(chatId, "the session is still preparing.");
         return;
@@ -2574,12 +2508,13 @@ class TelegramAdapterImpl {
       return;
     }
     try {
-      const snapshot = await this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
+      const snapshot = this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
       if (!snapshot) {
         await this.reply(chatId, "the session is still preparing.");
         return;
       }
-      const efforts = getSupportedReasoningEfforts(snapshot);
+      const agent = mainAgent(snapshot);
+      const efforts = getSupportedReasoningEfforts(agent);
       if (efforts.length === 0) {
         await this.reply(chatId, TELEGRAM_NO_REASONING_EFFORT_MESSAGE);
         return;
@@ -2588,7 +2523,7 @@ class TelegramAdapterImpl {
       this.effortPickers.set(chatId, { token, sessionId: session.id });
       await this.reply(
         chatId,
-        `choose the reasoning effort for future turns. this session is using ${snapshot.settings.reasoning ?? "none"}.`,
+        `choose the reasoning effort for the next model call. this session is using ${agent.settings.reasoning ?? "none"}.`,
         {
           replyMarkup: {
             inline_keyboard: [
@@ -2635,12 +2570,12 @@ class TelegramAdapterImpl {
   ): Promise<void> {
     try {
       const sessionManager = this.getSessionManagerForChat(chatId);
-      const snapshot = await sessionManager.getSessionSnapshot(sessionId);
+      const snapshot = sessionManager.getSessionSnapshot(sessionId);
       if (!snapshot) {
         await this.reply(chatId, "the session is still preparing.");
         return;
       }
-      const efforts = getSupportedReasoningEfforts(snapshot);
+      const efforts = getSupportedReasoningEfforts(mainAgent(snapshot));
       if (efforts.length === 0) {
         await this.reply(chatId, TELEGRAM_NO_REASONING_EFFORT_MESSAGE);
         return;
@@ -2653,11 +2588,11 @@ class TelegramAdapterImpl {
         );
         return;
       }
-      await sessionManager.setReasoning(sessionId, reasoning);
+      const { settings } = await sessionManager.setReasoning(sessionId, reasoning);
       this.effortPickers.delete(chatId);
       await this.sendSelectionResult(
         chatId,
-        `reasoning effort set to ${reasoning} for future turns.`,
+        `reasoning effort set to ${settings.reasoning} from the next model call.`,
         pickerMessageId,
       );
     } catch (error) {
@@ -2673,15 +2608,17 @@ class TelegramAdapterImpl {
       const manager = this.getSessionManagerForChat(chatId);
       const result =
         threshold === undefined
-          ? await manager.getSessionSnapshot(session.id)
+          ? manager.getSessionSnapshot(session.id)
           : await manager.setAutoCompactThreshold(session.id, threshold);
       if (!result) throw new TelegramSessionManagerError("not_ready", "session is still preparing");
       await this.reply(
         chatId,
-        formatAutoCompactThreshold(result.settings) +
+        formatAutoCompactThreshold(
+          "agents" in result ? mainAgent(result).settings : result.settings,
+        ) +
           (threshold === undefined
             ? ""
-            : " changes apply from the next turn; this does not start compaction."),
+            : " the agent checks this threshold before the next model call."),
       );
     } catch (error) {
       await this.reply(chatId, this.formatManagerError(error));
@@ -2709,7 +2646,7 @@ class TelegramAdapterImpl {
         projectId: parsed.projectId,
       });
 
-      this.setActiveSession(chatId, session.id);
+      this.setActiveSession(chatId, session);
     } catch (error) {
       await this.reply(chatId, this.formatManagerError(error));
     }
@@ -2731,7 +2668,7 @@ class TelegramAdapterImpl {
     const sessionManager = this.getSessionManagerForChat(chatId);
     let snapshot: SessionProtocolSnapshot | undefined;
     try {
-      snapshot = await sessionManager.getSessionSnapshot(session.id);
+      snapshot = sessionManager.getSessionSnapshot(session.id);
     } catch {
       snapshot = undefined;
     }
@@ -2750,20 +2687,20 @@ class TelegramAdapterImpl {
     const session = await this.requireActiveSession(chatId);
     if (!session) return;
 
-    await this.reply(chatId, "compacting session...");
-    this.startTypingIndicators(session.id);
+    if (session.sending || session.state === "running") {
+      await this.reply(chatId, "wait for Tau to finish, then use /compact again.");
+      return;
+    }
     try {
       const sessionManager = this.getSessionManagerForChat(chatId);
       await sessionManager.compactSession(session.id);
-      await this.reply(chatId, "session compacted. previous context has been summarized.");
+      await this.reply(chatId, "session compacted.");
     } catch (error) {
       this.log("error", "telegram session compaction failed", {
         sessionId: session.id,
         cause: this.formatManagerDiagnostic(error),
       });
       await this.reply(chatId, "session compaction failed. please try again.");
-    } finally {
-      this.stopTypingIndicators(session.id);
     }
   }
 
@@ -2786,7 +2723,7 @@ class TelegramAdapterImpl {
 
       await this.reply(
         chatId,
-        `stopping ${formatTelegramSessionName(result.session.id, result.session.projectId)}.`,
+        `requested an interrupt for ${formatTelegramSessionName(result.session.id, result.session.projectId)}.`,
       );
     } catch (error) {
       await this.reply(chatId, this.formatManagerError(error));
@@ -3023,7 +2960,7 @@ class TelegramAdapterImpl {
     let transcript: string;
     try {
       const snapshot = options.sessionId
-        ? await this.getSessionManagerForChat(chatId).getSessionSnapshot(options.sessionId)
+        ? this.getSessionManagerForChat(chatId).getSessionSnapshot(options.sessionId)
         : undefined;
       if (options.sessionId && !snapshot) {
         throw new Error("session is not ready for speech input");
@@ -3036,7 +2973,7 @@ class TelegramAdapterImpl {
         mode: "file",
         apiKey,
         openAIApiKey: this.openAIApiKey,
-        context: snapshot ? collectSpeechToTextContext(snapshot) : undefined,
+        context: snapshot ? collectSpeechToTextContext(mainAgent(snapshot)) : undefined,
         vocabulary,
         deps: {
           ...this.speechToTextDeps,
@@ -3055,7 +2992,7 @@ class TelegramAdapterImpl {
           transcript = await cleanupSpeechTranscript({
             transcript,
             style: this.speechCleanupStyle,
-            context: snapshot ? collectSpeechToTextContext(snapshot) : undefined,
+            context: snapshot ? collectSpeechToTextContext(mainAgent(snapshot)) : undefined,
             apiKey: this.openAIApiKey,
             vocabulary,
             signal: this.abortController.signal,
@@ -3226,13 +3163,14 @@ class TelegramAdapterImpl {
       return undefined;
     }
 
-    this.setActiveSession(chatId, singleSession.id);
+    this.setActiveSession(chatId, singleSession);
     return singleSession;
   }
 
-  private setActiveSession(chatId: number, sessionId: string): void {
-    this.activeSessionsByChat.set(chatId, sessionId);
-    this.linkChatToSession(chatId, sessionId);
+  private setActiveSession(chatId: number, session: TelegramSessionRecord): void {
+    this.activeSessionsByChat.set(chatId, session.id);
+    this.linkChatToSession(chatId, session.id);
+    if (session.state === "running") this.startTypingIndicators(session.id);
   }
 
   private clearActiveSession(chatId: number): void {

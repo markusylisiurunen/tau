@@ -5,9 +5,9 @@
 | `AGENTS.md` | Standing project instructions | Added to the system prompt |
 | Skill | A reusable workflow | The agent opens it when the task calls for it |
 | Prompt template | Text you reuse | Fills your editor for you to review and send |
-| Persona | Model, base prompt, and tools | See [personas](personas.md) |
+| Persona | Model, base prompt, and reasoning | See [personas](personas.md) |
 
-All of these are read on the execution environment. Run `/reload` while idle after changing them.
+Tau reads these on the execution environment. Use [`/reload`](sessions.md#reload) to refresh the main agent’s instructions and lists of skills and prompts.
 
 ## `AGENTS.md`
 
@@ -53,7 +53,7 @@ Tau looks in these locations, and later ones win:
 <dir>/.tau/skills/<name>/
 ```
 
-At the same level, `.tau/skills` wins over `.agents/skills`. Every persona can use every discovered skill. `allowed-tools` in frontmatter is ignored, because tools come from the persona. An invalid skill is skipped with a warning.
+At the same level, `.tau/skills` wins over `.agents/skills`. Every persona can use every discovered skill. The `allowed-tools` field does not restrict the agent’s [tools](tools.md). An invalid skill is skipped with a warning.
 
 ## Prompt templates
 
@@ -71,7 +71,7 @@ In the TUI, `/prompt:release-summary` fills the editor without sending. In Teleg
 
 ## Hidden system blocks
 
-A `<system>` block at the very start of a user message reaches the model but is hidden from the transcript. Integrations use this to add instructions for one message:
+A `<system>` block at the very start of a user message reaches the model but is hidden in the TUI. Integrations use this to add instructions for one message:
 
 ```text
 <system>Use the deployment checklist for this response.</system>

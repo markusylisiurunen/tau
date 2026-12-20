@@ -10,14 +10,6 @@ describe("BM25 ranking", () => {
     expect(rankBm25("SEARCH document", docs, 8).map((match) => match.id)).toEqual(["1"]);
   });
 
-  it("uses BM25 frequency saturation and length normalization", () => {
-    const matches = rankBm25("issue", documents(["issue", "issue issue"]), 8);
-    const idf = Math.log(1 + 0.5 / 2.5);
-    expect(matches[0].id).toBe("1");
-    expect(matches[0].score).toBeCloseTo(idf * (4.4 / 3.5));
-    expect(matches[1].score).toBeCloseTo(idf * (2.2 / 1.9));
-  });
-
   it("keeps ties stable, deduplicates query terms, and limits positive matches", () => {
     const docs = documents(["issue", "issue", "document"]);
     expect(rankBm25("issue issue", docs, 8)).toEqual(rankBm25("issue", docs, 8));

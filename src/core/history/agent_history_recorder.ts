@@ -1,4 +1,3 @@
-import type { ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentEvent } from "../agent/events.js";
 import type { HistorySessionWriter } from "./history_manager.js";
 import { type HistoryRecordEvent, HistoryRecorder } from "./recorder.js";
@@ -11,6 +10,7 @@ export class NativeHistoryAdapter {
   translate(event: AgentEvent): HistoryRecordEvent[] {
     switch (event.type) {
       case "user_message":
+      case "notification_message":
         return [{ type: "message", entry: userHistoryEntry(event.historyEntryId, event.message) }];
       case "system_message":
         return [
@@ -35,12 +35,11 @@ export class NativeHistoryAdapter {
             (entry): HistoryRecordEvent => ({ type: "message", entry }),
           ),
         ];
+      case "tool_call_admitted":
+        if (event.blocked) this.outcomes.set(event.toolCall.id, event.blocked.outcome);
+        return [];
       case "tool_run_finished":
-      case "tool_run_blocked":
-        this.outcomes.set(
-          event.toolCallId,
-          event.type === "tool_run_blocked" ? "blocked" : event.outcome,
-        );
+        this.outcomes.set(event.toolCallId, event.outcome);
         return [];
       case "tool_result":
       case "tool_recovery":
@@ -63,10 +62,7 @@ export class NativeHistoryAdapter {
             };
           },
         );
-      case "history_rewound":
-        this.outcomes.clear();
-        return [{ type: "rewind", sourceIds: event.removedEntryIds }];
-      case "turn_finished":
+      case "run_finished":
         this.outcomes.clear();
         return [{ type: "endTurn" }];
       default:
@@ -80,30 +76,6 @@ export class AgentHistoryRecorder {
   private readonly recorder: HistoryRecorder;
   constructor(writer: HistorySessionWriter) {
     this.recorder = new HistoryRecorder(writer);
-  }
-
-  recordTool(options: {
-    callHistoryEntryId: string;
-    resultHistoryEntryId: string;
-    call: ToolCall;
-    result: ToolResultMessage;
-    outcome: HistoryToolEntry["outcome"];
-  }): string | undefined {
-    this.recorder.record({
-      type: "toolCall",
-      callId: options.call.id,
-      sourceId: options.callHistoryEntryId,
-      name: options.call.name,
-      arguments: options.call.arguments,
-    });
-    return this.recorder.record({
-      type: "toolResult",
-      callId: options.call.id,
-      sourceId: options.resultHistoryEntryId,
-      timestamp: options.result.timestamp,
-      result: options.result.content,
-      outcome: options.outcome,
-    });
   }
 
   record(event: AgentEvent): string | undefined {

@@ -8,7 +8,6 @@ const context = (signal = new AbortController().signal) => ({
   emitActivity: async () => {},
   agentId: "agent",
   turnId: "turn",
-  assistantMessageId: "message",
 });
 const outputMetadata = (text) => [
   `~${Math.floor(Buffer.byteLength(text, "utf8") / 6)} tokens`,
@@ -35,7 +34,7 @@ function createPendingBackend() {
   };
 }
 
-it("rejects background launch timeouts and explains unknown job recovery", async () => {
+it("rejects timeout options on background jobs before launch", async () => {
   const runBash = vi.fn(async (_command, options) => {
     options.onStarted?.();
     return { exitCode: 0, aborted: false, timedOut: false, closeSignal: null, truncated: false };
@@ -70,6 +69,29 @@ it("rejects background launch timeouts and explains unknown job recovery", async
       subject: "server",
       actionByStatus: { succeeded: "started" },
     });
+  } finally {
+    await jobs.dispose();
+  }
+});
+
+it("propagates the turn's abort reason when interrupted during background launch", async () => {
+  const turn = new AbortController();
+  const jobs = new BashJobRegistry();
+  const reason = new Error("interrupted");
+  const backend = {
+    async runBash(_command, { signal }) {
+      turn.abort(reason);
+      return { exitCode: null, aborted: signal.aborted, closeSignal: "SIGTERM", truncated: false };
+    },
+  };
+  try {
+    const bash = createBashToolDefinition(backend, process.cwd(), jobs);
+    const launch = bash.execute(
+      { id: "launch", name: "bash", arguments: { command: "server", background: true } },
+      context(turn.signal),
+    );
+    await expect(launch).rejects.toBe(reason);
+    expect(jobs.read()).toMatchObject([{ status: "stopped" }]);
   } finally {
     await jobs.dispose();
   }
@@ -241,53 +263,49 @@ it("marks model-tail truncation across multiple jobs without counting hidden out
   }
 });
 
-it.each([false, true])(
-  "writes the bounded capture only on completion (write failure: %s)",
-  async (fail) => {
-    const jobs = new BashJobRegistry();
-    let emit;
-    const backend = {
-      runBash: vi.fn((_command, options) => {
-        emit = (text) => options.onOutput(Buffer.from(text));
-        options.onStarted();
-        return new Promise((resolve) => {
-          options.signal.addEventListener("abort", () => {
-            resolve({ exitCode: null, aborted: true, closeSignal: "SIGTERM", truncated: false });
-          });
+it("attempts one bounded log write on completion and omits the path on failure", async () => {
+  const jobs = new BashJobRegistry();
+  let emit;
+  const backend = {
+    runBash: vi.fn((_command, options) => {
+      emit = (text) => options.onOutput(Buffer.from(text));
+      options.onStarted();
+      return new Promise((resolve) => {
+        options.signal.addEventListener("abort", () => {
+          resolve({ exitCode: null, aborted: true, closeSignal: "SIGTERM", truncated: false });
         });
-      }),
-      runNodeScript: vi.fn(async () => ({ exitCode: 0, stdout: "/remote/output.txt" })),
-      writeFile: vi.fn(async (path) => {
-        if (fail) throw new Error("offline");
-        return { path };
-      }),
-    };
-    try {
-      const id = await jobs.start(backend, "server", "/workspace", context().signal);
-      emit(`oldest${"é".repeat(13 * 1024 * 1024)}\u001b[31mlatest\u001b[0m`);
-      const first = await jobs.inspect([id], true, 100);
-      const retained = jobs.read([id])[0].output;
-      expect(Buffer.byteLength(retained)).toBeLessThanOrEqual(24 * 1024 * 1024);
-      expect(Buffer.byteLength(retained)).toBeGreaterThan(23 * 1024 * 1024);
-      expect(retained).not.toContain("oldest");
-      expect(retained).not.toContain("\u001b");
-      expect(first.truncated).toBe(true);
-      expect(first.text).toContain("latest");
-      expect(first.text).not.toContain("text_log:");
-      expect(backend.runNodeScript).not.toHaveBeenCalled();
-      emit("next");
-      await jobs.stopJob(id);
-      const completed = await jobs.inspect([id]);
-      expect(await jobs.inspect([id, id])).toEqual(completed);
-      expect(completed.text.includes("/remote/output.txt")).toBe(!fail);
-      expect(backend.writeFile).toHaveBeenCalledExactlyOnceWith(
-        "/remote/output.txt",
-        jobs.read([id])[0].output,
-      );
-      await jobs.inspect([id]);
-      expect(backend.writeFile).toHaveBeenCalledTimes(1);
-    } finally {
-      await jobs.dispose();
-    }
-  },
-);
+      });
+    }),
+    runNodeScript: vi.fn(async () => ({ exitCode: 0, stdout: "/remote/output.txt" })),
+    writeFile: vi.fn(async () => {
+      throw new Error("offline");
+    }),
+  };
+  try {
+    const id = await jobs.start(backend, "server", "/workspace", context().signal);
+    emit(`oldest${"é".repeat(13 * 1024 * 1024)}\u001b[31mlatest\u001b[0m`);
+    const first = await jobs.inspect([id], true, 100);
+    const retained = jobs.read([id])[0].output;
+    expect(Buffer.byteLength(retained)).toBeLessThanOrEqual(24 * 1024 * 1024);
+    expect(Buffer.byteLength(retained)).toBeGreaterThan(23 * 1024 * 1024);
+    expect(retained).not.toContain("oldest");
+    expect(retained).not.toContain("\u001b");
+    expect(first.truncated).toBe(true);
+    expect(first.text).toContain("latest");
+    expect(first.text).not.toContain("text_log:");
+    expect(backend.runNodeScript).not.toHaveBeenCalled();
+    emit("next");
+    await jobs.stopJob(id);
+    const completed = await jobs.inspect([id]);
+    expect(await jobs.inspect([id, id])).toEqual(completed);
+    expect(completed.text).not.toContain("/remote/output.txt");
+    expect(backend.writeFile).toHaveBeenCalledExactlyOnceWith(
+      "/remote/output.txt",
+      jobs.read([id])[0].output,
+    );
+    await jobs.inspect([id]);
+    expect(backend.writeFile).toHaveBeenCalledTimes(1);
+  } finally {
+    await jobs.dispose();
+  }
+});

@@ -1,23 +1,24 @@
 import type { Readable } from "node:stream";
 import { ReadStream } from "node:tty";
 import { inspect, parseArgs } from "node:util";
+import { allEntries, mainAgent } from "../../protocol/session_protocol.js";
 import { createTauSdkClient } from "../../sdk/client.js";
-import type { TauSdkClient, TauSdkSession, TauSdkSessionTurnOutcome } from "../../sdk/types.js";
+import type { TauSdkClient, TauSdkSession, TauSdkSessionIdleReason } from "../../sdk/types.js";
 import { parsePersonaOption } from "../cli.js";
 
 export const runHelp = `usage:
   tau run [--persona <id>[:<level>]] [--no-agent-context-files] [--json] < task.txt
   tau run --session <id> [--json] < task.txt
 
-run one turn with the task read from stdin, then exit. without --session, this
+read the task from stdin and run until the main agent stops. without --session, this
 starts a new session in the current directory. --session continues a saved session
 in its own working directory, with its persona and settings. the session must not
 be open in another Tau process, such as a TUI.
 
 stdout gets the final assistant response. with --json, it gets one JSON object:
-  {"sessionId":"...","turn":{"status":"completed","stopReason":"stop"},"response":"..."}
+  {"sessionId":"...","idleReason":{"status":"completed"},"response":"..."}
 stderr gets the session ID as soon as it is known, then progress and diagnostics.
-the exit code is nonzero if the turn fails, is blocked, or is interrupted, or if
+the exit code is nonzero if the task fails, is blocked, or is interrupted, or if
 Tau does not shut down cleanly, for example because history is incomplete.
 
 the agent uses Tau's own tools and permissions, and the caller's permission
@@ -82,7 +83,7 @@ export async function runHeadlessCommand(
   };
   options.signal?.addEventListener("abort", onAbort, { once: true });
   let shutdownFailed = false;
-  let result: { sessionId: string; turn: TauSdkSessionTurnOutcome; response: string };
+  let result: { sessionId: string; idleReason: TauSdkSessionIdleReason; response: string };
   try {
     let input = "";
     stdin.setEncoding("utf8");
@@ -109,10 +110,24 @@ export async function runHeadlessCommand(
         });
     stderr(`session: ${session.id}\n`);
     options.signal?.throwIfAborted();
-    stderr("running task\n");
-    const { turn, response } = await session.submit(input);
+    stderr("submitting task\n");
+    const { messageId } = await session.send(input);
+    const idleReason = await session.waitForIdle();
+    if (!idleReason) throw new Error("the main agent stopped without an idle reason");
     await interrupt;
-    result = { sessionId: session.id, turn, response };
+    const messages = allEntries(mainAgent(session.state));
+    const inputIndex = messages.findIndex((entry) => entry.id === messageId);
+    const last = messages.findLast(
+      (entry, index) => inputIndex >= 0 && index > inputIndex && entry.message.role === "assistant",
+    )?.message;
+    const response =
+      last?.role === "assistant"
+        ? last.content
+            .filter((block) => block.type === "text")
+            .map((block) => block.text)
+            .join("")
+        : "";
+    result = { sessionId: session.id, idleReason, response };
   } finally {
     options.signal?.removeEventListener("abort", onAbort);
     try {
@@ -122,11 +137,11 @@ export async function runHeadlessCommand(
       stderr(`failed to shut down: ${inspect(error, { depth: null, colors: false })}\n`);
     }
   }
-  const { turn, response } = result;
-  stderr(`turn: ${turn.status}\n`);
-  if (turn.status === "failed" && turn.errorMessage) stderr(`${turn.errorMessage}\n`);
-  if (turn.status === "blocked") stderr(`${turn.message}\n`);
+  const { idleReason, response } = result;
+  stderr(`agent stopped: ${idleReason.status}\n`);
+  if (idleReason.status === "failed" || idleReason.status === "blocked")
+    stderr(`${idleReason.message}\n`);
   if (values.json) stdout(`${JSON.stringify(result)}\n`);
   else stdout(response);
-  return turn.status === "completed" && !options.signal?.aborted && !shutdownFailed ? 0 : 1;
+  return idleReason.status === "completed" && !options.signal?.aborted && !shutdownFailed ? 0 : 1;
 }

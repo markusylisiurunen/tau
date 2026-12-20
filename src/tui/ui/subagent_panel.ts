@@ -1,27 +1,16 @@
 import { type Component, visibleWidth } from "@earendil-works/pi-tui";
-import type {
-  SubagentEvent,
-  SubagentStateSnapshot,
-  SubagentUsageSnapshot,
-} from "../../core/subagents/types.js";
 import { formatUsageSnapshot, formatUsdCost } from "../../core/utils/format.js";
-import type { SessionProtocolSubagentActivity } from "../../protocol/session_protocol.js";
+import type {
+  SessionProtocolAgentRun,
+  SessionProtocolSubagentActivity,
+} from "../../protocol/session_protocol.js";
 import {
   truncateFromEndByWidth,
   truncateFromEndByWidthPreserveAnsi,
 } from "./components/one_line_segments.js";
 import type { Theme } from "./theme/index.js";
 
-type SubagentPanelEntry = {
-  id: string;
-  parentId: string;
-  depth: number;
-  title: string;
-  model: SubagentStateSnapshot["model"];
-  runRevision: number;
-  status: SubagentStateSnapshot["run"]["status"];
-  costTotal: number;
-  usage: SubagentUsageSnapshot;
+type SubagentPanelEntry = SessionProtocolAgentRun & {
   activities: SessionProtocolSubagentActivity[];
 };
 
@@ -31,7 +20,7 @@ const ANCESTRY_SEPARATOR = " › ";
 const MIN_PARENT_TITLE_SHARE = 0.4;
 
 export type SubagentPanelSnapshot = {
-  state: SubagentStateSnapshot;
+  state: SessionProtocolAgentRun;
   activities: SessionProtocolSubagentActivity[];
 };
 
@@ -54,24 +43,12 @@ export class SubagentPanelComponent implements Component {
   }
 
   reconcile(snapshots: readonly SubagentPanelSnapshot[]): void {
-    const currentIds = new Set(snapshots.map(({ state }) => state.id));
-    for (const id of this.entries.keys()) {
-      if (!currentIds.has(id)) this.entries.delete(id);
+    this.entries.clear();
+    for (const { state, activities } of snapshots) {
+      this.entries.set(state.id, { ...state, activities });
     }
 
-    for (const snapshot of snapshots) {
-      let entry = this.entries.get(snapshot.state.id);
-      if (entry) {
-        this.applySnapshot(entry, snapshot.state);
-      } else {
-        entry = this.buildEntry(snapshot.state);
-        this.entries.set(entry.id, entry);
-      }
-
-      entry.activities = structuredClone(snapshot.activities);
-    }
-
-    if (!this.selectedId || this.entries.get(this.selectedId)?.status !== "running") {
+    if (!this.selectedId || this.entries.get(this.selectedId)?.run.status !== "running") {
       this.selectedId = this.getFirstRunningId();
     }
   }
@@ -80,44 +57,10 @@ export class SubagentPanelComponent implements Component {
     return this.getRunningEntries().length > 0;
   }
 
-  handleEvent(event: SubagentEvent): void {
-    if (event.type === "subagent_spawned" || event.type === "subagent_run_started") {
-      const state = event.state;
-      this.entries.set(state.id, this.buildEntry(state));
-      if (!this.selectedId || this.entries.get(this.selectedId)?.status !== "running") {
-        this.selectedId = state.id;
-      }
-      return;
-    }
-
-    if (event.type === "subagent_finished") {
-      const entry = this.entries.get(event.state.id);
-      if (!entry) return;
-      this.applySnapshot(entry, event.state);
-      if (this.selectedId === entry.id && entry.status !== "running") {
-        this.selectedId = this.getFirstRunningId();
-      }
-      return;
-    }
-
-    if (event.type === "subagent_interrupt_requested") {
-      const entry = this.entries.get(event.state.id);
-      if (!entry) return;
-      this.applySnapshot(entry, event.state);
-      return;
-    }
-
-    if (event.type === "subagent_updated") {
-      const entry = this.entries.get(event.state.id);
-      if (!entry) return;
-      this.applySnapshot(entry, event.state);
-    }
-  }
-
   getSelectedId(): string | undefined {
     if (!this.selectedId) return undefined;
     const entry = this.entries.get(this.selectedId);
-    if (entry?.status !== "running") return undefined;
+    if (entry?.run.status !== "running") return undefined;
     return this.selectedId;
   }
 
@@ -256,39 +199,12 @@ export class SubagentPanelComponent implements Component {
     const branchOrder = (entry: SubagentPanelEntry) =>
       spawnOrder.get(entry.parentId) ?? spawnOrder.get(entry.id) ?? 0;
     return [...this.entries.values()]
-      .filter((entry) => entry.status === "running")
+      .filter((entry) => entry.run.status === "running")
       .sort((a, b) => branchOrder(a) - branchOrder(b) || a.depth - b.depth);
   }
 
   private getFirstRunningId(): string | undefined {
     return this.getRunningEntries()[0]?.id;
-  }
-
-  private buildEntry(state: SubagentStateSnapshot): SubagentPanelEntry {
-    return {
-      id: state.id,
-      parentId: state.parentId,
-      depth: state.depth,
-      title: state.title,
-      model: state.model,
-      runRevision: state.run.revision,
-      status: state.run.status,
-      costTotal: state.costTotal,
-      usage: state.usage,
-      activities: [],
-    };
-  }
-
-  private applySnapshot(entry: SubagentPanelEntry, state: SubagentStateSnapshot): void {
-    if (entry.runRevision !== state.run.revision) {
-      entry.runRevision = state.run.revision;
-      entry.activities = [];
-    }
-    entry.status = state.run.status;
-    entry.costTotal = state.costTotal;
-    entry.usage = state.usage;
-    entry.title = state.title;
-    entry.model = state.model;
   }
 }
 

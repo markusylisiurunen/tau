@@ -5,39 +5,34 @@ import type {
   SessionProtocolClientToolDefinition,
   SessionProtocolCompactResult,
   SessionProtocolCreateParams,
-  SessionProtocolDeltaMessage,
   SessionProtocolEphemeralCloseResult,
   SessionProtocolEphemeralCreateResult,
   SessionProtocolEphemeralMessage,
   SessionProtocolEphemeralSubmitResult,
+  SessionProtocolEvent,
   SessionProtocolExecResult,
+  SessionProtocolIdleReason,
   SessionProtocolInitializeParams,
   SessionProtocolInterruptResult,
   SessionProtocolInterruptSubagentResult,
   SessionProtocolMethod,
-  SessionProtocolPendingUserMessagesMessage,
   SessionProtocolPendingUserMessagesState,
   SessionProtocolPersonaOverrides,
-  SessionProtocolQueueResult,
   SessionProtocolReadyMessage,
   SessionProtocolReasoningEffort,
-  SessionProtocolRecordResult,
   SessionProtocolReloadResult,
   SessionProtocolRequestId,
   SessionProtocolResolvePromptResult,
+  SessionProtocolResultByMethod,
   SessionProtocolRetryResult,
-  SessionProtocolRewindResult,
   SessionProtocolSampleParams,
   SessionProtocolSampleResult,
+  SessionProtocolSendParams,
+  SessionProtocolSendResult,
   SessionProtocolSessionSummary,
   SessionProtocolSettingsUpdateResult,
   SessionProtocolSnapshot,
-  SessionProtocolSteerResult,
-  SessionProtocolSubagentActivitiesMessage,
   SessionProtocolSubagentActivitiesState,
-  SessionProtocolSubmitResult,
-  SessionProtocolTurnOutcome,
-  SessionProtocolTurnRecord,
   SessionProtocolUnobserveResult,
 } from "../protocol/session_protocol.js";
 import type { WebSocketSessionProtocolTransportOptions } from "../transport/index.js";
@@ -46,30 +41,21 @@ import type { TauClientToolPresentation } from "./client_tool_presentation.js";
 export type TauSdkRequestId = SessionProtocolRequestId;
 export type TauSdkSessionProtocolMethod = SessionProtocolMethod;
 export type TauSdkInitializeParams = SessionProtocolInitializeParams;
-export type TauSdkDelta = SessionProtocolDeltaMessage;
 export type TauSdkEphemeral = SessionProtocolEphemeralMessage;
 export type TauSdkPendingUserMessagesState = SessionProtocolPendingUserMessagesState;
-export type TauSdkPendingUserMessagesMessage = SessionProtocolPendingUserMessagesMessage;
 export type TauSdkSubagentActivitiesState = SessionProtocolSubagentActivitiesState;
-export type TauSdkSubagentActivitiesMessage = SessionProtocolSubagentActivitiesMessage;
 export type TauSdkReadyMessage = SessionProtocolReadyMessage;
 export type TauSdkCreateSessionInput = SessionProtocolCreateParams;
 export type TauSdkSessionSummary = SessionProtocolSessionSummary;
-export type TauSdkSessionTurnOutcome = SessionProtocolTurnOutcome;
-export type TauSdkSessionTurnRecord = SessionProtocolTurnRecord;
-export type TauSdkSessionSubmitResult = SessionProtocolSubmitResult;
-export type TauSdkSessionQueueResult = SessionProtocolQueueResult;
-export type TauSdkSessionSteerResult = SessionProtocolSteerResult;
 export type TauSdkSessionCancelPendingMessagesResult = SessionProtocolCancelPendingMessagesResult;
-export type TauSdkSessionRecordResult = SessionProtocolRecordResult;
+export type TauSdkSessionIdleReason = SessionProtocolIdleReason;
+export type TauSdkSessionSendResult = SessionProtocolSendResult;
 export type TauSdkSessionInterruptResult = SessionProtocolInterruptResult;
 export type TauSdkSessionExecResult = SessionProtocolExecResult;
-export type TauSdkSessionSnapshotResult = SessionProtocolSnapshot;
 export type TauSdkSessionSetAutoCompactThresholdResult = SessionProtocolSettingsUpdateResult;
 export type TauSdkSessionSetReasoningResult = SessionProtocolSettingsUpdateResult;
-export type TauSdkSessionSetPersonaResult = SessionProtocolSnapshot;
+export type TauSdkSessionSetPersonaResult = SessionProtocolResultByMethod["session.setPersona"];
 export type TauSdkSessionCompactResult = SessionProtocolCompactResult;
-export type TauSdkSessionRewindResult = SessionProtocolRewindResult;
 export type TauSdkSessionReloadResult = SessionProtocolReloadResult;
 export type TauSdkResolvePromptResult = SessionProtocolResolvePromptResult;
 export type TauSdkAutocompletePathsResult = SessionProtocolAutocompletePathsResult;
@@ -179,39 +165,34 @@ export type TauSdkClientOptions = TauSdkTransportClientOptions & {
 export type TauSdkWebSocketClientOptions = TauSdkTransportClientOptions &
   WebSocketSessionProtocolTransportOptions;
 
-export type TauSdkSessionUserMessageOptions = {
-  historyEntryId?: string;
-};
+export type TauSdkSessionSendOptions = Partial<
+  Pick<SessionProtocolSendParams, "mode" | "clientKey">
+>;
 
-export type TauSdkDeltaListener = (delta: TauSdkDelta) => void;
+export type TauSdkSessionChange =
+  | { type: "events"; previous: SessionProtocolSnapshot; events: SessionProtocolEvent[] }
+  | { type: "resync"; previous: SessionProtocolSnapshot };
+export type TauSdkSessionListener = (
+  state: SessionProtocolSnapshot,
+  change: TauSdkSessionChange | null,
+) => void;
 export type TauSdkEphemeralListener = (message: TauSdkEphemeral) => void;
-export type TauSdkPendingUserMessagesListener = (message: TauSdkPendingUserMessagesMessage) => void;
-export type TauSdkSubagentActivitiesListener = (message: TauSdkSubagentActivitiesMessage) => void;
+export type TauSdkSubagentActivitiesListener = (state: TauSdkSubagentActivitiesState) => void;
 
 export type TauSdkSession = {
   readonly id: string;
-  pendingUserMessages(): TauSdkPendingUserMessagesState;
-  subagentActivities(): TauSdkSubagentActivitiesState;
-  onDelta(listener: TauSdkDeltaListener): () => void;
+  readonly state: SessionProtocolSnapshot;
+  readonly subagentActivities: TauSdkSubagentActivitiesState;
+  subscribe(listener: TauSdkSessionListener, onError?: (error: Error) => void): () => void;
   onEphemeral(listener: TauSdkEphemeralListener): () => void;
-  onPendingUserMessages(listener: TauSdkPendingUserMessagesListener): () => void;
   onSubagentActivities(listener: TauSdkSubagentActivitiesListener): () => void;
-  record(
-    text: string,
-    options?: TauSdkSessionUserMessageOptions,
-  ): Promise<TauSdkSessionRecordResult>;
-  submit(
-    text: string,
-    options?: TauSdkSessionUserMessageOptions,
-  ): Promise<TauSdkSessionSubmitResult>;
-  queue(text: string, options?: TauSdkSessionUserMessageOptions): Promise<TauSdkSessionQueueResult>;
-  steer(text: string): Promise<TauSdkSessionSteerResult>;
+  send(text: string, options?: TauSdkSessionSendOptions): Promise<TauSdkSessionSendResult>;
+  waitForIdle(): Promise<TauSdkSessionIdleReason | null>;
   cancelPendingMessages(): Promise<TauSdkSessionCancelPendingMessagesResult>;
   retry(): Promise<TauSdkSessionRetryResult>;
   exec(command: string, options?: TauSdkSessionExecOptions): Promise<TauSdkSessionExecResult>;
   sample(input: TauSdkSessionSampleInput): Promise<TauSdkSessionSampleResult>;
   interrupt(): Promise<TauSdkSessionInterruptResult>;
-  snapshot(): Promise<TauSdkSessionSnapshotResult>;
   setAutoCompactThreshold(
     thresholdTokens: number | null,
   ): Promise<TauSdkSessionSetAutoCompactThresholdResult>;
@@ -226,11 +207,7 @@ export type TauSdkSession = {
     limit: number;
   }): Promise<TauSdkAutocompletePathsResult>;
   reload(): Promise<TauSdkSessionReloadResult>;
-  compact(
-    mode: "summary-only" | "summary-and-last",
-    options?: { guidance?: string },
-  ): Promise<TauSdkSessionCompactResult>;
-  rewindToHistoryEntryId(historyEntryId: string): Promise<TauSdkSessionRewindResult>;
+  compact(): Promise<TauSdkSessionCompactResult>;
   interruptSubagent(subagentId: string): Promise<TauSdkSessionInterruptSubagentResult>;
   createEphemeralContext(options: {
     workingDirectory?: string;
@@ -262,9 +239,5 @@ export type TauSdkSessionClient = {
 export type TauSdkClient = {
   readonly ready: TauSdkReadyMessage;
   readonly sessions: TauSdkSessionClient;
-  subscribe(listener: TauSdkDeltaListener): () => void;
-  subscribeEphemeral(listener: TauSdkEphemeralListener): () => void;
-  subscribePendingUserMessages(listener: TauSdkPendingUserMessagesListener): () => void;
-  subscribeSubagentActivities(listener: TauSdkSubagentActivitiesListener): () => void;
   close(): Promise<void>;
 };

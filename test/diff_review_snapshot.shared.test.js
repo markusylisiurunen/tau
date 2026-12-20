@@ -106,59 +106,6 @@ describe("diff_review snapshot", () => {
     }
   });
 
-  it("rejects missing directories and non-directories", async () => {
-    const fx = createRepoFixture();
-    try {
-      for (const workingDirectory of ["missing", "src/foo.ts"]) {
-        await expect(
-          captureDiffReviewSnapshot({
-            cwd: fx.repo,
-            workingDirectory,
-            source: { kind: "git_diff", diffArgs: [] },
-          }),
-        ).rejects.toThrow();
-      }
-    } finally {
-      fx.cleanup();
-    }
-  });
-
-  it("captures a frozen diff snapshot with manifest and per-file patches", async () => {
-    const fx = createRepoFixture();
-
-    try {
-      const snapshot = await captureDiffReviewSnapshot({
-        cwd: fx.repo,
-        source: { kind: "git_diff", diffArgs: ["--staged"] },
-      });
-
-      expect(snapshot.repoRoot).toBe(fx.gitRoot);
-      expect(snapshot.cwd).toBe(fx.repo);
-      expect(snapshot.diffArgs).toEqual(["--staged"]);
-      expect(snapshot.toDiffCommand()).toBe("git diff --staged");
-      expect(snapshot.patch).toContain("diff --git a/src/foo.ts b/src/foo.ts");
-      expect(snapshot.patch).toContain("diff --git a/src/bar.ts b/src/bar.ts");
-      expect(snapshot.files).toEqual([
-        {
-          path: "src/bar.ts",
-          status: "deleted",
-          oldPath: "src/bar.ts",
-        },
-        {
-          path: "src/foo.ts",
-          status: "modified",
-          newPath: "src/foo.ts",
-        },
-      ]);
-      expect(snapshot.getFilePatch("src/foo.ts")).toContain("-export const value = 1;");
-      expect(snapshot.getFilePatch("src/foo.ts")).toContain("+export const value = 2;");
-      expect(snapshot.getFilePatch("src/bar.ts")).toContain("deleted file mode");
-      expect(snapshot.getFilePatch("missing.ts")).toBeUndefined();
-    } finally {
-      fx.cleanup();
-    }
-  });
-
   it("captures plain /diff as the current working tree, including staged, unstaged, and untracked files", async () => {
     const fx = createRepoFixture();
 

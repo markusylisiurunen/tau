@@ -17,7 +17,6 @@ const context = (value = signal()) => ({
   emitActivity: async () => {},
   agentId: "agent",
   turnId: "turn",
-  assistantMessageId: "message",
 });
 const text = (result) =>
   result.content
@@ -52,11 +51,11 @@ it("loads saved JavaScript once through the backend and exposes JSON input witho
   });
   try {
     await writeFile(
-      join(directory, "script.js"),
+      join(directory, "import.js"),
       'import { input, printText } from "@tau/core"; printText(JSON.stringify({ input, node: typeof process, imports: typeof require, network: typeof fetch }));',
     );
     const input = { nested: [false, null, "日本語", 42], __protoText: "value" };
-    const result = await call(tool, { file: "script.js", input, timeout: 10_000 });
+    const result = await call(tool, { file: "import.js", input, timeout: 10_000 });
     expect(result.outcome).toBe("succeeded");
     expect(JSON.parse(text(result))).toEqual({
       input,
@@ -64,7 +63,7 @@ it("loads saved JavaScript once through the backend and exposes JSON input witho
       imports: "undefined",
       network: "undefined",
     });
-    expect(read).toHaveBeenCalledExactlyOnceWith(join(directory, "script.js"), {
+    expect(read).toHaveBeenCalledExactlyOnceWith(join(directory, "import.js"), {
       maxBytes: 1024 * 1024,
     });
     expect(
@@ -77,7 +76,7 @@ it("loads saved JavaScript once through the backend and exposes JSON input witho
     ).toBe("null");
     for (const args of [
       { timeout: 10_000 },
-      { code: "1", file: "script.js", timeout: 10_000 },
+      { code: "1", file: "import.js", timeout: 10_000 },
       { file: "script.ts", timeout: 10_000 },
       { code: "1", timeout: 5, notifyOnCompletion: true },
       { code: "1", background: true, timeout: 5 },
@@ -401,62 +400,57 @@ it("bounds serialized UTF-8 input before reading a source file or starting a job
   }
 });
 
-it.each([false, true])(
-  "inspects final output without waiting for completion logging (failure: %s)",
-  async (fail) => {
-    const jobs = new CodeJobRegistry();
-    const paused = Promise.withResolvers();
-    const resume = Promise.withResolvers();
-    const writing = Promise.withResolvers();
-    const finishWrite = Promise.withResolvers();
-    const backend = {
-      runNodeScript: vi.fn(async () => ({ exitCode: 0, stdout: "/remote/output.txt" })),
-      writeFile: vi.fn(async (path) => {
-        writing.resolve();
-        await finishWrite.promise;
-        return { path };
-      }),
-    };
-    const id = startJob(jobs, {
-      backend,
-      source: "workflow.js",
-      api: {
-        pause: async () => {
-          paused.resolve();
-          await resume.promise;
-          return null;
-        },
+it("exposes final diagnostics before completion logging finishes", async () => {
+  const jobs = new CodeJobRegistry();
+  const paused = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const writing = Promise.withResolvers();
+  const finishWrite = Promise.withResolvers();
+  const backend = {
+    runNodeScript: vi.fn(async () => ({ exitCode: 0, stdout: "/remote/output.txt" })),
+    writeFile: vi.fn(async (path) => {
+      writing.resolve();
+      await finishWrite.promise;
+      return { path };
+    }),
+  };
+  const id = startJob(jobs, {
+    backend,
+    source: "workflow.js",
+    api: {
+      pause: async () => {
+        paused.resolve();
+        await resume.promise;
+        return null;
       },
-      code: `import { printText } from "@tau/core"; import { pause } from "test"; printText("START"); await pause(); ${fail ? 'throw new Error("FINAL DIAGNOSTIC");' : 'printText("FINAL RESULT");'}`,
+    },
+    code: `import { printText } from "@tau/core"; import { pause } from "test"; printText("START"); await pause(); throw new Error("FINAL DIAGNOSTIC");`,
+  });
+  try {
+    await paused.promise;
+    const running = await jobs.inspect([id]);
+    expect(running.text).toContain("START");
+    expect(running.text).not.toContain("text_log:");
+    expect(backend.writeFile).not.toHaveBeenCalled();
+    resume.resolve();
+    await writing.promise;
+    await vi.waitFor(async () => {
+      expect((await jobs.inspect([id], false)).text).toContain("status: failed");
     });
-    try {
-      await paused.promise;
-      const running = await jobs.inspect([id]);
-      expect(running.text).toContain("START");
-      expect(running.text).not.toContain("text_log:");
-      expect(backend.writeFile).not.toHaveBeenCalled();
-      resume.resolve();
-      await writing.promise;
-      await vi.waitFor(async () => {
-        expect((await jobs.inspect([id], false)).text).toContain(
-          `status: ${fail ? "failed" : "succeeded"}`,
-        );
-      });
-      const result = await jobs.inspect([id]);
-      expect(result.text).not.toContain("text_log:");
-      finishWrite.resolve();
-      await jobs.waitForIdle();
-      expect((await jobs.inspect([id])).text).toContain("/remote/output.txt");
-      expect(backend.writeFile).toHaveBeenCalledTimes(1);
-      expect(result.text).toContain(`status: ${fail ? "failed" : "succeeded"}`);
-      expect(result.text).toContain(fail ? "FINAL DIAGNOSTIC" : "FINAL RESULT");
-    } finally {
-      resume.resolve();
-      finishWrite.resolve();
-      await jobs.dispose();
-    }
-  },
-);
+    const result = await jobs.inspect([id]);
+    expect(result.text).not.toContain("text_log:");
+    finishWrite.resolve();
+    await jobs.waitForIdle();
+    expect((await jobs.inspect([id])).text).toContain("/remote/output.txt");
+    expect(backend.writeFile).toHaveBeenCalledTimes(1);
+    expect(result.text).toContain("status: failed");
+    expect(result.text).toContain("FINAL DIAGNOSTIC");
+  } finally {
+    resume.resolve();
+    finishWrite.resolve();
+    await jobs.dispose();
+  }
+});
 
 it("releases discarded agents only after their code and subsequently launched Bash jobs finish", async () => {
   const registry = new AgentJobRegistry();

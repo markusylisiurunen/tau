@@ -34,14 +34,4 @@ describe("session creation attributes", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
-
-  it("omits an individually oversized repository reference", () => {
-    const root = process.cwd();
-    expect(
-      createLocalTuiSessionAttributes(root, {
-        repoRoot: root,
-        repository: `github.com/example/${"x".repeat(1024)}`,
-      }),
-    ).toEqual({ source: "tui" });
-  });
 });

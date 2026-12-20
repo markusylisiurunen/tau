@@ -2636,6 +2636,57 @@ describe("LocalSessionHost", () => {
     }
   });
 
+  it.each(["compact", "reload"])(
+    "requires recovery when neither outcome of %s can be saved",
+    async (method) => {
+      const store = new MemorySessionStore();
+      const host = createHost(store);
+      const session = await host.createSession(localCreateInput);
+      const { sessionId } = session;
+      const client = await createTauSdkClientFromTransport(
+        new InProcessSessionProtocolTransport({ host }),
+      );
+      try {
+        session.runtime.agent.spec.model.stream = () => ({
+          async *[Symbol.asyncIterator]() {},
+          async result() {
+            return fauxAssistantMessage("answer");
+          },
+        });
+        await run(session, "first request");
+        const observed = await client.sessions.observe(sessionId);
+        const commit = store.commitSessionBatch.bind(store);
+        const writes = vi.spyOn(store, "commitSessionBatch").mockImplementation((header, batch) => {
+          if (batch.events.some((event) => event.type === "operation.finished"))
+            throw new Error("storage offline");
+          return commit(header, batch);
+        });
+        await expect(observed[method]()).rejects.toThrow();
+        writes.mockRestore();
+        expect(observed.state.unavailable[sessionId]).toBeTruthy();
+        const saved = await store.loadSession(sessionId);
+        expect(saved.unavailable).toEqual({});
+        expect(Object.values(mainAgent(saved).operations)).toMatchObject([{ status: "running" }]);
+        await expect(observed.send("next")).rejects.toThrow();
+        await expect(observed.setPersona(personas[0].id)).rejects.toThrow();
+        session.runtime.notifications.add("child finished");
+        await session.waitForActiveWork();
+        expect(await store.loadSession(sessionId)).toEqual(saved);
+        await observed.unobserve();
+        host.releaseSession(session);
+        await client.sessions.collect(sessionId);
+        const recovered = await client.sessions.observe(sessionId);
+        expect(Object.values(mainAgent(recovered.state).operations)).toMatchObject([
+          { status: "cancelled", reason: "sessionRecovered" },
+        ]);
+        await recovered.send("after recovery", { mode: "record" });
+      } finally {
+        await client.close();
+        await host.shutdown();
+      }
+    },
+  );
+
   it("keeps the session usable when interrupted during final compaction persistence", async () => {
     const store = new MemorySessionStore();
     const host = createHost(store);

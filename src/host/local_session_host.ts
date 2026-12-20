@@ -826,6 +826,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       ).catch((cause) => this.invalidateProjection(cause)),
   });
   private maintenance?: AbortController;
+  // A missing model also makes the agent unavailable, but a persona switch can repair it.
+  private recoveryRequired = false;
   private disposePromise?: Promise<void>;
   private disposing = false;
   private projectionFailure?: Error;
@@ -873,8 +875,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   }
 
   private assertExecutionAvailable(): void {
-    const reason = this.committedSnapshot.unavailable[this.sessionId];
-    if (this.isRunning && reason) throw new SessionRuntimeNotLoadedError(reason);
+    if (this.recoveryRequired)
+      throw new SessionRuntimeNotLoadedError(this.committedSnapshot.unavailable[this.sessionId]);
   }
 
   private assertIdle(): void {
@@ -896,7 +898,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       !this.notificationWakePaused &&
       !this.maintenance &&
       !this.isRunning &&
-      !this.bootstrap.selectionError &&
+      !this.committedSnapshot.unavailable[this.sessionId] &&
       this.runtime.notifications?.hasUndelivered() === true
     );
   }
@@ -1155,6 +1157,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   ): Promise<SessionProtocolSettingsUpdateResult> {
     this.assertActive();
     return await this.enqueueMutation(async () => {
+      this.assertExecutionAvailable();
       const agent = mainAgent(this.committedSnapshot);
       const settings =
         "reasoning" in update
@@ -1297,17 +1300,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           throw error;
         }
       } catch (error) {
-        await this.enqueueMutation(() =>
-          this.commitEvents([
-            {
-              type: "operation.finished",
-              agentId,
-              operationId,
-              timestamp: Date.now(),
-              outcome: { status: "failed", error: formatErrorDiagnostic(error) || "reload failed" },
-            },
-          ]),
-        );
+        await this.failOperation(operationId, error);
         throw error;
       }
       try {
@@ -1388,31 +1381,41 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         await this.runtime.compact({ signal: controller.signal });
         return { revision: this.committedSnapshot.revision };
       } catch (error) {
-        // The summary and the successful outcome share a write. If it failed, the start is still visible.
-        await this.enqueueMutation(async () => {
-          const operation = Object.values(mainAgent(this.committedSnapshot).operations).findLast(
-            (op) => op.status === "running" && op.kind === "manualCompaction",
-          );
-          if (operation)
-            await this.commitEvents([
-              {
-                type: "operation.finished",
-                agentId: this.sessionId,
-                operationId: operation.id,
-                timestamp: Date.now(),
-                outcome: {
-                  status: "failed",
-                  error: formatErrorDiagnostic(error) || "compaction failed",
-                },
-              },
-            ]);
-        });
+        // A failed handoff write leaves the start visible. Summary errors already have an outcome.
+        const operation = Object.values(mainAgent(this.committedSnapshot).operations).findLast(
+          (op) => op.status === "running" && op.kind === "manualCompaction",
+        );
+        if (operation) await this.failOperation(operation.id, error);
         throw error;
       } finally {
         this.maintenance = undefined;
         this.scheduleNotificationWake();
       }
     });
+  }
+
+  private failOperation(operationId: string, error: unknown): Promise<void> {
+    return this.admit(() =>
+      this.enqueueMutation(async () => {
+        try {
+          await this.commitEvents([
+            {
+              type: "operation.finished",
+              agentId: this.sessionId,
+              operationId,
+              timestamp: Date.now(),
+              outcome: {
+                status: "failed",
+                error: formatErrorDiagnostic(error) || "operation failed",
+              },
+            },
+          ]);
+        } catch (failure) {
+          await this.markUnavailable(this.sessionId, formatErrorDiagnostic(failure));
+          throw failure;
+        }
+      }),
+    );
   }
 
   private async runExec<T>(
@@ -2069,6 +2072,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   }
 
   private markUnavailable(agentId: string, diagnostic: string): Promise<void> {
+    if (agentId === this.sessionId) this.recoveryRequired = true;
     return this.commitEvents([
       {
         type: "agent.availabilityChanged",

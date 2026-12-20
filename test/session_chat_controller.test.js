@@ -727,6 +727,43 @@ describe("SessionChatController", () => {
     await controller.dispose();
   });
 
+  it.each(["pending", "in-flight"])(
+    "prevents %s reasoning edits from reaching the next persona",
+    async (phase) => {
+      const session = new FakeSession(createProtocolSnapshot({ settings: { personaId: "old" } }));
+      const { controller, view } = await createControllerHarness({ session });
+      controller.start();
+      const { onShiftTab } = controller.getInputHandlers();
+      const saved = deferred();
+      const switched = deferred();
+      session.setReasoning.mockImplementationOnce(() => saved.promise);
+      session.setPersona = vi.fn(() => switched.promise);
+      vi.useFakeTimers();
+      try {
+        onShiftTab();
+        if (phase === "in-flight") await vi.advanceTimersByTimeAsync(300);
+        const change = controller.onUserInput("/persona:persona-1");
+        await vi.advanceTimersByTimeAsync(300);
+        expect(view.status.editor.reasoningSelection).toBeUndefined();
+        if (phase === "in-flight") expect(session.setPersona).not.toHaveBeenCalled();
+        saved.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(session.setPersona).toHaveBeenCalledWith("persona-1");
+        onShiftTab();
+        await vi.advanceTimersByTimeAsync(300);
+        expect(session.setReasoning).toHaveBeenCalledTimes(phase === "in-flight" ? 1 : 0);
+        session.resync(createProtocolSnapshot({ settings: { reasoning: "high" } }));
+        switched.resolve();
+        await change;
+        onShiftTab();
+        expect(view.status.editor.reasoningSelection).toBe("xhigh");
+      } finally {
+        vi.useRealTimers();
+        await controller.dispose();
+      }
+    },
+  );
+
   it("drops stale selections on model and session changes and on disposal", async () => {
     const next = new FakeSession(createProtocolSnapshot({ sessionId: "next" }));
     const { session, controller, view } = await createControllerHarness({

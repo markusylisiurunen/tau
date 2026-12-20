@@ -188,7 +188,7 @@ export class SessionChatController {
   private compactRequest?: TauSdkSession;
   private reasoningSelection?: ReasoningSelection;
   private localDiffReviewInProgress = false;
-  private sessionReplacementInProgress = false;
+  private switchingSessionOrPersona = false;
   private isBashMode = false;
   private isBashIncognito = false;
   private showThinking = false;
@@ -1451,7 +1451,7 @@ export class SessionChatController {
       personaId: settings.personaId,
       ...(settings.reasoning !== undefined ? { reasoning: settings.reasoning } : {}),
     };
-    this.sessionReplacementInProgress = true;
+    this.switchingSessionOrPersona = true;
     this.discardReasoningSelection();
     this.refreshStatus();
 
@@ -1491,7 +1491,7 @@ export class SessionChatController {
         (error as Error).message,
       ]);
     } finally {
-      this.sessionReplacementInProgress = false;
+      this.switchingSessionOrPersona = false;
       this.refreshStatus();
     }
   }
@@ -1765,7 +1765,7 @@ export class SessionChatController {
     return (
       this.activeCompaction?.kind === "manualCompaction" ||
       this.localDiffReviewInProgress ||
-      this.sessionReplacementInProgress
+      this.switchingSessionOrPersona
     );
   }
 
@@ -1823,7 +1823,7 @@ export class SessionChatController {
   }
 
   private cycleReasoningLevel(): void {
-    if (this.disposed || this.sessionReplacementInProgress || this.observationFailed) return;
+    if (this.disposed || this.switchingSessionOrPersona || this.observationFailed) return;
     const allowed = this.getAllowedReasoningLevels();
     const confirmed = mainAgent(this.snapshot).settings.reasoning ?? "none";
     this.reasoningSelection ??= { level: confirmed, waitingInputs: [] };
@@ -1927,7 +1927,13 @@ export class SessionChatController {
       return;
     }
 
+    this.switchingSessionOrPersona = true;
+    const saving = this.reasoningSelection?.saving;
+    this.discardReasoningSelection();
+    this.refreshStatus();
     try {
+      if (saving) await saving;
+      if (this.disposed || this.observationFailed) return;
       const session = this.session;
       await session.setPersona(persona.id);
       const { settings, policy, model } = mainAgent(this.snapshot);
@@ -1938,6 +1944,8 @@ export class SessionChatController {
       this.view.addTranscriptNotice("failed to switch persona", "error", [
         (error as Error).message,
       ]);
+    } finally {
+      this.switchingSessionOrPersona = false;
     }
   }
 

@@ -3,7 +3,6 @@ import { parentPort, workerData } from "node:worker_threads";
 import { decodeBridgeValue, encodeBridgeValue } from "../../../code_mode/wire.js";
 import { truncateToBytesFromEnd } from "../../utils/truncate.js";
 import { codeModeMath, createCodeModeDate } from "./capabilities.mjs";
-import { compileModules } from "./modules.mjs";
 
 if (!parentPort) {
   throw new Error("code-mode sandbox requires a parent port");
@@ -11,10 +10,7 @@ if (!parentPort) {
 if (
   typeof workerData !== "object" ||
   workerData === null ||
-  typeof workerData.code !== "string" ||
-  typeof workerData.cwd !== "string" ||
-  (workerData.entryPath !== undefined && typeof workerData.entryPath !== "string") ||
-  !Number.isSafeInteger(workerData.sourceMethodId) ||
+  typeof workerData.program !== "string" ||
   (workerData.inputJson !== null && typeof workerData.inputJson !== "string") ||
   !Array.isArray(workerData.apis) ||
   workerData.apis.some(
@@ -212,24 +208,16 @@ const packages = compartment.evaluate(String.raw`
 })();
 `);
 
-let phase = "compile";
+let phase = "evaluate";
 try {
-  const program = await compileModules({
-    code: workerData.code,
-    cwd: workerData.cwd,
-    entryPath: workerData.entryPath,
-    packages,
-    readSource: (path) => requestApi(workerData.sourceMethodId, encodeBridgeValue([path], false)),
-  });
-  phase = "evaluate";
-  const execute = compartment.evaluate("(async (__tauPackages) => {\n\"use strict\";\n" + program + "\n})");
+  const execute = compartment.evaluate("(async (__tauPackages) => {\n\"use strict\";\n" + workerData.program + "\n})");
   phase = "run";
   await execute(packages);
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
   if (phase === "run") {
     writeOutput(error instanceof Error ? error.stack || message : message);
-  } else if (phase === "evaluate" && error instanceof SyntaxError && message.endsWith("(SES_IMPORT_REJECTED)")) {
+  } else if (error instanceof SyntaxError && message.endsWith("(SES_IMPORT_REJECTED)")) {
     const dataHint = workerData.inputJson === null
       ? "For data such as paths, read the value through an available package instead of writing it in the source."
       : 'For data such as paths, pass the value in the tool call’s `input` field and read it with `import { input } from "@tau/core"`.';
@@ -239,8 +227,7 @@ try {
       dataHint + "\n\n" + message,
     );
   } else {
-    const step = phase === "compile" ? "compiling the source" : "checking the compiled program";
-    writeOutput(`The program did not start. Failed while ${step}:\n${message}`);
+    writeOutput(`The program did not start. Failed while checking the compiled program:\n${message}`);
   }
   process.exitCode = 1;
 } finally {

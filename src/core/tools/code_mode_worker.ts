@@ -1,7 +1,6 @@
 import { finished } from "node:stream/promises";
 import { StringDecoder } from "node:string_decoder";
 import { Worker } from "node:worker_threads";
-import type { CodeModeWorkerResult } from "../../code_mode/runtime.js";
 import { DEFAULT_COMMAND_CAPTURE_BYTES } from "./execution_backend.js";
 
 export const CODE_MODE_MAX_BRIDGE_REQUESTS = 4096;
@@ -22,7 +21,6 @@ type CodeModeWorkerOptions = {
   sandboxRunnerUrl: URL;
   workerData: Record<string, unknown>;
   signal: AbortSignal;
-  timeoutMs: number | null;
   handleRequest(request: CodeModeBridgeRequest, signal: AbortSignal): Promise<string>;
   onOutput(text: string, truncated: boolean): void;
 };
@@ -63,7 +61,7 @@ function isWorkerRequest(value: unknown): value is CodeModeWorkerRequest {
 
 export function executeCodeModeWorker(
   options: CodeModeWorkerOptions,
-): Promise<CodeModeWorkerResult> {
+): Promise<{ exitCode: number | null; truncated: boolean }> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(options.sandboxRunnerUrl, {
       workerData: {
@@ -90,8 +88,6 @@ export function executeCodeModeWorker(
 
     let capturedBytes = 0;
     let truncated = false;
-    let timedOut = false;
-    let aborted = false;
     let settled = false;
     let terminating = false;
     let bridgeRequestCount = 0;
@@ -122,24 +118,10 @@ export function executeCodeModeWorker(
       ]);
       if (drainTimeout) clearTimeout(drainTimeout);
     };
-    const terminate = (reason: "abort" | "timeout"): void => {
-      if (terminating) return;
+    const abortHandler = (): void => {
       terminating = true;
-      if (reason === "abort") aborted = true;
-      if (reason === "timeout") timedOut = true;
       requestController.abort();
       void worker.terminate().catch(() => {});
-    };
-    const abortHandler = (): void => terminate("abort");
-    const timeout =
-      options.timeoutMs === null
-        ? undefined
-        : setTimeout(() => terminate("timeout"), options.timeoutMs);
-    timeout?.unref();
-
-    const cleanup = (): void => {
-      clearTimeout(timeout);
-      options.signal.removeEventListener("abort", abortHandler);
     };
     const failWorker = (error: Error): void => {
       if (workerError) return;
@@ -241,7 +223,7 @@ export function executeCodeModeWorker(
     worker.once("exit", (workerExitCode) => {
       if (settled) return;
       settled = true;
-      cleanup();
+      options.signal.removeEventListener("abort", abortHandler);
       void (async () => {
         await Promise.allSettled([finished(worker.stdout), finished(worker.stderr)]);
         appendOutput(stdoutDecoder.end(), 0);
@@ -252,10 +234,8 @@ export function executeCodeModeWorker(
           return;
         }
         resolve({
-          exitCode: aborted || timedOut ? null : workerExitCode,
+          exitCode: terminating ? null : workerExitCode,
           truncated,
-          timedOut,
-          aborted,
         });
       })();
     });

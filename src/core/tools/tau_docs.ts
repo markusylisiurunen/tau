@@ -42,8 +42,7 @@ export const TAU_DOCS_TOOL: Tool = {
   parameters: Type.Object(
     {
       path: Type.String({
-        description:
-          "Exact flat .md path from the Tau documentation index or this tool description.",
+        description: "Exact flat .md path from the documentation index or this tool description.",
         pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*\\.md$",
       }),
     },
@@ -116,9 +115,7 @@ export function createTauDocsToolDefinition(): AgentTool {
 
         const { path } = parsedArgs.data;
         if (!documentationPathSet.has(path)) {
-          return blocked(
-            `Unknown Tau documentation path '${path}'. Read index.md for valid paths.`,
-          );
+          return blocked(`Unknown documentation path '${path}'. Read index.md for valid paths.`);
         }
 
         try {
@@ -144,7 +141,7 @@ export function createTauDocsToolDefinition(): AgentTool {
           return { content: outcome.content, outcome: outcome.outcome, uiEvent };
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          return blocked(`Could not read Tau documentation: ${message}`, "failed");
+          return blocked(`Could not read documentation: ${message}`, "failed");
         }
       });
     },

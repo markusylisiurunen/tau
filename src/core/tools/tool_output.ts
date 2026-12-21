@@ -1,5 +1,6 @@
 import { Type } from "typebox";
 import { z } from "zod";
+import { tokensToBytes } from "../utils/token.js";
 import type { TruncationResult } from "../utils/truncate.js";
 
 export const MAX_WAIT_IDS = 16;
@@ -12,8 +13,16 @@ export function outputTokens(size: OutputSize = "standard"): number {
   return limits[size];
 }
 
-export const outputSizeDescription =
-  'Defaults to "standard". Choose "extended" when you need a long passage intact. Longer text keeps its beginning and end. If a log is available, search it instead of repeating the action.';
+function describeLimit(size: OutputSize): string {
+  const tokens = limits[size];
+  return `${tokensToBytes(tokens).toLocaleString("en-US")} ASCII characters (about ${tokens.toLocaleString("en-US")} tokens)`;
+}
+
+export const outputSizeDescription = [
+  `How much text to return: "standard" (default) allows up to ${describeLimit("standard")}, and "extended" up to ${describeLimit("extended")}.`,
+  'Use "standard" when unsure. Choose "extended" only when you reasonably expect more text than "standard" allows and need it inline.',
+  "Longer results show both ends. Once execution finishes, built-in Bash and code tools try to save the retained text to a file. If given a log path, read the omitted text there instead of rerunning.",
+].join(" ");
 
 export function outputSizeParameter(scope: string) {
   return Type.Optional(

@@ -219,7 +219,7 @@ try {
   } else if (error instanceof SyntaxError && message.endsWith("(SES_IMPORT_REJECTED)")) {
     const dataHint = workerData.inputJson === null
       ? "For data such as paths, read the value through an available package instead of writing it in the source."
-      : 'For data such as paths, pass the value in the tool call’s `input` field and read it with `import { input } from "@tau/core"`.';
+      : 'For data such as paths, pass the value in the tool call\'s `input` field and read it with `import { input } from "@tau/core"`.';
     writeOutput(
       "The program did not start. The sandbox rejected text that looks like an import, even if it is in a string or comment. " +
       "Use supported static imports to load modules, and remove or reword matching comments. " +

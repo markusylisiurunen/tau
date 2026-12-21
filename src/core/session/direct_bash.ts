@@ -7,9 +7,9 @@ import {
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
 import { TOOL_CARD_MAX_LINE_CHARS, type ToolRunPresentation } from "../tools/presentation.js";
 import { TOOL_NAME_BASH } from "../tools/tool_names.js";
+import { outputTokens } from "../tools/tool_output.js";
 
 const DIRECT_BASH_TIMEOUT_MS = 60_000;
-const DIRECT_BASH_MAX_OUTPUT_TOKENS = 65_536;
 
 export type DirectBashExecutionResult = {
   exitCode: number | null;
@@ -54,7 +54,7 @@ export async function runDirectBashCommand(
   const truncationInfo = await prepareBashOutput(
     output,
     captureTruncated,
-    DIRECT_BASH_MAX_OUTPUT_TOKENS,
+    outputTokens("extended"),
     options.backend,
   );
   const userMessageText = formatBashUserMessageText({

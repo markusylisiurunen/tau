@@ -4,7 +4,7 @@ import type { HistoryQuery } from "../history/types.js";
 import { type CodeModePackage, definePackage, method } from "./package.js";
 import { formattingMethods } from "./transcript_format.js";
 
-const description = "Search and read the transcripts of past Tau sessions.";
+const description = "Search and read the transcripts of past sessions.";
 
 const attributeFilterSchema = z.union([
   z.string().max(1_024),

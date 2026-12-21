@@ -114,13 +114,13 @@ export function createJobToolDefinitions(
   const definitions = [
     {
       name: `list_${kind}_jobs`,
-      description: `List your ${label} jobs and their status, without output. Tau keeps up to 64 records and drops older completed jobs when it needs room.`,
+      description: `List your ${label} jobs and their status, without output. At most 64 records are kept, and older completed jobs are dropped to make room for new ones.`,
       parameters: Type.Object({}, { additionalProperties: false }),
       parser: z.object({}).strict(),
     },
     {
       name: `read_${kind}_job`,
-      description: `Read a ${label} job's current status and captured output without waiting. Long output is shortened to its beginning and end. For shortened output, read the finished job’s text log.`,
+      description: `Read a ${label} job's current status and captured output without waiting. While the job runs, shortened output has no saved file. Read the job again after it finishes to get a text_log path, if one could be saved.`,
       parameters: Type.Object({ id, includeOutput, outputSize }, { additionalProperties: false }),
       parser: z
         .object({

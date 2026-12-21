@@ -897,7 +897,7 @@ describe("worker conversation scheduling", () => {
   });
 });
 
-it("cancels a background program’s wait without stopping its worker", async () => {
+it("cancels a background program's wait without stopping its worker", async () => {
   let release;
   const gate = new Promise((resolve) => {
     release = resolve;

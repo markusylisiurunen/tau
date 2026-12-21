@@ -75,11 +75,11 @@ type Usage = { inputTokens: number; outputTokens: number; cost?: number };
 
 Every call needs a model ID from the matching list. Print the list in one program, then choose by each model's `role` and `inputs` in the next. Listing runs no model.
 
-Media paths resolve from the working directory. Prefer paths for large media, because bytes pass through the program. Tau detects each file's format and rejects media the model cannot take.
+Media paths resolve from the working directory. Prefer paths for large media, because bytes pass through the program. Each file's format is detected automatically, and media the model cannot take is rejected.
 
 ## Answers
 
-With `schema`, Tau requests structured output and parses the answer, but does not check it against the schema. `decisions` answers each question under its name. Check an answer's `type` before reading its field.
+With `schema`, the model is asked for structured output and the answer is parsed, but not checked against the schema. `decisions` answers each question under its name. Check an answer's `type` before reading its field.
 
 ```js
 import { input, printText } from "@tau/core";
@@ -164,7 +164,7 @@ type VoiceOptions = { model: SpeechOptions["model"]; cursor?: string; limit?: nu
 type VoicePage = { voices: Array<{ id: string; name: string }>; nextCursor: string | null };
 ```
 
-`generateSpeech` writes one mono 24 kHz 16-bit WAV. Use `eleven_v4_turbo` for lower latency and `eleven_v4` for the highest quality. Narration uses one speaker, and dialogue uses several. A script uses at most 10 voices, and each chunk holds at most 2,000 characters, including tags. Break chunks at natural pauses, because Tau sends consecutive chunks together when they fit and never splits one. Get voice IDs from `listVoices`, and pass `nextCursor` as `cursor` for the next page.
+`generateSpeech` writes one mono 24 kHz 16-bit WAV. Use `eleven_v4_turbo` for lower latency and `eleven_v4` for the highest quality. Narration uses one speaker, and dialogue uses several. A script uses at most 10 voices, and each chunk holds at most 2,000 characters, including tags. Break chunks at natural pauses, because consecutive chunks are sent together when they fit, and a chunk is never split. Get voice IDs from `listVoices`, and pass `nextCursor` as `cursor` for the next page.
 
 ```js
 import { generateSpeech } from "@tau/models";
@@ -207,4 +207,4 @@ When generation fails, the error names the `.parts` directory and what it holds.
 | --- | --- |
 | `unavailable` | The operation cannot be used in this session. The message says why. |
 
-Settings that the chosen model does not support fail with `invalid_arguments` before Tau sends a request, such as `resolution` for `gpt-image-2.6-flare`. Other failures throw without a `code`, such as a response Tau cannot use, or an answer that is missing or not valid JSON. Tau never retries a request. A failed request may already have been charged, so calling again can be charged again.
+Settings that the chosen model does not support fail with `invalid_arguments` before any request is sent, such as `resolution` for `gpt-image-2.6-flare`. Other failures throw without a `code`, such as an unusable response, or an answer that is missing or not valid JSON. Requests are never retried automatically. A failed request may already have been charged, so calling again can be charged again.

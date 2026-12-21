@@ -2383,7 +2383,7 @@ export class SessionChatController {
     }
 
     this.view.setEditorText(text);
-    return "Placed the draft in the input editor. The user hasn’t sent it.";
+    return "Placed the draft in the input editor. The user hasn't sent it.";
   }
 
   private async startDiffReview(argsText: string): Promise<void> {

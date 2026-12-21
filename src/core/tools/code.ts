@@ -150,7 +150,7 @@ export function createCodeTool(options: {
   const schema: Tool = {
     name: TOOL_NAME_CODE,
     description: [
-      "Run a JavaScript program that imports Tau packages, either inline or from a saved .js file. Use it to pass results between dependent calls, run independent work in parallel, or reduce large results before printing a short answer. A direct tool call is simpler when a program adds nothing.",
+      "Run a JavaScript program that imports the packages listed below, either inline or from a saved .js file. Use it to pass results between dependent calls, run independent work in parallel, or reduce large results before printing a short answer. A direct tool call is simpler when a program adds nothing.",
       describeTauCodeModePackages(options.summaries),
       '`docs("examples")` returns recipes that combine packages.',
       "Only printed output comes back. Side effects are not rolled back, and programs are not retried automatically.",
@@ -187,7 +187,7 @@ export function createCodeTool(options: {
         notifyOnCompletion: Type.Optional(
           Type.Boolean({
             description:
-              "With background: true, notify you when the job succeeds or fails. Off by default. When enabled, finish independent work and end your turn. Tau wakes you if idle. Use read_code_job for the result. Stopping a job does not notify.",
+              "With background: true, notify you when the job succeeds or fails. Off by default. When enabled, finish independent work and end your turn. The notification wakes you if you are idle. Use read_code_job for the result. Stopping a job does not notify.",
           }),
         ),
         code: Type.Optional(
@@ -270,7 +270,7 @@ export function createCodeTool(options: {
                 ? (id, status) => inbox.add(`code job ${id} ${status}`)
                 : undefined,
           });
-          const next = args.notifyOnCompletion ? " Tau will notify you when it finishes." : "";
+          const next = args.notifyOnCompletion ? " You will be notified when it finishes." : "";
           const text = `Started code job ${jobId} from ${JSON.stringify(source)} in ${JSON.stringify(options.cwd)}.${next}`;
           return executeTool(context, () => ({
             ...createTextToolOutcome(text, "succeeded"),

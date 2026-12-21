@@ -105,7 +105,7 @@ Compaction keeps the original history searchable. Entries over 1 MiB can be cut 
 
 ## Format entries for a model
 
-`format(entries, options?)` and `chunk(entries, options?)` accept this package’s `Entry[]` and use the options and return types in the “Format entries for a model” section of `docs("@tau/transcript")`. Neither calls a model. Collect pages from one session in order before formatting. History treats the supplied entries as one window, numbered from 1. Empty input returns `[]`.
+`format(entries, options?)` and `chunk(entries, options?)` accept this package's `Entry[]` and use the options and return types in the “Format entries for a model” section of `docs("@tau/transcript")`. Neither calls a model. Collect pages from one session in order before formatting. History treats the supplied entries as one window, numbered from 1. Empty input returns `[]`.
 
 ```js
 import { input, printText } from "@tau/core";

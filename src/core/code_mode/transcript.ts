@@ -68,7 +68,7 @@ export function createTranscriptPackage(
 
   return definePackage(
     "transcript",
-    "Read your conversation or a descendant’s, search by meaning, and map earlier context windows into chapters.",
+    "Read your conversation or a descendant's, search by meaning, and map earlier context windows into chapters.",
     {
       ...formattingMethods(locatedEntrySchema),
       search: method(

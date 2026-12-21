@@ -2476,16 +2476,16 @@ describe("LocalSessionHost", () => {
       session.runtime.agent.spec.model.stream = stream;
       for (const [historyEntryId, text] of [
         ["one", "first request"],
-        ["two", "don’t push"],
+        ["two", "don't push"],
       ]) {
         await session.send({ text, mode: "steer", clientKey: historyEntryId });
         await session.waitForActiveWork();
       }
-      expect(JSON.stringify(stream.mock.calls[1][0].messages)).not.toContain("don’t push");
+      expect(JSON.stringify(stream.mock.calls[1][0].messages)).not.toContain("don't push");
       const next = stream.mock.calls[2][0].messages;
       expect(next).toHaveLength(2);
       expect(next[0].content[1].text).toContain("first handoff");
-      expect(next[1].content[0].text).toBe("don’t push");
+      expect(next[1].content[0].text).toBe("don't push");
       const lines = readFileSync(path, "utf8").trim().split("\n").map(JSON.parse);
       expect(lines[1].events.map((event) => event.type)).toEqual([
         "session.initialized",
@@ -2534,7 +2534,7 @@ describe("LocalSessionHost", () => {
       expect(JSON.stringify(lookup)).toContain("first handoff");
       expect(log.items[1].id).toBe(handoff.throughMessageId);
       expect(log.items[3].id).toBe(two);
-      expect(log.items[3].message.content[0].text).toBe("don’t push");
+      expect(log.items[3].message.content[0].text).toBe("don't push");
       expect(mainAgent(await session.snapshot()).windows).toEqual(mainAgent(before).windows);
       await expect(
         session.send({ clientKey: "three", mode: "steer", text: "third request" }),

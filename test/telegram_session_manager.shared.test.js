@@ -1479,7 +1479,7 @@ describe("telegram session manager", () => {
         type: "assistant.textCompleted",
         messageId: "assistant-1",
         contentIndex: 0,
-        block: { type: "text", text: "I’ll inspect that now." },
+        block: { type: "text", text: "I'll inspect that now." },
       },
       { type: "tool.called", messageId: "assistant-1", contentIndex: 1, call },
       { type: "tool.started", toolCallId: call.id },
@@ -1531,7 +1531,7 @@ describe("telegram session manager", () => {
     await sendPromise;
     await waitFor(() => events.some((event) => event.type === "session-response-completed"));
 
-    expect(assistantProgressTexts(events)).toEqual(["I’ll inspect that now.", "final answer"]);
+    expect(assistantProgressTexts(events)).toEqual(["I'll inspect that now.", "final answer"]);
     expect(events.filter((event) => event.type === "session-response-completed")).toEqual([
       expect.objectContaining({
         sessionId: created.id,

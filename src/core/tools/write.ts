@@ -140,7 +140,7 @@ export function createWriteToolDefinition(backend: ToolExecutionBackend): AgentT
 
         try {
           const { bytes, lines } = await backend.writeFile(path, content);
-          const resultText = `Successfully wrote ${path}.`;
+          const resultText = `Wrote ${path}.`;
 
           const outcome = createTextToolOutcome(resultText, "succeeded");
           const uiEvent: ToolActivity = {

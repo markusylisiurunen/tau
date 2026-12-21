@@ -233,10 +233,10 @@ describe("agents capability", () => {
     expect(supervisor.spawn).not.toHaveBeenCalled();
   });
 
-  it("returns bounded settled responses and metadata for running workers", async () => {
+  it("returns complete settled responses and metadata for running workers", async () => {
     const getLastResponse = vi.fn(async (id) => {
       if (id === "broken") throw new Error("transcript is gone");
-      return id === "empty" ? undefined : `${id} ${"evidence ".repeat(100)}`;
+      return id === "empty" ? undefined : `${id} ${"evidence ".repeat(10000)}`;
     });
     const agents = [
       { id: "done", status: "idle", reason: "completed" },
@@ -268,7 +268,7 @@ describe("agents capability", () => {
       {
         id: "wait",
         name: "wait_for_agents",
-        arguments: { ids: agents.map((state) => state.id), maxOutputTokens: 80 },
+        arguments: { ids: agents.map((state) => state.id) },
       },
       { ...context(), emitActivity },
     );
@@ -282,9 +282,8 @@ describe("agents capability", () => {
     expect(text).toContain("done evidence");
     expect(text).not.toContain("partial evidence");
     expect(text).toContain("response: unavailable (transcript is gone)");
-    expect(text).toContain("response_complete: false");
     expect(text).toContain("response: none");
-    expect(text).not.toContain("evidence ".repeat(100));
+    expect(text).toContain("evidence ".repeat(10000));
     expect(getLastResponse.mock.calls.map(([id]) => id)).toEqual(["done", "empty", "broken"]);
   });
 });

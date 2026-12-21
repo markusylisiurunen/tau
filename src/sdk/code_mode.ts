@@ -1,12 +1,13 @@
 import {
   buildTauCodeModeToolDescription,
-  CODE_MODE_MAX_OUTPUT_TOKENS_DESCRIPTION,
-  executeTauCodeMode,
+  codeModeErrorText,
   parseCodeModeArguments,
-  TAU_CODE_MODE_MAX_OUTPUT_TOKENS,
+  runCodeModeDefinition,
   type TauCodeModeDefinition,
   validateTauCodeModeDefinition,
 } from "../code_mode/runtime.js";
+import { TOOL_CARD_DEFAULT_DETAILS_MAX_LINES } from "../core/tools/presentation.js";
+import { outputSizeDescription, outputSizes } from "../core/tools/tool_output.js";
 import type { TauClientToolPresentation } from "./client_tool_presentation.js";
 import { truncateTauClientToolText } from "./client_tool_presentation.js";
 import type { TauSdkClientTool } from "./types.js";
@@ -39,11 +40,10 @@ export function createTauCodeModeClientTool(
       parameters: {
         type: "object",
         properties: {
-          maxOutputTokens: {
-            type: "integer",
-            minimum: 1,
-            maximum: TAU_CODE_MODE_MAX_OUTPUT_TOKENS,
-            description: CODE_MODE_MAX_OUTPUT_TOKENS_DESCRIPTION,
+          outputSize: {
+            type: "string",
+            enum: [...outputSizes],
+            description: outputSizeDescription,
           },
           code: {
             type: "string",
@@ -69,11 +69,11 @@ export function createTauCodeModeHandlers(definition: TauCodeModeDefinition): {
   return {
     describe: (args) => createCodeModePresentation(parseCodeModeArguments(args).code),
     execute: async (args, context) => {
-      const { code, maxOutputTokens } = parseCodeModeArguments(args);
-      const result = await executeTauCodeMode({
+      const { code, outputSize } = parseCodeModeArguments(args);
+      const runtime = await runCodeModeDefinition({
         ...definition,
         code,
-        maxOutputTokens,
+        outputSize,
         signal: context.signal,
         invocation: {
           sessionId: context.sessionId,
@@ -82,7 +82,24 @@ export function createTauCodeModeHandlers(definition: TauCodeModeDefinition): {
         },
         executionEnvironment: context.executionEnvironment,
       });
-      return { ...result, presentation: createCodeModePresentation(code) };
+      const notice =
+        runtime.terminationNotice?.toLowerCase() ??
+        (runtime.status === "failed" ? "program failed" : undefined);
+      const text = [runtime.projection.content.trimEnd(), notice].filter(Boolean).join("\n");
+      const presentation = {
+        ...createCodeModePresentation(code),
+        details: text
+          ? truncateTauClientToolText(text, {
+              maxLines: TOOL_CARD_DEFAULT_DETAILS_MAX_LINES,
+              strategy: "middle",
+            })
+              .split("\n")
+              .map((text) => ({ text }))
+          : [],
+      };
+      return runtime.status === "succeeded"
+        ? { ...runtime.result, presentation }
+        : { ok: false, error: codeModeErrorText(runtime.result), presentation };
     },
   };
 }

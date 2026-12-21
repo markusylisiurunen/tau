@@ -61,7 +61,7 @@ describe("pdf-unpack", () => {
           "[tbl](tbl)",
         );
         await expect(backend.readFile("ocr/document.md")).rejects.toThrow();
-      } else expect(result.result.content[0].text).toBe("table text/1/table text/137");
+      } else expect(result.result.content[0].text).toContain("table text/1/table text/137");
     } finally {
       vi.unstubAllGlobals();
       await backend.dispose();

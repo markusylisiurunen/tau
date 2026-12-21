@@ -8,6 +8,7 @@ import {
   MAX_COMMAND_CAPTURE_BYTES,
   type ToolExecutionBackend,
 } from "../tools/execution_backend.js";
+import { MAX_WAIT_IDS } from "../tools/tool_output.js";
 import { type CodeModePackage, definePackage, method } from "./package.js";
 
 const commandOptions = {
@@ -90,7 +91,7 @@ export function createBashPackage(
     list: method(z.tuple([]), () => jobs.read(undefined, false)),
     read: method(z.tuple([id]), ([jobId]) => jobs.read([jobId])[0]!),
     wait: method(
-      z.tuple([z.union([id, z.array(id).min(1).max(64)]), waitOptions]),
+      z.tuple([z.union([id, z.array(id).min(1).max(MAX_WAIT_IDS)]), waitOptions]),
       ([selection, options], { signal }) =>
         jobs.waitForFinished(
           Array.isArray(selection) ? selection : [selection],

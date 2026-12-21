@@ -3,7 +3,6 @@ import { Type } from "typebox";
 import { z } from "zod";
 import type { ScopedAgentSupervisor } from "../subagents/agent_supervisor.js";
 import type { SubagentStateSnapshot } from "../subagents/types.js";
-import { truncateForTokens } from "../utils/truncate.js";
 import { parseToolArgs } from "../utils/zod.js";
 import type { ToolActivity } from "./activity.js";
 import { buildToolRunPresentation, TOOL_CARD_MAX_LINE_CHARS } from "./presentation.js";
@@ -17,12 +16,12 @@ import {
 } from "./registry.js";
 import { buildSubagentPresentation, formatSubagentMetadata } from "./subagent_ui.js";
 import { TOOL_NAME_WAIT_FOR_AGENTS } from "./tool_names.js";
+import { MAX_WAIT_IDS } from "./tool_output.js";
 
 const WAIT_FOR_AGENTS_DESCRIPTION = [
   "Use only when completion notifications are off or the user explicitly asks you to wait within this turn.",
   "Wait until at least one of the requested subagents is idle, then return the state of every requested subagent.",
   "When a subagent's latest turn completed, the result also contains that turn's reply.",
-  "response_complete is false when the reply was shortened. Use readResponse(id) from @tau/agents in code for the full reply.",
   "Use read({ agentId: id }) from @tau/transcript to inspect messages and tool results, even after a failed or interrupted turn.",
   "response: none means the completed turn ended without a reply, and response: unavailable gives the reason the reply could not be read.",
 ].join(" ");
@@ -34,20 +33,12 @@ export const WAIT_FOR_AGENTS_TOOL: Tool = {
   description: WAIT_FOR_AGENTS_DESCRIPTION,
   parameters: Type.Object(
     {
-      maxOutputTokens: Type.Optional(
-        Type.Integer({
-          description:
-            "Estimated token budget for response text, split evenly across the requested subagents. Default 8192.",
-          minimum: 1,
-          maximum: 65536,
-        }),
-      ),
       ids: Type.Array(
         Type.String({
           description: WAIT_FOR_AGENTS_IDS_DESCRIPTION,
           pattern: "^[^\\r\\n]+$",
         }),
-        { minItems: 1 },
+        { minItems: 1, maxItems: MAX_WAIT_IDS },
       ),
     },
     { additionalProperties: false },
@@ -56,7 +47,6 @@ export const WAIT_FOR_AGENTS_TOOL: Tool = {
 
 const waitArgsSchema = z
   .object({
-    maxOutputTokens: z.number().int().min(1).max(65536).optional(),
     ids: z
       .array(
         z
@@ -65,7 +55,8 @@ const waitArgsSchema = z
           .min(1, "must not be empty.")
           .refine((id) => !/[\r\n]/.test(id), "must be a single line."),
       )
-      .min(1, "must contain at least one subagent ID."),
+      .min(1, "must contain at least one subagent ID.")
+      .max(MAX_WAIT_IDS),
   })
   .strict();
 
@@ -149,7 +140,6 @@ export function createWaitForAgentsToolDefinition(
           try {
             const agents = await supervisor.waitForAgents(ids, signal);
             const states = agents.map((state) => supervisor.getSnapshot(state.id)!);
-            const outputBudget = Math.floor((parsedArgs.data.maxOutputTokens ?? 8192) / ids.length);
             // One unreadable conversation must not hide the other workers' results.
             const responses = await Promise.all(
               agents.map(async (agent) => {
@@ -181,13 +171,7 @@ export function createWaitForAgentsToolDefinition(
                 } else if (response.text === undefined) {
                   lines.push("response: none");
                 } else {
-                  const output = truncateForTokens(response.text, { maxTokens: outputBudget });
-                  lines.push(
-                    `response_complete: ${!output.truncated}`,
-                    "",
-                    "--- response ---",
-                    output.content || "(none)",
-                  );
+                  lines.push("", "--- response ---", response.text);
                 }
                 return lines.join("\n");
               })

@@ -13,7 +13,7 @@ import { createCodeToolDefinition } from "../dist/core/tools/code.js";
 import { CodeJobRegistry } from "../dist/core/tools/code_jobs.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
 import { SESSION_PROTOCOL_MAX_EXEC_STDIN_BYTES } from "../dist/protocol/session_protocol.js";
-import { codeToolDefaults } from "./helpers/code_mode.js";
+import { codeToolDefaults, toolBody as text } from "./helpers/code_mode.js";
 import { createProtocolImage } from "./helpers/session_protocol_fixtures.js";
 
 function context(overrides = {}) {
@@ -30,12 +30,6 @@ function execute(tool, code, executionContext = context()) {
     { id: "code-call", name: "code", arguments: { code, timeout: 10_000 } },
     executionContext,
   );
-}
-function text(result) {
-  return result.content
-    .filter((part) => part.type === "text")
-    .map((part) => part.text)
-    .join("\n");
 }
 function chatReply() {
   return {

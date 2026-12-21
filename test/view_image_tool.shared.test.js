@@ -44,18 +44,6 @@ async function createHighEntropyPng(path, width, height) {
     .toFile(path);
 }
 
-function getTextBlock(content) {
-  if (!Array.isArray(content)) {
-    throw new Error("expected array tool result content");
-  }
-
-  const block = content.find((entry) => typeof entry !== "string" && entry.type === "text");
-  if (!block || typeof block === "string") {
-    throw new Error("missing text block");
-  }
-  return block.text;
-}
-
 function getImageBlock(content) {
   if (!Array.isArray(content)) {
     throw new Error("expected array tool result content");
@@ -105,7 +93,7 @@ describe("view_image tool", () => {
       }
 
       expect(result.uiEvent.presentation.metadata).toEqual(["image/png", "4096×3072"]);
-      expect(getTextBlock(result.toolResult.content)).toBe(`Successfully viewed ${filePath}.`);
+      expect(result.toolResult.content).toHaveLength(1);
 
       const imageBlock = getImageBlock(result.toolResult.content);
       const outputBuffer = Buffer.from(imageBlock.data, "base64");
@@ -151,7 +139,7 @@ describe("view_image tool", () => {
       ]);
       expect(outputMetadata.width).toBe(1152);
       expect(outputMetadata.height).toBe(1088);
-      expect(getTextBlock(result.toolResult.content)).toBe(`Successfully viewed ${filePath}.`);
+      expect(result.toolResult.content).toHaveLength(1);
     } finally {
       fx.cleanup();
     }

@@ -17,7 +17,7 @@ A tool runs with the permissions of the machine behind it, and nothing limits it
 
 Each call runs a fresh non-interactive login Bash, so `cd`, variables, and aliases do not carry over, but file changes do. Commands have no terminal and no stdin, so anything that prompts fails or hangs until the timeout. Git is set up to never prompt, and output color and pagers are off.
 
-Foreground calls require `timeout` in milliseconds. Long output reaches the model as a preview of its beginning and end, and the full text may be saved to a temporary file. The agent can raise the limit with `maxOutputTokens`, up to 16,384 on its own and up to 65,536 when you ask.
+Foreground calls require `timeout` in milliseconds. Bash and code keep the last 24 MiB of text. The model sees up to 8,192 estimated tokens per command, program or job, or 32,768 with `outputSize: "extended"`. For longer output, Tau shows the beginning and end and tries to save the retained text to a temporary file once execution finishes.
 
 In a local execution environment, commands do not inherit variables whose names end in `_KEY`, `_SECRET`, `_TOKEN`, or `_PASSWORD`, or the name `API_KEY`. This filter works on names only, so do not rely on it to protect secrets.
 
@@ -37,7 +37,7 @@ Jobs suit services and work the agent does not need to wait for. They have no ti
 
 Jobs stop when the session closes or the host shuts down, and they are not recovered after a restart. A process that daemonizes itself or runs in tmux is not stopped. An unknown job ID does not prove that the command stopped.
 
-Each agent can have 64 job records, and each job keeps the last 24 MiB of output.
+Each agent can keep 64 Bash jobs and 64 code jobs. A wait accepts up to 16 IDs.
 
 ## File and image tools
 

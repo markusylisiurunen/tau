@@ -1,7 +1,6 @@
 import {
   buildBashPresentation,
   formatBashUserMessageText,
-  getBashOutputPolicy,
   getBashTerminationNotice,
   prepareBashOutput,
 } from "../tools/bash.js";
@@ -10,6 +9,7 @@ import { TOOL_CARD_MAX_LINE_CHARS, type ToolRunPresentation } from "../tools/pre
 import { TOOL_NAME_BASH } from "../tools/tool_names.js";
 
 const DIRECT_BASH_TIMEOUT_MS = 60_000;
+const DIRECT_BASH_MAX_OUTPUT_TOKENS = 65_536;
 
 export type DirectBashExecutionResult = {
   exitCode: number | null;
@@ -54,7 +54,7 @@ export async function runDirectBashCommand(
   const truncationInfo = await prepareBashOutput(
     output,
     captureTruncated,
-    getBashOutputPolicy({ mode: "user" }),
+    DIRECT_BASH_MAX_OUTPUT_TOKENS,
     options.backend,
   );
   const userMessageText = formatBashUserMessageText({

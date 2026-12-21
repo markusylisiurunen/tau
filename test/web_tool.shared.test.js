@@ -421,6 +421,6 @@ describe("Exa web code-mode tool", () => {
 
     expect(providerSettled).toBe(true);
     expect(client.search.mock.calls[0][2].aborted).toBe(true);
-    expect(getToolText(result)).toBe("Program was cancelled.");
+    expect(result.toolResult.outcome).toBe("cancelled");
   });
 });

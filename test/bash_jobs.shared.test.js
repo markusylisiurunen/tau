@@ -57,7 +57,7 @@ it("rejects timeout options on background jobs before launch", async () => {
       expect(events.at(-1).presentation.details[0].text).toContain("timeout");
     }
     expect(runBash).not.toHaveBeenCalled();
-    expect(jobs.format().text).toBe("No Bash jobs.");
+    expect((await jobs.inspect()).text).toBe("No Bash jobs.");
     const events = [];
     await bash.execute(
       { id: "launch", name: "bash", arguments: { command: "server", background: true } },
@@ -178,18 +178,19 @@ it("requires a wait timeout, validates the cap, and retains a running job on exp
       },
     );
     await vi.advanceTimersByTimeAsync(59999);
-    expect(jobs.format([id]).text).toContain("running");
+    expect((await jobs.inspect([id])).text).toContain("running");
     await vi.advanceTimersByTimeAsync(1);
     const result = await waiting;
     expect(result.outcome).toBe("succeeded");
-    expect(result.content[0].text).toContain("Wait timed out after 60000ms");
+    expect(result.content[0].text).toContain("<tool-info>");
+    expect(events.at(-1).presentation.details[0].text).toBe(`id: ${id}`);
     expect(result.content[0].text).not.toContain("\nready");
     expect(events.at(-1).presentation.metadata).toEqual([
       "60s",
       ...outputMetadata(result.content[0].text),
       "timed out",
     ]);
-    expect(jobs.format([id]).text).toContain("running");
+    expect((await jobs.inspect([id])).text).toContain("running");
   } finally {
     vi.useRealTimers();
     await jobs.dispose();
@@ -216,7 +217,7 @@ it("bounds job records and reports backend cleanup failures", async () => {
       "limit reached",
     );
     await expect(jobs.dispose()).rejects.toThrow("failed to stop Bash jobs");
-    expect(jobs.format().text).toContain("failed to terminate process group");
+    expect((await jobs.inspect()).text).toContain("failed to terminate process group");
     await expect(jobs.start(backend, "closed", "/workspace", context().signal)).rejects.toThrow(
       "closed",
     );
@@ -263,7 +264,7 @@ it("marks model-tail truncation across multiple jobs without counting hidden out
   }
 });
 
-it("attempts one bounded log write on completion and omits the path on failure", async () => {
+it("retries failed log writes and reuses the first successful path", async () => {
   const jobs = new BashJobRegistry();
   let emit;
   const backend = {
@@ -284,7 +285,7 @@ it("attempts one bounded log write on completion and omits the path on failure",
   try {
     const id = await jobs.start(backend, "server", "/workspace", context().signal);
     emit(`oldest${"é".repeat(13 * 1024 * 1024)}\u001b[31mlatest\u001b[0m`);
-    const first = await jobs.inspect([id], true, 100);
+    const first = await jobs.inspect([id]);
     const retained = jobs.read([id])[0].output;
     expect(Buffer.byteLength(retained)).toBeLessThanOrEqual(24 * 1024 * 1024);
     expect(Buffer.byteLength(retained)).toBeGreaterThan(23 * 1024 * 1024);
@@ -297,15 +298,73 @@ it("attempts one bounded log write on completion and omits the path on failure",
     emit("next");
     await jobs.stopJob(id);
     const completed = await jobs.inspect([id]);
-    expect(await jobs.inspect([id, id])).toEqual(completed);
     expect(completed.text).not.toContain("/remote/output.txt");
     expect(backend.writeFile).toHaveBeenCalledExactlyOnceWith(
       "/remote/output.txt",
       jobs.read([id])[0].output,
     );
-    await jobs.inspect([id]);
-    expect(backend.writeFile).toHaveBeenCalledTimes(1);
+    backend.writeFile.mockResolvedValue({ path: "/remote/output.txt" });
+    const retried = await jobs.inspect([id, id]);
+    expect(retried.text).toContain("/remote/output.txt");
+    expect(await jobs.inspect([id])).toEqual(retried);
+    expect(backend.writeFile).toHaveBeenCalledTimes(2);
   } finally {
+    await jobs.dispose();
+  }
+});
+
+it("snapshots running jobs before writing logs and cancels only the interrupted reader", async () => {
+  const jobs = new BashJobRegistry();
+  const finish = Promise.withResolvers();
+  const writing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const backend = {
+    async runBash(command, options) {
+      options.onStarted();
+      if (command === "later") {
+        options.onOutput(Buffer.from("initial"));
+        await finish.promise;
+        options.onOutput(Buffer.from("final"));
+      } else options.onOutput(Buffer.from("x".repeat(60_000)));
+      return { exitCode: 0, aborted: false, closeSignal: null, truncated: false };
+    },
+    runNodeScript: vi.fn(async () => ({ exitCode: 0, stdout: "/remote/log" })),
+    async writeFile(path) {
+      writing.resolve();
+      await release.promise;
+      return { path };
+    },
+  };
+  try {
+    const [first, second, later] = await Promise.all(
+      ["one", "two", "later"].map((command) =>
+        jobs.start(backend, command, "/workspace", context().signal),
+      ),
+    );
+    const controller = new AbortController();
+    const wait = createJobToolDefinitions(jobs, "bash").find(
+      (tool) => tool.schema.name === "wait_for_bash_jobs",
+    );
+    const interrupted = wait.execute(
+      { arguments: { ids: [first, second], timeout: 5000 } },
+      context(controller.signal),
+    );
+    await writing.promise;
+    const other = jobs.inspect([first, later]);
+    controller.abort();
+    expect((await interrupted).outcome).toBe("cancelled");
+    finish.resolve();
+    await jobs.waitForIdle();
+    release.resolve();
+    const snapshot = await other;
+    expect(snapshot.text).toContain("/remote/log");
+    expect(snapshot.text).toContain("status: running");
+    expect(snapshot.text).toContain("initial");
+    expect(snapshot.text).not.toContain("final");
+    expect(backend.runNodeScript).toHaveBeenCalledOnce();
+  } finally {
+    finish.resolve();
+    release.resolve();
     await jobs.dispose();
   }
 });

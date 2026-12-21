@@ -1,12 +1,7 @@
 import type { Tool } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { z } from "zod";
-import {
-  CODE_MODE_MAX_OUTPUT_TOKENS_DESCRIPTION,
-  describeTauCodeModePackages,
-  TAU_CODE_MODE_DEFAULT_MAX_OUTPUT_TOKENS,
-  TAU_CODE_MODE_MAX_OUTPUT_TOKENS,
-} from "../../code_mode/runtime.js";
+import { describeTauCodeModePackages } from "../../code_mode/runtime.js";
 import type { AgentCapabilities } from "../agent/capabilities.js";
 import type { NotificationInbox } from "../agent/notification_inbox.js";
 import {
@@ -43,6 +38,7 @@ import type { ToolExecutionBackend } from "./execution_backend.js";
 import { buildToolRunPresentation } from "./presentation.js";
 import { type AgentTool, createTextToolOutcome, executeTool } from "./registry.js";
 import { TOOL_NAME_CODE } from "./tool_names.js";
+import { outputSizeParameter, outputSizeSchema } from "./tool_output.js";
 
 const CODE_MAX_TIMEOUT_MS = 60 * 60 * 1000;
 const CODE_MAX_INPUT_BYTES = 16 * 1024;
@@ -51,7 +47,7 @@ const commonArgs = {
   background: z.boolean().optional(),
   notifyOnCompletion: z.boolean().optional(),
   timeout: z.number().int().positive().max(CODE_MAX_TIMEOUT_MS).optional(),
-  maxOutputTokens: z.number().int().min(1).max(TAU_CODE_MODE_MAX_OUTPUT_TOKENS).optional(),
+  outputSize: outputSizeSchema,
 };
 const argsSchema = z
   .union([
@@ -70,11 +66,11 @@ const argsSchema = z
         code: "custom",
         message: "notifyOnCompletion requires background: true.",
       });
-    if (args.background && ("timeout" in args || "maxOutputTokens" in args))
+    if (args.background && ("timeout" in args || "outputSize" in args))
       context.addIssue({
         code: "custom",
         message:
-          "Background programs do not accept timeout or maxOutputTokens. Set output budgets when inspecting jobs.",
+          "Background programs do not accept timeout or outputSize. Set output budgets when inspecting jobs.",
       });
     if (
       args.input !== undefined &&
@@ -169,13 +165,7 @@ export function createCodeTool(options: {
             maximum: CODE_MAX_TIMEOUT_MS,
           }),
         ),
-        maxOutputTokens: Type.Optional(
-          Type.Integer({
-            description: `${CODE_MODE_MAX_OUTPUT_TOKENS_DESCRIPTION} Cannot be combined with background: true.`,
-            minimum: 1,
-            maximum: TAU_CODE_MODE_MAX_OUTPUT_TOKENS,
-          }),
-        ),
+        outputSize: outputSizeParameter("Foreground programs only."),
         file: Type.Optional(
           Type.String({
             description:
@@ -191,7 +181,7 @@ export function createCodeTool(options: {
         background: Type.Optional(
           Type.Boolean({
             description:
-              "Run as a background job and return its ID immediately. Use it when you can make progress while it runs, to keep a service running, or to resume on a notification. The job has no overall deadline and keeps running across turns and interruptions, but is lost when the session restarts. Read, wait for, or stop it with the code job tools, and set the output budget there. Cannot be combined with timeout or maxOutputTokens.",
+              "Run as a background job and return its ID immediately. Use it when you can make progress while it runs, to keep a service running, or to resume on a notification. The job has no overall deadline and keeps running across turns and interruptions, but is lost when the session restarts. Read, wait for, or stop it with the code job tools, and set the output budget there. Cannot be combined with timeout or outputSize.",
           }),
         ),
         notifyOnCompletion: Type.Optional(
@@ -280,10 +270,8 @@ export function createCodeTool(options: {
                 ? (id, status) => inbox.add(`code job ${id} ${status}`)
                 : undefined,
           });
-          const next = args.notifyOnCompletion
-            ? "Tau will notify you on success or failure. End your turn when only dependent work remains."
-            : "Use read_code_job to check progress or wait_for_code_jobs to wait for completion.";
-          const text = `Started background code job ${jobId} from ${JSON.stringify(source)} in ${JSON.stringify(options.cwd)}. ${next}`;
+          const next = args.notifyOnCompletion ? " Tau will notify you when it finishes." : "";
+          const text = `Started code job ${jobId} from ${JSON.stringify(source)} in ${JSON.stringify(options.cwd)}.${next}`;
           return executeTool(context, () => ({
             ...createTextToolOutcome(text, "succeeded"),
             uiEvent: {
@@ -314,10 +302,9 @@ export function createCodeTool(options: {
             const runtime = await runCodeProgram(options.backend, run, {
               signal: context.signal,
               timeoutMs,
-              maxOutputTokens: args.maxOutputTokens ?? TAU_CODE_MODE_DEFAULT_MAX_OUTPUT_TOKENS,
-              persistTruncatedOutput: true,
+              outputSize: args.outputSize,
             });
-            return presentCodeProgramResult(call, subject, timeoutMs, runtime);
+            return presentCodeProgramResult(call, subject, runtime);
           } catch (error) {
             const reason = `Could not execute program: ${error instanceof Error ? error.message : String(error)}`;
             return presentCodeProgramBlocked(call, subject, reason, "failed");

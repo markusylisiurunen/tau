@@ -212,7 +212,7 @@ function tokenCountFromBytes(bytesTruncated: number): number {
 export function truncateForTokens(
   content: string,
   options: { maxTokens: number; strategy?: TokenTruncationStrategy },
-): TruncationResult {
+): TruncationResult & { cut?: { start: number; end: number; marker: string } } {
   if (!content) {
     return {
       content: "",
@@ -228,7 +228,8 @@ export function truncateForTokens(
   }
 
   const totalBytes = Buffer.byteLength(content, "utf-8");
-  const totalLines = content.split("\n").length;
+  let totalLines = 1;
+  for (let i = content.indexOf("\n"); i !== -1; i = content.indexOf("\n", i + 1)) totalLines++;
   const maxBytes = tokensToBytes(options.maxTokens);
 
   if (totalBytes <= maxBytes) {
@@ -246,28 +247,17 @@ export function truncateForTokens(
   }
 
   const strategy = options.strategy ?? "middle";
-  let outputContent = "";
-  let keptBytes = 0;
-
-  if (strategy === "head") {
-    const head = truncateToBytesFromStart(content, maxBytes);
-    keptBytes = Buffer.byteLength(head, "utf-8");
-    outputContent = `${head}…${tokenCountFromBytes(totalBytes - keptBytes)} tokens truncated…`;
-  } else if (strategy === "tail") {
-    const tail = truncateToBytesFromEnd(content, maxBytes);
-    keptBytes = Buffer.byteLength(tail, "utf-8");
-    outputContent = `…${tokenCountFromBytes(totalBytes - keptBytes)} tokens truncated…${tail}`;
-  } else {
-    const headBytes = Math.floor(maxBytes / 2);
-    const tailBytes = maxBytes - headBytes;
-    const head = truncateToBytesFromStart(content, headBytes);
-    const tail = truncateToBytesFromEnd(content, tailBytes);
-    keptBytes = Buffer.byteLength(head, "utf-8") + Buffer.byteLength(tail, "utf-8");
-    outputContent = `${head}…${tokenCountFromBytes(totalBytes - keptBytes)} tokens truncated…${tail}`;
-  }
+  const headBytes =
+    strategy === "head" ? maxBytes : strategy === "tail" ? 0 : Math.floor(maxBytes / 2);
+  const head = headBytes ? truncateToBytesFromStart(content, headBytes) : "";
+  const tail = headBytes < maxBytes ? truncateToBytesFromEnd(content, maxBytes - headBytes) : "";
+  const keptBytes = Buffer.byteLength(head) + Buffer.byteLength(tail);
+  const marker = `…${tokenCountFromBytes(totalBytes - keptBytes)} tokens truncated…`;
+  const outputContent = `${head}${marker}${tail}`;
 
   return {
     content: outputContent,
+    cut: { start: head.length, end: content.length - tail.length, marker },
     truncated: true,
     truncatedBy: "bytes",
     totalLines,

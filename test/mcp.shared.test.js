@@ -449,9 +449,9 @@ describe("MCP code-mode tool", () => {
       );
       expect(result.outcome).toBe("succeeded");
       expect(result.content).toEqual([
-        { type: "text", text: "1" },
+        { type: "text", text: expect.stringMatching(/\n1\n$/) },
         createProtocolImage(),
-        { type: "text", text: "2" },
+        { type: "text", text: "2\n" },
       ]);
       expect(JSON.stringify(result.activities)).not.toContain(createProtocolImage().data);
       expect(executionBackend.writeFile).not.toHaveBeenCalled();

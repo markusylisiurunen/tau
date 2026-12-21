@@ -1,7 +1,7 @@
 import { finished } from "node:stream/promises";
 import { StringDecoder } from "node:string_decoder";
 import { Worker } from "node:worker_threads";
-import { DEFAULT_COMMAND_CAPTURE_BYTES } from "./execution_backend.js";
+import { MAX_COMMAND_CAPTURE_BYTES } from "./execution_backend.js";
 
 export const CODE_MODE_MAX_BRIDGE_REQUESTS = 4096;
 export const CODE_MODE_MAX_CONCURRENT_BRIDGE_REQUESTS = 32;
@@ -66,7 +66,7 @@ export function executeCodeModeWorker(
     const worker = new Worker(options.sandboxRunnerUrl, {
       workerData: {
         ...options.workerData,
-        maxCaptureBytes: DEFAULT_COMMAND_CAPTURE_BYTES,
+        maxCaptureBytes: MAX_COMMAND_CAPTURE_BYTES,
         maxBridgeRequests: CODE_MODE_MAX_BRIDGE_REQUESTS,
         maxConcurrentBridgeRequests: CODE_MODE_MAX_CONCURRENT_BRIDGE_REQUESTS,
         maxBridgePayloadBytes: CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES,
@@ -101,7 +101,7 @@ export function executeCodeModeWorker(
     // Program output and anything the runtime itself writes form one ordered stream.
     const appendOutput = (text: string, bytes: number): void => {
       capturedBytes += bytes;
-      if (capturedBytes > DEFAULT_COMMAND_CAPTURE_BYTES) truncated = true;
+      if (capturedBytes > MAX_COMMAND_CAPTURE_BYTES) truncated = true;
       if (text) options.onOutput(text, truncated);
     };
     const settleRequests = async (): Promise<void> => {
@@ -159,7 +159,7 @@ export function executeCodeModeWorker(
           typeof entry.bytes !== "number" ||
           !Number.isSafeInteger(entry.bytes) ||
           entry.bytes < Buffer.byteLength(entry.text) ||
-          Buffer.byteLength(entry.text) > DEFAULT_COMMAND_CAPTURE_BYTES
+          Buffer.byteLength(entry.text) > MAX_COMMAND_CAPTURE_BYTES
         ) {
           failWorker(new Error("code-mode sandbox sent invalid console output"));
           return;

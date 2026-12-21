@@ -9,7 +9,7 @@ import { BashJobRegistry } from "../dist/core/tools/bash_jobs.js";
 import { createCodeToolDefinition } from "../dist/core/tools/code.js";
 import { CodeJobRegistry } from "../dist/core/tools/code_jobs.js";
 import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_backend.js";
-import { codeToolDefaults } from "./helpers/code_mode.js";
+import { codeToolDefaults, toolBody as text } from "./helpers/code_mode.js";
 
 const signal = () => new AbortController().signal;
 const context = (value = signal()) => ({
@@ -18,11 +18,6 @@ const context = (value = signal()) => ({
   agentId: "agent",
   turnId: "turn",
 });
-const text = (result) =>
-  result.content
-    .filter((part) => part.type === "text")
-    .map((part) => part.text)
-    .join("\n");
 const startJob = (jobs, { backend, source, api = { unused: () => null }, code, onCompletion }) =>
   jobs.start({
     source,
@@ -80,7 +75,7 @@ it("loads saved JavaScript once through the backend and exposes JSON input witho
       { file: "script.ts", timeout: 10_000 },
       { code: "1", timeout: 5, notifyOnCompletion: true },
       { code: "1", background: true, timeout: 5 },
-      { code: "1", background: true, maxOutputTokens: 5 },
+      { code: "1", background: true, outputSize: "extended" },
       { code: "1", timeout: 10_000, input: "x".repeat(16 * 1024) },
     ]) {
       expect((await call(tool, args)).outcome).toBe("blocked");
@@ -232,8 +227,8 @@ it("keeps live output and package call ownership after launch, and cancels waits
     expect(await jobs.waitJobs([id], 1, signal())).toBe(false);
     const stopped = await jobs.inspect([id]);
     expect(stopped.text).toContain("status: stopped");
-    const path = stopped.text.match(/^text_log: (.+)$/m)[1];
-    expect(await readFile(path, "utf8")).toContain("progress");
+    expect(stopped.text).toContain("progress");
+    expect(stopped.text).not.toContain("text_log:");
     expect(stopped.text).not.toContain("unexpected");
     const metadata = await jobs.inspect([id], false);
     expect(metadata.text).not.toContain("progress");
@@ -245,7 +240,7 @@ it("keeps live output and package call ownership after launch, and cancels waits
   }
 });
 
-it("retains ordered images, failure output and a log independent of the shared response budget", async () => {
+it("applies the full preview budget to each job and retains images and failure output", async () => {
   const jobs = new CodeJobRegistry();
   const backend = createLocalToolExecutionBackend();
   const image = {
@@ -269,9 +264,9 @@ it("retains ordered images, failure output and a log independent of the shared r
     await jobs.waitForIdle();
     const tools = createJobToolDefinitions(jobs, "code");
     const wait = tools.find((tool) => tool.schema.name === "wait_for_code_jobs");
-    const result = await call(wait, { ids, timeout: 5000, maxOutputTokens: 1000 });
+    const result = await call(wait, { ids, timeout: 5000, outputSize: "standard" });
     expect(result.outcome).toBe("succeeded");
-    expect(text(result).length).toBeLessThan(10000);
+    expect(text(result).match(/x/g).length).toBeGreaterThan(96000);
     expect(result.content.filter((part) => part.type === "image")).toHaveLength(2);
     expect(text(result)).toContain("diagnostic");
     expect(text(result)).toContain("start ");
@@ -279,24 +274,22 @@ it("retains ordered images, failure output and a log independent of the shared r
       result.content.find((part) => part.type === "text" && part.text.includes("start ")),
     ).toBeDefined();
     expect(text(result)).toContain("output: truncated");
-    for (const match of text(result).matchAll(/^text_log: (.+)$/gm)) {
+    for (const match of text(result).matchAll(/^text_log: (.+) \(/gm)) {
       const log = await readFile(match[1], "utf8");
       expect(log).toContain("start ");
       expect(log).toContain("diagnostic");
       expect(log.length).toBeGreaterThan(100000);
     }
-    const full = await jobs.inspect([ids[0]], true, 65536);
-    expect(full.content.map((part) => part.type)).toEqual(["text", "text", "image", "text"]);
-    expect(full.content[1].text).toContain("start ");
-    expect(full.content[3].text).toContain("end");
+    const full = await jobs.inspect([ids[0]], true, "extended");
+    expect(full.content.map((part) => part.type)).toEqual(["text", "image", "text"]);
+    expect(full.content[0].text).toContain("start ");
+    expect(full.content[2].text).toContain("end");
     const hidden = await call(wait, { ids, timeout: 5000, includeOutput: false });
     expect(text(hidden)).toContain("status: failed");
     expect(text(hidden)).not.toContain("diagnostic");
     expect(hidden.content.every((part) => part.type === "text")).toBe(true);
     expect((await call(wait, { ids: ["unknown"], timeout: 5000 })).outcome).toBe("failed");
-    expect((await call(wait, { ids, timeout: 5000, maxOutputTokens: 65537 })).outcome).toBe(
-      "blocked",
-    );
+    expect((await call(wait, { ids, timeout: 5000, outputSize: "bad" })).outcome).toBe("blocked");
   } finally {
     await jobs.dispose();
   }
@@ -309,14 +302,14 @@ it("bounds capture independently of inspection budgets and reports lost text", a
     backend,
     source: "inline code",
     api: { unused: () => null },
-    code: 'import { printText } from "@tau/core"; printText("oldest" + "x".repeat(2 * 1024 * 1024) + "latest");',
+    code: 'import { printText } from "@tau/core"; printText("oldest" + "x".repeat(25 * 1024 * 1024) + "latest");',
   });
   try {
     await jobs.waitForIdle();
-    const output = await jobs.inspect([id], true, 65536);
+    const output = await jobs.inspect([id], true, "extended");
     expect(output.text).toContain("capture: truncated");
-    const log = await readFile(output.text.match(/^text_log: (.+)$/m)[1], "utf8");
-    expect(Buffer.byteLength(log)).toBeLessThanOrEqual(1024 * 1024);
+    const log = await readFile(output.text.match(/^text_log: (.+) \(/m)[1], "utf8");
+    expect(Buffer.byteLength(log)).toBe(24 * 1024 * 1024);
     expect(log).not.toContain("oldest");
     expect(log).toContain("latest");
   } finally {
@@ -400,54 +393,26 @@ it("bounds serialized UTF-8 input before reading a source file or starting a job
   }
 });
 
-it("exposes final diagnostics before completion logging finishes", async () => {
+it("shares a finished job log across concurrent reads only when its output is shortened", async () => {
   const jobs = new CodeJobRegistry();
-  const paused = Promise.withResolvers();
-  const resume = Promise.withResolvers();
-  const writing = Promise.withResolvers();
-  const finishWrite = Promise.withResolvers();
   const backend = {
     runNodeScript: vi.fn(async () => ({ exitCode: 0, stdout: "/remote/output.txt" })),
-    writeFile: vi.fn(async (path) => {
-      writing.resolve();
-      await finishWrite.promise;
-      return { path };
-    }),
+    writeFile: vi.fn(async (path) => ({ path })),
   };
   const id = startJob(jobs, {
     backend,
     source: "workflow.js",
-    api: {
-      pause: async () => {
-        paused.resolve();
-        await resume.promise;
-        return null;
-      },
-    },
-    code: `import { printText } from "@tau/core"; import { pause } from "test"; printText("START"); await pause(); throw new Error("FINAL DIAGNOSTIC");`,
+    code: `import { printText } from "@tau/core"; printText("x".repeat(60000));`,
   });
   try {
-    await paused.promise;
-    const running = await jobs.inspect([id]);
-    expect(running.text).toContain("START");
-    expect(running.text).not.toContain("text_log:");
-    expect(backend.writeFile).not.toHaveBeenCalled();
-    resume.resolve();
-    await writing.promise;
-    await vi.waitFor(async () => {
-      expect((await jobs.inspect([id], false)).text).toContain("status: failed");
-    });
-    const result = await jobs.inspect([id]);
-    expect(result.text).not.toContain("text_log:");
-    finishWrite.resolve();
     await jobs.waitForIdle();
-    expect((await jobs.inspect([id])).text).toContain("/remote/output.txt");
+    await jobs.inspect([id], false);
+    await jobs.inspect([id], true, "extended");
+    expect(backend.writeFile).not.toHaveBeenCalled();
+    const results = await Promise.all([jobs.inspect([id]), jobs.inspect([id])]);
+    for (const result of results) expect(result.text).toContain("/remote/output.txt");
     expect(backend.writeFile).toHaveBeenCalledTimes(1);
-    expect(result.text).toContain("status: failed");
-    expect(result.text).toContain("FINAL DIAGNOSTIC");
   } finally {
-    resume.resolve();
-    finishWrite.resolve();
     await jobs.dispose();
   }
 });

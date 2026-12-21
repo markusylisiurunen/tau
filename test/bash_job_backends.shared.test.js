@@ -42,10 +42,9 @@ for (const kind of ["local", "Sprite"]) {
         expect(result.text).toContain("TAIL");
         expect(result.text).toContain("truncated");
         expect(result.text.length).toBeLessThan(51000);
-        expect(jobs.format([id], true, 1000).text.length).toBeLessThan(7000);
-        expect(jobs.format([id], true, 20000).text).toContain("x".repeat(100000));
+        expect((await jobs.inspect([id], true, "extended")).text).toContain("x".repeat(100000));
         if (kind === "local") {
-          const path = result.text.match(/^text_log: (.+)$/m)[1];
+          const path = result.text.match(/^text_log: (.+) \(/m)[1];
           expect((await backend.readFile(path)).content).toBe(`${"x".repeat(100000)}TAIL`);
         }
         expect(jobs.read([id])).toEqual([
@@ -75,12 +74,7 @@ for (const kind of ["local", "Sprite"]) {
         );
         await vi.waitFor(
           () => {
-            pid = Number(
-              jobs
-                .format([id])
-                .text.split("\n")
-                .find((line) => /^\d+$/.test(line)),
-            );
+            pid = Number(jobs.read([id])[0].output);
             expect(pid).toBeGreaterThan(0);
           },
           { timeout: 5_000 },

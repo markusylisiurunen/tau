@@ -65,7 +65,7 @@ describe("custom personas", () => {
       true,
     ],
     ["autoCompactThresholdTokens: 49999", false],
-    ["subagentAutoCompactThresholdTokens: {claude-code/claude-opus-5-5: 60000}", false],
+    ["subagentAutoCompactThresholdTokens: {claude-code/claude-opus-5-6: 60000}", false],
   ])("validates persona compaction policy %s", async (fields, valid) => {
     const fx = setupFixture();
     try {
@@ -137,8 +137,8 @@ describe("custom personas", () => {
           "gpt-6.2-sol",
           "gpt-6.1-terra",
           "gpt-6-luna",
-          "claude-opus-5-5",
-          "claude-sonnet-5-5",
+          "claude-opus-5-6",
+          "claude-sonnet-5-6",
         ].includes(modelId)
           ? undefined
           : resolveModel(provider, modelId);
@@ -152,10 +152,10 @@ describe("custom personas", () => {
         },
       );
       expect(errors).toEqual([]);
-      expect(personas.find((persona) => persona.id === "opus-5.5-chat")).toBeUndefined();
-      expect(personas.find((persona) => persona.id === "opus-5.5-coder")).toBeUndefined();
-      expect(personas.find((persona) => persona.id === "sonnet-5.5-chat")).toBeUndefined();
-      expect(personas.find((persona) => persona.id === "sonnet-5.5-coder")).toBeUndefined();
+      expect(personas.find((persona) => persona.id === "opus-5.6-chat")).toBeUndefined();
+      expect(personas.find((persona) => persona.id === "opus-5.6-coder")).toBeUndefined();
+      expect(personas.find((persona) => persona.id === "sonnet-5.6-chat")).toBeUndefined();
+      expect(personas.find((persona) => persona.id === "sonnet-5.6-coder")).toBeUndefined();
       expect(personas.find((persona) => persona.id === "gpt-6.3-astra-chat")).toBeUndefined();
       expect(
         personas.some((persona) => /^gpt-(6\.2-sol|6\.1-terra|6-luna)-/.test(persona.id)),

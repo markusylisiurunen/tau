@@ -120,13 +120,13 @@ export const openRouterModels: Record<Operation, OpenRouterModel[]> = {
       role: "Difficult coding, engineering, and technical analysis.",
     },
     {
-      id: "anthropic/claude-sonnet-5.5",
+      id: "anthropic/claude-sonnet-5.6",
       inputs: ["text", "image"],
       reasoning: ["low", "medium", "high", "xhigh", "max"],
       role: "Writing, coding, and general-purpose reasoning.",
     },
     {
-      id: "anthropic/claude-opus-5.5",
+      id: "anthropic/claude-opus-5.6",
       inputs: ["text", "image"],
       reasoning: ["low", "medium", "high", "xhigh", "max"],
       role: "Premium generalist for writing, synthesis, and difficult second opinions.",

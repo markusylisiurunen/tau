@@ -13,7 +13,7 @@ The search ignores repository boundaries, so `/srv/.tau/config.json` applies to 
 
 ```ts
 type Config = {
-  defaultPersona?: string; // "id" or "id:reasoning", default "sonnet-5.5-coder"
+  defaultPersona?: string; // "id" or "id:reasoning", default "sonnet-5.6-coder"
   defaultTheme?: string; // built-in theme ID, default "gold"
   apiKeys?: Record<string, string>; // global only, keyed by provider
   subagents?: { launchModels?: string[] }; // "<provider>/<model>:<effort>"

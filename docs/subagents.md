@@ -79,8 +79,8 @@ The `claude-code` provider runs a Claude Code worker on your Claude subscription
 {
   "subagents": {
     "launchModels": [
-      "claude-code/claude-opus-5-5:medium",
-      "claude-code/claude-sonnet-5-5:medium",
+      "claude-code/claude-opus-5-6:medium",
+      "claude-code/claude-sonnet-5-6:medium",
       "claude-code/claude-haiku-5-5:low"
     ]
   }

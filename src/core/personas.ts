@@ -271,26 +271,26 @@ const PERSONA_SPECS: PersonaSpec[] = [
     settings: { reasoning: "medium", serviceTier: "priority" },
   },
   {
-    id: "opus-5.5",
-    description: "Claude Opus 5.5",
+    id: "opus-5.6",
+    description: "Claude Opus 5.6",
     provider: "anthropic",
-    modelId: "claude-opus-5-5",
+    modelId: "claude-opus-5-6",
     catalogOnly: true,
     allowedReasoningLevels: ["low", "medium", "high", "xhigh", "max"],
     settings: { reasoning: "medium" },
   },
   {
-    id: "sonnet-5.5",
-    description: "Claude Sonnet 5.5",
+    id: "sonnet-5.6",
+    description: "Claude Sonnet 5.6",
     provider: "anthropic",
-    modelId: "claude-sonnet-5-5",
+    modelId: "claude-sonnet-5-6",
     catalogOnly: true,
     allowedReasoningLevels: ["low", "medium", "high", "xhigh", "max"],
     settings: { reasoning: "medium" },
   },
 ];
 
-export const DEFAULT_BUILTIN_PERSONA_ID = "sonnet-5.5-coder";
+export const DEFAULT_BUILTIN_PERSONA_ID = "sonnet-5.6-coder";
 
 type Variant = "chat" | "coder";
 

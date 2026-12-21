@@ -1,8 +1,8 @@
 export const CLAUDE_CODE_PROVIDER = "claude-code";
 
 export const CLAUDE_CODE_MODEL_IDS = [
-  "claude-opus-5-5",
-  "claude-sonnet-5-5",
+  "claude-opus-5-6",
+  "claude-sonnet-5-6",
   "claude-haiku-5-5",
 ] as const;
 export type ClaudeCodeModel = {
@@ -18,7 +18,7 @@ export function resolveClaudeCodeModel(id: string): ClaudeCodeModel | undefined 
 }
 
 export const OPUS_PRESETS = (["low", "medium", "high"] as const).map((effort) => ({
-  id: `claude-code-opus-5.5-${effort}`,
+  id: `claude-code-opus-5.6-${effort}`,
   effort,
-  launchModel: `claude-code/claude-opus-5-5:${effort}`,
+  launchModel: `claude-code/claude-opus-5-6:${effort}`,
 }));

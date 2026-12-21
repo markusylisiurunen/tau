@@ -1,8 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { loadModelResolver, resolveModel } from "../dist/core/models/catalog.js";
-import { createBuiltinPersonas } from "../dist/core/personas.js";
+import { createBuiltinPersonas, DEFAULT_BUILTIN_PERSONA_ID } from "../dist/core/personas.js";
 
 describe("model catalog", () => {
+  it("resolves the default persona to Sonnet from the remote catalog", () => {
+    const provider = "anthropic";
+    const sonnet = { ...resolveModel(provider, "claude-haiku-5-5"), id: "claude-sonnet-5-6" };
+    const resolver = loadModelResolver({ remoteCatalog: new Map([[provider, [sonnet]]]) });
+    const personas = createBuiltinPersonas(resolver.resolveConfiguredModel);
+    expect(personas.find((p) => p.id === DEFAULT_BUILTIN_PERSONA_ID)?.model).toEqual(sonnet);
+  });
+
   it("builds Codex personas from the remote catalog", () => {
     const provider = "openai-codex";
     const template = resolveModel(provider, "gpt-6-luna");

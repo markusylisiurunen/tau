@@ -89,6 +89,10 @@ describe("runtime config snapshot", () => {
       const prompt = join(prompts, "review.md");
       const skills = join(cwd, ".tau", "skills");
       await mkdir(prompts, { recursive: true });
+      await writeFile(
+        join(cwd, ".tau", "config.json"),
+        JSON.stringify({ defaultPersona: "gpt-6-luna-coder" }),
+      );
       await symlink("missing", prompt);
       await symlink(skills, skills);
 

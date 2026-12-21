@@ -1,8 +1,8 @@
 # Personas
 
-A persona defines how the agent works: model, base system prompt, and default reasoning. Every persona has the same [tools](tools.md). Tau ships chat and coder personas for its supported models: chat personas are general assistants for any kind of task, and coder personas are for software development. `tau --help` lists what is available. GPT models have variants for the API and for a ChatGPT subscription. A built-in persona appears only when its model is in the catalog. The default is `sonnet-5.5-coder`.
+A persona defines how the agent works: model, base system prompt, and default reasoning. Every persona has the same [tools](tools.md). Tau ships chat and coder personas for its supported models: chat personas are general assistants for any kind of task, and coder personas are for software development. `tau --help` lists what is available. GPT models have variants for the API and for a ChatGPT subscription. A built-in persona appears only when its model is in the catalog. The default is `sonnet-5.6-coder`.
 
-The `claude-code-opus-5.5-{low,medium,high}` and `antigravity-gemini-4-neon-{low,medium,high}` personas let you talk with Claude Code Opus 5.5 or Antigravity Gemini 4 Neon at that reasoning effort. GPT-6.1 Terra, at medium effort, relays your messages to one conversation and shows you only the worker's final reply to each turn. To use one, set up [Claude Code](subagents.md#claude-code-subagents) or [Antigravity](subagents.md#antigravity-subagents) and allow the matching launch model (`claude-code/claude-opus-5-5:<effort>` or `antigravity/gemini-4-neon:<effort>`). You can send more messages while the worker runs, except in sessions without completion notifications, such as `tau run`, where the relay waits for each reply.
+The `claude-code-opus-5.6-{low,medium,high}` and `antigravity-gemini-4-neon-{low,medium,high}` personas let you talk with Claude Code Opus 5.6 or Antigravity Gemini 4 Neon at that reasoning effort. GPT-6.1 Terra, at medium effort, relays your messages to one conversation and shows you only the worker's final reply to each turn. To use one, set up [Claude Code](subagents.md#claude-code-subagents) or [Antigravity](subagents.md#antigravity-subagents) and allow the matching launch model (`claude-code/claude-opus-5-6:<effort>` or `antigravity/gemini-4-neon:<effort>`). You can send more messages while the worker runs, except in sessions without completion notifications, such as `tau run`, where the relay waits for each reply.
 
 ## Writing a persona
 
@@ -14,7 +14,7 @@ id: release-coder
 label: release coder
 description: Prepares and verifies repository releases.
 provider: anthropic
-model: claude-opus-5-5
+model: claude-opus-5-6
 reasoning: high
 ---
 

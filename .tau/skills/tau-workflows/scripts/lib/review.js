@@ -9,17 +9,17 @@ import { bash, ensure, object, tokens } from "./workflow.js";
 export const MODELS = {
   classifier: "openai-codex/gpt-6.1-terra:medium",
   codeReview: "openai-codex/gpt-6.3-astra:medium",
-  codeReviewPeer: "claude-code/claude-opus-5-5:medium",
+  codeReviewPeer: "claude-code/claude-opus-5-6:medium",
   focusedReview: "openai-codex/gpt-6.1-terra:medium",
-  designReview: "claude-code/claude-opus-5-5:medium",
+  designReview: "claude-code/claude-opus-5-6:medium",
   designReviewPeer: "openai-codex/gpt-6.3-astra:medium",
   chooseFindings: "openai-codex/gpt-6.3-astra:medium",
   gather: "openai-codex/gpt-6.2-sol:medium",
   implement: "openai-codex/gpt-6.3-astra:medium",
   find: "openai-codex/gpt-6.1-terra:medium",
-  prune: "claude-code/claude-opus-5-5:medium",
-  write: "claude-code/claude-opus-5-5:medium",
-  readText: "claude-code/claude-opus-5-5:low",
+  prune: "claude-code/claude-opus-5-6:medium",
+  write: "claude-code/claude-opus-5-6:medium",
+  readText: "claude-code/claude-opus-5-6:low",
   explain: "openai-codex/gpt-6.3-astra:medium",
 };
 

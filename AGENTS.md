@@ -268,11 +268,11 @@ For Claude subagents, prefer the Claude Code models, which use subscription limi
 - Neon: `google/gemini-4-neon`; allowed efforts: low, medium, high; default: `medium`.
 - Antigravity Neon: `antigravity/gemini-4-neon`; allowed efforts: low, medium, high; default: `medium`.
 - Carbon: `google/gemini-4-carbon`; allowed efforts: low, medium, high; default: `medium`.
-- Sonnet: `anthropic/claude-sonnet-5-5`; allowed efforts: low, medium, high; default: `medium`.
-- Claude Code Sonnet: `claude-code/claude-sonnet-5-5`; allowed efforts: low, medium, high; default: `medium`.
-- Claude Code Opus: `claude-code/claude-opus-5-5`; allowed efforts: low, medium, high; default: `medium`.
+- Sonnet: `anthropic/claude-sonnet-5-6`; allowed efforts: low, medium, high; default: `medium`.
+- Claude Code Sonnet: `claude-code/claude-sonnet-5-6`; allowed efforts: low, medium, high; default: `medium`.
+- Claude Code Opus: `claude-code/claude-opus-5-6`; allowed efforts: low, medium, high; default: `medium`.
 - Claude Code Haiku: `claude-code/claude-haiku-5-5`; allowed efforts: low, medium, high; default: `medium`.
-- Opus: `anthropic/claude-opus-5-5`; allowed efforts: low, medium, high; default: `medium`.
+- Opus: `anthropic/claude-opus-5-6`; allowed efforts: low, medium, high; default: `medium`.
 
 Helium, Neon, Antigravity Neon, Carbon, Sonnet, Claude Code Sonnet, Claude Code Opus, Claude Code Haiku, and Opus may be selected as model overrides only when explicitly requested by the user or active instructions. Do not select them on your own. This does not prevent inheriting the parent model when no override is requested.
 <!-- agents:subagents:end -->

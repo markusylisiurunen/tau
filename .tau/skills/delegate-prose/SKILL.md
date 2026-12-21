@@ -13,7 +13,7 @@ If you are the writing peer, do the assignment yourself using the `clear-writing
 
 Use skill `subagents` to launch and supervise the peer. Where this skill sets more specific rules, such as for the model, the assignment, and the handoff, follow this skill.
 
-Launch `claude-code/claude-opus-5-5:medium` through Tau's subagent support. Use exactly this model and effort level, and do not substitute another model or call the Anthropic API directly.
+Launch `claude-code/claude-opus-5-6:medium` through Tau's subagent support. Use exactly this model and effort level, and do not substitute another model or call the Anthropic API directly.
 
 If the peer fails to launch or to finish, follow the fallback that the caller or the active instructions define. That fallback may tell you to write the text yourself. If they define none, report the limitation, and do not write the text yourself or delegate it to another model. Whenever you do take over the writing, state that the text did not get the Opus pass, and inspect any partial edits before you continue.
 

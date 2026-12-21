@@ -247,7 +247,7 @@
     },
     ".tau/config.json": {
       "type": "file",
-      "hash": "3d29e9197bcad7ba4c469d6e2bc743377df989a2c0e1cea2d57a47a38bc37a63"
+      "hash": "2df5c5c15201d95199cf9cf328ef4cea48902685cffd5b3b732c1e755b984521"
     },
     ".tau/prompts/address-review-comments.md": {
       "type": "file",
@@ -323,11 +323,11 @@
     },
     ".tau/skills/delegate-prose/SKILL.md": {
       "type": "file",
-      "hash": "c573529acd2d2b5ef5579fc18a8531be5788c58698021ae92043d85baf947adb"
+      "hash": "bde05f4d0c74e825d8a1cf00ed09ea125a03cc4efcdbc2a58b05e6df2cda56d4"
     },
     ".tau/skills/delegate-ui/SKILL.md": {
       "type": "file",
-      "hash": "7984262198885e71feb31d551ee007bc39f4fe71ba3c0a9a0a8c0d71cf8ec115"
+      "hash": "9bd97d2f9cecd63824b88f192fce29039ebe7381916de2a7635ed48c3e888e20"
     },
     ".tau/skills/subagents/references/delegation-patterns.md": {
       "type": "file",
@@ -371,7 +371,7 @@
     },
     ".tau/skills/tau-workflows/scripts/lib/review.js": {
       "type": "file",
-      "hash": "a1182a0187508820ba4d196cef2891ab691a3cca9e5e17d785701dafc05cbd8e"
+      "hash": "4e209db9fe69a54e67f7cbee2bc02132ed59db5d071fecf093a169132233e880"
     },
     ".tau/skills/tau-workflows/scripts/lib/workflow.js": {
       "type": "file",
@@ -407,7 +407,7 @@
           "hash": "25596144a8b11d99cc06dfee753b11121d5fb86dc9844872d135f8d812158ea2"
         },
         "subagents": {
-          "hash": "16b96d9be583dda8e534c585b395a7e226a97f6f30188b1f103f80e46cd21bc6"
+          "hash": "182dfb647c4725815998013ab341e218ff2719bccf799e80beb57786fbdb358a"
         }
       }
     }

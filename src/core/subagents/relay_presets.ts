@@ -14,7 +14,7 @@ export type RelayPreset = {
 export const RELAY_PRESETS: readonly RelayPreset[] = [
   ...OPUS_PRESETS.map((preset) => ({
     ...preset,
-    label: `Claude Code Opus 5.5 (${preset.effort})`,
+    label: `Claude Code Opus 5.6 (${preset.effort})`,
     targetName: "Claude Code Opus",
     shortName: "Opus",
   })),

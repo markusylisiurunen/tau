@@ -78,7 +78,7 @@ function fixture(run, { conversation = [], onEvent } = {}) {
     recordUsage,
     openHistory,
   });
-  const model = parseSubagentLaunchModel("claude-code/claude-sonnet-5-5:medium", { resolveModel })
+  const model = parseSubagentLaunchModel("claude-code/claude-sonnet-5-6:medium", { resolveModel })
     .launchModel.model;
   const spawn = () =>
     supervisor.spawn({
@@ -151,7 +151,7 @@ describe("Claude Code launch models", () => {
       systemPrompt: { type: "preset", preset: "claude_code" },
     });
     const relayOptions = claudeCodeOptions(
-      { prompt: "task", cwd: "/target", model: "claude-opus-5-5", effort: "medium", relay: true },
+      { prompt: "task", cwd: "/target", model: "claude-opus-5-6", effort: "medium", relay: true },
       "/bin/claude",
     );
     expect(relayOptions.systemPrompt.append).toContain("<system>");
@@ -638,7 +638,7 @@ it.each([false, true])(
       config: {
         kind: "claude-code",
         relay: false,
-        model: { provider: "claude-code", id: "claude-sonnet-5-5" },
+        model: { provider: "claude-code", id: "claude-sonnet-5-6" },
         effort: "medium",
         workingDirectory: "/repo",
       },

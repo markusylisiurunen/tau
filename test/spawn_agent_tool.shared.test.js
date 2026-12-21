@@ -103,7 +103,7 @@ describe("agents capability", () => {
     });
     options.persona.subagentLaunchModels = [
       "openai/gpt-6.2-sol:high",
-      "claude-code/claude-sonnet-5-5:medium",
+      "claude-code/claude-sonnet-5-6:medium",
       "openai/missing-model:high",
     ];
     const choices = await api.launchOptions([], context());
@@ -152,7 +152,7 @@ describe("agents capability", () => {
     const fx = fixture({ modelResolver, resolveSubagentPrompt });
     const input = {
       title: "child",
-      model: "claude-code/claude-sonnet-5-5:medium",
+      model: "claude-code/claude-sonnet-5-6:medium",
       workingDirectory: "other",
     };
     await expect(fx.api.spawn(["task", input], context())).rejects.toThrow();
@@ -171,8 +171,8 @@ describe("agents capability", () => {
 
   it("launches Opus with the selected effort and preserves relayed text", async () => {
     const effort = "high";
-    const model = `claude-code/claude-opus-5-5:${effort}`;
-    const relay = personas.find((p) => p.id === `claude-code-opus-5.5-${effort}`);
+    const model = `claude-code/claude-opus-5-6:${effort}`;
+    const relay = personas.find((p) => p.id === `claude-code-opus-5.6-${effort}`);
     expect(relay.settings.reasoning).toBe("medium");
     expect(relay.systemPrompt).toContain(model);
     const { api, supervisor } = fixture({ persona: { ...relay, subagentLaunchModels: [model] } });
@@ -341,7 +341,7 @@ it("only returns a completed closing assistant reply", () => {
 
 describe("subagent compaction thresholds", () => {
   it.each([
-    ["anthropic/claude-opus-5-5:high", 80000, 80000],
+    ["anthropic/claude-opus-5-6:high", 80000, 80000],
     ["openai/gpt-6.2-sol:high", 9000000, null],
   ])("resolves launch %s with configured budget %s", async (model, budget, expected) => {
     const { options, api, supervisor } = fixture();

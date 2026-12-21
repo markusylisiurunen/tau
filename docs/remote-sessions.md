@@ -24,7 +24,7 @@ tau serve --host 0.0.0.0 --port 8787
 
 `tau attach` reads the same variable, or takes `--auth-token`. The token gives full access to every session. Tau has no TLS, so across an untrusted network use an SSH tunnel or a TLS reverse proxy with `wss://`. A proxy must pass the WebSocket upgrade and the query string, which carries the token as `tau_token`, so keep it out of the logs.
 
-Set the default persona for new sessions when starting the host, with `tau serve --persona opus-5.5-coder`, or switch with `/persona:<id>` after attaching.
+Set the default persona for new sessions when starting the host, with `tau serve --persona opus-5.6-coder`, or switch with `/persona:<id>` after attaching.
 
 ## Attach
 

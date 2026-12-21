@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { mainAgentCapabilities } from "../dist/core/agent/capabilities.js";
-import { resolveModel } from "../dist/core/models/catalog.js";
 import { formatModelPromptNotes } from "../dist/core/runtime/model_prompt_notes.js";
 import { composeSessionPrompts } from "../dist/core/runtime/session_prompt_composer.js";
 import {
@@ -12,7 +11,7 @@ import {
 const customPersona = {
   id: "custom",
   label: "custom",
-  model: resolveModel("anthropic", "claude-sonnet-5-5"),
+  model: { provider: "anthropic", id: "claude-sonnet-5-6" },
   systemPrompt: "Work as a release engineer.",
   settings: {},
   subagentLaunchModels: [],
@@ -89,7 +88,7 @@ describe("composeSessionPrompts", () => {
     for (const model of [
       { provider: "openai", id: "gpt-5.6-sol" },
       { provider: "openrouter", id: "gpt-6.2-sol" },
-      { provider: "anthropic", id: "claude-sonnet-5-5" },
+      { provider: "anthropic", id: "claude-sonnet-5-6" },
     ])
       expect(formatModelPromptNotes(model)).toBeUndefined();
   });

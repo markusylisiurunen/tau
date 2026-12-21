@@ -60,7 +60,7 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     if (${JSON.stringify(hang)} === "steering" && (firstUuid || message.message.content === "initial instruction")) {
       if (!firstUuid) {
         firstUuid = message.uuid;
-        send({ uuid: "first", user_message_uuid: message.uuid, type: "assistant", parent_tool_use_id: null, session_id, message: { id: "first", model: "claude-sonnet-5-5", role: "assistant", content: [{ type: "text", text: "working" }], usage: { input_tokens: 1, output_tokens: 1 } } });
+        send({ uuid: "first", user_message_uuid: message.uuid, type: "assistant", parent_tool_use_id: null, session_id, message: { id: "first", model: "claude-sonnet-5-6", role: "assistant", content: [{ type: "text", text: "working" }], usage: { input_tokens: 1, output_tokens: 1 } } });
         return;
       }
       const finish = (uuid, text) => send({ type: "result", subtype: "success", is_error: false, session_id, result: text, total_cost_usd: 0, modelUsage: {}, user_message_uuid: uuid, user_message_uuids: [uuid] });
@@ -79,7 +79,7 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
       }
       finish(firstUuid, "old result");
       setTimeout(() => {
-        send({ uuid: "second", user_message_uuid: message.uuid, type: "assistant", parent_tool_use_id: null, session_id, message: { id: "second", model: "claude-sonnet-5-5", role: "assistant", content: [{ type: "text", text: message.message.content }], usage: { input_tokens: 1, output_tokens: 1 } } });
+        send({ uuid: "second", user_message_uuid: message.uuid, type: "assistant", parent_tool_use_id: null, session_id, message: { id: "second", model: "claude-sonnet-5-6", role: "assistant", content: [{ type: "text", text: message.message.content }], usage: { input_tokens: 1, output_tokens: 1 } } });
         finish(message.uuid, message.message.content);
       }, 20);
       return;
@@ -88,7 +88,7 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     const stream = (event) => send({ user_message_uuid: message.uuid, type: "stream_event", parent_tool_use_id: null, session_id, event });
     stream({ type: "message_start", message: { id: "message-1", usage: { input_tokens: 5, output_tokens: 0, cache_read_input_tokens: 7, cache_creation_input_tokens: 2 } } });
     const assistant = (content, parent_tool_use_id = null) => send({ uuid: "assistant-" + JSON.stringify(content), type: "assistant", parent_tool_use_id, session_id,
-      message: { id: "message-1", model: "claude-sonnet-5-5", role: "assistant", content, stop_reason: null,
+      message: { id: "message-1", model: "claude-sonnet-5-6", role: "assistant", content, stop_reason: null,
         usage: { input_tokens: 5, output_tokens: 0, cache_read_input_tokens: 7, cache_creation_input_tokens: 2 } } });
     assistant([{ type: "text", text: "finished" }]);
     assistant([{ type: "tool_use", id: "tool-1", name: "Bash", input: { command: "npm test" } }]);
@@ -112,7 +112,7 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     send({ type: "result", subtype: outcome === "api_error" ? "success" : outcome,
       is_error: outcome !== "success", user_message_uuid: message.uuid, session_id, result: "finished", errors: ["stopped"],
       total_cost_usd: 0.01, modelUsage: outcome === "error_during_execution" ? {} : {
-        "claude-sonnet-5-5": { inputTokens: 5, outputTokens: 3, cacheReadInputTokens: 7, cacheCreationInputTokens: 2, contextWindow: 1000000 },
+        "claude-sonnet-5-6": { inputTokens: 5, outputTokens: 3, cacheReadInputTokens: 7, cacheCreationInputTokens: 2, contextWindow: 1000000 },
         "helper": { inputTokens: 2, outputTokens: 1, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, contextWindow: 200000 }
       } });
   }
@@ -124,7 +124,7 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
 }
 
 function createRuntimeOptions(directory, events) {
-  const model = { id: "claude-sonnet-5-5", provider: "claude-code" };
+  const model = { id: "claude-sonnet-5-6", provider: "claude-code" };
   return {
     now: Date.now,
     config: {
@@ -489,7 +489,7 @@ describe("bundled Claude Agent SDK runner", () => {
       ]);
       const sent = JSON.parse(readFileSync(marker, "utf8"));
       expect(sent.message.message.content).toBe("perform the task");
-      expect(JSON.stringify(sent.args)).toContain("claude-sonnet-5-5");
+      expect(JSON.stringify(sent.args)).toContain("claude-sonnet-5-6");
       expect(sent.initialization.systemPrompt).toBeUndefined();
       expect(sent.args).toContain("--permission-mode=bypassPermissions");
       expect(sent.args).toContain("--allow-dangerously-skip-permissions");

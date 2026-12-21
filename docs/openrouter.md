@@ -25,8 +25,8 @@ tau tool openrouter chat --list-models
 | `chat` | `openai/gpt-6.1-terra` | Visual reasoning, writing, everyday coding |
 | `chat` | `openai/gpt-6.2-sol` | Coding and technical reasoning |
 | `chat` | `openai/gpt-6.3-astra` | Difficult coding and engineering problems |
-| `chat` | `anthropic/claude-sonnet-5.5` | Writing, coding, general reasoning |
-| `chat` | `anthropic/claude-opus-5.5` | Difficult reasoning and second opinions |
+| `chat` | `anthropic/claude-sonnet-5.6` | Writing, coding, general reasoning |
+| `chat` | `anthropic/claude-opus-5.6` | Difficult reasoning and second opinions |
 
 ## Input and examples
 

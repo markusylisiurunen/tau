@@ -93,6 +93,7 @@ describe("sdk client integration", () => {
       await writeFile(
         join(home, ".config", "tau", "config.json"),
         JSON.stringify({
+          defaultPersona: "gpt-6-luna-coder",
           speech: { vocabulary: ["Personal"] },
           mcpServers: { global: { type: "stdio", command: "must-not-run" } },
         }),

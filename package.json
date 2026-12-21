@@ -43,26 +43,26 @@
     "chalk": "^6.0.1",
     "colorjs.io": "^0.7.1",
     "esbuild": "0.28.2",
-    "file-type": "^22.3.0",
+    "file-type": "^22.4.0",
     "ses": "2.4.1",
     "sharp": "^0.35.6",
     "strip-ansi": "^7.2.0",
-    "typebox": "^1.4.9",
-    "ws": "^8.23.3",
+    "typebox": "^1.4.10",
+    "ws": "^8.23.4",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.351",
+    "@anthropic-ai/claude-agent-sdk": "0.3.353",
     "@biomejs/biome": "2.6.11",
-    "@cloudflare/workers-types": "^5.20261214.1",
+    "@cloudflare/workers-types": "^5.20261217.1",
     "@types/node": "^26.6.12",
     "@types/ws": "^8.18.2",
-    "miniflare": "5.20261210.1",
+    "miniflare": "5.20261216.0",
     "prettier": "^3.10.3",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2",
-    "wrangler": "^4.175.0"
+    "wrangler": "^4.176.0"
   },
   "engines": {
     "node": ">=26.0.0"
@@ -71,6 +71,6 @@
     "esbuild@0.28.2": true,
     "protobufjs@7.6.6": false,
     "fsevents@2.3.3": true,
-    "workerd@1.20261210.1": true
+    "workerd@1.20261216.1": true
   }
 }

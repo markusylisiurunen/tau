@@ -7,6 +7,8 @@ import type { ToolExecutionBackend } from "./execution_backend.js";
 import { inspectJobs, JobOutput } from "./job_output.js";
 import type { OutputSize } from "./tool_output.js";
 
+const FINISHED_CAPTURE_BUDGET = 64 * 1024 * 1024;
+
 type CodeJob = {
   id: string;
   source: string;
@@ -19,6 +21,8 @@ type CodeJob = {
 
 export class CodeJobRegistry {
   private readonly jobs = new Map<string, CodeJob>();
+  private readonly pendingLogs = new Set<Promise<string | undefined>>();
+  private trimming?: Promise<void>;
   private closed = false;
 
   start(options: {
@@ -44,7 +48,7 @@ export class CodeJobRegistry {
       cwd: truncateForTokens(run.program.cwd, { maxTokens: 128, strategy: "middle" }).content,
       status: "running",
       controller: new AbortController(),
-      output: new JobOutput(options.backend),
+      output: new JobOutput(options.backend, this.pendingLogs),
       done: Promise.resolve(),
     };
     this.jobs.set(job.id, job);
@@ -66,11 +70,35 @@ export class CodeJobRegistry {
         );
         job.status = job.controller.signal.aborted ? "stopped" : "failed";
       }
+      this.trimming ??= this.trimFinishedOutput();
       if (!job.controller.signal.aborted && job.status !== "stopped") {
         options.onCompletion?.(job.id, job.status);
       }
     })();
     return job.id;
+  }
+
+  private async trimFinishedOutput(): Promise<void> {
+    // Coalesce simultaneous completions and spill only one capture at a time.
+    await Promise.resolve();
+    try {
+      const attempted = new Set<JobOutput>();
+      while (true) {
+        const finished = [...this.jobs.values()].filter((job) => job.status !== "running");
+        const bytes = finished.reduce((sum, job) => sum + job.output.capture.byteLength, 0);
+        if (bytes <= FINISHED_CAPTURE_BUDGET) return;
+        const oldest = finished.find(
+          ({ output }) =>
+            output.capture.byteLength > FINISHED_CAPTURE_BUDGET / MAX_JOBS &&
+            !attempted.has(output),
+        );
+        if (!oldest) return;
+        attempted.add(oldest.output);
+        await oldest.output.spill();
+      }
+    } finally {
+      this.trimming = undefined;
+    }
   }
 
   private get(id: string): CodeJob {
@@ -115,17 +143,26 @@ export class CodeJobRegistry {
   }
 
   get hasRunning(): boolean {
-    return [...this.jobs.values()].some((job) => job.status === "running");
+    return (
+      !!this.trimming ||
+      this.pendingLogs.size > 0 ||
+      [...this.jobs.values()].some((job) => job.status === "running")
+    );
   }
 
   async waitForIdle(): Promise<void> {
-    while (this.hasRunning) await Promise.all([...this.jobs.values()].map((job) => job.done));
+    while (this.hasRunning)
+      await Promise.all([
+        this.trimming,
+        ...this.pendingLogs,
+        ...[...this.jobs.values()].map((job) => job.done),
+      ]);
   }
 
   async dispose(): Promise<void> {
     this.closed = true;
     const running = [...this.jobs.values()].filter((job) => job.status === "running");
     for (const job of running) job.controller.abort();
-    await Promise.all(running.map((job) => job.done));
+    await this.waitForIdle();
   }
 }

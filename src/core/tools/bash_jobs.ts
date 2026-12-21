@@ -29,6 +29,7 @@ interface BashJob {
 
 export class BashJobRegistry {
   private readonly jobs = new Map<string, BashJob>();
+  private readonly pendingLogs = new Set<Promise<string | undefined>>();
   private closed = false;
 
   async start(
@@ -55,7 +56,7 @@ export class BashJobRegistry {
       id: randomUUID(),
       command: truncateForTokens(command, { maxTokens: 128, strategy: "middle" }).content,
       cwd: truncateForTokens(cwd, { maxTokens: 128, strategy: "middle" }).content,
-      log: new JobOutput(backend),
+      log: new JobOutput(backend, this.pendingLogs),
       controller: new AbortController(),
       done: Promise.resolve(),
       state: { status: "running" },
@@ -176,12 +177,15 @@ export class BashJobRegistry {
   }
 
   get hasRunning(): boolean {
-    return [...this.jobs.values()].some((job) => job.state.status === "running");
+    return (
+      this.pendingLogs.size > 0 ||
+      [...this.jobs.values()].some((job) => job.state.status === "running")
+    );
   }
 
   async waitForIdle(): Promise<void> {
     while (this.hasRunning) {
-      await Promise.all([...this.jobs.values()].map((job) => job.done));
+      await Promise.all([...this.pendingLogs, ...[...this.jobs.values()].map((job) => job.done)]);
     }
   }
 
@@ -189,7 +193,7 @@ export class BashJobRegistry {
     this.closed = true;
     const running = [...this.jobs.values()].filter((job) => job.state.status === "running");
     for (const job of running) job.controller.abort();
-    await Promise.all(running.map((job) => job.done));
+    await this.waitForIdle();
     const errors = running.flatMap((job) =>
       job.state.status === "failed" ? [new Error(job.state.error)] : [],
     );

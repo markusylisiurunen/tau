@@ -13,6 +13,10 @@ export class CodeModeOutput {
 
   constructor(private readonly maxCaptureBytes = MAX_COMMAND_CAPTURE_BYTES) {}
 
+  get byteLength(): number {
+    return this.textBytes;
+  }
+
   appendText(text: string): void {
     if (!text) return;
     const last = this.parts.at(-1);
@@ -66,6 +70,8 @@ export class CodeModeOutput {
         retained = offset <= cut.start ? block.slice(0, cut.start - offset) + cut.marker : "";
         if (end > cut.end) retained += block.slice(cut.end - offset);
       }
+      // A sliced string can otherwise keep the entire decoded block alive.
+      if (retained && retained !== block) retained = Buffer.from(retained).toString();
       if (retained) content.push({ type: "text", text: retained });
       offset = end;
     }

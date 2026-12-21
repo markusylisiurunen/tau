@@ -5,13 +5,32 @@ import type { ToolExecutionBackend } from "./execution_backend.js";
 import { writeOutputFile } from "./output_file.js";
 import { describeLog, type OutputSize, outputTokens } from "./tool_output.js";
 
+type Preview = {
+  content: Array<TextContent | ImageContent>;
+  metadata: string[];
+  truncated: boolean;
+  log?: Promise<string | undefined>;
+};
+
 export class JobOutput {
-  readonly capture = new CodeModeOutput();
+  capture = new CodeModeOutput();
+  private previews?: Record<OutputSize, Preview>;
   private log?: Promise<string | undefined>;
 
-  constructor(private readonly backend: ToolExecutionBackend) {}
+  constructor(
+    private readonly backend: ToolExecutionBackend,
+    private readonly pendingLogs: Set<Promise<string | undefined>>,
+  ) {}
 
-  project(size: OutputSize, running: boolean) {
+  async spill(): Promise<void> {
+    const standard = this.project("standard", false);
+    if (standard.log && !(await standard.log)) return;
+    this.previews = { standard, extended: this.project("extended", false) };
+    this.capture = new CodeModeOutput();
+  }
+
+  project(size: OutputSize, running: boolean): Preview {
+    if (this.previews) return this.previews[size];
     const { text, projection, content } = this.capture.project(outputTokens(size));
     const metadata: string[] = [];
     if (this.capture.truncated) metadata.push("capture: truncated; earlier text was discarded");
@@ -20,21 +39,21 @@ export class JobOutput {
         running ? "output: truncated; read the job again after it finishes" : "output: truncated",
       );
     }
+    if (projection.truncated && !running && !this.log) {
+      const log = writeOutputFile(this.backend, text).then((path) => {
+        this.pendingLogs.delete(log);
+        if (path) return describeLog(path, text, projection);
+        this.log = undefined;
+        return undefined;
+      });
+      this.pendingLogs.add(log);
+      this.log = log;
+    }
     return {
       content,
       metadata,
       truncated: projection.truncated || this.capture.truncated,
-      saveLog:
-        projection.truncated && !running
-          ? () => {
-              this.log ??= writeOutputFile(this.backend, text).then((path) => {
-                if (path) return describeLog(path, text, projection);
-                this.log = undefined;
-                return undefined;
-              });
-              return this.log;
-            }
-          : undefined,
+      log: projection.truncated ? this.log : undefined,
     };
   }
 }
@@ -64,20 +83,18 @@ export async function inspectJobs(
   }
   if (!records.length) append(`No ${label} jobs.`);
   // Snapshot live output with its status before waiting for any log writes.
-  const snapshots = records.map(({ id, status, fields, output }) => ({
-    id,
-    status,
-    fields,
-    body: includeOutput ? output.project(size, status === "running") : undefined,
-  }));
-  for (const { id, status, fields, body } of snapshots) {
+  const live = records.map(({ status, output }) =>
+    includeOutput && status === "running" ? output.project(size, true) : undefined,
+  );
+  for (const [index, { id, status, fields, output }] of records.entries()) {
+    signal?.throwIfAborted();
+    const body = includeOutput ? (live[index] ?? output.project(size, false)) : undefined;
     if (content.length) append("\n\n");
     const lines = [`id: ${id}`, `status: ${status}`, ...fields];
     if (body) {
       lines.push(...body.metadata);
-      if (body.saveLog) {
-        signal?.throwIfAborted();
-        const log = await waitForLog(body.saveLog(), signal);
+      if (body.log) {
+        const log = await waitForLog(body.log, signal);
         lines.push(`text_log: ${log ?? "unavailable"}`);
       }
       truncated ||= body.truncated;

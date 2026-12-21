@@ -393,6 +393,40 @@ it("bounds serialized UTF-8 input before reading a source file or starting a job
   }
 });
 
+it("spills older code output under pressure and preserves both preview sizes", async () => {
+  const jobs = new CodeJobRegistry();
+  const saved = [];
+  const backend = {
+    runNodeScript: async () => ({ exitCode: 0, stdout: `/remote/log-${saved.length}` }),
+    async writeFile(path, text) {
+      saved.push(text.slice(0, 5));
+      return { path };
+    },
+  };
+  try {
+    const ids = ["first", "other", "third"].map((name) =>
+      startJob(jobs, {
+        backend,
+        source: name,
+        code: `import { printText } from "@tau/core"; printText("${name}" + "x".repeat(22 * 1024 * 1024) + "end");`,
+      }),
+    );
+    await jobs.waitForIdle();
+    expect(saved).toEqual(["first"]);
+    const standard = await jobs.inspect([ids[0]]);
+    const extended = await jobs.inspect([ids[0]], true, "extended");
+    for (const result of [standard, extended]) {
+      expect(result.text).toContain("/remote/log-0");
+      expect(result.text).toContain("first");
+      expect(result.text).toContain("end");
+    }
+    expect(extended.text.length).toBeGreaterThan(standard.text.length);
+    expect(saved).toHaveLength(1);
+  } finally {
+    await jobs.dispose();
+  }
+});
+
 it("shares a finished job log across concurrent reads only when its output is shortened", async () => {
   const jobs = new CodeJobRegistry();
   const backend = {

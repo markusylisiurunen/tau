@@ -28,3 +28,12 @@ export function codeToolDefaults() {
     },
   };
 }
+
+export function toolBody(result) {
+  return result.content
+    .filter((part) => part.type === "text")
+    .map((part) => part.text)
+    .join("\n")
+    .replace(/^<tool-info>.*?<\/tool-info>\n?/, "")
+    .trimEnd();
+}

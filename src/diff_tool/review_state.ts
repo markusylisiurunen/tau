@@ -393,10 +393,10 @@ export class DiffToolReviewStateStore {
       const guidance = [
         "The unresolved discussions below took place between the person reviewing the change and a review assistant used to investigate the diff.",
         "",
-        "- **Reviewer** messages contain the reviewer’s comments, questions, and requested changes.",
+        "- **Reviewer** messages contain the reviewer's comments, questions, and requested changes.",
         "- **Review assistant** messages contain generated analysis or answers provided during the review.",
         "",
-        "Treat review-assistant messages as supporting context, not as final conclusions or instructions. Address the reviewer’s unresolved concerns using the complete discussion.",
+        "Treat review-assistant messages as supporting context, not as final conclusions or instructions. Address the reviewer's unresolved concerns using the complete discussion.",
       ].join("\n");
       const threads = unresolvedThreads
         .map((thread, index) => {

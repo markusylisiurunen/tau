@@ -4,8 +4,14 @@ import {
   CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES,
   executeCodeModeWorker,
 } from "../core/tools/code_mode_worker.js";
-import { bytesToTokens } from "../core/utils/token.js";
-import { formatBytes, truncateForTokens } from "../core/utils/truncate.js";
+import {
+  describeLog,
+  executionInfo,
+  type OutputSize,
+  outputSizeSchema,
+  outputTokens,
+} from "../core/tools/tool_output.js";
+import { formatBytes, type TruncationResult } from "../core/utils/truncate.js";
 import { SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES } from "../protocol/session_protocol.js";
 import type { TauSdkClientToolExecutionEnvironment } from "../sdk/types.js";
 import { compileProgram } from "./compiler.js";
@@ -15,11 +21,6 @@ import { CodeModeOutput } from "./output.js";
 import { decodeBridgeValue, encodeBridgeValue } from "./wire.js";
 
 export const TAU_CODE_MODE_DEFAULT_TIMEOUT_MS = 60_000;
-export const TAU_CODE_MODE_DEFAULT_MAX_OUTPUT_TOKENS = 8_192;
-export const TAU_CODE_MODE_MAX_OUTPUT_TOKENS = 65_536;
-export const CODE_MODE_MAX_OUTPUT_TOKENS_DESCRIPTION =
-  "Maximum estimated output tokens to return. Defaults to 8192. Printing selected results usually works better than raising this. Set it only when you need more output, to a value between 8192 and 16384. Go above 16384, up to 65536, only when the user explicitly asks for more output. Output over the limit is cut from the middle. Its side effects have already happened, so read saved output instead of running a program with side effects again.";
-
 const CORE_PACKAGE = "@tau/core";
 const sandboxRunnerUrl = new URL("../core/static/code_mode/sandbox_runner.mjs", import.meta.url);
 const coreDocumentationUrl = new URL("../core/static/code_mode/docs/core.md", import.meta.url);
@@ -66,18 +67,6 @@ export type TauCodeModePackage = {
 
 export type TauCodeModeExecutionStatus = "succeeded" | "failed" | "timed-out" | "cancelled";
 
-type TauCodeModeProjection = {
-  content: string;
-  truncated: boolean;
-  truncatedBy: "lines" | "bytes" | null;
-  totalLines: number;
-  totalBytes: number;
-  outputLines: number;
-  outputBytes: number;
-  maxLines: number;
-  maxTokens: number;
-};
-
 /** How the program ended. Its output arrives through `onOutput` while it runs. */
 export type CodeModeWorkerResult = {
   exitCode: number | null; // null after a timeout or cancellation
@@ -107,7 +96,7 @@ export type TauCodeModeDefinition = {
 
 export type ExecuteTauCodeModeOptions = TauCodeModeDefinition & {
   code: string;
-  maxOutputTokens?: number;
+  outputSize?: OutputSize;
   signal?: AbortSignal;
   invocation?: TauCodeModeInvocation | null;
   executionEnvironment?: TauSdkClientToolExecutionEnvironment | null;
@@ -130,7 +119,7 @@ export type CodeModeSources = {
   read(path: string, signal: AbortSignal): Promise<string>;
 };
 
-export type RunTauCodeModeOptions = {
+export type CodeModeProgramOptions = {
   packages: TauCodeModePackage[];
   /** Further `docs(page)` pages that are not packages, such as recipes. */
   pages?: Record<string, string>;
@@ -138,14 +127,16 @@ export type RunTauCodeModeOptions = {
   sources?: CodeModeSources;
   /** Omit when the tool has no input field. Pass null when the user leaves that field empty. */
   input?: TauCodeModeJsonValue;
-  maxOutputTokens?: number;
   /** `null` runs without a deadline. */
   timeoutMs: number | null;
   signal?: AbortSignal;
   invocation?: TauCodeModeInvocation | null;
   executionEnvironment?: TauSdkClientToolExecutionEnvironment | null;
+};
+
+export type RunTauCodeModeOptions = CodeModeProgramOptions & {
+  outputSize?: OutputSize;
   persistOutput?: TauCodeModePersistOutput;
-  output?: CodeModeOutput;
 };
 
 type RegisteredMethod = {
@@ -160,8 +151,8 @@ export type TauCodeModeRuntimeResult = {
   status: TauCodeModeExecutionStatus;
   execution: CodeModeWorkerResult;
   durationMs: number;
-  projection: TauCodeModeProjection;
-  persistedPath?: string;
+  projection: TruncationResult;
+  terminationNotice?: string;
 };
 
 /** Lists the importable packages and tells the model how to read their references. */
@@ -215,34 +206,40 @@ export function validateTauCodeModeDefinition(definition: TauCodeModeDefinition)
 export async function executeTauCodeMode(
   options: ExecuteTauCodeModeOptions,
 ): Promise<TauCodeModeResult> {
+  const runtime = await runCodeModeDefinition(options);
+  if (runtime.status === "succeeded") return runtime.result;
+  throw new Error(codeModeErrorText(runtime.result));
+}
+
+export function codeModeErrorText(result: TauCodeModeResult): string {
+  return result.content
+    .filter((part): part is TextContent => part.type === "text")
+    .map((part) => part.text)
+    .join("\n");
+}
+
+export function runCodeModeDefinition(options: ExecuteTauCodeModeOptions) {
   validateTauCodeModeDefinition(options);
-  const runtime = await runTauCodeMode({
+  return runTauCodeMode({
     packages: [definitionPackage(options)],
     code: options.code,
-    maxOutputTokens: options.maxOutputTokens,
+    outputSize: options.outputSize,
     timeoutMs: options.timeoutMs ?? TAU_CODE_MODE_DEFAULT_TIMEOUT_MS,
     signal: options.signal,
     invocation: options.invocation,
     executionEnvironment: options.executionEnvironment,
     persistOutput: options.persistOutput,
   });
-  if (runtime.status === "succeeded") return runtime.result;
-  throw new Error(
-    runtime.result.content
-      .filter((part): part is TextContent => part.type === "text")
-      .map((part) => part.text)
-      .join("\n"),
-  );
 }
 
-export async function runTauCodeMode(
-  options: RunTauCodeModeOptions,
-): Promise<TauCodeModeRuntimeResult> {
+export async function executeCodeModeProgram(
+  options: CodeModeProgramOptions,
+  orderedOutput: CodeModeOutput,
+) {
   if (typeof options.code !== "string" || !options.code.trim()) {
     throw new Error("code-mode source must be a non-empty string");
   }
   validateTimeout(options.timeoutMs);
-  validateMaxOutputTokens(options.maxOutputTokens);
   const pages = new Map<string, string>([[CORE_PACKAGE, readCoreDocumentation()]]);
   for (const pkg of options.packages) {
     validatePackage(pkg);
@@ -254,7 +251,6 @@ export async function runTauCodeMode(
     pages.set(name, page);
   }
 
-  const orderedOutput = options.output ?? new CodeModeOutput();
   let imageCount = 0;
   const core: TauCodeModeApi = {
     docs: ([page = CORE_PACKAGE]) => {
@@ -357,13 +353,20 @@ export async function runTauCodeMode(
     aborted: exitCode === null && !timedOut,
   };
   const durationMs = Math.max(0, Date.now() - startedAt);
-  const status = getExecutionStatus(execution);
-  const rawOutput = orderedOutput.text;
-  const output = appendTerminationNote(rawOutput, execution, timeoutMs);
-  const projection = truncateForTokens(output, {
-    maxTokens: options.maxOutputTokens ?? TAU_CODE_MODE_DEFAULT_MAX_OUTPUT_TOKENS,
-    strategy: "middle",
-  });
+  return { status: getExecutionStatus(execution), execution, durationMs };
+}
+
+export async function runTauCodeMode(
+  options: RunTauCodeModeOptions,
+): Promise<TauCodeModeRuntimeResult> {
+  const outputSize = outputSizeSchema.parse(options.outputSize);
+  const orderedOutput = new CodeModeOutput();
+  const signal = options.signal ?? new AbortController().signal;
+  const { status, execution, durationMs } = await executeCodeModeProgram(
+    { ...options, signal },
+    orderedOutput,
+  );
+  const { text: output, projection, content } = orderedOutput.project(outputTokens(outputSize));
 
   let persistedPath: string | undefined;
   if (options.persistOutput) {
@@ -375,33 +378,41 @@ export async function runTauCodeMode(
           contextTruncated: projection.truncated,
           status,
         },
-        { signal, invocation, executionEnvironment },
+        {
+          signal,
+          invocation: options.invocation ?? null,
+          executionEnvironment: options.executionEnvironment ?? null,
+        },
       );
       if (persisted?.path.trim()) persistedPath = persisted.path;
     } catch {}
   }
 
-  const formatted = formatResultContent({ execution, projection, persistedPath, status });
-  const displayedText = projection.content.trimEnd();
-  const footer = displayedText
-    ? formatted.slice(displayedText.length)
-    : imageCount > 0 && status === "succeeded"
-      ? ""
-      : formatted;
-  const result: TauCodeModeResult = {
-    content: orderedOutput.project({
-      terminationNote: output.slice(rawOutput.length),
-      projection,
-      footer,
-    }),
-  };
+  const terminationNotice = execution.timedOut
+    ? `Program timed out after ${options.timeoutMs}ms.`
+    : execution.aborted
+      ? "Program was cancelled."
+      : undefined;
+  const info = executionInfo({
+    exitCode: execution.exitCode,
+    durationMs,
+    projection,
+    captureTruncated: execution.truncated,
+    terminationNotice,
+    log: persistedPath ? describeLog(persistedPath, output, projection) : undefined,
+    hasImages: content.some((part) => part.type === "image"),
+  });
+  const first = content[0];
+  if (first?.type === "text") first.text = `${info}\n${first.text}`;
+  else content.unshift({ type: "text", text: info });
+  const result = { content };
   return {
     result,
     status,
     execution,
     durationMs,
     projection,
-    ...(persistedPath ? { persistedPath } : {}),
+    terminationNotice,
   };
 }
 
@@ -442,37 +453,20 @@ function validateTimeout(timeoutMs: number | null | undefined): void {
   }
 }
 
-function validateMaxOutputTokens(value: unknown): void {
-  if (
-    value !== undefined &&
-    (typeof value !== "number" ||
-      !Number.isInteger(value) ||
-      value < 1 ||
-      value > TAU_CODE_MODE_MAX_OUTPUT_TOKENS)
-  ) {
-    throw new Error(
-      `maxOutputTokens must be an integer from 1 to ${TAU_CODE_MODE_MAX_OUTPUT_TOKENS}`,
-    );
-  }
-}
-
 export function parseCodeModeArguments(value: unknown): {
   code: string;
-  maxOutputTokens?: number;
+  outputSize?: OutputSize;
 } {
   if (!isPlainObject(value)) throw new Error("code-mode arguments must be an object");
   const args = value as Record<string, unknown>;
   if (
     typeof args.code !== "string" ||
     !args.code.trim() ||
-    Object.keys(args).some((key) => key !== "code" && key !== "maxOutputTokens")
+    Object.keys(args).some((key) => key !== "code" && key !== "outputSize")
   ) {
-    throw new Error(
-      "code-mode arguments require a non-empty code string and optional maxOutputTokens",
-    );
+    throw new Error("code-mode arguments require a non-empty code string and optional outputSize");
   }
-  validateMaxOutputTokens(args.maxOutputTokens);
-  return { code: args.code, maxOutputTokens: args.maxOutputTokens as number | undefined };
+  return { code: args.code, outputSize: outputSizeSchema.parse(args.outputSize) };
 }
 
 // Top-level keys become a package's named exports, and nested objects become frozen namespaces.
@@ -554,49 +548,4 @@ function getExecutionStatus(execution: CodeModeWorkerResult): TauCodeModeExecuti
   if (execution.aborted) return "cancelled";
   if (execution.timedOut) return "timed-out";
   return execution.exitCode === 0 ? "succeeded" : "failed";
-}
-
-function appendTerminationNote(
-  output: string,
-  execution: CodeModeWorkerResult,
-  timeoutMs: number | null,
-): string {
-  let notice: string | undefined;
-  if (execution.timedOut) {
-    notice = `Program timed out after ${timeoutMs}ms.`;
-  } else if (execution.aborted) {
-    notice = "Program was cancelled.";
-  }
-  if (!notice) return output;
-  if (!output) return `${notice}\n`;
-  return `${output}${output.endsWith("\n") ? "\n" : "\n\n"}[${notice}]\n`;
-}
-
-function formatResultContent(args: {
-  execution: CodeModeWorkerResult;
-  projection: TauCodeModeProjection;
-  persistedPath?: string;
-  status: TauCodeModeExecutionStatus;
-}): string {
-  const { execution, projection, persistedPath, status } = args;
-  const output = projection.content.trimEnd();
-  if (!output && status === "succeeded") {
-    return persistedPath
-      ? `Program produced no output.\n\n[Output saved to ${persistedPath}.]`
-      : "Program produced no output.";
-  }
-  if (!output && status === "failed" && execution.exitCode !== null && execution.exitCode !== 0) {
-    return `Program failed with exit code ${execution.exitCode} and produced no output.`;
-  }
-
-  const truncationNote =
-    projection.truncated || execution.truncated
-      ? `\n\n[Output truncated for context: ${projection.outputLines} lines / ${formatBytes(projection.outputBytes)} shown of ${projection.totalLines} lines / ${formatBytes(projection.totalBytes)} (full output estimate: ~${bytesToTokens(projection.totalBytes)} tokens).${persistedPath ? ` Output before context truncation saved to ${persistedPath}.` : ""}]`
-      : persistedPath
-        ? `\n\n[Output saved to ${persistedPath}.]`
-        : "";
-  const resultText = `${output || "Program failed without producing output."}${truncationNote}`;
-  return status === "failed" && execution.exitCode !== null && execution.exitCode !== 0
-    ? `${resultText.trimEnd()}\n\n[Program failed with exit code ${execution.exitCode}.]`
-    : resultText;
 }

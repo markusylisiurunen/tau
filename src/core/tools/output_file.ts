@@ -7,7 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const file = path.join(os.tmpdir(), "tau-output." + randomUUID());
-fs.closeSync(fs.openSync(file, "wx"));
+fs.closeSync(fs.openSync(file, "wx", 0o600));
 process.stdout.write(file);
 `.trim();
 

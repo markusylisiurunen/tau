@@ -1,6 +1,6 @@
 import type { ToolCall } from "@earendil-works/pi-ai";
-import type { CodeModeOutput } from "../../code_mode/output.js";
 import {
+  type CodeModeProgramOptions,
   runTauCodeMode,
   type TauCodeModeJsonValue,
   type TauCodeModePackage,
@@ -15,6 +15,7 @@ import { writeOutputFile } from "./output_file.js";
 import { buildToolRunPresentation } from "./presentation.js";
 import type { ToolImplementationOutcome } from "./registry.js";
 import { TOOL_NAME_CODE } from "./tool_names.js";
+import type { OutputSize } from "./tool_output.js";
 
 /** Everything one run of the code tool needs, in the foreground or as a background job. */
 export type CodeProgramRun = {
@@ -23,18 +24,13 @@ export type CodeProgramRun = {
   input?: TauCodeModeJsonValue;
 };
 
-export function runCodeProgram(
+export function codeProgramOptions(
   backend: ToolExecutionBackend,
   { program, packages, input }: CodeProgramRun,
-  options: {
-    signal: AbortSignal;
-    timeoutMs: number | null;
-    maxOutputTokens?: number;
-    output?: CodeModeOutput;
-    persistTruncatedOutput: boolean;
-  },
-): Promise<TauCodeModeRuntimeResult> {
-  return runTauCodeMode({
+  signal: AbortSignal,
+  timeoutMs: number | null,
+): CodeModeProgramOptions {
+  return {
     packages,
     pages: { examples: readPage("examples") },
     code: program.code,
@@ -44,19 +40,24 @@ export function runCodeProgram(
       read: (path, signal) => readCodeModule(backend, path, signal),
     },
     input: input ?? null,
-    maxOutputTokens: options.maxOutputTokens,
-    signal: options.signal,
-    timeoutMs: options.timeoutMs,
-    output: options.output,
-    ...(options.persistTruncatedOutput
-      ? {
-          persistOutput: async (output) => {
-            if (!output.contextTruncated) return undefined;
-            const path = await writeOutputFile(backend, output.content);
-            return path ? { path } : undefined;
-          },
-        }
-      : {}),
+    signal,
+    timeoutMs,
+  };
+}
+
+export function runCodeProgram(
+  backend: ToolExecutionBackend,
+  run: CodeProgramRun,
+  options: { signal: AbortSignal; timeoutMs: number; outputSize?: OutputSize },
+): Promise<TauCodeModeRuntimeResult> {
+  return runTauCodeMode({
+    ...codeProgramOptions(backend, run, options.signal, options.timeoutMs),
+    outputSize: options.outputSize,
+    persistOutput: async (output) => {
+      if (!output.contextTruncated) return undefined;
+      const path = await writeOutputFile(backend, output.content);
+      return path ? { path } : undefined;
+    },
   });
 }
 
@@ -64,40 +65,22 @@ export function runCodeProgram(
 export function presentCodeProgramResult(
   call: ToolCall,
   subject: string,
-  timeoutMs: number,
   runtime: TauCodeModeRuntimeResult,
 ): ToolImplementationOutcome {
   const execution = runtime.execution;
-  const terminationNote =
-    runtime.status === "timed-out"
-      ? `Program timed out after ${timeoutMs}ms.`
-      : runtime.status === "cancelled"
-        ? "Program was cancelled."
-        : undefined;
-  const outputPresentation = buildBashPresentation({
+  const presentation = buildBashPresentation({
     toolName: TOOL_NAME_CODE,
     operation: TOOL_NAME_CODE,
     subject,
     truncationInfo: {
-      output: runtime.projection.content,
-      model: runtime.projection,
+      projection: runtime.projection,
       captureTruncated: execution.truncated,
-      ...(runtime.persistedPath ? { fullOutputPath: runtime.persistedPath } : {}),
     },
     exitCode: execution.exitCode,
     durationMs: runtime.durationMs,
     includeExitCode: false,
+    terminationNotice: runtime.terminationNotice,
   });
-  const presentation = terminationNote
-    ? {
-        ...outputPresentation,
-        details: outputPresentation.details.map((line) =>
-          line.text === terminationNote || line.text === `[${terminationNote}]`
-            ? { ...line, wrap: "word" as const }
-            : line,
-        ),
-      }
-    : outputPresentation;
   const uiEvent: ToolActivity = {
     type: "code_mode_finished",
     toolCallId: call.id,

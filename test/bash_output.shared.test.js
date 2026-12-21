@@ -1,9 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  createBashToolDefinition,
-  getBashOutputPolicy,
-  prepareBashOutput,
-} from "../dist/core/tools/bash.js";
+import { createBashToolDefinition } from "../dist/core/tools/bash.js";
 import { tokensToBytes } from "../dist/core/utils/token.js";
 
 const backend = {
@@ -108,7 +104,9 @@ describe("bash output policy", () => {
       });
 
       expect(result.toolResult.outcome).toBe(outcome);
-      expect(result.toolResult.content[0].text).toBe(`partial output\n\n[${notice}]`);
+      expect(result.toolResult.content[0].text).toBe(
+        `<tool-info>${notice}</tool-info>\npartial output\n`,
+      );
       expect(result.uiEvent.presentation.details).toEqual([
         { text: "partial output", wrap: "character" },
         { text: `[${notice}]`, wrap: "word" },
@@ -117,27 +115,33 @@ describe("bash output policy", () => {
     },
   );
 
-  it("gates oversized default output", async () => {
-    const policy = getBashOutputPolicy({ mode: "model" });
-    const output = "a".repeat(tokensToBytes(policy.maxTokens) + 12);
-    const truncationInfo = await prepareBashOutput(output, false, policy, backend);
-
-    expect(truncationInfo.gated).toBe(true);
-    expect(truncationInfo.output).toContain("tokens truncated");
-    expect(truncationInfo.model.truncated).toBe(true);
-  });
-
-  it("truncates without gating when maxOutputTokens is set", async () => {
-    const policy = getBashOutputPolicy({
-      mode: "model",
-      maxOutputTokens: 12000,
-      hasMaxOutputTokens: true,
-    });
-    const output = "b".repeat(tokensToBytes(policy.maxTokens) + 12);
-    const truncationInfo = await prepareBashOutput(output, false, policy, backend);
-
-    expect(truncationInfo.gated).toBeUndefined();
-    expect(truncationInfo.model.truncated).toBe(true);
-    expect(truncationInfo.output).toContain("tokens truncated");
+  it.each([
+    ["standard", 8192],
+    ["extended", 32768],
+  ])("spills only beyond the %s limit and keeps both ends", async (outputSize, tokens) => {
+    const half = "a".repeat(tokensToBytes(tokens) / 2);
+    const writeFile = vi.fn(backend.writeFile);
+    const run = async (middle) => {
+      const output = half + middle + half;
+      const tool = createBashToolDefinition(
+        { ...backend, writeFile, runBash: async () => ({ ...(await backend.runBash()), output }) },
+        "/project",
+      );
+      const result = await runTool(tool, {
+        id: "call",
+        name: "bash",
+        arguments: { command: "test", timeout: 5000, outputSize },
+      });
+      return result.toolResult.content[0].text;
+    };
+    expect(await run("")).toContain(half + half);
+    expect(writeFile).not.toHaveBeenCalled();
+    const preview = await run("😀😀😀");
+    expect(preview).toContain(`</tool-info>\n${half}…2 tokens truncated…${half}`);
+    expect(writeFile).toHaveBeenCalledExactlyOnceWith(
+      "/tmp/tau-bash-output-test.log",
+      `${half}😀😀😀${half}`,
+    );
+    expect(preview).toContain("/tmp/tau-bash-output-test.log");
   });
 });

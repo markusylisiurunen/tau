@@ -124,12 +124,8 @@ export function createViewImageToolDefinition(backend: ToolExecutionBackend): Ag
 
           const encodedImage = await prepareImageForModel(content, mimeType, sharp);
           const data = encodedImage.content.toString("base64");
-          const resultText = `Successfully viewed ${resolvedPath}.`;
           const outcome: ToolExecutionOutcome = {
-            content: [
-              { type: "text", text: resultText },
-              { type: "image", data, mimeType: encodedImage.mimeType },
-            ],
+            content: [{ type: "image", data, mimeType: encodedImage.mimeType }],
             outcome: "succeeded",
           };
 

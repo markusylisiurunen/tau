@@ -129,9 +129,7 @@ describe("tool cards", () => {
       arguments: { path: "file.txt", content },
     });
     expect(succeeded.result.outcome).toBe("succeeded");
-    expect(succeeded.result.content).toEqual([
-      { type: "text", text: "Successfully wrote file.txt." },
-    ]);
+    expect(succeeded.result.content[0].text).toContain("file.txt");
     expect(succeeded.uiEvent.presentation.details.map((line) => line.text)).toEqual([
       ...Array.from({ length: 15 }, (_, index) => `line ${index + 1}`),
       "…2 more lines…",

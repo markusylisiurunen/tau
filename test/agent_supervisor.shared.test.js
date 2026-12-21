@@ -20,6 +20,7 @@ import { createLocalToolExecutionBackend } from "../dist/core/tools/execution_ba
 import { ModelRuntime } from "../dist/core/utils/model_stream.js";
 import { ClientToolBroker } from "../dist/host/client_tool_broker.js";
 import { pendingUserText } from "../dist/protocol/session_protocol.js";
+import { toolBody } from "./helpers/code_mode.js";
 import { savedWorker } from "./helpers/saved_worker.js";
 import { createProtocolConfig } from "./helpers/session_protocol_fixtures.js";
 
@@ -330,10 +331,10 @@ describe("AgentSupervisor", () => {
             emitActivity: async () => {},
           },
         );
-      expect(JSON.parse((await listServers()).content[0].text)).toEqual([{ name: "host" }]);
+      expect(JSON.parse(toolBody(await listServers()))).toEqual([{ name: "host" }]);
       expect(mcp.listServers).toHaveBeenCalledOnce();
       mcp = { listServers: vi.fn(() => [{ name: "reloaded" }]) };
-      expect(JSON.parse((await listServers()).content[0].text)).toEqual([{ name: "reloaded" }]);
+      expect(JSON.parse(toolBody(await listServers()))).toEqual([{ name: "reloaded" }]);
     } finally {
       supervisor.dispose();
     }
@@ -896,7 +897,7 @@ describe("worker conversation scheduling", () => {
   });
 });
 
-it("cancels a background program’s wait without stopping its worker", async () => {
+it("cancels a background program's wait without stopping its worker", async () => {
   let release;
   const gate = new Promise((resolve) => {
     release = resolve;
@@ -1065,7 +1066,7 @@ describe("nested supervision", () => {
         },
         leafContext,
       );
-      expect(JSON.parse(listed.content[0].text)).toEqual([
+      expect(JSON.parse(toolBody(listed))).toEqual([
         supervisor.transcript(b.id).entries().at(-1).id,
         "unavailable",
         "unknown_agent",

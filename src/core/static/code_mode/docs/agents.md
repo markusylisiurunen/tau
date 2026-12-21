@@ -100,7 +100,7 @@ Workers come back idle after a restart. A turn cut short ends as interrupted. Na
 
 `read(id)` gives you status and pending input counts. `readResponse(id)` returns the full reply only if the latest turn completed normally and has a reply. A completed turn can still report that the task failed.
 
-To inspect messages and tool results, even after a failed or interrupted turn, use `read({ agentId: id })` from `@tau/transcript`. Native workers’ saved conversations stay readable even if they can no longer run.
+To inspect messages and tool results, even after a failed or interrupted turn, use `read({ agentId: id })` from `@tau/transcript`. Native workers' saved conversations stay readable even if they can no longer run.
 
 ## Errors
 

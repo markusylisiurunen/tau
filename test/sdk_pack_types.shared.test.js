@@ -56,11 +56,13 @@ describe("sdk npm pack types", () => {
       );
       expect(extractResult.status).toBe(0);
 
-      symlinkSync(
-        join(repoRoot, "node_modules", "zod"),
-        join(consumerDir, "node_modules", "zod"),
-        "dir",
-      );
+      for (const name of ["zod", "typebox"]) {
+        symlinkSync(
+          join(repoRoot, "node_modules", name),
+          join(consumerDir, "node_modules", name),
+          "dir",
+        );
+      }
 
       const piScope = join(consumerDir, "node_modules", "@earendil-works");
       mkdirSync(piScope, { recursive: true });

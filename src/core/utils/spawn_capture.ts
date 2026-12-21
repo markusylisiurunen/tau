@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
-import { truncateToBytesFromEnd } from "./truncate.js";
+import { TextTail } from "./text_tail.js";
 
 export type SpawnCaptureOutputMode = "split" | "combined" | "combined-and-split" | "stderr";
 export type SpawnCaptureStrategy = "head" | "tail";
@@ -15,28 +15,6 @@ export type SpawnCaptureResult = {
   aborted: boolean;
   closeSignal: NodeJS.Signals | null;
 };
-
-type CaptureBuffer = {
-  text: string;
-  bytes: number;
-};
-
-function appendWithTail(buffer: CaptureBuffer, text: string, maxBytes: number): void {
-  if (!text) return;
-
-  if (!Number.isFinite(maxBytes)) {
-    buffer.text += text;
-    buffer.bytes += Buffer.byteLength(text, "utf-8");
-    return;
-  }
-
-  buffer.text += text;
-  buffer.bytes += Buffer.byteLength(text, "utf-8");
-  if (buffer.bytes <= maxBytes) return;
-
-  buffer.text = truncateToBytesFromEnd(buffer.text, maxBytes);
-  buffer.bytes = Buffer.byteLength(buffer.text, "utf-8");
-}
 
 export async function spawnWithCapture(
   cmd: string,
@@ -99,9 +77,9 @@ export async function spawnWithCapture(
     const captureStdout = captureOutput === "split" || captureOutput === "combined-and-split";
     const captureStderr = captureStdout || captureOutput === "stderr";
 
-    const stdoutBuffer: CaptureBuffer = { text: "", bytes: 0 };
-    const stderrBuffer: CaptureBuffer = { text: "", bytes: 0 };
-    const outputBuffer: CaptureBuffer = { text: "", bytes: 0 };
+    const stdoutBuffer = new TextTail();
+    const stderrBuffer = new TextTail();
+    const outputBuffer = new TextTail();
 
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
@@ -116,14 +94,10 @@ export async function spawnWithCapture(
     let terminationEscalationPending = false;
     let closeResult: SpawnCaptureResult | undefined;
 
-    const appendText = (buffer: CaptureBuffer, text: string): void => {
+    const appendText = (buffer: TextTail, text: string): void => {
       if (!text) return;
-      if (maxCaptureStrategy === "tail") {
-        appendWithTail(buffer, text, maxCaptureBytes);
-        return;
-      }
-      buffer.text += text;
-      buffer.bytes += Buffer.byteLength(text, "utf-8");
+      buffer.append(text);
+      if (maxCaptureStrategy === "tail") buffer.trim(maxCaptureBytes);
     };
 
     const killProcess = (sig: NodeJS.Signals) => {

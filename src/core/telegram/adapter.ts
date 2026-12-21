@@ -2495,7 +2495,7 @@ class TelegramAdapterImpl {
     this.promptPickers.delete(chatId);
     await this.sendSelectionResult(
       chatId,
-      `added this prompt to the conversation. send a message when you’re ready for Tau to respond.\n\n${text}`,
+      `added this prompt to the conversation. send a message when you're ready for Tau to respond.\n\n${text}`,
       pickerMessageId,
     );
   }

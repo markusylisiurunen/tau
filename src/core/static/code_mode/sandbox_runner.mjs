@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { parentPort, workerData } from "node:worker_threads";
 import { decodeBridgeValue, encodeBridgeValue } from "../../../code_mode/wire.js";
-import { truncateToBytesFromEnd } from "../../utils/truncate.js";
+import { TextTail } from "../../utils/text_tail.js";
 import { codeModeMath, createCodeModeDate } from "./capabilities.mjs";
 
 if (!parentPort) {
@@ -38,7 +38,7 @@ lockdown({ reporting: "none" });
 const codeModeDate = createCodeModeDate();
 const pending = new Map();
 let nextRequestId = 1;
-let outputText = "";
+let outputText = new TextTail();
 let outputBytes = 0;
 let nextOutputId = 1;
 const pendingOutputs = new Set();
@@ -116,17 +116,16 @@ function flushOutput(force = false) {
   parentPort.postMessage({
     type: "output",
     id,
-    text: outputText,
+    text: outputText.text,
     bytes: outputBytes,
   });
-  outputText = "";
+  outputText = new TextTail();
   outputBytes = 0;
 }
 
 function writeOutput(text) {
-  const output = text + "\n";
-  outputBytes += Buffer.byteLength(output);
-  outputText = truncateToBytesFromEnd(outputText + output, workerData.maxCaptureBytes);
+  outputBytes += outputText.append(text + "\n");
+  outputText.trim(workerData.maxCaptureBytes);
   flushOutput();
 }
 
@@ -220,7 +219,7 @@ try {
   } else if (error instanceof SyntaxError && message.endsWith("(SES_IMPORT_REJECTED)")) {
     const dataHint = workerData.inputJson === null
       ? "For data such as paths, read the value through an available package instead of writing it in the source."
-      : 'For data such as paths, pass the value in the tool call’s `input` field and read it with `import { input } from "@tau/core"`.';
+      : 'For data such as paths, pass the value in the tool call\'s `input` field and read it with `import { input } from "@tau/core"`.';
     writeOutput(
       "The program did not start. The sandbox rejected text that looks like an import, even if it is in a string or comment. " +
       "Use supported static imports to load modules, and remove or reword matching comments. " +

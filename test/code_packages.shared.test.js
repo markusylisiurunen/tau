@@ -9,7 +9,7 @@ import {
   createLocalToolExecutionBackend,
   scopeToolExecutionBackend,
 } from "../dist/core/tools/execution_backend.js";
-import { codeToolDefaults } from "./helpers/code_mode.js";
+import { codeToolDefaults, toolBody as output } from "./helpers/code_mode.js";
 import { createProtocolImage } from "./helpers/session_protocol_fixtures.js";
 
 async function withTool(test) {
@@ -48,12 +48,6 @@ async function withTool(test) {
     await rm(cwd, { recursive: true, force: true });
   }
 }
-
-const output = (result) =>
-  result.content
-    .filter(({ type }) => type === "text")
-    .map(({ text }) => text)
-    .join("\n");
 
 it("exposes every package without Code Mode globals and fails unavailable capabilities", async () => {
   await withTool(async (run) => {

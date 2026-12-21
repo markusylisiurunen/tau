@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
-import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
-import { SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES } from "../../protocol/session_protocol.js";
+import { executeCodeModeProgram } from "../../code_mode/runtime.js";
 import { truncateForTokens } from "../utils/truncate.js";
 import { MAX_JOBS, waitForJobs } from "./background_jobs.js";
-import { type CodeProgramRun, runCodeProgram } from "./code_mode.js";
-import { DEFAULT_COMMAND_CAPTURE_BYTES, type ToolExecutionBackend } from "./execution_backend.js";
-import { JobOutput } from "./job_output.js";
+import { type CodeProgramRun, codeProgramOptions } from "./code_mode.js";
+import type { ToolExecutionBackend } from "./execution_backend.js";
+import { inspectJobs, JobOutput } from "./job_output.js";
+import type { OutputSize } from "./tool_output.js";
+
+const FINISHED_CAPTURE_BUDGET = 64 * 1024 * 1024;
 
 type CodeJob = {
   id: string;
@@ -15,11 +17,12 @@ type CodeJob = {
   controller: AbortController;
   output: JobOutput;
   done: Promise<void>;
-  active: boolean;
 };
 
 export class CodeJobRegistry {
   private readonly jobs = new Map<string, CodeJob>();
+  private readonly pendingLogs = new Set<Promise<string | undefined>>();
+  private trimming?: Promise<void>;
   private closed = false;
 
   start(options: {
@@ -30,7 +33,7 @@ export class CodeJobRegistry {
   }): string {
     if (this.closed) throw new Error("Code jobs are closed.");
     if (this.jobs.size >= MAX_JOBS) {
-      const oldest = [...this.jobs.values()].find((job) => !job.active);
+      const oldest = [...this.jobs.values()].find((job) => job.status !== "running");
       if (!oldest)
         throw new Error(
           `Code job limit reached (${MAX_JOBS}). Stop a job before starting another.`,
@@ -45,20 +48,16 @@ export class CodeJobRegistry {
       cwd: truncateForTokens(run.program.cwd, { maxTokens: 128, strategy: "middle" }).content,
       status: "running",
       controller: new AbortController(),
-      output: new JobOutput(options.backend, DEFAULT_COMMAND_CAPTURE_BYTES),
+      output: new JobOutput(options.backend, this.pendingLogs),
       done: Promise.resolve(),
-      active: true,
     };
     this.jobs.set(job.id, job);
     job.done = (async () => {
       try {
-        const result = await runCodeProgram(options.backend, run, {
-          timeoutMs: null,
-          signal: job.controller.signal,
-          output: job.output.capture,
-          persistTruncatedOutput: false,
-        });
-        job.output.capture.truncated ||= result.execution.truncated;
+        const result = await executeCodeModeProgram(
+          codeProgramOptions(options.backend, run, job.controller.signal, null),
+          job.output.capture,
+        );
         job.status =
           result.status === "cancelled"
             ? "stopped"
@@ -71,13 +70,35 @@ export class CodeJobRegistry {
         );
         job.status = job.controller.signal.aborted ? "stopped" : "failed";
       }
-      await job.output.finish();
-      job.active = false;
+      this.trimming ??= this.trimFinishedOutput();
       if (!job.controller.signal.aborted && job.status !== "stopped") {
         options.onCompletion?.(job.id, job.status);
       }
     })();
     return job.id;
+  }
+
+  private async trimFinishedOutput(): Promise<void> {
+    // Coalesce simultaneous completions and spill only one capture at a time.
+    await Promise.resolve();
+    try {
+      const attempted = new Set<JobOutput>();
+      while (true) {
+        const finished = [...this.jobs.values()].filter((job) => job.status !== "running");
+        const bytes = finished.reduce((sum, job) => sum + job.output.capture.byteLength, 0);
+        if (bytes <= FINISHED_CAPTURE_BUDGET) return;
+        const oldest = finished.find(
+          ({ output }) =>
+            output.capture.byteLength > FINISHED_CAPTURE_BUDGET / MAX_JOBS &&
+            !attempted.has(output),
+        );
+        if (!oldest) return;
+        attempted.add(oldest.output);
+        await oldest.output.spill();
+      }
+    } finally {
+      this.trimming = undefined;
+    }
   }
 
   private get(id: string): CodeJob {
@@ -89,47 +110,22 @@ export class CodeJobRegistry {
     return job;
   }
 
-  async inspect(ids = [...this.jobs.keys()], includeOutput = true, maxOutputTokens = 8192) {
-    const content: Array<TextContent | ImageContent> = [];
-    let truncated = false;
-    let images = 0;
-    const jobs = [...new Set(ids)].map((id) => this.get(id));
-    for (const job of jobs) {
-      const output = includeOutput
-        ? job.output.project(Math.floor(maxOutputTokens / jobs.length))
-        : undefined;
-      const header = [
-        `id: ${job.id}`,
-        `status: ${job.status}`,
-        `source: ${JSON.stringify(job.source)}`,
-        `cwd: ${JSON.stringify(job.cwd)}`,
-        ...(output ? [...output.metadata, "", "--- output ---"] : []),
-      ].join("\n");
-      if (content.length) content.push({ type: "text", text: "\n\n" });
-      content.push({ type: "text", text: header });
-      if (output) {
-        truncated ||= output.truncated;
-        const parts = output.content.filter((part) => part.type !== "text" || part.text);
-        if (parts.length === 0) content.push({ type: "text", text: "(none)" });
-        for (const part of parts) {
-          if (part.type === "image" && ++images > SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES) continue;
-          content.push(part);
-        }
-      }
-    }
-    if (images > SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES) {
-      truncated = true;
-      content.push({
-        type: "text",
-        text: `Images omitted: ${images - SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES}. Read jobs individually to retrieve their images.`,
-      });
-    }
-    if (!content.length) content.push({ type: "text", text: "No code jobs." });
-    const text = content
-      .filter((part): part is TextContent => part.type === "text")
-      .map((part) => part.text)
-      .join("\n");
-    return { text, content, truncated };
+  async inspect(
+    ids = [...this.jobs.keys()],
+    includeOutput = true,
+    size: OutputSize = "standard",
+    signal?: AbortSignal,
+  ) {
+    const records = [...new Set(ids)].map((id) => {
+      const job = this.get(id);
+      return {
+        id,
+        status: job.status,
+        fields: [`source: ${JSON.stringify(job.source)}`, `cwd: ${JSON.stringify(job.cwd)}`],
+        output: job.output,
+      };
+    });
+    return inspectJobs("code", records, includeOutput, size, signal);
   }
 
   async stopJob(id: string): Promise<void> {
@@ -147,16 +143,26 @@ export class CodeJobRegistry {
   }
 
   get hasRunning(): boolean {
-    return [...this.jobs.values()].some((job) => job.active);
+    return (
+      !!this.trimming ||
+      this.pendingLogs.size > 0 ||
+      [...this.jobs.values()].some((job) => job.status === "running")
+    );
   }
 
   async waitForIdle(): Promise<void> {
-    while (this.hasRunning) await Promise.all([...this.jobs.values()].map((job) => job.done));
+    while (this.hasRunning)
+      await Promise.all([
+        this.trimming,
+        ...this.pendingLogs,
+        ...[...this.jobs.values()].map((job) => job.done),
+      ]);
   }
 
   async dispose(): Promise<void> {
     this.closed = true;
-    for (const job of this.jobs.values()) job.controller.abort();
-    await Promise.all([...this.jobs.values()].map((job) => job.done));
+    const running = [...this.jobs.values()].filter((job) => job.status === "running");
+    for (const job of running) job.controller.abort();
+    await this.waitForIdle();
   }
 }

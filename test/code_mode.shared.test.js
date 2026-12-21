@@ -5,6 +5,7 @@ import { crc32 } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { prepareCodeModeImage } from "../dist/code_mode/images.js";
 import { executeTauCodeMode } from "../dist/code_mode/index.js";
+import { CodeModeOutput } from "../dist/code_mode/output.js";
 import { runTauCodeMode } from "../dist/code_mode/runtime.js";
 import { createTauCodeModeClientTool } from "../dist/sdk/index.js";
 import { createProtocolImage } from "./helpers/session_protocol_fixtures.js";
@@ -48,12 +49,30 @@ describe("public code-mode runtime", () => {
     };
     const args = {
       code: 'import { printText } from "@tau/core"; printText("x".repeat(60_000))',
-      maxOutputTokens: 16_384,
+      outputSize: "extended",
     };
-    expect(getTextContent(await tool.execute(args, executionContext))).toBe("x".repeat(60_000));
-    await expect(
-      tool.execute({ ...args, maxOutputTokens: 65_537 }, executionContext),
-    ).rejects.toThrow();
+    expect(getTextContent(await tool.execute(args, executionContext))).toContain(
+      "x".repeat(60_000),
+    );
+    await expect(tool.execute({ ...args, outputSize: "huge" }, executionContext)).rejects.toThrow();
+  });
+
+  it("keeps complete UTF-8 characters and image positions as earlier chunks expire", () => {
+    const output = new CodeModeOutput(65_537);
+    const image = createProtocolImage();
+    output.appendText("初".repeat(30_000));
+    output.reserveImage().value = image;
+    for (let i = 0; i < 8192; i++) output.appendText("😀");
+    expect(output.project(32_768).content).toEqual([
+      { type: "text", text: "初".repeat(10_923) },
+      image,
+      { type: "text", text: "😀".repeat(8192) },
+    ]);
+    output.appendText("終".repeat(22_000));
+    expect(output.project(32_768).content).toEqual([
+      image,
+      { type: "text", text: "終".repeat(21_845) },
+    ]);
   });
 
   it.concurrent("keeps image positions while truncating text across multiple blocks", async () => {
@@ -72,10 +91,13 @@ describe("public code-mode runtime", () => {
       ].join("\n"),
     });
     expect(result.content).toEqual([
-      { type: "text", text: expect.stringMatching(/^頭+….*tokens truncated…$/) },
+      {
+        type: "text",
+        text: expect.stringMatching(/^<tool-info>.*<\/tool-info>\n頭+….*tokens truncated…$/),
+      },
       block,
       block,
-      { type: "text", text: expect.stringMatching(/^尾+\n\n\[Output truncated for context:/) },
+      { type: "text", text: expect.stringMatching(/^尾+\n$/) },
     ]);
     expect(getTextContent(result)).not.toContain("middle");
     expect(getTextContent(result)).not.toContain("�");
@@ -107,7 +129,7 @@ describe("public code-mode runtime", () => {
     controller.abort();
     const runtime = await running;
     expect(runtime.status).toBe("cancelled");
-    expect(runtime.result.content[0]).toEqual({ type: "text", text: "before" });
+    expect(runtime.result.content[0].text).toContain("</tool-info>\nbefore\n");
     expect(runtime.result.content[1]).toEqual(block);
     expect(runtime.result.content[2].text).toContain("after");
   });
@@ -298,11 +320,12 @@ describe("public code-mode runtime", () => {
         },
       ),
     ).resolves.toEqual({
-      content: [{ type: "text", text: "clean" }],
+      content: [{ type: "text", text: expect.stringMatching(/\nclean\n$/) }],
       presentation: {
         subject:
           'import { printText } from "@tau/core"; import { workspace } from "linear"; printText(await workspace.status())',
         subjectWrap: "character",
+        details: [{ text: "clean" }],
       },
     });
     expect(executionEnvironment.exec).toHaveBeenCalledWith("git status --short");

@@ -28,7 +28,7 @@ type Unpacked = {
 };
 ```
 
-The PDF can be up to 50 MiB. Paths resolve from the working directory, and the result's paths are absolute. Later programs can find the files by their names in `outputDir`: `document.md`, `pages/page-0001.md`, and `images/page-0001/patch-0001.png`. `outputDir` must not exist yet, and its parent must. Without it, Tau creates a temporary directory that stays until you delete it.
+The PDF can be up to 50 MiB. Paths resolve from the working directory, and the result's paths are absolute. Later programs can find the files by their names in `outputDir`: `document.md`, `pages/page-0001.md`, and `images/page-0001/patch-0001.png`. `outputDir` must not exist yet, and its parent must. Without it, the output goes to a new temporary directory that stays until you delete it.
 
 ## Reading the output
 
@@ -51,4 +51,4 @@ When a table, figure, or number looks uncertain, check the page images. To see a
 
 ## Errors
 
-Failures throw with a message. When something unpacking needs is missing, the call fails with `code: "unavailable"`, and the message says what. If processing fails partway, the error names the directory that holds the completed output, so inspect it before calling `unpack` again. Tau does not retry OCR, and a failed call may already have been charged, so calling `unpack` again can be charged again.
+Failures throw with a message. When something unpacking needs is missing, the call fails with `code: "unavailable"`, and the message says what. If processing fails partway, the error names the directory that holds the completed output, so inspect it before calling `unpack` again. OCR is not retried automatically, and a failed call may already have been charged, so calling `unpack` again can be charged again.

@@ -8,7 +8,8 @@ import {
   MAX_COMMAND_CAPTURE_BYTES,
   type ToolExecutionBackend,
 } from "./execution_backend.js";
-import { JobOutput } from "./job_output.js";
+import { inspectJobs, JobOutput } from "./job_output.js";
+import type { OutputSize } from "./tool_output.js";
 
 interface BashJob {
   id: string;
@@ -17,7 +18,6 @@ interface BashJob {
   log: JobOutput;
   controller: AbortController;
   done: Promise<void>;
-  active: boolean;
   state:
     | { status: "running" }
     | {
@@ -29,6 +29,7 @@ interface BashJob {
 
 export class BashJobRegistry {
   private readonly jobs = new Map<string, BashJob>();
+  private readonly pendingLogs = new Set<Promise<string | undefined>>();
   private closed = false;
 
   async start(
@@ -40,7 +41,7 @@ export class BashJobRegistry {
     signal.throwIfAborted();
     if (this.closed) throw new Error("Bash jobs are closed.");
     if (this.jobs.size >= MAX_JOBS) {
-      const oldest = [...this.jobs.values()].find((job) => !job.active);
+      const oldest = [...this.jobs.values()].find((job) => job.state.status !== "running");
       if (!oldest)
         throw new Error(
           `Bash job limit reached (${MAX_JOBS}). Stop a job before starting another.`,
@@ -55,10 +56,9 @@ export class BashJobRegistry {
       id: randomUUID(),
       command: truncateForTokens(command, { maxTokens: 128, strategy: "middle" }).content,
       cwd: truncateForTokens(cwd, { maxTokens: 128, strategy: "middle" }).content,
-      log: new JobOutput(backend, MAX_COMMAND_CAPTURE_BYTES),
+      log: new JobOutput(backend, this.pendingLogs),
       controller: new AbortController(),
       done: Promise.resolve(),
-      active: true,
       state: { status: "running" },
     };
     this.jobs.set(job.id, job);
@@ -89,8 +89,6 @@ export class BashJobRegistry {
           error: error instanceof Error ? error.message : String(error),
         };
       }
-      await job.log.finish();
-      job.active = false;
     })();
     try {
       await Promise.race([launched, job.done]);
@@ -135,41 +133,22 @@ export class BashJobRegistry {
     });
   }
 
-  format(ids: string[] = [...this.jobs.keys()], includeOutput = true, maxOutputTokens = 8192) {
-    ids = [...new Set(ids)];
-    let truncated = false;
-    const text =
-      ids
-        .map((id) => {
-          const job = this.get(id);
-          const state = this.read([id], false)[0]!;
-          const lines = [
-            `id: ${id}`,
-            `status: ${state.status}`,
-            `command: ${JSON.stringify(job.command)}`,
-            `cwd: ${JSON.stringify(job.cwd)}`,
-          ];
-          if ("exitCode" in state) lines.push(`exit_code: ${state.exitCode ?? "null"}`);
-          if ("closeSignal" in state && state.closeSignal)
-            lines.push(`signal: ${state.closeSignal}`);
-          if (includeOutput) {
-            const output = job.log.format(Math.floor(maxOutputTokens / Math.max(1, ids.length)));
-            truncated ||= output.truncated;
-            lines.push(
-              ...output.metadata,
-              "",
-              "--- output ---",
-              output.projection.content || "(none)",
-            );
-          }
-          return lines.join("\n");
-        })
-        .join("\n\n") || "No Bash jobs.";
-    return { text, truncated };
-  }
-
-  async inspect(ids?: string[], includeOutput = true, maxOutputTokens = 8192) {
-    return this.format(ids, includeOutput, maxOutputTokens);
+  async inspect(
+    ids = [...this.jobs.keys()],
+    includeOutput = true,
+    size: OutputSize = "standard",
+    signal?: AbortSignal,
+  ) {
+    const records = this.read([...new Set(ids)], false).map((state) => {
+      const fields = [
+        `command: ${JSON.stringify(state.command)}`,
+        `cwd: ${JSON.stringify(state.workingDirectory)}`,
+      ];
+      if ("exitCode" in state) fields.push(`exit_code: ${state.exitCode ?? "null"}`);
+      if ("closeSignal" in state && state.closeSignal) fields.push(`signal: ${state.closeSignal}`);
+      return { id: state.id, status: state.status, fields, output: this.get(state.id).log };
+    });
+    return inspectJobs("Bash", records, includeOutput, size, signal);
   }
 
   async stopJob(id: string): Promise<void> {
@@ -198,20 +177,23 @@ export class BashJobRegistry {
   }
 
   get hasRunning(): boolean {
-    return [...this.jobs.values()].some((job) => job.active);
+    return (
+      this.pendingLogs.size > 0 ||
+      [...this.jobs.values()].some((job) => job.state.status === "running")
+    );
   }
 
   async waitForIdle(): Promise<void> {
     while (this.hasRunning) {
-      await Promise.all([...this.jobs.values()].map((job) => job.done));
+      await Promise.all([...this.pendingLogs, ...[...this.jobs.values()].map((job) => job.done)]);
     }
   }
 
   async dispose(): Promise<void> {
     this.closed = true;
-    const running = [...this.jobs.values()].filter((job) => job.active);
+    const running = [...this.jobs.values()].filter((job) => job.state.status === "running");
     for (const job of running) job.controller.abort();
-    await Promise.all(running.map((job) => job.done));
+    await this.waitForIdle();
     const errors = running.flatMap((job) =>
       job.state.status === "failed" ? [new Error(job.state.error)] : [],
     );

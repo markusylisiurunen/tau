@@ -167,14 +167,16 @@ export function createEditToolDefinition(backend: ToolExecutionBackend): AgentTo
         try {
           newContent = replaceExactText(content, oldText, newText);
         } catch (error) {
-          return blocked(error instanceof Error ? error.message : String(error));
+          return blocked(
+            `No changes made to ${path}. ${error instanceof Error ? error.message : String(error)}`,
+          );
         }
 
         try {
           await backend.writeFile(path, newContent);
 
           const { lines: diffLines, added, removed } = buildLineDiff(oldText, newText);
-          const outcome = createTextToolOutcome(`Successfully edited ${path}.`, "succeeded");
+          const outcome = createTextToolOutcome(`Edited ${path}.`, "succeeded");
           const uiEvent: ToolActivity = {
             type: "edit_success",
             toolCallId: toolCall.id,

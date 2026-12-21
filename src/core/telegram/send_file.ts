@@ -77,7 +77,7 @@ export function createTelegramFileTools(api: TelegramFileApi, chatId: number): T
         },
         { signal: context.signal },
       );
-      return `${kind} sent to the current Telegram chat.`;
+      return `Sent ${input.path} to the current Telegram chat as ${kind === "audio" ? "audio" : `a ${kind}`}.`;
     },
   }));
 }

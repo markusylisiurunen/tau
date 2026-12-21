@@ -1,12 +1,19 @@
-import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { z } from "zod";
 import { formatCwd } from "../utils/format.js";
 import { formatTokenEstimate } from "../utils/token.js";
 import { TRUNCATION_MARKER } from "../utils/truncate.js";
 import { formatZodError } from "../utils/zod.js";
+import type { inspectJobs } from "./job_output.js";
 import { buildToolRunPresentation, formatToolDurationMs } from "./presentation.js";
 import { type AgentTool, createTextToolOutcome, executeTool } from "./registry.js";
+import {
+  MAX_WAIT_IDS,
+  type OutputSize,
+  outputSizeParameter,
+  outputSizeSchema,
+  toolInfo,
+} from "./tool_output.js";
 
 export const MAX_JOBS = 64;
 export const JOB_WAIT_MAX_MS = 300_000;
@@ -78,12 +85,9 @@ export interface BackgroundJobTools {
   inspect(
     ids?: string[],
     includeOutput?: boolean,
-    maxOutputTokens?: number,
-  ): Promise<{
-    text: string;
-    truncated: boolean;
-    content?: Array<TextContent | ImageContent>;
-  }>;
+    outputSize?: OutputSize,
+    signal?: AbortSignal,
+  ): ReturnType<typeof inspectJobs>;
   stopJob(id: string): Promise<void>;
   waitJobs(ids: string[], timeout: number, signal: AbortSignal): Promise<boolean>;
 }
@@ -104,34 +108,25 @@ export function createJobToolDefinitions(
         "Include captured output. Defaults to true. Set false to return only job metadata. Error details are part of the output, so they are omitted too.",
     }),
   );
-  const maxOutputTokens = Type.Optional(
-    Type.Integer({
-      minimum: 1,
-      maximum: 65536,
-      description:
-        "Maximum estimated tokens of output text for the whole response, divided evenly among the requested jobs. Defaults to 8192. Increase it when you need more output, up to 65536, or read the reported text log.",
-    }),
+  const outputSize = outputSizeParameter(
+    "Applies separately to each job. Request extended output for small groups only.",
   );
-  const outputTokensSchema = z.number().int().min(1).max(65536).optional();
   const definitions = [
     {
       name: `list_${kind}_jobs`,
-      description: `List your ${label} jobs and their status, without output. Tau keeps up to 64 records and drops older completed jobs when it needs room.`,
+      description: `List your ${label} jobs and their status, without output. At most 64 records are kept, and older completed jobs are dropped to make room for new ones.`,
       parameters: Type.Object({}, { additionalProperties: false }),
       parser: z.object({}).strict(),
     },
     {
       name: `read_${kind}_job`,
-      description: `Read a ${label} job's current status and captured output without waiting. Long output is shortened to its beginning and end. After the job finishes, the result names a text log with all retained output. Read that file instead of running the job again.`,
-      parameters: Type.Object(
-        { id, includeOutput, maxOutputTokens },
-        { additionalProperties: false },
-      ),
+      description: `Read a ${label} job's current status and captured output without waiting. While the job runs, shortened output has no saved file. Read the job again after it finishes to get a text_log path, if one could be saved.`,
+      parameters: Type.Object({ id, includeOutput, outputSize }, { additionalProperties: false }),
       parser: z
         .object({
           id: idSchema,
           includeOutput: z.boolean().optional(),
-          maxOutputTokens: outputTokensSchema,
+          outputSize: outputSizeSchema,
         })
         .strict(),
     },
@@ -141,15 +136,12 @@ export function createJobToolDefinitions(
         kind === "bash"
           ? "Stop a Bash job and its process group, escalating to forced termination if needed. Waits until the job has stopped and returns its final record."
           : "Stop a code job and its in-flight package calls. Bash jobs the program started keep running. Waits until the code job has stopped and returns its final record.",
-      parameters: Type.Object(
-        { id, includeOutput, maxOutputTokens },
-        { additionalProperties: false },
-      ),
+      parameters: Type.Object({ id, includeOutput, outputSize }, { additionalProperties: false }),
       parser: z
         .object({
           id: idSchema,
           includeOutput: z.boolean().optional(),
-          maxOutputTokens: outputTokensSchema,
+          outputSize: outputSizeSchema,
         })
         .strict(),
     },
@@ -159,8 +151,8 @@ export function createJobToolDefinitions(
       parameters: Type.Object(
         {
           includeOutput,
-          maxOutputTokens,
-          ids: Type.Array(id, { minItems: 1, maxItems: MAX_JOBS }),
+          outputSize,
+          ids: Type.Array(id, { minItems: 1, maxItems: MAX_WAIT_IDS }),
           timeout: Type.Integer({
             minimum: 1,
             maximum: JOB_WAIT_MAX_MS,
@@ -172,8 +164,8 @@ export function createJobToolDefinitions(
       parser: z
         .object({
           includeOutput: z.boolean().optional(),
-          maxOutputTokens: outputTokensSchema,
-          ids: z.array(idSchema).min(1).max(MAX_JOBS),
+          outputSize: outputSizeSchema,
+          ids: z.array(idSchema).min(1).max(MAX_WAIT_IDS),
           timeout: z.number().int().positive().max(JOB_WAIT_MAX_MS),
         })
         .strict(),
@@ -220,17 +212,23 @@ export function createJobToolDefinitions(
             const result = await jobs.inspect(
               "ids" in args ? args.ids : "id" in args ? [args.id] : undefined,
               "id" in args || "ids" in args ? (args.includeOutput ?? true) : false,
-              "maxOutputTokens" in args ? args.maxOutputTokens : undefined,
+              "outputSize" in args ? args.outputSize : undefined,
+              context.signal,
             );
-            if ("ids" in args && timedOut) {
-              const note = `Wait timed out after ${args.timeout}ms; jobs are still running.\n\n`;
-              result.text = note + result.text;
-              if (result.content) result.content.unshift({ type: "text", text: note });
-            }
-            const { text } = result;
+            context.signal.throwIfAborted();
+            const notes: string[] = [];
+            if ("ids" in args && timedOut) notes.push(`Wait timed out after ${args.timeout} ms.`);
+            const imageNote = result.omittedImages
+              ? `Omitted ${result.omittedImages} image${result.omittedImages === 1 ? "" : "s"}. Read jobs individually to retrieve them.`
+              : undefined;
+            if (imageNote) notes.push(imageNote);
+            const prefix = notes.length ? `${toolInfo(notes.join(" "))}\n` : "";
+            const text = prefix + result.text;
+            const first = result.content[0];
+            if (first?.type === "text") first.text = prefix + first.text;
             return {
-              ...createTextToolOutcome(text, "succeeded"),
-              ...(result.content ? { content: result.content } : {}),
+              outcome: "succeeded" as const,
+              content: result.content,
               uiEvent: {
                 type: "tool_call_finished" as const,
                 toolCallId: call.id,
@@ -240,9 +238,10 @@ export function createJobToolDefinitions(
                   kind,
                   schema.name,
                   args,
-                  text,
+                  imageNote ? `${imageNote.toLowerCase()}\n${result.text}` : result.text,
                   buildJobMetadata({
-                    ...result,
+                    text,
+                    truncated: result.truncated,
                     timedOut,
                     durationMs: Math.max(0, Date.now() - startedAt),
                   }),

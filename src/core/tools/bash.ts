@@ -33,50 +33,14 @@ import {
   type ToolImplementationOutcome,
 } from "./registry.js";
 import { TOOL_NAME_BASH } from "./tool_names.js";
-
-const BASH_MODEL_DEFAULT_MAX_TOKENS = 8192;
-const BASH_MODEL_DEFAULT_PREVIEW_TOKENS = 2048;
-const BASH_MODEL_MAX_AUTONOMOUS_TOKENS = 16384;
-const BASH_MAX_OUTPUT_TOKENS = 65536;
-const BASH_USER_MAX_TOKENS = BASH_MAX_OUTPUT_TOKENS;
-
-export interface BashOutputPolicy {
-  maxTokens: number;
-  gateOnExcess?: boolean;
-  previewTokens?: number;
-}
-
-const BASH_MODEL_DEFAULT_POLICY: BashOutputPolicy = {
-  maxTokens: BASH_MODEL_DEFAULT_MAX_TOKENS,
-  gateOnExcess: true,
-  previewTokens: BASH_MODEL_DEFAULT_PREVIEW_TOKENS,
-};
-
-const BASH_USER_POLICY: BashOutputPolicy = {
-  maxTokens: BASH_USER_MAX_TOKENS,
-};
-
-function clampOutputTokens(value: number | undefined): number | undefined {
-  if (value === undefined || !Number.isFinite(value)) return undefined;
-  return Math.min(Math.max(value, BASH_MODEL_DEFAULT_MAX_TOKENS), BASH_MAX_OUTPUT_TOKENS);
-}
-
-export function getBashOutputPolicy(args: {
-  mode: "model" | "user";
-  maxOutputTokens?: number;
-  hasMaxOutputTokens?: boolean;
-}): BashOutputPolicy {
-  if (args.mode === "user") {
-    return BASH_USER_POLICY;
-  }
-
-  if (args.hasMaxOutputTokens && args.maxOutputTokens !== undefined) {
-    const maxTokens = clampOutputTokens(args.maxOutputTokens) ?? BASH_MODEL_DEFAULT_MAX_TOKENS;
-    return { maxTokens };
-  }
-
-  return BASH_MODEL_DEFAULT_POLICY;
-}
+import {
+  describeLog,
+  executionInfo,
+  type OutputSize,
+  outputSizeParameter,
+  outputSizeSchema,
+  outputTokens,
+} from "./tool_output.js";
 
 const BASH_DESCRIPTION = [
   "Run a command in a fresh non-interactive login Bash shell in the current working directory and return its output. There is no terminal or stdin, so commands that prompt for input or open an editor hang or fail.",
@@ -94,11 +58,6 @@ const BASH_WORKING_DIRECTORY_DESCRIPTION =
 const BASH_TIMEOUT_DESCRIPTION =
   "Required for foreground commands. Set a positive timeout in milliseconds that fits the command. Omit for background jobs.";
 
-const BASH_MAX_OUTPUT_TOKENS_DESCRIPTION = [
-  `Maximum output tokens to return, for foreground commands only. Background jobs take this setting when you read or wait for them. Defaults to ${BASH_MODEL_DEFAULT_MAX_TOKENS}. Longer output returns a ${BASH_MODEL_DEFAULT_PREVIEW_TOKENS}-token preview with a notice and saves the full output to a file.`,
-  `A narrower command is usually better than more output. Set this only after a truncated result or when the user asks for more output, to a value between ${BASH_MODEL_DEFAULT_MAX_TOKENS} and ${BASH_MODEL_MAX_AUTONOMOUS_TOKENS}. Go above ${BASH_MODEL_MAX_AUTONOMOUS_TOKENS}, up to ${BASH_MAX_OUTPUT_TOKENS}, only when the user explicitly asks for more output.`,
-].join(" ");
-
 export const BASH_TOOL: Tool = {
   name: TOOL_NAME_BASH,
   description: BASH_DESCRIPTION,
@@ -107,7 +66,7 @@ export const BASH_TOOL: Tool = {
       background: Type.Optional(
         Type.Boolean({
           description:
-            "Run as a background job and return its ID right away. Use it when you can make progress while the command runs, for a service that keeps running, or for work that continues across turns. Cannot be combined with timeout or maxOutputTokens.",
+            "Run as a background job and return its ID right away. Use it when you can make progress while the command runs, for a service that keeps running, or for work that continues across turns. Cannot be combined with timeout or outputSize.",
         }),
       ),
       command: Type.String({
@@ -125,66 +84,35 @@ export const BASH_TOOL: Tool = {
           exclusiveMinimum: 0,
         }),
       ),
-      maxOutputTokens: Type.Optional(
-        Type.Integer({
-          description: BASH_MAX_OUTPUT_TOKENS_DESCRIPTION,
-          minimum: 1,
-          maximum: BASH_MAX_OUTPUT_TOKENS,
-        }),
-      ),
+      outputSize: outputSizeParameter("Foreground commands only."),
     },
     { additionalProperties: false },
   ),
 };
 
 export interface BashTruncationInfo {
-  output: string;
-  model: TruncationResult;
+  projection: TruncationResult;
   captureTruncated: boolean;
-  gated?: boolean;
-  fullOutputPath?: string;
-}
-
-function formatBashOutputFileHint(args: { path?: string }): string {
-  if (!args.path) return "";
-  return ` The full output is saved to ${args.path}. Read the parts you need from it with a narrow command such as rg, sed, or tail.`;
+  log?: string;
 }
 
 export async function prepareBashOutput(
   output: string,
   captureTruncated: boolean,
-  policy: BashOutputPolicy,
+  maxTokens: number,
   backend: ToolExecutionBackend,
 ): Promise<BashTruncationInfo> {
   const cleanOutput = stripAnsi(output);
-  const maxTruncation = truncateForTokens(cleanOutput, {
-    maxTokens: policy.maxTokens,
+  const projection = truncateForTokens(cleanOutput, {
+    maxTokens,
     strategy: "middle",
   });
-  const fullOutputPath = maxTruncation.truncated
-    ? await writeOutputFile(backend, cleanOutput)
-    : undefined;
-
-  if (policy.gateOnExcess && maxTruncation.truncated) {
-    const previewTokens = policy.previewTokens ?? BASH_MODEL_DEFAULT_PREVIEW_TOKENS;
-    const previewTruncation = truncateForTokens(cleanOutput, {
-      maxTokens: previewTokens,
-      strategy: "middle",
-    });
-    return {
-      output: previewTruncation.content,
-      model: previewTruncation,
-      captureTruncated,
-      gated: true,
-      fullOutputPath,
-    };
-  }
+  const path = projection.truncated ? await writeOutputFile(backend, cleanOutput) : undefined;
 
   return {
-    output: maxTruncation.content,
-    model: maxTruncation,
+    projection,
     captureTruncated,
-    fullOutputPath,
+    log: path ? describeLog(path, cleanOutput, projection) : undefined,
   };
 }
 
@@ -211,42 +139,6 @@ function appendBashNotice(output: string, notice: string): string {
   return trimmedOutput ? `${trimmedOutput}\n\n[${notice}]` : notice;
 }
 
-export function formatBashToolResultText(args: {
-  truncationInfo: BashTruncationInfo;
-  exitCode: number | null;
-}): string {
-  const { truncationInfo, exitCode } = args;
-  const { model, captureTruncated, gated, fullOutputPath } = truncationInfo;
-  const hasNoOutput = model.outputBytes === 0;
-
-  if (gated) {
-    const preview = model.content;
-    const totalTokenEstimate = bytesToTokens(model.totalBytes);
-    const gateNote = `\n\n[Output gated: the command already ran, and any side effects remain. Full output estimate: ~${totalTokenEstimate} tokens.${formatBashOutputFileHint({ path: fullOutputPath })} If you need more of it and the command is safe to repeat, run it again with maxOutputTokens between ${BASH_MODEL_DEFAULT_MAX_TOKENS} and ${BASH_MODEL_MAX_AUTONOMOUS_TOKENS}. Go above ${BASH_MODEL_MAX_AUTONOMOUS_TOKENS}, up to ${BASH_MAX_OUTPUT_TOKENS}, only when the user explicitly asks for more output.]`;
-    const resultText = `${preview}${gateNote}`;
-    return exitCode !== null && exitCode !== 0
-      ? appendBashNotice(resultText, `Command failed with exit code ${exitCode}.`)
-      : resultText;
-  }
-
-  if (hasNoOutput && exitCode === 0) {
-    return "Command produced no output (exit 0)";
-  }
-  if (hasNoOutput && exitCode !== null) {
-    return `Command failed with exit code ${exitCode} and produced no output.`;
-  }
-
-  const outputForContext = model.content;
-  const truncNote =
-    model.truncated || captureTruncated
-      ? `\n\n[Output truncated for context: ${model.outputLines} lines / ${formatBytes(model.outputBytes)} shown of ${model.totalLines} lines / ${formatBytes(model.totalBytes)} (full output estimate: ~${bytesToTokens(model.totalBytes)} tokens).${formatBashOutputFileHint({ path: fullOutputPath })}]`
-      : "";
-  const resultText = `${outputForContext}${truncNote}`;
-  return exitCode !== null && exitCode !== 0
-    ? appendBashNotice(resultText, `Command failed with exit code ${exitCode}.`)
-    : resultText;
-}
-
 export function formatBashUserMessageText(args: {
   command: string;
   truncationInfo: BashTruncationInfo;
@@ -254,12 +146,12 @@ export function formatBashUserMessageText(args: {
   terminationNotice?: string;
 }): string {
   const { command, truncationInfo, exitCode, terminationNotice } = args;
-  const { model, captureTruncated, fullOutputPath } = truncationInfo;
+  const { projection, captureTruncated, log } = truncationInfo;
 
-  const outputForContext = model.content.trimEnd() || (terminationNotice ? "" : "(no output)");
+  const outputForContext = projection.content.trimEnd() || (terminationNotice ? "" : "(no output)");
   const truncNote =
-    model.truncated || captureTruncated
-      ? `\n\n[Output truncated for context: ${model.outputLines} lines / ${formatBytes(model.outputBytes)} shown of ${model.totalLines} lines / ${formatBytes(model.totalBytes)} (full output estimate: ~${bytesToTokens(model.totalBytes)} tokens).${formatBashOutputFileHint({ path: fullOutputPath })}]`
+    projection.truncated || captureTruncated
+      ? `\n\n[Output truncated for context: ${projection.outputLines} lines / ${formatBytes(projection.outputBytes)} shown of ${projection.totalLines} lines / ${formatBytes(projection.totalBytes)} (full output estimate: ~${bytesToTokens(projection.totalBytes)} tokens).${log ? ` Retained text saved to ${log}.` : ""}]`
       : "";
   const resultText = `${outputForContext}${truncNote}`;
   const resultWithStatus = terminationNotice
@@ -283,9 +175,9 @@ export function buildBashPresentation(args: {
   detailTruncation?: Exclude<ToolCardDetailTruncation, false>;
 }): ToolRunPresentation {
   const { truncationInfo, exitCode, durationMs } = args;
-  const { model, captureTruncated } = truncationInfo;
+  const { projection, captureTruncated } = truncationInfo;
 
-  const detailText = truncationInfo.output.replace(/\r\n?/g, "\n").trimEnd();
+  const detailText = projection.content.replace(/\r\n?/g, "\n").trimEnd();
   const details: ToolCardLine[] = detailText
     ? detailText.split("\n").map((text) => ({ text, wrap: "character" }))
     : [];
@@ -293,8 +185,8 @@ export function buildBashPresentation(args: {
     details.push({ text: `[${args.terminationNotice}]`, wrap: "word" });
   }
 
-  const outputLines = model.outputLines;
-  const outputBytes = model.outputBytes;
+  const outputLines = projection.outputLines;
+  const outputBytes = projection.outputBytes;
   const hasOutput = outputBytes > 0;
 
   const exitSummary = exitCode === null ? "exit ?" : `exit ${exitCode}`;
@@ -305,7 +197,7 @@ export function buildBashPresentation(args: {
   const lineLabel = hasOutput ? `${outputLines} line${outputLines === 1 ? "" : "s"}` : undefined;
   const tokenLabel = hasOutput ? formatTokenEstimate(outputBytes) : undefined;
   const summaryParts: string[] = [];
-  if (model.truncated || captureTruncated) {
+  if (projection.truncated || captureTruncated) {
     summaryParts.push(TRUNCATION_MARKER);
   }
   if (args.includeExitCode !== false) {
@@ -348,7 +240,7 @@ const bashArgsSchema = z
     command: z.string(),
     workingDirectory: z.string().optional(),
     timeout: z.number().optional(),
-    maxOutputTokens: z.number().int().optional(),
+    outputSize: outputSizeSchema,
   })
   .strict();
 
@@ -358,15 +250,13 @@ function parseBashArgs(raw: unknown):
       data: {
         command: string;
         workingDirectory?: string;
-        maxOutputTokens?: number;
-        hasMaxOutputTokens: boolean;
+        outputSize?: OutputSize;
         commandForDisplay: string;
       } & ({ background: true } | { background: false; timeout: number });
     }
   | { ok: false; error: string; commandForDisplay: string } {
   const rawRecord =
     typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : undefined;
-  const hasMaxOutputTokens = rawRecord ? "maxOutputTokens" in rawRecord : false;
   const commandForDisplay =
     rawRecord && typeof rawRecord.command === "string"
       ? rawRecord.command.trim() || "(invalid command)"
@@ -408,37 +298,18 @@ function parseBashArgs(raw: unknown):
       commandForDisplay,
     };
   }
-  if (parsed.data.background && hasMaxOutputTokens) {
+  if (parsed.data.background && "outputSize" in parsed.data) {
     return {
       ok: false,
       error:
-        "maxOutputTokens is only available for foreground commands; set it on a job read, wait, or stop instead.",
+        "outputSize is only available for foreground commands; set it on a job read, wait, or stop instead.",
       commandForDisplay,
     };
   }
-  if (parsed.data.maxOutputTokens !== undefined && parsed.data.maxOutputTokens <= 0) {
-    return {
-      ok: false,
-      error: "maxOutputTokens must be greater than 0.",
-      commandForDisplay,
-    };
-  }
-  if (
-    parsed.data.maxOutputTokens !== undefined &&
-    parsed.data.maxOutputTokens > BASH_MAX_OUTPUT_TOKENS
-  ) {
-    return {
-      ok: false,
-      error: `maxOutputTokens must not exceed ${BASH_MAX_OUTPUT_TOKENS}.`,
-      commandForDisplay,
-    };
-  }
-
   const data = {
     command,
     workingDirectory,
-    maxOutputTokens: clampOutputTokens(parsed.data.maxOutputTokens),
-    hasMaxOutputTokens,
+    outputSize: parsed.data.outputSize,
     commandForDisplay: command,
   };
   if (parsed.data.background) return { ok: true, data: { ...data, background: true } };
@@ -514,7 +385,7 @@ export function createBashToolDefinition(
         return executeTool(context, () => blocked(`Invalid arguments: ${parsedArgs.error}`));
       }
 
-      const { command, maxOutputTokens, hasMaxOutputTokens } = parsedArgs.data;
+      const { command, outputSize } = parsedArgs.data;
 
       return executeTool(
         context,
@@ -522,7 +393,7 @@ export function createBashToolDefinition(
           try {
             if (parsedArgs.data.background) {
               const id = await jobs.start(backend, command, effectiveWorkingDirectory, signal);
-              const text = `Started background Bash job ${id} in ${JSON.stringify(effectiveWorkingDirectory)}. Use read_bash_job to check progress or wait_for_bash_jobs to wait for completion.`;
+              const text = `Started Bash job ${id} in ${JSON.stringify(effectiveWorkingDirectory)}.`;
               const outcome = createTextToolOutcome(text, "succeeded");
               const uiEvent: ToolActivity = {
                 type: "bash_execution",
@@ -567,24 +438,23 @@ export function createBashToolDefinition(
               timeoutMs: timeout,
             });
 
-            const outputPolicy = getBashOutputPolicy({
-              mode: "model",
-              maxOutputTokens,
-              hasMaxOutputTokens,
-            });
             const truncationInfo = await prepareBashOutput(
               output,
               captureTruncated,
-              outputPolicy,
+              outputTokens(outputSize),
               backend,
             );
-            const resultText = formatBashToolResultText({
-              truncationInfo,
-              exitCode: terminationNotice ? null : exitCode,
+            const info = executionInfo({
+              exitCode,
+              durationMs,
+              terminationNotice,
+              projection: truncationInfo.projection,
+              captureTruncated,
+              log: truncationInfo.log,
             });
-            const toolText = terminationNotice
-              ? appendBashNotice(resultText, terminationNotice)
-              : resultText;
+            const toolText = truncationInfo.projection.content
+              ? `${info}\n${truncationInfo.projection.content}`
+              : info;
             const isError = terminationNotice !== undefined || exitCode === null || exitCode !== 0;
             const presentation = buildBashPresentation({
               toolName: TOOL_NAME_BASH,

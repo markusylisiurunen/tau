@@ -42,6 +42,7 @@ import { createTauSdkClientFromTransport } from "../dist/sdk/session.js";
 import { FileSessionStore } from "../dist/store/file_session_store.js";
 import { MemorySessionStore } from "../dist/store/memory_session_store.js";
 import { InProcessSessionProtocolTransport } from "../dist/transport/in_process_session_transport.js";
+import { toolBody } from "./helpers/code_mode.js";
 import {
   createProtocolConfig,
   createProtocolImage,
@@ -879,7 +880,7 @@ describe("LocalSessionHost", () => {
           emitActivity: async () => {},
         },
       );
-      expect(result.content[0].text).toBe("unavailable");
+      expect(toolBody(result)).toBe("unavailable");
     } finally {
       await recoveredHost.shutdown();
     }
@@ -2475,16 +2476,16 @@ describe("LocalSessionHost", () => {
       session.runtime.agent.spec.model.stream = stream;
       for (const [historyEntryId, text] of [
         ["one", "first request"],
-        ["two", "don’t push"],
+        ["two", "don't push"],
       ]) {
         await session.send({ text, mode: "steer", clientKey: historyEntryId });
         await session.waitForActiveWork();
       }
-      expect(JSON.stringify(stream.mock.calls[1][0].messages)).not.toContain("don’t push");
+      expect(JSON.stringify(stream.mock.calls[1][0].messages)).not.toContain("don't push");
       const next = stream.mock.calls[2][0].messages;
       expect(next).toHaveLength(2);
       expect(next[0].content[1].text).toContain("first handoff");
-      expect(next[1].content[0].text).toBe("don’t push");
+      expect(next[1].content[0].text).toBe("don't push");
       const lines = readFileSync(path, "utf8").trim().split("\n").map(JSON.parse);
       expect(lines[1].events.map((event) => event.type)).toEqual([
         "session.initialized",
@@ -2533,7 +2534,7 @@ describe("LocalSessionHost", () => {
       expect(JSON.stringify(lookup)).toContain("first handoff");
       expect(log.items[1].id).toBe(handoff.throughMessageId);
       expect(log.items[3].id).toBe(two);
-      expect(log.items[3].message.content[0].text).toBe("don’t push");
+      expect(log.items[3].message.content[0].text).toBe("don't push");
       expect(mainAgent(await session.snapshot()).windows).toEqual(mainAgent(before).windows);
       await expect(
         session.send({ clientKey: "three", mode: "steer", text: "third request" }),
@@ -3036,7 +3037,9 @@ describe("LocalSessionHost", () => {
     const backend = createLocalToolExecutionBackend();
     backend.runBash = vi.fn(async (command) => {
       if (command === "first") await firstCompleted.promise;
-      return executionResult(`${command}-unique-output`);
+      // Keep the unique text outside the card preview so only the result stores it.
+      const padding = "x\n".repeat(10);
+      return executionResult(`${padding}${command}-unique-output\n${padding}`);
     });
     const executionEnvironment = createTestExecutionEnvironment(
       { kind: "local", cwd, home: cwd },
@@ -4808,10 +4811,14 @@ describe("LocalSessionHost", () => {
       const reattached = await host.observeSession(session.sessionId);
       expect(reattached).toBe(session);
       await run(session, "second turn");
-      expect(session.runtime.backgroundJobs.bashJobs.format([id]).text).toContain("running");
+      expect((await session.runtime.backgroundJobs.bashJobs.inspect([id])).text).toContain(
+        "running",
+      );
       host.releaseSession(reattached);
       await host.shutdown();
-      expect(session.runtime.backgroundJobs.bashJobs.format([id]).text).toContain("stopped");
+      expect((await session.runtime.backgroundJobs.bashJobs.inspect([id])).text).toContain(
+        "stopped",
+      );
     } finally {
       complete();
       await host.shutdown();
@@ -5316,7 +5323,7 @@ describe("session-owned MCP tools", () => {
         );
         expect(result).toMatchObject({
           outcome: "succeeded",
-          content: [{ type: "text", text: String(replacementPid) }],
+          content: [{ type: "text", text: expect.stringContaining(`\n${replacementPid}\n`) }],
         });
       }
     } finally {
@@ -5387,7 +5394,7 @@ describe("session-owned MCP tools", () => {
             (message) => message.role === "toolResult" && message.toolCallId === call.id,
           );
           expect(result.content[1]).toEqual(createProtocolImage());
-          expect(result.content[2]).toEqual({ type: "text", text: "after screenshot" });
+          expect(result.content[2]).toEqual({ type: "text", text: "after screenshot\n" });
         }
         return {
           async *[Symbol.asyncIterator]() {
@@ -5412,7 +5419,7 @@ describe("session-owned MCP tools", () => {
         (entry) => entry.message.role === "toolResult" && entry.message.toolCallId === call.id,
       );
       expect(toolResult.message.content[1]).toEqual(createProtocolImage());
-      expect(toolResult.message.content[2]).toEqual({ type: "text", text: "after screenshot" });
+      expect(toolResult.message.content[2]).toEqual({ type: "text", text: "after screenshot\n" });
       expect(currentEntries(mainAgent(await store.loadSession(session.sessionId)))).toEqual(
         currentEntries(mainAgent(snapshot)),
       );

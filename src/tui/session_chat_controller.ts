@@ -5,11 +5,7 @@ import {
   formatAutoCompactThreshold,
   parseAutoCompactThreshold,
 } from "../core/commands/auto_compact.js";
-import {
-  type AutomationAction,
-  automationChoices,
-  automationSummary,
-} from "../core/commands/automations.js";
+import { type AutomationAction, automationChoices } from "../core/commands/automations.js";
 import {
   type CommandDispatchContext,
   type CommandRegistry,
@@ -247,16 +243,14 @@ export class SessionChatController {
       automations: async (command) => {
         const session = this.session;
         try {
-          const results = await session.automations(command);
-          if (!this.disposed && session === this.session)
-            this.view.addTranscriptNotice(
-              "automations",
-              "default",
-              results.length ? results.map(automationSummary) : ["no automations available"],
-            );
+          await session.automations(command);
+          if (!this.disposed && session === this.session && command.action === "run")
+            this.view.showFooterNotice(`started ${command.id}`, "default");
         } catch (error) {
           if (!this.disposed && session === this.session)
-            this.view.addTranscriptNotice("automations", "error", [formatSessionError(error)]);
+            this.view.addTranscriptNotice(`failed to ${command.action} automation`, "error", [
+              formatSessionError(error),
+            ]);
         }
       },
       compact: () => this.compactSession(),
@@ -561,13 +555,17 @@ export class SessionChatController {
               ? session.state.automations
               : await session.automations({ action: "list" });
           if (this.disposed || session !== this.session) return [];
-          const choices = automationChoices(items, action);
-          if (!choices.length)
-            this.view.showFooterNotice(`no automations to ${action}.`, "default");
-          return choices.map((item) => ({
+          const choices = automationChoices(items, action).map((item) => ({
             id: item.id,
             label: item.description || item.execution.type,
           }));
+          for (const item of items) {
+            if ("diagnostic" in item)
+              choices.push({ id: item.id, label: `invalid: ${item.diagnostic}` });
+          }
+          if (!choices.length)
+            this.view.showFooterNotice(`no automations to ${action}.`, "default");
+          return choices;
         } catch (error) {
           if (!this.disposed && session === this.session)
             this.view.showFooterNotice(formatSessionError(error), "error");
@@ -2205,6 +2203,7 @@ export class SessionChatController {
     const activityLabel = this.getActivityLabel();
     const { policy, settings } = mainAgent(this.snapshot);
     this.view.updateStatus({
+      automations: this.snapshot.automations,
       footer: activityLabel
         ? { type: "activity", label: activityLabel }
         : {
@@ -2316,9 +2315,7 @@ export class SessionChatController {
       this.snapshot.executionEnvironment.cwd,
       this.snapshot.executionEnvironment.home,
     );
-    const label = this.isRemoteSessionTarget() ? `remote · ${cwd}` : cwd;
-    const count = this.snapshot.automations.filter((item) => item.enabled).length;
-    return count ? `${label} · ${count} automation${count === 1 ? "" : "s"}` : label;
+    return this.isRemoteSessionTarget() ? `remote · ${cwd}` : cwd;
   }
 
   private isRemoteSessionTarget(): boolean {

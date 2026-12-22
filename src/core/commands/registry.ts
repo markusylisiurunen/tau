@@ -1,5 +1,4 @@
 import { dirname } from "node:path";
-import type { AutomationCommand } from "../../protocol/automations.js";
 import type { Skill } from "../types.js";
 import { formatPathForDisplay } from "../utils/format.js";
 import { type AutomationAction, automationActions } from "./automations.js";
@@ -13,7 +12,6 @@ export type Command = (
   | { type: "exit" }
   | { type: "new" }
   | { type: "diff"; argsText: string }
-  | { type: "automations" }
   | { type: `${AutomationAction}-automation`; id: string }
   | { type: "compact" }
   | { type: "reload" }
@@ -55,7 +53,7 @@ export interface CommandDispatchContext {
   exit: () => void;
   newSession: () => Promise<void>;
   diff: (argsText: string) => Promise<void> | void;
-  automations: (command: AutomationCommand) => Promise<void>;
+  automations: (command: { action: AutomationAction; id: string }) => Promise<void>;
   compact: () => Promise<void>;
   reload: () => Promise<void>;
   autoCompact: (input: string) => Promise<void>;
@@ -260,17 +258,6 @@ export function createCommandRegistry(): CommandRegistry<CommandDispatchContext>
       return command === "/auto-compact" ? { type: "autoCompact", input: extra ?? "" } : null;
     },
     run: (ctx, command) => ctx.autoCompact(command.input),
-  });
-
-  registry.register({
-    id: "automations",
-    usage: "/automations",
-    description: "list session automations and their schedules",
-    autocompleteDescription: "show automation status and next runs",
-    argument: "none",
-    allowDuringStreaming: true,
-    parse: (raw) => (raw.trim() === "/automations" ? { type: "automations" } : null),
-    run: (ctx) => ctx.automations({ action: "list" }),
   });
 
   for (const action of automationActions) {

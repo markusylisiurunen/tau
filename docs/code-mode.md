@@ -42,7 +42,7 @@ Foreground programs, background jobs and automations can send notifications thro
 
 ## Automations
 
-In the terminal, `/automations` shows each program’s status and next run. Choose `/enable-automation`, `/disable-automation` or `/run-automation`, then scroll or type part of a name and press Enter. In Telegram, send `/automations`, tap an action and pick a program.
+The terminal shows active automations above the editor: ○ waiting, ● running, ⊗ last run failed. Next runs use your local time. Choose `/enable-automation`, `/disable-automation` or `/run-automation`, then scroll or type part of a name and press Enter. In Telegram, send `/automations`, tap an action and pick a program.
 
 Put `automation.json` and `index.js` in an `automations/<name>/` directory under any [configuration directory](configuration.md), for example `.tau/automations/summary/`. The nearest definition wins. For example, to review commits on weekdays, create `summary` with this definition:
 

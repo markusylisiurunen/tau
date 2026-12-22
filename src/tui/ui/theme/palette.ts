@@ -54,6 +54,10 @@ const PALETTE_TEXT_TOKENS = [
   "codeBlockText",
   "editorBorder",
   "editorSubagentBorder",
+  "editorAutomationBorder",
+  "automationIdle",
+  "automationRunning",
+  "automationFailed",
   "editorBorderBash",
   "editorBorderRecording",
   "editorPlaceholder",
@@ -416,6 +420,7 @@ export function deriveBuiltinPaletteOverrides(
 
   const neutralText = deriveNeutralTextColors(terminalColors);
   derived.textMuted = neutralText.muted;
+  derived.automationIdle = neutralText.muted;
   derived.textDim = neutralText.dim;
   derived.thinkingText = neutralText.dim;
   derived.actionOutput = neutralText.dim;
@@ -433,6 +438,7 @@ export function deriveBuiltinPaletteOverrides(
     );
     const brandText = deriveSemanticTextHex(brandLightness, 0.04, getColorHue(brandSeed));
     derived.brandAccent = brandText;
+    derived.automationRunning = brandText;
     derived.linkText = brandText;
 
     const codeLightness = new Color(brandText).to("oklch").get("oklch.l");
@@ -443,6 +449,7 @@ export function deriveBuiltinPaletteOverrides(
     const borders = deriveBorderColors(brandText, terminalColors);
     derived.editorBorder = borders.normal;
     derived.editorSubagentBorder = borders.normal;
+    derived.editorAutomationBorder = borders.normal;
     derived.editorBorderBash = borders.bash;
     derived.editorBorderRecording = borders.recording;
   }
@@ -472,6 +479,7 @@ export function deriveBuiltinPaletteOverrides(
   derived.actionRunning = warning;
   derived.actionSuccess = success;
   derived.actionError = error;
+  derived.automationFailed = error;
 
   const [feedback, feedbackError] = deriveFeedbackColors(terminalColors);
   derived.feedback = feedback;

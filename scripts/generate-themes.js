@@ -115,6 +115,10 @@ const generatePalette = (brandHue, appearance) => {
 
     editorBorder: toHex(editorBorder),
     editorSubagentBorder: toHex(editorBorder),
+    editorAutomationBorder: toHex(editorBorder),
+    automationIdle: toHex(textMuted),
+    automationRunning: toHex(brandAccent),
+    automationFailed: toHex(actionError),
     editorBorderBash: toHex(editorBorderBash),
     editorBorderRecording: toHex(editorBorderRecording),
     editorPlaceholder: toHex(textDim),

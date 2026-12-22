@@ -5,9 +5,9 @@ import { createCommandRegistry } from "../dist/core/commands/index.js";
 import { AppIntroComponent } from "../dist/tui/ui/app_intro.js";
 import { renderHorizontalRule } from "../dist/tui/ui/components/horizontal_rule.js";
 import { CustomEditor } from "../dist/tui/ui/custom_editor.js";
+import { EditorPaneComponent } from "../dist/tui/ui/editor_pane.js";
 import { PendingMessagesComponent } from "../dist/tui/ui/pending_messages.js";
 import { SlashAutocompleteProvider } from "../dist/tui/ui/slash_autocomplete.js";
-import { SubagentEditorPaneComponent } from "../dist/tui/ui/subagent_editor_pane.js";
 import { SubagentPanelComponent } from "../dist/tui/ui/subagent_panel.js";
 import { createUiTheme } from "../dist/tui/ui/theme/index.js";
 import { createTagTheme, renderLines } from "./ui_helpers.js";
@@ -248,11 +248,11 @@ test("horizontal rules preserve label priority and align labels to the available
   ).toBe(" right-side");
 });
 
-test("SubagentEditorPaneComponent keeps the rendered cursor inset after wrapping and resizing", () => {
+test("EditorPaneComponent keeps the rendered cursor inset after wrapping and resizing", () => {
   const theme = createUiTheme("plain");
   theme.text.cursor = (text) => `\x1b[7m${text}\x1b[27m`;
   const editor = new CustomEditor(theme);
-  const pane = new SubagentEditorPaneComponent(theme, new SubagentPanelComponent(theme), editor);
+  const pane = new EditorPaneComponent(theme, new SubagentPanelComponent(theme), editor);
 
   for (const text of ["", "abcdefgh", "こんにちは é words that wrap"]) {
     editor.setText(text);
@@ -274,6 +274,51 @@ test("SubagentEditorPaneComponent keeps the rendered cursor inset after wrapping
   pane.render(22);
   editor.handleInput("\x1b[B");
   expect(editor.getCursor()).toEqual({ line: 0, col: 2 });
+});
+
+test("the editor pane keeps automation rows aligned between workers and the editor on resize", () => {
+  const theme = createUiTheme("plain");
+  const workers = new SubagentPanelComponent(theme);
+  workers.reconcile([{ state: createSubagentState("worker", "review"), activities: [] }]);
+  const editor = new CustomEditor(theme);
+  const pane = new EditorPaneComponent(theme, workers, editor);
+  const workerLines = workers.render(70).length + 1;
+  const nextRun = new Date().setHours(14, 32, 10, 0);
+  const interval = {
+    enabled: true,
+    running: false,
+    execution: { type: "interval", every: "1m" },
+    nextRun,
+  };
+  const items = [
+    { ...interval, id: "long-automation-name-that-needs-truncation" },
+    {
+      ...interval,
+      id: "cron",
+      error: "failed",
+      execution: { type: "cron", expression: "0 9 * * 1-5" },
+      nextRun: new Date(2030, 0, 15, 9).getTime(),
+    },
+    { id: "watch", enabled: true, running: true, execution: { type: "continuous" } },
+    { ...interval, id: "inactive", enabled: false },
+  ];
+  pane.setAutomations(items);
+  const [idle, failed, running] = pane.render(72).slice(workerLines + 1);
+  expect(idle.trimStart().startsWith("○ long-")).toBe(true);
+  expect(failed.trimStart().startsWith("⊗ cron")).toBe(true);
+  expect(running.trimStart().startsWith("● watch")).toBe(true);
+  expect(idle.indexOf("1m") + 2).toBe(failed.indexOf("1-5") + 3);
+  expect(idle.trimEnd().endsWith("14:32:10")).toBe(true);
+  expect(running.trimEnd().endsWith("—")).toBe(true);
+  for (const width of [3, 10, 26, 50, 72]) {
+    const lines = pane.render(width);
+    expect(lines).toHaveLength(workerLines + 4 + editor.render(width - 2).length);
+    const rows = lines.slice(workerLines + 1, workerLines + 4);
+    expect(rows.every((line) => visibleWidth(line) === width)).toBe(true);
+    if (width === 26) expect(rows[0].trimEnd().endsWith("…  14:32:10")).toBe(true);
+  }
+  pane.setAutomations([]);
+  expect(pane.render(72)).toHaveLength(workerLines + editor.render(70).length);
 });
 
 test("CustomEditor strips ANSI sequences from input", () => {

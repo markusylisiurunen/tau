@@ -61,3 +61,19 @@ export const automationStatus = z.union([
   }),
 ]);
 export type AutomationStatus = z.infer<typeof automationStatus>;
+
+const run = { id: z.string().min(1), instanceId: id, startedAt: z.number().int() };
+const running = z.strictObject({ ...run, status: z.literal("running") });
+const finished = z.strictObject({
+  ...run,
+  status: z.enum(["succeeded", "failed", "cancelled"]),
+  finishedAt: z.number().int(),
+  truncated: z.boolean(),
+});
+export const automationRunSummary = z.discriminatedUnion("status", [running, finished]);
+export type AutomationRunSummary = z.infer<typeof automationRunSummary>;
+export const automationRun = z.discriminatedUnion("status", [
+  running.extend({ output: z.string(), truncated: z.boolean() }),
+  finished.extend({ output: z.string() }),
+]);
+export type AutomationRun = z.infer<typeof automationRun>;

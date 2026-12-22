@@ -116,11 +116,13 @@ describe("FileSessionStore", () => {
     });
   });
 
-  it("replays older notification counts without rewriting the log or changing new events", async () => {
-    await withTempStore(async (store, directory) => {
+  it("reopens v1 logs from before the automation switch and preserves notification counts", async () => {
+    await withTempStore(async (_, directory) => {
       const { header, batch } = createProtocolSession();
-      await store.commitSessionBatch(header, batch);
+      delete batch.events[0].automationsEnabled;
       const path = logPath(directory, header.sessionId);
+      const first = { format: "tau-session-log", version: 1, ...header };
+      await writeFile(path, `${JSON.stringify(first)}\n${JSON.stringify(batch)}\n`);
       const events = [{ omitted: 0 }, { omitted: 3 }, {}].map((fields, index) => ({
         type: "notification.recorded",
         agentId: header.sessionId,
@@ -133,6 +135,7 @@ describe("FileSessionStore", () => {
       await appendFile(path, `${JSON.stringify({ fromRevision: 1, toRevision: 2, events })}\n`);
       const original = await readFile(path, "utf8");
       const restored = await new FileSessionStore({ directory }).loadSession(header.sessionId);
+      expect(restored.automationsEnabled).toBe(true);
       const notices = restored.agents[header.sessionId].timeline.items.filter(
         (item) => item.type === "notice",
       );

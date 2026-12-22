@@ -21,10 +21,14 @@ import {
 import {
   type AutomationCommand,
   type AutomationInstance,
+  type AutomationRun,
+  type AutomationRunSummary,
   type AutomationStatus,
   automationCommand,
   automationId,
   automationInstance,
+  automationRun,
+  automationRunSummary,
   automationStatus,
 } from "./automations.js";
 import { environmentVariablesSchema } from "./environment_variables.js";
@@ -93,6 +97,8 @@ export const SESSION_PROTOCOL_METHODS = [
   "session.cancelNotification",
   "session.processPendingNotifications",
   "session.automations",
+  "session.listAutomationRuns",
+  "session.readAutomationRun",
   "session.compact",
   "session.interruptSubagent",
   "session.ephemeral.create",
@@ -183,6 +189,8 @@ export type SessionProtocolCreateParams = {
    * its own for them. Defaults to true.
    */
   notifications?: boolean;
+  /** Whether agents and clients can run session automations. Defaults to true. */
+  automations?: boolean;
 };
 export type SessionProtocolSetRetentionParams = {
   sessionId: string;
@@ -329,6 +337,8 @@ export type SessionProtocolParamsByMethod = {
   "session.cancelNotification": SessionProtocolSessionIdParams & { notificationId: string };
   "session.processPendingNotifications": SessionProtocolSessionIdParams;
   "session.automations": SessionProtocolSessionIdParams & { command: AutomationCommand };
+  "session.listAutomationRuns": SessionProtocolSessionIdParams & { instanceId?: string };
+  "session.readAutomationRun": SessionProtocolSessionIdParams & { runId: string };
   "session.compact": SessionProtocolCompactParams;
   "session.interruptSubagent": SessionProtocolInterruptSubagentParams;
   "session.ephemeral.create": SessionProtocolEphemeralCreateParams;
@@ -878,6 +888,7 @@ export type SessionProtocolSnapshot = SessionProtocolHeader & {
   catalog: SessionProtocolContentCatalogSnapshot;
   unavailable: Record<string, string>;
   inbox: InboxEntry[];
+  automationsEnabled: boolean;
   automations: AutomationInstance[];
   clientKeys: Record<string, string>;
   agents: Record<string, SessionProtocolAgent>;
@@ -1135,6 +1146,8 @@ export type SessionProtocolResultByMethod = {
   "session.cancelNotification": boolean;
   "session.processPendingNotifications": boolean;
   "session.automations": AutomationStatus[];
+  "session.listAutomationRuns": AutomationRunSummary[];
+  "session.readAutomationRun": AutomationRun;
   "session.compact": SessionProtocolCompactResult;
   "session.interruptSubagent": SessionProtocolInterruptSubagentResult;
   "session.ephemeral.create": SessionProtocolEphemeralCreateResult;
@@ -1955,6 +1968,7 @@ const sessionProtocolCreateParamsSchema = z
     autoCompactThresholdTokens: autoCompactThresholdTokensSchema.optional(),
     reasoning: sessionProtocolReasoningEffortSchema.optional(),
     notifications: z.boolean().optional(),
+    automations: z.boolean().optional(),
   })
   .strip();
 
@@ -2436,6 +2450,7 @@ const sessionSnapshotFields = {
   catalog: sessionProtocolContentCatalogSnapshotSchema,
   executionEnvironment: sessionProtocolExecutionEnvironmentSnapshotSchema,
   inbox: z.array(inboxEntry),
+  automationsEnabled: z.boolean(),
   automations: z.array(automationInstance),
   clientKeys: clientKeysSchema,
 };
@@ -2710,6 +2725,7 @@ const messageEvent = { ...agentEvent, messageId };
 const sessionProtocolEventSchema = z.discriminatedUnion("type", [
   z.strictObject({
     type: z.literal("session.initialized"),
+    automationsEnabled: z.boolean(),
     timestamp,
     attributes: sessionAttributesSchema,
     catalog: sessionProtocolContentCatalogSnapshotSchema,
@@ -2922,13 +2938,14 @@ export function createInitialSessionBatch(options: {
   attributes: Record<string, string>;
   catalog: SessionProtocolContentCatalogSnapshot;
   config: SessionProtocolNativeAgentConfig;
+  automationsEnabled: boolean;
 }): SessionProtocolBatch {
-  const { sessionId, timestamp, attributes, catalog, config } = options;
+  const { sessionId, timestamp, attributes, catalog, config, automationsEnabled } = options;
   return sessionProtocolBatchSchema.parse({
     fromRevision: 0,
     toRevision: 1,
     events: [
-      { type: "session.initialized", timestamp, attributes, catalog },
+      { type: "session.initialized", timestamp, attributes, catalog, automationsEnabled },
       { type: "agent.created", timestamp, agentId: sessionId, parentId: null, config },
     ],
   });
@@ -3826,6 +3843,18 @@ export function validateSessionProtocolParams(
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolParamsByMethod["session.automations"]>;
 export function validateSessionProtocolParams(
+  method: "session.listAutomationRuns",
+  params: unknown,
+): SessionProtocolParamsValidationResult<
+  SessionProtocolParamsByMethod["session.listAutomationRuns"]
+>;
+export function validateSessionProtocolParams(
+  method: "session.readAutomationRun",
+  params: unknown,
+): SessionProtocolParamsValidationResult<
+  SessionProtocolParamsByMethod["session.readAutomationRun"]
+>;
+export function validateSessionProtocolParams(
   method: "session.compact",
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolCompactParams>;
@@ -3938,6 +3967,22 @@ export function validateSessionProtocolParams(
         ? { ok: true, value: parsed.data }
         : invalidParams(formatZodError(parsed.error));
     }
+    case "session.listAutomationRuns": {
+      const parsed = sessionProtocolSessionIdParamsSchema
+        .extend({ instanceId: automationId.optional() })
+        .safeParse(params);
+      return parsed.success
+        ? { ok: true, value: parsed.data }
+        : invalidParams(formatZodError(parsed.error));
+    }
+    case "session.readAutomationRun": {
+      const parsed = sessionProtocolSessionIdParamsSchema
+        .extend({ runId: nonEmptyStringSchema })
+        .safeParse(params);
+      return parsed.success
+        ? { ok: true, value: parsed.data }
+        : invalidParams(formatZodError(parsed.error));
+    }
     case "session.compact":
       return validateSessionIdParams("session.compact", params);
     case "session.interruptSubagent":
@@ -3994,6 +4039,10 @@ export function validateSessionProtocolResult(
       return validateResult(method, result, z.boolean());
     case "session.automations":
       return validateResult(method, result, z.array(automationStatus));
+    case "session.listAutomationRuns":
+      return validateResult(method, result, z.array(automationRunSummary));
+    case "session.readAutomationRun":
+      return validateResult(method, result, automationRun);
     case "session.setPersona":
     case "session.compact":
       return validateResult(method, result, sessionProtocolRevisionResultSchema);

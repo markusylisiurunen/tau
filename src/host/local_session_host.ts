@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentEvent } from "../core/agent/events.js";
 import { AgentScheduler, formatErrorDiagnostic } from "../core/agent/scheduler.js";
+import { AutomationError } from "../core/automations.js";
 import { parsePrompt } from "../core/config/content_loader.js";
 import type { SessionRuntimeConfigResult } from "../core/config/runtime.js";
 import { AgentHistoryRecorder } from "../core/history/agent_history_recorder.js";
@@ -340,7 +341,9 @@ export class LocalSessionHost implements TauSessionHost {
       sessionStartedAt: createdAt,
       mcpServers: () => runtime.mcp.listServers(),
     });
+    const automationsEnabled = snapshot?.automationsEnabled ?? input?.automations ?? true;
     const runtime: ChatRuntime = ChatRuntime.create({
+      automations: automationsEnabled,
       restored,
       sessionId,
       createdAt,
@@ -395,6 +398,7 @@ export class LocalSessionHost implements TauSessionHost {
         );
         const header = { sessionId, executionEnvironment: executionEnvironment.snapshot() };
         const batch = createInitialSessionBatch({
+          automationsEnabled,
           sessionId,
           attributes,
           timestamp: createdAt,
@@ -585,7 +589,7 @@ export class LocalSessionHost implements TauSessionHost {
   private isHeld(session: SessionHandle): boolean {
     return (
       (session instanceof LocalHostedSessionHandle &&
-        (session.runtime.automations.active ||
+        (session.runtime.automations?.active ||
           session.runtime.notifications?.scheduled === true)) ||
       (this.sessionReferences.get(session) ?? 0) > 0 ||
       (this.retention.get(session)?.until ?? 0) > Date.now()
@@ -874,7 +878,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     this.notificationWakePaused =
       committedSnapshot.inbox.some((entry) => !entry.read && !entry.delivered) ||
       (!!reason && reason.status !== "completed");
-    runtime.automations.bind(async (instances, failure) => {
+    const automations = runtime.automations;
+    automations?.bind(async (instances, failure) => {
       const timestamp = Date.now();
       const events: SessionProtocolEvent[] = [
         { type: "automations.changed", agentId: this.sessionId, timestamp, instances },
@@ -897,7 +902,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         });
       }
       await this.enqueueMutation(() => this.commitEvents(events));
-      if (!this.disposing && !runtime.automations.active) release(this);
+      if (!this.disposing && !automations.active) release(this);
     });
     this.unsubscribeNotifications =
       runtime.notifications?.subscribe(() => {
@@ -1086,10 +1091,25 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     });
   }
 
-  async automations(command: AutomationCommand) {
+  private requireAutomations() {
     this.assertActive();
+    if (!this.runtime.automations)
+      throw new AutomationError("automations are turned off for this session");
+    return this.runtime.automations;
+  }
+
+  async automations(command: AutomationCommand) {
+    const automations = this.requireAutomations();
     if (command.action === "enable" || command.action === "run") this.assertExecutionAvailable();
-    return this.trackActiveWork(() => this.runtime.automations.command(command, "user"));
+    return this.trackActiveWork(() => automations.command(command, "user"));
+  }
+
+  async listAutomationRuns(instanceId?: string) {
+    return this.requireAutomations().runs.list(instanceId);
+  }
+
+  async readAutomationRun(runId: string) {
+    return this.requireAutomations().runs.read(runId);
   }
 
   async retry(): Promise<void> {
@@ -1685,7 +1705,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     const errors: unknown[] = [];
     this.interruptActiveWork();
     try {
-      await this.runtime.automations.dispose();
+      await this.runtime.automations?.dispose();
       this.runtime.notifications?.dispose();
       await this.runtime.jobs.dispose();
     } catch (error) {

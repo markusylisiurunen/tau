@@ -64,6 +64,8 @@ export function readOnlySession(
     cancelNotification: reject,
     processPendingNotifications: reject,
     automations: reject,
+    listAutomationRuns: reject,
+    readAutomationRun: reject,
     compact: reject,
     interruptSubagent: reject,
     createEphemeralContext: reject,

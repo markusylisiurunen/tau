@@ -59,6 +59,7 @@ export function applySessionBatch(
       agents: { [main.agentId]: createAgent(main, 0) },
       clientKeys: {},
       inbox: [],
+      automationsEnabled: initial.automationsEnabled,
       automations: [],
       unavailable: {},
       costTotal: 0,

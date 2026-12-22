@@ -47,6 +47,7 @@ function createRuntime(overrides = {}) {
     createdAt: Date.parse("2026-01-01T00:00:00.000Z"),
     persona: createPersona(),
     notifications: true,
+    automations: true,
     backend: createLocalToolExecutionBackend(),
     modelResolver: resolveModel,
     promptContext: createPromptContext(),

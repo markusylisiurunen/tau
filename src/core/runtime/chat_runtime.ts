@@ -67,6 +67,7 @@ export type CreateChatRuntimeOptions = {
   autoCompactDefaults?: AutoCompactDefaults;
   /** Whether the main agent gets notifications and starts turns on its own for them. */
   notifications: boolean;
+  automations: boolean;
   backend: ToolExecutionBackend;
   clientTools?: () => ReturnType<ToolRegistry["getEnabledTools"]>;
   modelResolver: ModelResolver;
@@ -86,7 +87,7 @@ export type CreateChatRuntimeOptions = {
 export class ChatRuntime {
   readonly agent: AgentRuntime;
   readonly jobs = new AgentJobRegistry();
-  readonly automations: Automations;
+  readonly automations: Automations | undefined;
   readonly backgroundJobs = this.jobs.create();
   readonly supervisor: AgentSupervisor;
   /** Absent when the session has notifications turned off. */
@@ -174,23 +175,25 @@ export class ChatRuntime {
       ...(options.recordUsage ? { recordUsage: options.recordUsage } : {}),
       deps: this.deps,
     });
-    const { cwd, home } = this.promptContext;
-    const backend = scopeToolExecutionBackend(this.backend, cwd);
-    this.automations = new Automations({
-      backend,
-      cwd,
-      home,
-      sessionId: options.sessionId,
-      inbox: this.notifications,
-      packages: (run) => {
-        const tools = this.toolOptions();
-        return codeEnvironment({
-          ...tools,
-          backend,
-          agents: { ...tools, callerId: this.sessionId },
-        }).packagesFor(undefined, run);
-      },
-    });
+    if (options.automations) {
+      const { cwd, home } = this.promptContext;
+      const backend = scopeToolExecutionBackend(this.backend, cwd);
+      this.automations = new Automations({
+        backend,
+        cwd,
+        home,
+        sessionId: options.sessionId,
+        inbox: this.notifications,
+        packages: (run) => {
+          const tools = this.toolOptions();
+          return codeEnvironment({
+            ...tools,
+            backend,
+            agents: { ...tools, callerId: this.sessionId },
+          }).packagesFor(undefined, run);
+        },
+      });
+    }
     this.agent = this.supervisor.createMainRuntime({
       agentId: options.sessionId,
       notifications: this.notifications,

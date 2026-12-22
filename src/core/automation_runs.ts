@@ -1,20 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { CodeModeOutput } from "../code_mode/output.js";
+import type { AutomationRun, AutomationRunSummary } from "../protocol/automations.js";
 
 const MAX_FINISHED_RUNS = 8192;
 const MAX_HISTORY_BYTES = 64 * 1024 * 1024;
 
-type Running = {
-  id: string;
-  instanceId: string;
-  startedAt: number;
-  status: "running";
-};
-type Finished = Omit<Running, "status"> & {
-  status: "succeeded" | "failed" | "cancelled";
-  finishedAt: number;
-  truncated: boolean;
-};
+type Running = Extract<AutomationRunSummary, { status: "running" }>;
+type Finished = Exclude<AutomationRunSummary, Running>;
+
+export class AutomationRunNotFoundError extends Error {}
 
 export class AutomationRuns {
   private readonly active = new Map<string, { summary: Running; capture: CodeModeOutput }>();
@@ -53,14 +47,14 @@ export class AutomationRuns {
     return output;
   }
 
-  list(automation?: string) {
+  list(automation?: string): AutomationRunSummary[] {
     return [...this.history.values(), ...this.active.values()]
       .filter(({ summary }) => automation === undefined || summary.instanceId === automation)
       .map(({ summary }) => ({ ...summary }))
       .reverse();
   }
 
-  read(id: string) {
+  read(id: string): AutomationRun {
     const current = this.active.get(id);
     if (current)
       return {
@@ -69,7 +63,7 @@ export class AutomationRuns {
         truncated: current.capture.truncated,
       };
     const past = this.history.get(id);
-    if (!past) throw new Error(`Unknown automation run: ${id}`);
+    if (!past) throw new AutomationRunNotFoundError(`unknown automation run: ${id}`);
     return { ...past.summary, output: past.output };
   }
 }

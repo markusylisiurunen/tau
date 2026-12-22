@@ -1,3 +1,4 @@
+import { AutomationRunNotFoundError } from "../core/automation_runs.js";
 import { AutomationError } from "../core/automations.js";
 import { PersonaSelectionError } from "../core/persona_selection.js";
 import { InboxFullError, NotificationsDisabledError } from "../protocol/notifications.js";
@@ -210,6 +211,28 @@ export class SessionProtocolHandler {
             );
           });
           return;
+        case "session.listAutomationRuns":
+          await this.withSession(request, async ({ session }) => {
+            this.sendMessage(
+              createSessionProtocolSuccessResponse(
+                request.id,
+                "session.listAutomationRuns",
+                await session.listAutomationRuns(request.params.instanceId),
+              ),
+            );
+          });
+          return;
+        case "session.readAutomationRun":
+          await this.withSession(request, async ({ session }) => {
+            this.sendMessage(
+              createSessionProtocolSuccessResponse(
+                request.id,
+                "session.readAutomationRun",
+                await session.readAutomationRun(request.params.runId),
+              ),
+            );
+          });
+          return;
         case "session.compact":
           await this.handleCompact(request);
           return;
@@ -234,8 +257,8 @@ export class SessionProtocolHandler {
       }
     } catch (error) {
       if (
-        error instanceof SessionRuntimeNotLoadedError &&
-        request.method === "session.setRetention"
+        error instanceof AutomationRunNotFoundError ||
+        (error instanceof SessionRuntimeNotLoadedError && request.method === "session.setRetention")
       ) {
         this.sendMessage(
           createSessionProtocolErrorResponse(

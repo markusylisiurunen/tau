@@ -45,7 +45,11 @@ await session.automations({
 });
 ```
 
-Send an array to notify once about several events. For a reminder, add `at` with a time zone offset. To cancel it before it’s due, pass its ID from `session.state.inbox` to `await session.cancelNotification(id)`. After reopening a session, call `await session.processPendingNotifications()` to resume automatic delivery and start a turn if work is pending. Re-enable [automations](code-mode.md#automations) explicitly. Repeating an identical enable request does nothing while the instance is enabled. Once it stops, supply its options again. Observe `state.inbox` and `state.automations` for changes. Use `{ action: "list" }` to include definitions on disk and check `diagnostic` for invalid ones.
+Send an array to notify once about several events. For a reminder, add `at` with a time zone offset. To cancel it before it’s due, pass its ID from `session.state.inbox` to `await session.cancelNotification(id)`. After reopening a session, call `await session.processPendingNotifications()` to resume automatic delivery and start a turn if work is pending.
+
+Set `automations: false` at session creation to disable [automations](code-mode.md#automations) for agents and clients, independently of `notifications`. This choice survives restarts. Check `session.state.automationsEnabled` for availability and `session.state.automations` for active instances. Use `{ action: "list" }` to include definitions on disk. After a host restart, re-enable instances with their original options. Repeating an identical enable request while active does nothing.
+
+`await session.listAutomationRuns()` lists running and recently finished runs. Pass an instance ID to filter, for example `session.listAutomationRuns("tau-ci")`. `await session.readAutomationRun(runId)` includes captured `output` and a `truncated` flag. Run history lasts only while the session stays loaded.
 
 ## Choose a client
 
@@ -67,6 +71,8 @@ Sessions read configuration from their execution environment. Pass `onDiagnostic
 | Stop work | `interrupt`, `interruptSubagent` |
 | Read state | `state`, `subscribe`, `waitForIdle`, `subagentActivities` |
 | Change settings | `setPersona`, `setReasoning`, `setAutoCompactThreshold`, `reload` |
+| Manage notifications | `notify`, `cancelNotification`, `processPendingNotifications` |
+| Manage automations | `automations`, `listAutomationRuns`, `readAutomationRun` |
 | Manage context | `compact` |
 | Use the environment | `exec`, `autocompletePaths`, `resolvePrompt` |
 | Call a model | `sample`, `createEphemeralContext`, `submitEphemeralThread`, `closeEphemeralContext` |

@@ -5537,6 +5537,70 @@ it("keeps the committed inbox usable after rejected writes and concurrent delive
   }
 });
 
+it("keeps automations off for both the SDK and the agent after recovery without disabling notifications", async () => {
+  const store = new MemorySessionStore();
+  const host = createHost(store);
+  const client = await createTauSdkClientFromTransport(
+    new InProcessSessionProtocolTransport({ host }),
+  );
+  let id;
+  try {
+    const session = await client.sessions.create({ ...localCreateInput, automations: false });
+    id = session.id;
+    expect(session.state.automationsEnabled).toBe(false);
+    await expect(
+      session.automations({
+        action: "enable",
+        options: {
+          id: "watch",
+          code: "1;",
+          execution: { type: "continuous" },
+        },
+      }),
+    ).rejects.toMatchObject({ code: SESSION_PROTOCOL_ERROR_CODES.invalidRequest });
+    await expect(session.listAutomationRuns()).rejects.toMatchObject({
+      code: SESSION_PROTOCOL_ERROR_CODES.invalidRequest,
+    });
+    await session.notify({ title: "later", at: new Date(Date.now() + 3600000).toISOString() });
+  } finally {
+    await client.close();
+    await host.shutdown();
+  }
+  const recoveredHost = createHost(store);
+  try {
+    const recovered = await recoveredHost.observeSession(id);
+    expect(await recovered.snapshot()).toMatchObject({
+      automationsEnabled: false,
+      inbox: [{ title: "later" }],
+    });
+    await expect(recovered.automations({ action: "run", id: "watch" })).rejects.toThrow(
+      /turned off/,
+    );
+    const tool = recovered.runtime.agent.spec.tools.get("code");
+    expect(tool.schema.description).not.toContain("@tau/automations");
+    const result = await tool.execute(
+      {
+        id: "start",
+        name: "code",
+        arguments: {
+          timeout: 10000,
+          code: `import { enable } from "@tau/automations"; await enable({id: "watch", code: "1;", execution: {type: "continuous"}});`,
+        },
+      },
+      {
+        agentId: id,
+        turnId: "turn",
+        signal: new AbortController().signal,
+        emitActivity: async () => {},
+      },
+    );
+    expect(result.outcome).toBe("failed");
+    expect(toolBody(result)).toContain("@tau/automations");
+  } finally {
+    await recoveredHost.shutdown();
+  }
+});
+
 it("reports failed runs to SDK observers even with notifications off", async () => {
   const store = new MemorySessionStore();
   const host = createHost(store);
@@ -5559,6 +5623,11 @@ it("reports failed runs to SDK observers even with notifications off", async () 
       },
     });
     await vi.waitFor(() => expect(observed.state.automations).toEqual([]));
+    expect(await observed.readAutomationRun(started.runId)).toMatchObject({
+      status: "failed",
+      output: expect.stringContaining("missing data"),
+      truncated: false,
+    });
     const notice = mainAgent(observed.state).timeline.items.at(-1).notice;
     expect(notice).toMatchObject({
       kind: "automationFailed",
@@ -5726,9 +5795,8 @@ it("runs discovered programs against the session filesystem, reuses state and ke
     );
     await observed.automations({ action: "run", id: "ci" });
     await vi.waitFor(() => expect(observed.state.automations[0].running).toBe(false));
-    const runs = session.runtime.automations.runs;
     const latest = observed.state.automations[0].runId;
-    expect(runs.read(latest)).toMatchObject({
+    expect(await observed.readAutomationRun(latest)).toMatchObject({
       status: "succeeded",
       output: expect.stringContaining("saved:tau"),
     });
@@ -5751,7 +5819,13 @@ it("runs discovered programs against the session filesystem, reuses state and ke
     ).rejects.toThrow(/Europe\/Helsinky/);
     await observed.automations({ action: "disable", id: "ci" });
     expect(observed.state.automations).toEqual([]);
-    expect(runs.list("ci")).toHaveLength(2);
+    const completed = await observed.listAutomationRuns("ci");
+    expect(completed).toHaveLength(2);
+    expect(completed[0]).toMatchObject({ id: latest, instanceId: "ci", status: "succeeded" });
+    expect(completed[0]).not.toHaveProperty("output");
+    await expect(observed.readAutomationRun("missing")).rejects.toMatchObject({
+      code: SESSION_PROTOCOL_ERROR_CODES.notFound,
+    });
     await expect(observed.automations({ action: "enable", id: "ci" })).rejects.toThrow();
 
     await observed.automations({
@@ -5763,10 +5837,18 @@ it("runs discovered programs against the session filesystem, reuses state and ke
       },
     });
     await observed.interrupt();
-    expect(observed.state.automations.at(-1).running).toBe(true);
+    const loop = observed.state.automations.at(-1);
+    expect(await observed.readAutomationRun(loop.runId)).toMatchObject({
+      status: "running",
+      instanceId: "loop",
+    });
     await observed.automations({ action: "disable", id: "loop" });
     expect(observed.state.automations).toEqual([]);
-    expect(runs.list("loop")).toMatchObject([{ status: "cancelled" }]);
+    expect(await observed.listAutomationRuns("loop")).toMatchObject([{ status: "cancelled" }]);
+    expect(await observed.listAutomationRuns()).toHaveLength(3);
+    expect(await observed.readAutomationRun(latest)).toMatchObject({
+      output: expect.stringContaining("saved:tau"),
+    });
   } finally {
     await client.close();
     await host.shutdown();

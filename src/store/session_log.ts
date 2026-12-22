@@ -26,9 +26,11 @@ function parseHeader(value: unknown, sessionId: string): SessionProtocolHeader {
 }
 
 function parseStoredBatch(raw: unknown) {
-  // Earlier v1 logs stored the number of unlisted titles separately.
+  // Earlier v1 logs predate the automation switch and stored unlisted title counts separately.
   if (raw && typeof raw === "object" && "events" in raw && Array.isArray(raw.events)) {
     for (const event of raw.events) {
+      if (event?.type === "session.initialized" && !("automationsEnabled" in event))
+        event.automationsEnabled = true;
       if (event?.type !== "notification.recorded" || !("omitted" in event)) continue;
       const omitted = z.number().int().nonnegative().parse(event.omitted);
       delete event.omitted;

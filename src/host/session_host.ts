@@ -1,4 +1,9 @@
-import type { AutomationCommand, AutomationStatus } from "../protocol/automations.js";
+import type {
+  AutomationCommand,
+  AutomationRun,
+  AutomationRunSummary,
+  AutomationStatus,
+} from "../protocol/automations.js";
 import type { NotificationBatch } from "../protocol/notifications.js";
 import type {
   SessionProtocolAutocompletePathsParams,
@@ -102,6 +107,8 @@ export type TauHostedSession = {
   cancelNotification(notificationId: string): Promise<boolean>;
   processPendingNotifications(): Promise<boolean>;
   automations(command: AutomationCommand): Promise<AutomationStatus[]>;
+  listAutomationRuns(instanceId?: string): Promise<AutomationRunSummary[]>;
+  readAutomationRun(runId: string): Promise<AutomationRun>;
   compact(): Promise<SessionProtocolCompactResult>;
   interruptSubagent(subagentId: string): Promise<SessionProtocolInterruptSubagentResult>;
   createEphemeralContext(

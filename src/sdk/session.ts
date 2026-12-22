@@ -698,6 +698,24 @@ class TauSdkSessionImpl implements TauSdkSession {
     );
   }
 
+  async listAutomationRuns(instanceId?: string) {
+    return this.command(
+      this.client.transport.request("session.listAutomationRuns", {
+        sessionId: this.sessionId,
+        instanceId,
+      }),
+    );
+  }
+
+  async readAutomationRun(runId: string) {
+    return this.command(
+      this.client.transport.request("session.readAutomationRun", {
+        sessionId: this.sessionId,
+        runId,
+      }),
+    );
+  }
+
   async compact() {
     return this.command(
       this.client.transport.request("session.compact", { sessionId: this.sessionId }),

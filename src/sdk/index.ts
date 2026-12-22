@@ -19,6 +19,8 @@ export {
 export type {
   Activation,
   AutomationCommand,
+  AutomationRun,
+  AutomationRunSummary,
   AutomationStatus,
 } from "../protocol/automations.js";
 export type {

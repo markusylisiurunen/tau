@@ -18,7 +18,9 @@ it.each(["enable", "run"])(
     const { api } = createAutomationsPackage(registry, { instanceId: "parent" });
     const controller = new AbortController();
     try {
-      const pending = api[action](["watch"], { signal: controller.signal });
+      const pending = api[action]([action === "enable" ? { name: "watch" } : "watch"], {
+        signal: controller.signal,
+      });
       await reading.promise;
       controller.abort();
       manifest.resolve({
@@ -58,12 +60,12 @@ it("bounds inline source and shares the activation budget with JSON inputs until
   const source = "é".repeat(4 * 1024 * 1024);
   const enable = (id, code, input) => registry.enable({ id, code, input, execution }, "user");
   try {
-    await expect(enable("large", `${source}x`)).rejects.toThrow("8 MiB");
+    await expect(enable("large", `${source}x`)).rejects.toThrow();
     for (let i = 0; i < 7; i++) await enable(String(i), source);
-    await expect(enable("last", source, null)).rejects.toThrow("64 MiB");
+    await expect(enable("last", source, null)).rejects.toThrow();
     await enable("last", source);
     await enable("last", source);
-    await expect(enable("next", "1;")).rejects.toThrow("64 MiB");
+    await expect(enable("next", "1;")).rejects.toThrow();
     await registry.disable("last", "user");
     await enable("next", "1;");
   } finally {

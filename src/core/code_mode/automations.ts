@@ -15,19 +15,8 @@ export function createAutomationsPackage(registry: Automations, run?: Automation
         ([options]) => registry.runs.list(options?.automation),
       ),
       readRun: method(z.tuple([z.string()]), ([id]) => registry.runs.read(id)),
-      enable: method(
-        z.tuple([
-          z.union([automationId, activationSchema]),
-          z.record(z.string(), z.unknown()).optional(),
-        ]),
-        async ([source, options], { signal }) => {
-          if (typeof source !== "string" && options)
-            throw new Error("Pass overrides with a name, or a single activation object.");
-          const activation = activationSchema.parse(
-            typeof source === "string" ? { ...options, name: source } : source,
-          );
-          return registry.enable(activation, by, signal);
-        },
+      enable: method(z.tuple([activationSchema]), ([activation], { signal }) =>
+        registry.enable(activation, by, signal),
       ),
       run: method(z.tuple([automationId]), ([id], { signal }) => registry.run(id, by, signal)),
       disable: method(z.tuple([automationId]), ([id]) => registry.disable(id, by)),

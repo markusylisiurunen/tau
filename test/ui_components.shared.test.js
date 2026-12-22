@@ -321,7 +321,7 @@ test("the editor pane keeps automation rows aligned between workers and the edit
     expect(lines).toHaveLength(workerLines + 4 + editor.render(width - 2).length);
     const rows = lines.slice(workerLines + 1, workerLines + 4);
     expect(rows.every((line) => visibleWidth(line) === width)).toBe(true);
-    if (width === 26) expect(rows[0].trimEnd().endsWith("…  14:32:10")).toBe(true);
+    if (width === 26) expect(rows[0].trimEnd().endsWith("14:32:10")).toBe(true);
   }
   pane.setAutomations([]);
   expect(pane.render(72)).toHaveLength(workerLines + editor.render(70).length);

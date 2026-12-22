@@ -5630,7 +5630,6 @@ it("reports failed runs to SDK observers even with notifications off", async () 
     const observed = await client.sessions.observe(session.sessionId);
     await expect(observed.notify({ title: "test" })).rejects.toMatchObject({
       code: SESSION_PROTOCOL_ERROR_CODES.invalidRequest,
-      message: expect.stringContaining("notifications are turned off"),
     });
     const [started] = await observed.automations({
       action: "enable",

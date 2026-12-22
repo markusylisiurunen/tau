@@ -4,7 +4,7 @@ Manage the live session's automations. They keep the session open after disconne
 
 ```js
 import { enable } from "@tau/automations";
-await enable("watch", { id: "tau-ci", input: { repo: "tau" } });
+await enable({ name: "watch", id: "tau-ci", input: { repo: "tau" } });
 await enable({
   file: "./check.js",
   id: "check",
@@ -12,7 +12,7 @@ await enable({
 });
 ```
 
-Pass a discovered name and optional overrides, or an object with `id` and exactly one of `path` (definition directory), `file` (saved .js program), `code` (inline JavaScript). `input` is JSON for `@tau/core`. Supply `execution` for code or file, or to override a definition:
+Pass the `name` of a discovered definition, with an optional `id`, or pass `id` and exactly one of `path` (definition directory), `file` (saved .js program), `code` (inline JavaScript). `input` is JSON for `@tau/core`. Supply `execution` for code or file, or to override a definition:
 
 ```ts
 type Execution =

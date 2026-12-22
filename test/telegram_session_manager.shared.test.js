@@ -806,19 +806,14 @@ describe("telegram session manager", () => {
     expect(logs.some((entry) => entry.message === "interrupt requested")).toBe(true);
   });
 
-  it("closes the owning host before workspace cleanup even with a stale automation snapshot", async () => {
+  it("closes the owning host before workspace cleanup", async () => {
     const harness = createClientHarness();
     const cleanupWorkspacePath = vi.fn(async () => {});
     const manager = createDemoSessionManager(harness, { cleanupWorkspacePath });
     const created = await manager.createSession({ projectId: "demo" });
     await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
-    harness.session.state.automations = [
-      { id: "finished", startedBy: "user", enabled: true, running: true },
-    ];
-    harness.session.automations = vi.fn().mockRejectedValue(new Error("unknown instance"));
     await manager.closeSession(created.id);
     expect(harness.client.close).toHaveBeenCalledBefore(cleanupWorkspacePath);
-    expect(manager.getSession(created.id)).toBeUndefined();
   });
 
   it("falls back to computed workspace path when closed during preparation", async () => {

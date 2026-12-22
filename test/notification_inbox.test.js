@@ -88,6 +88,28 @@ it("rejects excess UTF-8 bytes before accepting any part of a notification batch
   expect(inbox.list()).toHaveLength(42);
 });
 
+it("blocks delivery and duplicate cancellation while a reminder cancellation is saving", async () => {
+  vi.useFakeTimers();
+  const store = createMemoryInboxStore();
+  const inbox = new NotificationInbox(store);
+  const write = Promise.withResolvers();
+  try {
+    await inbox.send({ title: "later", at: new Date(Date.now() + 1000).toISOString() });
+    const [{ id }] = inbox.list(true);
+    vi.spyOn(store, "commit").mockReturnValueOnce(write.promise);
+    const pending = inbox.cancel(id);
+    expect(await inbox.cancel(id)).toBe(false);
+    vi.advanceTimersByTime(1000);
+    expect(inbox.signal()).toBeUndefined();
+    write.reject(new Error("disk full"));
+    await expect(pending).rejects.toThrow();
+    expect(inbox.signal()).toMatchObject([{ id }]);
+  } finally {
+    inbox.dispose();
+    vi.useRealTimers();
+  }
+});
+
 it("does not rearm the inbox when a pending reminder write finishes after disposal", async () => {
   vi.useFakeTimers();
   const write = Promise.withResolvers();

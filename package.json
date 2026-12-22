@@ -1,6 +1,6 @@
 {
   "name": "@markusylisiurunen/tau",
-  "version": "2026.12.6",
+  "version": "2026.12.7",
   "type": "module",
   "bin": {
     "tau": "dist/main.js"

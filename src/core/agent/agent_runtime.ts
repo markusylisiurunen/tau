@@ -52,11 +52,7 @@ import type {
   TextUserMessage,
 } from "./events.js";
 import { memoryConversation } from "./memory.js";
-import {
-  createNotificationDelivery,
-  formatNotificationDelivery,
-  type NotificationInbox,
-} from "./notification_inbox.js";
+import { formatNotificationDelivery, type NotificationInbox } from "./notification_inbox.js";
 import { buildToolRecoveryUserMessage } from "./tool_recovery.js";
 
 const DEFAULT_RETRY_POLICY = { maxRetries: 1, delayMs: 3_000 } as const;
@@ -392,10 +388,9 @@ export class AgentRuntime {
     if (!inbox) return false;
     const notifications = inbox.signal();
     if (!notifications) return false;
-    const delivery = createNotificationDelivery(notifications);
     const message: TextUserMessage = {
       role: "user",
-      content: [{ type: "text", text: formatNotificationDelivery(delivery) }],
+      content: [{ type: "text", text: formatNotificationDelivery(notifications) }],
       timestamp: this.clock.now(),
     };
     await this.commitHistoryMessage({
@@ -403,8 +398,7 @@ export class AgentRuntime {
       historyEntryId: this.createHistoryEntryId(historyEntryId),
       message,
       notificationIds: notifications.map((item) => item.id),
-      notificationTitles: delivery.listed.map((entry) => entry.title),
-      omittedNotifications: delivery.omitted,
+      notificationTitles: notifications.map((entry) => entry.title),
       ...this.nextContext(),
     });
     inbox.delivered(notifications);
@@ -755,8 +749,7 @@ export class AgentRuntime {
         ),
       );
     const notifications = this.notifications?.signal();
-    if (notifications)
-      estimate += tokenCount(formatNotificationDelivery(createNotificationDelivery(notifications)));
+    if (notifications) estimate += tokenCount(formatNotificationDelivery(notifications));
     return estimate >= threshold;
   }
 

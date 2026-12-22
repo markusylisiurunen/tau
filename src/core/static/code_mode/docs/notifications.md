@@ -6,8 +6,11 @@ List and read the notifications delivered to you, such as workers that became id
 import { printText } from "@tau/core";
 import { list, read } from "@tau/notifications";
 
-const notifications = await Promise.all((await list()).map(({ id }) => read(id)));
-for (const { title, body } of notifications) printText(`${title}\n${body ?? ""}`);
+const notifications = await Promise.all(
+  (await list()).map(({ id }) => read(id)),
+);
+for (const { title, body } of notifications)
+  printText(`${title}\n${body ?? ""}`);
 ```
 
 ## API
@@ -15,7 +18,9 @@ for (const { title, body } of notifications) printText(`${title}\n${body ?? ""}`
 ```ts
 type Message = { title: string; body?: string; at?: string };
 function notify(message: Message | Message[]): Promise<null>;
-function list(options?: { includeRead?: boolean }): Promise<NotificationSummary[]>; // unread only by default
+function list(options?: {
+  includeRead?: boolean;
+}): Promise<NotificationSummary[]>; // unread only by default
 function read(id: string): Promise<Notification>; // marks it read
 
 type NotificationSummary = { id: string; title: string; read: boolean };
@@ -24,10 +29,12 @@ type Notification = NotificationSummary & { body?: string };
 
 Only the main agent receives notifications, and only when the session has them on, so elsewhere the inbox stays empty. Listing does not mark notifications read. `list` returns notifications oldest first.
 
-## Background code jobs
+## Sending notifications
 
 For one notification when a job succeeds or fails, set `background: true` and `notifyOnCompletion: true` on `code`. Read the result with `read_code_job` using the job ID in the title. Stopping the job sends no completion notification.
 
-Call `await notify({ title, body })` from an automation or background program. Send an array for a single wake-up. Titles appear in the transcript and Telegram. Put full prompts and sensitive details in the body. Ordinary programs may send 128 notifications per run. Automations have no lifetime cap.
+Call `await notify({ title, body })` from foreground code, a background job or an automation. Send an array for a single wake-up. Titles appear in the transcript and Telegram. Put full prompts and sensitive details in the body. Ordinary programs may send 128 notifications per run. Automations have no lifetime cap.
 
-To schedule a reminder, supply `at` as an ISO timestamp with an offset. This also works from foreground code. The inbox survives restarts. Pending notifications wait for the next turn after interruption or recovery. A stopped host cannot wake a session.
+Each title appears once and is shortened to about 128 tokens. Each body can use 192 KiB (about 32,768 tokens). The inbox holds up to 256 notifications or 8 MiB. Older delivered entries can be evicted even if unread. If the batch would displace pending entries, the entire send fails.
+
+To schedule a reminder, supply `at` as an ISO timestamp with an offset. The inbox survives restarts. Pending notifications wait for the next turn after interruption or recovery. A stopped host cannot wake a session.

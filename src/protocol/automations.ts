@@ -36,7 +36,7 @@ export const automationCommand = z.union([
   z.strictObject({ action: z.enum(["enable", "disable", "run", "inspect"]), id }),
 ]);
 export type AutomationCommand = z.infer<typeof automationCommand>;
-export const automationStatus = z.strictObject({
+export const automationInstance = z.strictObject({
   id,
   name: z.string(),
   description: z.string().optional(),
@@ -47,6 +47,17 @@ export const automationStatus = z.strictObject({
   nextRun: z.number().optional(),
   lastRun: z.number().optional(),
   error: z.string().optional(),
-  output: z.string().optional(),
+  runId: z.string().optional(),
 });
+export type AutomationInstance = z.infer<typeof automationInstance>;
+export const automationStatus = z.union([
+  automationInstance,
+  z.strictObject({
+    id,
+    name: id,
+    enabled: z.literal(false),
+    running: z.literal(false),
+    diagnostic: z.string(),
+  }),
+]);
 export type AutomationStatus = z.infer<typeof automationStatus>;

@@ -71,11 +71,16 @@ function automationPanel(
     text = choices.length
       ? ["active automations", ...visible.map(automationSummary)].join("\n")
       : "no active automations.";
-    keyboard.push(
-      automationActions
-        .filter((key) => automationChoices(items, key).length)
-        .map((key) => button(labels[key], { action: key, page: 0 })),
-    );
+    const invalid = items.filter((item) => "diagnostic" in item);
+    if (invalid.length)
+      text += `\ninvalid definitions: ${invalid
+        .slice(0, 5)
+        .map((item) => item.id)
+        .join(", ")}${invalid.length > 5 ? "…" : ""}`;
+    const actions = automationActions
+      .filter((key) => automationChoices(items, key).length)
+      .map((key) => button(labels[key], { action: key, page: 0 }));
+    if (actions.length) keyboard.push(actions);
   }
   const navigation = [];
   if (start > 0) navigation.push(button("previous", { action, page: start / size - 1 }));

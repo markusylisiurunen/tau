@@ -64,7 +64,6 @@ export type AgentEvent =
       message: TextUserMessage;
       notificationTitles: string[];
       notificationIds: string[];
-      omittedNotifications: number;
     })
   | (AgentContext & {
       type: "system_message";

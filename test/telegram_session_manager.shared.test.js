@@ -1419,7 +1419,6 @@ describe("telegram session manager", () => {
           messageId: "injected",
           content: [{ type: "text", text: "notification" }],
           titles: ["worker completed"],
-          omitted: 0,
         },
         {
           type: "notice.recorded",

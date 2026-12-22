@@ -53,7 +53,7 @@ type CreateParams = {
 type CreateResult = { sessionId: string };
 ```
 
-By default, workers and [background code jobs](code-mode.md#background-programs) can wake the main agent. Set `notifications: false` if your automation needs the agent to wait for results before it stops.
+By default, workers, [code programs](code-mode.md#background-programs) and session clients can wake the main agent. Set `notifications: false` if your automation needs the agent to wait for results before it stops.
 
 After `session.create`, call `session.observe` to start updates. Install the returned `snapshot` and `subagentActivities` before processing later messages. Several clients can change the same session, so render observed state instead of predicting the effect of commands.
 
@@ -170,9 +170,9 @@ Every request has `params`, even if empty. All `session.*` methods take `session
 | `session.resolvePrompt` | Load a prompt body. |
 | `session.autocompletePaths` | Suggest paths from the execution environment. |
 | `session.reload` | Refresh the main agent and shared resources while all agents are idle. Return `{ revision, counts, warnings }`. |
-| `session.notify` | Enqueue `messages` (one notification or an array) and return `null` after saving. |
+| `session.notify` | Enqueue `messages` (one notification or an array) and return `null` after saving. Each body can use 192 KiB. The inbox holds 256 entries or 8 MiB. If evicting old delivered entries cannot make room, the whole request fails. |
 | `session.processPendingNotifications` | Resume automatic wake-ups and return whether this call started a turn. |
-| `session.automations` | Pass a `command` with action `list`, `inspect`, `enable`, `disable` or `run`. Returns an array of statuses. |
+| `session.automations` | Pass a `command` with action `list`, `inspect`, `enable`, `disable` or `run`. Returns an array of statuses. Invalid definitions have a `diagnostic` instead of an execution mode. |
 | `session.compact` | Compact while idle and return `{ revision }`. |
 | `session.interruptSubagent` | Interrupt one subagent's run. |
 | `session.ephemeral.create` | Create an unsaved agent context. |

@@ -857,19 +857,22 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     ) => void,
   ) {
     const reason = mainAgent(committedSnapshot).idleReason;
-    runtime.notifications?.bind(committedSnapshot.inbox, (change) =>
-      this.enqueueMutation(() =>
-        this.commitEvents([
-          { type: "inbox.changed", agentId: this.sessionId, timestamp: Date.now(), change },
-        ]),
-      ).catch((error) => {
-        this.invalidateProjection(error);
-        throw error;
-      }),
-    );
-    // Restoring an inbox must not start a model turn on its own.
+    this.committedSnapshot = committedSnapshot;
+    runtime.notifications?.bind({
+      entries: () => this.committedSnapshot.inbox,
+      commit: (change) =>
+        this.trackActiveWork(() =>
+          this.enqueueMutation(() =>
+            this.commitEvents([
+              { type: "inbox.changed", agentId: this.sessionId, timestamp: Date.now(), change },
+            ]),
+          ),
+        ),
+      onError: (error) => this.notificationError("save", error),
+    });
+    // Recovery pauses even reminders whose deadlines are still in the future.
     this.notificationWakePaused =
-      runtime.notifications?.hasUndelivered() === true ||
+      committedSnapshot.inbox.some((entry) => !entry.read && !entry.delivered) ||
       (!!reason && reason.status !== "completed");
     runtime.automations.bind(async (instances) => {
       await this.enqueueMutation(() =>
@@ -890,7 +893,6 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         if (!runtime.notifications?.scheduled) release(this);
       }) ?? (() => {});
     this.persistedRevision = committedSnapshot.revision;
-    this.committedSnapshot = committedSnapshot;
   }
 
   get hasActiveWork(): boolean {
@@ -924,6 +926,23 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       throw new PersonaSelectionError(this.bootstrap.selectionError);
   }
 
+  private notificationError(operation: "start" | "save", error: unknown) {
+    this.emitEphemeral(
+      createSessionProtocolEphemeralMessage({
+        sessionId: this.sessionId,
+        event: {
+          type: "feedback.notice",
+          presentation: "footer",
+          tone: "error",
+          durationMs: 5000,
+          title: projectSessionProtocolNoticePresentation(
+            `failed to ${operation} notification: ${formatErrorDiagnostic(error)}`,
+          ).title,
+        },
+      }),
+    );
+  }
+
   private canWakeForNotifications(): boolean {
     return (
       !this.disposing &&
@@ -949,20 +968,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           await this.start("notification");
         } catch (error) {
           this.notificationWakePaused = true;
-          this.emitEphemeral(
-            createSessionProtocolEphemeralMessage({
-              sessionId: this.sessionId,
-              event: {
-                type: "feedback.notice",
-                presentation: "footer",
-                tone: "error",
-                durationMs: 5000,
-                title: projectSessionProtocolNoticePresentation(
-                  `failed to start notification: ${formatErrorDiagnostic(error)}`,
-                ).title,
-              },
-            }),
-          );
+          this.notificationError("start", error);
         }
       });
     }).catch((error) => this.invalidateProjection(error));
@@ -1048,8 +1054,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     this.assertActive();
     const inbox = this.runtime.notifications;
     if (!inbox) throw new Error("Notifications disabled");
-    inbox.send(messages);
-    await inbox.flushed();
+    await inbox.send(messages);
     return null;
   }
 
@@ -1974,7 +1979,6 @@ class LocalHostedSessionHandle implements LocalHostedSession {
             messageId: event.historyEntryId,
             content: event.message.content,
             titles: event.notificationTitles,
-            omitted: event.omittedNotifications,
           },
         );
         break;

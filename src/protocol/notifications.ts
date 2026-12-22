@@ -1,11 +1,27 @@
 import { z } from "zod";
+import { tokensToBytes } from "../core/utils/token.js";
+
+export const MAX_INBOX_ENTRIES = 256;
+export const MAX_INBOX_BYTES = 8 * 1024 * 1024;
+export const MAX_NOTIFICATION_BODY_BYTES = tokensToBytes(32_768);
+
+export class InboxFullError extends Error {}
 
 export const notificationInput = z.strictObject({
   title: z.string().trim().min(1),
-  body: z.string().optional(),
+  body: z
+    .string()
+    .refine(
+      (body) => Buffer.byteLength(body) <= MAX_NOTIFICATION_BODY_BYTES,
+      `notification body exceeds ${MAX_NOTIFICATION_BODY_BYTES} UTF-8 bytes`,
+    )
+    .optional(),
   at: z.iso.datetime({ offset: true }).optional(),
 });
-export const notificationBatch = z.union([notificationInput, z.array(notificationInput).min(1)]);
+export const notificationBatch = z.union([
+  notificationInput,
+  z.array(notificationInput).min(1).max(MAX_INBOX_ENTRIES),
+]);
 export type NotificationBatch = z.infer<typeof notificationBatch>;
 export const inboxEntry = notificationInput.extend({
   id: z.string(),
@@ -22,13 +38,19 @@ export type InboxChange = z.infer<typeof inboxChange>;
 export function updateInbox(entries: InboxEntry[], change: InboxChange): InboxEntry[] {
   if (change.type === "add") {
     const next = entries.concat(change.entries);
-    // Retain pending reminders even if many other notifications have arrived.
-    let excess = next.length - 256;
-    return next.filter((item) => {
-      if (excess <= 0 || (!item.read && !item.delivered)) return true;
-      excess--;
+    let count = next.length;
+    let bytes = Buffer.byteLength(JSON.stringify(next));
+    const fits = () => count <= MAX_INBOX_ENTRIES && bytes <= MAX_INBOX_BYTES;
+    if (fits()) return next;
+    const retained = next.filter((item) => {
+      if (fits() || (!item.delivered && !item.read)) return true;
+      bytes -= Buffer.byteLength(JSON.stringify(item)) + 1;
+      count--;
       return false;
     });
+    if (!fits())
+      throw new InboxFullError("notification inbox full (256 entries or 8 MiB). batch rejected.");
+    return retained;
   }
   if (change.type === "read")
     return entries.map((item) => (item.id === change.id ? { ...item, read: true } : item));

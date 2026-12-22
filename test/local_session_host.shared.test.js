@@ -536,7 +536,7 @@ describe("LocalSessionHost", () => {
       expect(progress.body).toBe("request 42");
       const id = progress.title.match(/[a-f0-9-]{36}/)[0];
       expect(result.content[0].text).toContain(id);
-      notifications.read(progress.id);
+      await notifications.read(progress.id);
       answer.resolve({ content: [{ type: "text", text: "decision" }], isError: false });
       await vi.waitFor(() => expect(session.isDisposed).toBe(true));
       expect(stream).toHaveBeenCalledTimes(2);
@@ -5483,70 +5483,131 @@ describe("session-owned MCP tools", () => {
   });
 });
 
-it("replays pending notifications without starting a turn and delivers the batch once via SDK", async () => {
+it("keeps the committed inbox usable after rejected writes and concurrent delivery", async () => {
   const store = new MemorySessionStore();
   const host = createHost(store);
   const session = await host.createSession(localCreateInput);
-  const at = new Date(Date.now() + 60000).toISOString();
-  const client = await createTauSdkClientFromTransport(
-    new InProcessSessionProtocolTransport({ host }),
-  );
-  const observed = await client.sessions.observe(session.sessionId);
-  const body = "a full prompt ".repeat(4000);
+  const inbox = session.runtime.notifications;
+  const persist = store.commitSessionBatch.bind(store);
+  const deliveries = [];
+  session.onDelta(({ events }) => {
+    for (const event of events)
+      if (event.type === "notification.recorded") deliveries.push(event.titles);
+  });
+  const delivering = deferred();
+  const resume = deferred();
+  const writes = vi.spyOn(store, "commitSessionBatch").mockImplementation(async (header, batch) => {
+    if (batch.events.some((event) => event.type === "notification.recorded")) {
+      delivering.resolve();
+      await resume.promise;
+    }
+    await persist(header, batch);
+  });
+  session.runtime.agent.spec.model.stream = () => ({
+    async *[Symbol.asyncIterator]() {},
+    async result() {
+      return fauxAssistantMessage("noted");
+    },
+  });
   try {
-    await observed.notify([
-      { title: "one", body, at },
-      { title: "two", at },
-    ]);
-    expect(observed.state.inbox).toHaveLength(2);
-    expect(await observed.processPendingNotifications()).toBe(false);
-    await observed.automations({
-      action: "enable",
-      options: {
-        id: "tomorrow",
-        code: 'throw Error("should not run")',
-        execution: { type: "once", at },
-      },
-    });
-    expect(observed.state.automations[0].enabled).toBe(true);
+    writes.mockRejectedValueOnce(new Error("disk full"));
+    await expect(session.notify({ title: "lost" })).rejects.toThrow("disk full");
+    expect(inbox.list()).toEqual([]);
+    await session.notify(Array.from({ length: 256 }, (_, i) => ({ title: String(i) })));
+    await delivering.promise;
+    const addition = session.notify({ title: "new" });
+    expect(inbox.list().at(-1).title).toBe("255");
+    resume.resolve();
+    await addition;
+    await session.waitForActiveWork();
+    const stored = (await store.loadSession(session.sessionId)).inbox;
+    expect(stored).toHaveLength(256);
+    expect(stored[0].title).toBe("1");
+    expect(stored.at(-1)).toMatchObject({ title: "new", delivered: true });
+    expect(deliveries).toEqual([Array.from({ length: 256 }, (_, i) => String(i)), ["new"]]);
+    expect(inbox.list()).toEqual(stored.map(({ delivered, ...entry }) => entry));
+    writes.mockRejectedValueOnce(new Error("disk full"));
+    await expect(inbox.read(stored[0].id)).rejects.toThrow("disk full");
+    expect(inbox.list()[0].read).toBe(false);
+    expect((await inbox.read(stored[0].id)).read).toBe(true);
   } finally {
-    await client.close();
+    resume.resolve();
     await host.shutdown();
   }
-  const later = vi.spyOn(Date, "now").mockReturnValue(Date.parse(at) + 1);
-  const recoveredHost = createHost(store);
-  const recovered = await recoveredHost.observeSession(session.sessionId);
-  const second = await createTauSdkClientFromTransport(
-    new InProcessSessionProtocolTransport({ host: recoveredHost }),
-  );
-  try {
-    const restored = await second.sessions.observe(session.sessionId);
-    expect(restored.state.automations).toEqual([]);
-    expect(mainAgent(restored.state).lifecycle).toBe("idle");
-    const model = vi.fn(() => ({
-      async *[Symbol.asyncIterator]() {},
-      async result() {
-        return fauxAssistantMessage("ok");
-      },
-    }));
-    recovered.runtime.agent.spec.model.stream = model;
-    expect(await restored.processPendingNotifications()).toBe(true);
-    await recovered.waitForActiveWork();
-    expect(model).toHaveBeenCalledTimes(1);
-    expect(await restored.processPendingNotifications()).toBe(false);
-    const inbox = recovered.runtime.notifications;
-    expect(inbox.read(restored.state.inbox[0].id).body).toBe(body);
-    await inbox.flushed();
-    expect((await store.loadSession(session.sessionId)).inbox).toMatchObject([
-      { read: true, delivered: true },
-      { read: false, delivered: true },
-    ]);
-  } finally {
-    later.mockRestore();
-    await second.close();
-    await recoveredHost.shutdown();
-  }
 });
+
+it.each([true, false])(
+  "restores reminders paused and delivers once via SDK (already due: %s)",
+  async (alreadyDue) => {
+    const store = new MemorySessionStore();
+    const host = createHost(store);
+    const session = await host.createSession(localCreateInput);
+    const at = new Date(Date.now() + 60000).toISOString();
+    const client = await createTauSdkClientFromTransport(
+      new InProcessSessionProtocolTransport({ host }),
+    );
+    const observed = await client.sessions.observe(session.sessionId);
+    const body = "a full prompt ".repeat(4000);
+    try {
+      await observed.notify([
+        { title: "one", body, at },
+        { title: "two", at },
+      ]);
+      expect(observed.state.inbox).toHaveLength(2);
+      expect(await observed.processPendingNotifications()).toBe(false);
+      await observed.automations({
+        action: "enable",
+        options: {
+          id: "tomorrow",
+          code: 'throw Error("should not run")',
+          execution: { type: "once", at },
+        },
+      });
+      expect(observed.state.automations[0].enabled).toBe(true);
+    } finally {
+      await client.close();
+      await host.shutdown();
+    }
+    vi.useFakeTimers({
+      toFake: ["Date", "setTimeout", "clearTimeout"],
+      now: Date.parse(at) + (alreadyDue ? 1 : -1000),
+    });
+    const recoveredHost = createHost(store);
+    const recovered = await recoveredHost.observeSession(session.sessionId);
+    const second = await createTauSdkClientFromTransport(
+      new InProcessSessionProtocolTransport({ host: recoveredHost }),
+    );
+    try {
+      const restored = await second.sessions.observe(session.sessionId);
+      expect(restored.state.automations).toEqual([]);
+      expect(mainAgent(restored.state).lifecycle).toBe("idle");
+      const model = vi.fn(() => ({
+        async *[Symbol.asyncIterator]() {},
+        async result() {
+          return fauxAssistantMessage("ok");
+        },
+      }));
+      recovered.runtime.agent.spec.model.stream = model;
+      await vi.advanceTimersByTimeAsync(2000);
+      await recovered.waitForActiveWork();
+      expect(model).not.toHaveBeenCalled();
+      expect(await restored.processPendingNotifications()).toBe(true);
+      await recovered.waitForActiveWork();
+      expect(model).toHaveBeenCalledTimes(1);
+      expect(await restored.processPendingNotifications()).toBe(false);
+      const inbox = recovered.runtime.notifications;
+      expect((await inbox.read(restored.state.inbox[0].id)).body).toBe(body);
+      expect((await store.loadSession(session.sessionId)).inbox).toMatchObject([
+        { read: true, delivered: true },
+        { read: false, delivered: true },
+      ]);
+    } finally {
+      vi.useRealTimers();
+      await second.close();
+      await recoveredHost.shutdown();
+    }
+  },
+);
 
 it("runs discovered programs against the session filesystem, reuses state and keeps live schedules out of recovery", async () => {
   const home = mkdtempSync(join(tmpdir(), "tau-automation-"));
@@ -5597,24 +5658,26 @@ it("runs discovered programs against the session filesystem, reuses state and ke
     );
     await observed.automations({ action: "run", id: "ci" });
     await vi.waitFor(() => expect(observed.state.automations[0].running).toBe(false));
-    expect(observed.state.automations[0]).toMatchObject({
+    const runs = session.runtime.automations.runs;
+    const latest = observed.state.automations[0].runId;
+    expect(runs.read(latest)).toMatchObject({
+      status: "succeeded",
       output: expect.stringContaining("saved:tau"),
     });
     expect((await store.loadSession(session.sessionId)).automations).toEqual([]);
-    await observed.automations({ action: "disable", id: "ci" });
-    writeFileSync(path, `import {input, printText} from '@tau/core'; printText(input.repo);`);
-    await observed.automations({ action: "enable", id: "ci" });
-    await vi.waitFor(
-      () =>
-        expect(observed.state.automations[0]).toMatchObject({
-          enabled: true,
-          running: false,
-          name: "poll",
-          output: expect.stringContaining("tau"),
-        }),
-      { timeout: 5000 },
+    mkdirSync(join(dir, "../shared"));
+    mkdirSync(join(dir, "../broken"));
+    writeFileSync(join(dir, "../broken/automation.json"), "{");
+    const items = await observed.automations({ action: "list" });
+    expect(items.map((item) => item.id).sort()).toEqual(["broken", "ci", "poll"]);
+    expect(items.find((item) => item.id === "broken").diagnostic).toContain("broken");
+    await expect(observed.automations({ action: "enable", id: "broken" })).rejects.toThrow(
+      /broken/,
     );
     await observed.automations({ action: "disable", id: "ci" });
+    expect(observed.state.automations).toEqual([]);
+    expect(runs.list("ci")).toHaveLength(2);
+    await expect(observed.automations({ action: "enable", id: "ci" })).rejects.toThrow();
 
     await observed.automations({
       action: "enable",
@@ -5627,7 +5690,8 @@ it("runs discovered programs against the session filesystem, reuses state and ke
     await observed.interrupt();
     expect(observed.state.automations.at(-1).running).toBe(true);
     await observed.automations({ action: "disable", id: "loop" });
-    await vi.waitFor(() => expect(observed.state.automations.at(-1).running).toBe(false));
+    expect(observed.state.automations).toEqual([]);
+    expect(runs.list("loop")).toMatchObject([{ status: "cancelled" }]);
   } finally {
     await client.close();
     await host.shutdown();
@@ -5664,7 +5728,6 @@ it("keeps a disconnected session alive for a nested automation and reports each 
     await session.waitForActiveWork();
     expect((await host.collectSession(session.sessionId)).disposed).toBe(false);
     expect((await session.snapshot()).automations).toMatchObject([
-      { enabled: false, running: false },
       {
         enabled: true,
         running: false,
@@ -5679,6 +5742,11 @@ it("keeps a disconnected session alive for a nested automation and reports each 
       ).toHaveLength(2),
     );
     await session.waitForActiveWork();
+    const failures = session.runtime.automations.runs.list("watch");
+    expect(failures).toMatchObject([{ status: "failed" }, { status: "failed" }]);
+    expect(
+      session.runtime.notifications.list().some((item) => item.body?.includes(failures[1].id)),
+    ).toBe(true);
     await session.automations({ action: "disable", id: "watch" });
     await vi.waitFor(() => expect(session.isDisposed).toBe(true));
   } finally {
@@ -5704,26 +5772,28 @@ it("schedules cron in local time and runs a one-off only once", async () => {
       for (const event of delta.events)
         if (
           event.type === "automations.changed" &&
-          event.instances.some((item) => item.id === "once" && !item.enabled && !item.running)
+          !event.instances.some((item) => item.id === "once")
         )
           finished.resolve();
     });
-    await session.automations({
+    const once = {
       action: "enable",
       options: {
         id: "once",
         execution: { type: "once", at },
         code: `import {printText} from '@tau/core';printText('ran');`,
       },
-    });
+    };
+    await session.automations(once);
+    await session.automations(once);
     await vi.advanceTimersByTimeAsync(1000);
     await finished.promise;
     await vi.advanceTimersByTimeAsync(60000);
-    expect((await session.snapshot()).automations.at(-1)).toMatchObject({
-      lastRun: start + 1000,
-      enabled: false,
-      output: expect.stringContaining("ran"),
-    });
+    await expect(session.automations(once)).rejects.toThrow();
+    expect((await session.snapshot()).automations.map((item) => item.id)).toEqual(["daily"]);
+    const runs = session.runtime.automations.runs;
+    expect(runs.list("once")).toMatchObject([{ startedAt: start + 1000, status: "succeeded" }]);
+    expect(runs.read(runs.list("once")[0].id).output).toContain("ran");
   } finally {
     await host.shutdown();
     vi.useRealTimers();

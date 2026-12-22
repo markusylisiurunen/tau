@@ -1,16 +1,18 @@
-import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Cron } from "croner";
-import { runTauCodeMode, type TauCodeModePackage } from "../code_mode/runtime.js";
+import type { CodeModeOutput } from "../code_mode/output.js";
+import { executeCodeModeProgram, type TauCodeModePackage } from "../code_mode/runtime.js";
 import {
   type Activation,
   type AutomationCommand,
+  type AutomationInstance,
   type AutomationStatus,
   automationId,
   manifestSchema,
 } from "../protocol/automations.js";
 import type { NotificationInbox } from "./agent/notification_inbox.js";
+import { AutomationRuns } from "./automation_runs.js";
 import { configLevels } from "./config/paths.js";
 import { codeProgramOptions } from "./tools/code_mode.js";
 import { loadCodeProgram } from "./tools/code_modules.js";
@@ -20,8 +22,12 @@ import {
   type ToolExecutionBackend,
 } from "./tools/execution_backend.js";
 
-type Execution = AutomationStatus["execution"];
-type Initiator = NonNullable<AutomationStatus["startedBy"]>;
+const MAX_ACTIVE_AUTOMATIONS = 64;
+
+export class AutomationError extends Error {}
+
+type Execution = AutomationInstance["execution"];
+type Initiator = NonNullable<AutomationInstance["startedBy"]>;
 type Definition = {
   name: string;
   description?: string;
@@ -30,9 +36,8 @@ type Definition = {
   input?: Activation["input"];
 };
 type Instance = {
-  options: Activation;
   definition: Definition;
-  status: AutomationStatus;
+  status: AutomationInstance;
   timer?: NodeJS.Timeout;
   controller?: AbortController;
   done?: Promise<void>;
@@ -61,7 +66,7 @@ function schedule(execution: Execution, start: number) {
       const units: Record<string, number> = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
       const ms = Number(execution.every.slice(0, -1)) * units[unit]!;
       if (!Number.isSafeInteger(ms) || Number.isNaN(new Date(start + ms).getTime()))
-        throw new Error("Invalid interval");
+        throw new AutomationError("invalid interval");
       return (now: number) => start + (Math.floor((now - start) / ms) + 1) * ms;
     }
     default:
@@ -70,9 +75,10 @@ function schedule(execution: Execution, start: number) {
 }
 
 export class Automations {
+  readonly runs = new AutomationRuns();
   private readonly instances = new Map<string, Instance>();
   private closed = false;
-  private publish?: (instances: AutomationStatus[]) => Promise<void>;
+  private publish?: (instances: AutomationInstance[]) => Promise<void>;
   constructor(
     private readonly options: {
       backend: ToolExecutionBackend;
@@ -84,28 +90,29 @@ export class Automations {
     },
   ) {}
 
-  bind(publish: (instances: AutomationStatus[]) => Promise<void>) {
+  bind(publish: (instances: AutomationInstance[]) => Promise<void>) {
     this.publish = publish;
   }
 
   get active() {
-    return [...this.instances.values()].some((i) => i.status.enabled || i.status.running);
+    return this.instances.size > 0;
   }
 
   private async changed() {
     return this.publish?.(structuredClone([...this.instances.values()].map((i) => i.status)));
   }
 
-  private async discover() {
+  private async discover(signal?: AbortSignal) {
     const { home, cwd, backend } = this.options;
-    const paths = new Map<string, string>();
+    const paths = new Map<string, string[]>();
     for (const level of configLevels(home, cwd)) {
+      signal?.throwIfAborted();
       const dir = join(level.configDir, "automations");
       try {
         const { entries } = await backend.listDir(dir);
         for (const entry of entries)
           if ((entry.isDirectory || entry.isSymlink) && automationId.safeParse(entry.name).success)
-            paths.set(entry.name, join(dir, entry.name));
+            paths.set(entry.name, [join(dir, entry.name), ...(paths.get(entry.name) ?? [])]);
       } catch (error) {
         if (!isToolExecutionBackendError(normalizeToolExecutionBackendError(error), "not-found"))
           throw error;
@@ -114,20 +121,28 @@ export class Automations {
     return paths;
   }
 
-  private async manifest(path: string) {
-    const file = join(path, "automation.json");
-    try {
-      const { content } = await this.options.backend.readFile(file);
-      return manifestSchema.parse(JSON.parse(content));
-    } catch (error) {
-      throw new Error(
-        `Cannot load ${file}: ${error instanceof Error ? error.message : String(error)}`,
-        { cause: error },
-      );
+  private async manifest(paths: string[], signal?: AbortSignal) {
+    for (const path of paths) {
+      signal?.throwIfAborted();
+      const file = join(path, "automation.json");
+      try {
+        const { content } = await this.options.backend.readFile(file);
+        const spec = manifestSchema.parse(JSON.parse(content));
+        schedule(spec.execution, Date.now());
+        return { path, spec };
+      } catch (error) {
+        if (isToolExecutionBackendError(normalizeToolExecutionBackendError(error), "not-found"))
+          continue;
+        throw new AutomationError(
+          `cannot load ${file}: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      }
     }
+    return undefined;
   }
 
-  private async resolve(input: Activation): Promise<Definition> {
+  private async resolve(input: Activation, signal?: AbortSignal): Promise<Definition> {
     if ("file" in input || "code" in input)
       return {
         name: input.id,
@@ -136,12 +151,16 @@ export class Automations {
         execution: input.execution,
         input: input.input,
       };
-    const path =
+    const paths =
       "path" in input
-        ? resolve(this.options.cwd, input.path)
-        : (await this.discover()).get(input.name);
-    if (!path) throw new Error("Unknown automation");
-    const spec = await this.manifest(path);
+        ? [resolve(this.options.cwd, input.path)]
+        : ((await this.discover(signal)).get(input.name) ?? []);
+    const manifest = await this.manifest(paths, signal);
+    if (!manifest)
+      throw new AutomationError(
+        `no automation definition found for ${"path" in input ? input.path : input.name}`,
+      );
+    const { path, spec } = manifest;
     return {
       name: "name" in input ? input.name : input.id,
       description: spec.description,
@@ -151,58 +170,76 @@ export class Automations {
     };
   }
 
-  async command(command: AutomationCommand, by: Initiator): Promise<AutomationStatus[]> {
+  async command(
+    command: AutomationCommand,
+    by: Initiator,
+    signal?: AbortSignal,
+  ): Promise<AutomationStatus[]> {
+    signal?.throwIfAborted();
     if (this.closed) throw new Error("Session closed");
     if (command.action === "list") {
       const results: AutomationStatus[] = [];
-      for (const [name, path] of await this.discover()) {
-        if (this.instances.has(name)) continue;
-        const spec = await this.manifest(path);
-        results.push({ name, id: name, ...spec, enabled: false, running: false });
+      for (const [name, paths] of await this.discover(signal)) {
+        try {
+          const manifest = await this.manifest(paths, signal);
+          if (manifest)
+            results.push({ name, id: name, ...manifest.spec, enabled: false, running: false });
+        } catch (error) {
+          signal?.throwIfAborted();
+          results.push({
+            name,
+            id: name,
+            enabled: false,
+            running: false,
+            diagnostic: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
-      return structuredClone([...this.instances.values()].map((i) => i.status).concat(results));
+      const live = [...this.instances.values()].map((i) => i.status);
+      return structuredClone([...live, ...results.filter((item) => !this.instances.has(item.id))]);
     }
     if (command.action === "enable") {
-      // A picker selects an instance by ID without exposing its code or input to the client.
-      const options =
-        "options" in command
-          ? command.options
-          : (this.instances.get(command.id)?.options ?? { name: command.id });
-      return [await this.enable(options, by, false)];
+      const options = "options" in command ? command.options : { name: command.id };
+      return [await this.enable(options, by, false, signal)];
     }
     const instance = this.instances.get(command.id);
     if (command.action === "run" && !instance)
-      return [await this.enable({ name: command.id }, by, true)];
-    if (!instance) throw new Error(`Unknown instance: ${command.id}`);
+      return [await this.enable({ name: command.id }, by, true, signal)];
+    if (!instance) throw new AutomationError(`unknown instance: ${command.id}`);
     if (command.action === "disable") {
       instance.status.enabled = false;
       delete instance.status.nextRun;
       clearTimeout(instance.timer);
       instance.controller?.abort();
       // An automation may turn itself off from inside a pending bridge call.
-      if (instance.status.running && by !== "automation") await instance.done;
-      else await this.changed();
+      if (!instance.status.running) {
+        this.instances.delete(command.id);
+        await this.changed();
+      } else if (by !== "automation") await instance.done;
     } else if (command.action === "run") {
-      if (instance.status.running) throw new Error("Automation already running");
+      if (instance.status.running) throw new AutomationError("automation already running");
       await this.launch(instance, undefined, true);
     }
     return [structuredClone(instance.status)];
   }
 
-  private async enable(options: Activation, by: Initiator, manual: boolean) {
-    const definition = await this.resolve(options);
+  private async enable(options: Activation, by: Initiator, manual: boolean, signal?: AbortSignal) {
+    const definition = await this.resolve(options, signal);
+    signal?.throwIfAborted();
     const id = "name" in options ? (options.id ?? options.name) : options.id;
     if (this.closed) throw new Error("Session closed");
     const old = this.instances.get(id);
-    if (old?.status.enabled || old?.status.running) {
+    if (old) {
       if (!manual && old.status.enabled && isDeepStrictEqual(old.definition, definition))
         return structuredClone(old.status);
-      throw new Error(`Automation ${id} is already active`);
+      throw new AutomationError(`automation ${id} is already active`);
     }
+    if (this.instances.size >= MAX_ACTIVE_AUTOMATIONS)
+      throw new AutomationError(`active automation limit reached (${MAX_ACTIVE_AUTOMATIONS})`);
     const { name, description, execution } = definition;
     const now = Date.now();
     const next = schedule(execution, now);
-    const status: AutomationStatus = {
+    const status: AutomationInstance = {
       id,
       name,
       ...(description !== undefined ? { description } : {}),
@@ -211,20 +248,26 @@ export class Automations {
       enabled: !manual,
       running: false,
     };
-    const instance: Instance = { options, status, definition, next };
+    const instance: Instance = { status, definition, next };
     const first =
       execution.type === "cron"
         ? next(now)
         : execution.type === "once"
           ? Date.parse(execution.at)
           : now;
-    if (first === undefined && !manual) throw new Error("Schedule has no future runs");
+    if (!manual && (first === undefined || (execution.type === "once" && first <= now)))
+      throw new AutomationError("schedule has no future runs");
     this.instances.set(id, instance);
     if (manual || first === now) await this.launch(instance, manual ? undefined : first, manual);
     else {
       status.nextRun = first;
-      this.arm(instance);
-      await this.changed();
+      try {
+        await this.changed();
+        this.arm(instance);
+      } catch (error) {
+        this.instances.delete(id);
+        throw error;
+      }
     }
     return structuredClone(status);
   }
@@ -253,7 +296,8 @@ export class Automations {
     status.running = true;
     status.lastRun = Date.now();
     delete status.error;
-    delete status.output;
+    const run = this.runs.start(status.id, status.lastRun);
+    status.runId = run.id;
     if (!manual) {
       const next = instance.next(status.lastRun);
       if (next === undefined) delete status.nextRun;
@@ -261,12 +305,18 @@ export class Automations {
     }
     const started = this.changed();
     instance.done = started
-      .then(() => this.execute(instance, controller.signal, at))
+      .then(() => this.execute(instance, run.id, run.capture, controller.signal, at))
       .catch((error) => {
-        if (!controller.signal.aborted)
-          status.error = error instanceof Error ? error.message : String(error);
+        if (!controller.signal.aborted) {
+          status.error = (error instanceof Error ? error.message : String(error)).slice(-4096);
+          run.capture.appendText(`\n${status.error}`);
+        }
       })
       .finally(async () => {
+        this.runs.finish(
+          run.id,
+          controller.signal.aborted ? "cancelled" : status.error ? "failed" : "succeeded",
+        );
         status.running = false;
         // Advance past slots missed during execution without queuing overlapping runs.
         if (status.nextRun !== undefined && status.nextRun <= Date.now())
@@ -274,6 +324,7 @@ export class Automations {
         if (status.nextRun === undefined) {
           delete status.nextRun;
           status.enabled = false;
+          this.instances.delete(status.id);
         }
         if (status.error && !this.closed) {
           const recovery = status.enabled
@@ -281,7 +332,7 @@ export class Automations {
             : `Stopped. Only restart if this was your own task and you have corrected the cause. Do not retry blindly or restart a user-enabled automation without permission.`;
           this.options.inbox?.add(
             `Automation ${status.id} failed`,
-            `Enabled by ${status.startedBy}. ${recovery}\n${status.error}`,
+            `Run ${run.id}. Enabled by ${status.startedBy}. ${recovery}\n${status.error}`,
           );
         }
         this.arm(instance);
@@ -290,6 +341,7 @@ export class Automations {
       .catch((error) => {
         // If the host can no longer publish state, do not keep executing unseen.
         clearTimeout(instance.timer);
+        if (this.instances.get(status.id) === instance) this.instances.delete(status.id);
         status.enabled = false;
         delete status.nextRun;
         status.error = error instanceof Error ? error.message : String(error);
@@ -297,11 +349,16 @@ export class Automations {
     return started;
   }
 
-  private async execute(instance: Instance, signal: AbortSignal, at?: number) {
+  private async execute(
+    instance: Instance,
+    runId: string,
+    capture: CodeModeOutput,
+    signal: AbortSignal,
+    at?: number,
+  ) {
     const { backend, cwd, home, sessionId } = this.options;
     const { definition, status } = instance;
     const program = await loadCodeProgram({ backend, cwd, source: definition.source, signal });
-    const runId = randomUUID();
     const stateDir = join(home, ".local", "state", "tau", "automations", sessionId, status.id);
     const tempDir = join(stateDir, "tmp", runId);
     let setup: Promise<void> | undefined;
@@ -329,21 +386,20 @@ export class Automations {
       },
     };
     try {
-      const result = await runTauCodeMode({
-        ...codeProgramOptions(
-          backend,
-          { program, packages: this.options.packages(run), input: definition.input },
-          signal,
-          null,
-        ),
-        automation: true,
-      });
-      const output = result.result.content
-        .flatMap((item) => (item.type === "text" ? [item.text] : []))
-        .join("\n")
-        .slice(-4096);
-      if (result.status === "failed") throw new Error(output);
-      status.output = output;
+      const result = await executeCodeModeProgram(
+        {
+          ...codeProgramOptions(
+            backend,
+            { program, packages: this.options.packages(run), input: definition.input },
+            signal,
+            null,
+          ),
+          automation: true,
+        },
+        capture,
+      );
+      if (result.status === "failed")
+        status.error = capture.text.slice(-4096) || "Automation failed";
     } finally {
       if (setup) {
         await setup;
@@ -352,8 +408,11 @@ export class Automations {
           [tempDir],
           { timeoutMs: 5000 },
         );
-        if (cleanup.exitCode !== 0)
-          status.error = cleanup.stderr || "Could not clean automation temp directory";
+        if (cleanup.exitCode !== 0) {
+          const detail = cleanup.stderr || "Could not clean automation temp directory";
+          capture.appendText(`\n${detail}`);
+          status.error ??= detail.slice(-4096);
+        }
       }
     }
   }

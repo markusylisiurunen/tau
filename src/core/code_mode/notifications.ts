@@ -13,15 +13,12 @@ export function createNotificationsPackage(
   let sent = 0;
   return definePackage(
     "notifications",
-    "Read the session inbox, schedule reminders, or send notifications from background jobs and automations.",
+    "Read the session inbox, send notifications or schedule reminders.",
     {
       notify: method(z.tuple([notificationBatch]), async ([input]) => {
         const messages = Array.isArray(input) ? input : [input];
-        if (!source || (source.type === "foreground" && !messages.every((item) => item.at)))
-          throw codeModeError(
-            "unavailable",
-            "Immediate notifications require a background job or automation with notifications enabled.",
-          );
+        if (!source)
+          throw codeModeError("unavailable", "Notifications are unavailable in this session.");
         if (source.type !== "automation" && sent + messages.length > MAX_JOB_NOTIFICATIONS)
           throw codeModeError(
             "notification_limit",
@@ -32,8 +29,12 @@ export function createNotificationsPackage(
           source.type === "foreground"
             ? ""
             : `${source.type === "job" ? "code job" : "automation"} ${source.id}: `;
-        inbox.send(messages.map((item) => ({ ...item, title: prefix + item.title })));
-        await inbox.flushed();
+        try {
+          await inbox.send(messages.map((item) => ({ ...item, title: prefix + item.title })));
+        } catch (error) {
+          sent -= messages.length;
+          throw error;
+        }
         return null;
       }),
       list: method(
@@ -45,11 +46,10 @@ export function createNotificationsPackage(
             .map(({ id, title, read }) => ({ id, title, read })),
       ),
       read: method(z.tuple([z.string().min(1).max(256)]), async ([id]) => {
-        const notification = inbox.read(id);
+        const notification = await inbox.read(id);
         if (!notification) {
           throw codeModeError("unknown_notification", `Unknown notification ${id}.`);
         }
-        await inbox.flushed();
         return notification;
       }),
     },

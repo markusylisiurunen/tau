@@ -3,34 +3,43 @@ import {
   type InboxChange,
   type InboxEntry,
   type NotificationBatch,
+  notificationBatch,
   updateInbox,
 } from "../../protocol/notifications.js";
 import { truncateForTokens } from "../utils/truncate.js";
 import { formatTauHiddenSystemBlock } from "../utils/user_text.js";
 
 export const MAX_NOTIFICATION_TITLE_TOKENS = 128;
-export const MAX_DELIVERED_NOTIFICATIONS = 32;
+
 export type Notification = Omit<InboxEntry, "delivered">;
 function due(entry: InboxEntry, now: number) {
   return !entry.at || Date.parse(entry.at) <= now;
 }
 
+type InboxStore = {
+  entries: () => InboxEntry[];
+  commit: (change: InboxChange) => Promise<void>;
+  onError: (error: unknown) => void;
+};
+
 /** Delivery records a model message. Reading a body is a separate, explicit action. */
 export class NotificationInbox {
-  private entries: InboxEntry[] = [];
+  private local: InboxEntry[] = [];
   private timer?: NodeJS.Timeout;
-  private persist?: (change: InboxChange) => Promise<void>;
-  private pending = Promise.resolve();
+  private store?: InboxStore;
   private readonly listeners = new Set<() => void>();
-  bind(entries: InboxEntry[], persist: (change: InboxChange) => Promise<void>) {
-    this.entries = entries;
-    this.persist = persist;
+
+  bind(store: InboxStore) {
+    this.store = store;
     this.arm();
+  }
+
+  private get entries() {
+    return this.store ? this.store.entries() : this.local;
   }
 
   dispose() {
     clearTimeout(this.timer);
-    this.persist = undefined;
   }
 
   subscribe(listener: () => void) {
@@ -62,24 +71,18 @@ export class NotificationInbox {
     );
   }
 
-  private commit(change: InboxChange) {
-    this.entries = updateInbox(this.entries, change);
-    if (this.persist) {
-      this.pending = this.persist(change);
-      // Completion callbacks are synchronous. The host invalidates the session on failure.
-      void this.pending.catch(() => {});
-    }
+  private async commit(change: InboxChange) {
+    if (this.store) await this.store.commit(change);
+    else this.local = updateInbox(this.local, change);
   }
 
-  flushed() {
-    return this.pending;
-  }
-
+  // Completion callbacks have no caller to receive a rejected write.
   add(title: string, body?: string) {
-    this.send(body === undefined ? { title } : { title, body });
+    void this.send({ title, body }).catch((error) => this.store?.onError(error));
   }
 
-  send(batch: NotificationBatch) {
+  async send(input: NotificationBatch) {
+    const batch = notificationBatch.parse(input);
     const entries = (Array.isArray(batch) ? batch : [batch]).map((item) => ({
       ...item,
       id: randomUUID(),
@@ -90,7 +93,7 @@ export class NotificationInbox {
       read: false,
       delivered: false,
     }));
-    this.commit({ type: "add", entries });
+    await this.commit({ type: "add", entries });
     this.changed();
   }
 
@@ -99,10 +102,10 @@ export class NotificationInbox {
     return this.entries.filter((e) => due(e, now)).map(({ delivered: _, ...item }) => item);
   }
 
-  read(id: string): Notification | undefined {
+  async read(id: string): Promise<Notification | undefined> {
     const item = this.list().find((e) => e.id === id);
     if (!item) return undefined;
-    if (!item.read) this.commit({ type: "read", id });
+    if (!item.read) await this.commit({ type: "read", id });
     return { ...item, read: true };
   }
 
@@ -112,15 +115,18 @@ export class NotificationInbox {
   }
 
   signal() {
-    return this.hasUndelivered() ? this.list().filter((e) => !e.read) : undefined;
+    const now = Date.now();
+    const pending = this.entries.filter((e) => !e.read && !e.delivered && due(e, now));
+    return pending.length ? pending : undefined;
   }
 
-  // The host commits these IDs in the same batch as the history message.
+  // Hosted sessions already committed these IDs alongside the history message.
   delivered(notifications: readonly Notification[]) {
-    this.entries = updateInbox(this.entries, {
-      type: "deliver",
-      ids: notifications.map((e) => e.id),
-    });
+    if (!this.store)
+      this.local = updateInbox(this.local, {
+        type: "deliver",
+        ids: notifications.map((e) => e.id),
+      });
   }
 }
 
@@ -130,21 +136,9 @@ const NOTIFICATION_GUIDANCE = [
   "If this message started your turn and no notification needs action, end the turn with a brief note.",
 ].join("\n\n");
 
-export type NotificationDelivery = { listed: Notification[]; omitted: number };
-
-/** Lists the newest unread notifications and counts the rest. */
-export function createNotificationDelivery(unread: readonly Notification[]): NotificationDelivery {
-  const listed = unread.slice(-MAX_DELIVERED_NOTIFICATIONS);
-  return { listed, omitted: unread.length - listed.length };
-}
-
-export function formatNotificationDelivery({ listed, omitted }: NotificationDelivery): string {
+export function formatNotificationDelivery(listed: readonly Notification[]): string {
   const data = JSON.stringify(listed.map(({ id, title }) => ({ id, title })))
     .replaceAll("<", "\\u003c")
     .replaceAll(">", "\\u003e");
-  const more =
-    omitted === 0
-      ? ""
-      : `\n\nYou have ${omitted} older unread ${omitted === 1 ? "notification" : "notifications"} not listed here. Use \`list()\` from \`@tau/notifications\` to see them.`;
-  return formatTauHiddenSystemBlock(`${NOTIFICATION_GUIDANCE}\n\n${data}${more}`);
+  return formatTauHiddenSystemBlock(`${NOTIFICATION_GUIDANCE}\n\n${data}`);
 }

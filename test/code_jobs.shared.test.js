@@ -114,7 +114,6 @@ it("gates job notifications before launch and keeps failures opt-in", async () =
     expect((await jobs.inspect()).text).toContain("unavailable");
     defaults.capabilities.completionNotifications = { available: true };
     const enabled = tool();
-    expect(text(await call(enabled, { timeout: 10000, code }))).toBe("unavailable");
     for (const notifyOnCompletion of [false, true]) {
       const result = await call(enabled, {
         background: true,
@@ -128,6 +127,8 @@ it("gates job notifications before launch and keeps failures opt-in", async () =
           text(result).match(/[a-f0-9-]{36}/)[0],
         );
     }
+    await call(enabled, { timeout: 10000, code });
+    expect(defaults.notifications.list().at(-1).title).toBe("event");
   } finally {
     await jobs.dispose();
   }

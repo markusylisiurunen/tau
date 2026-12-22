@@ -254,7 +254,7 @@ function applyAgentEvent(session: Session, agent: Agent, event: AgentEvent) {
       appendMessage(agent, event.messageId, event.message);
       return;
     case "notification.recorded": {
-      const { messageId, content, titles, omitted } = event;
+      const { messageId, content, titles } = event;
       appendMessage(agent, messageId, { role: "user", timestamp, content });
       appendItem(agent, {
         type: "notice",
@@ -264,8 +264,8 @@ function applyAgentEvent(session: Session, agent: Agent, event: AgentEvent) {
           kind: "notifications",
           severity: "info",
           ...projectSessionProtocolNoticePresentation(
-            titles.length === 1 && !omitted ? "notification" : "notifications",
-            omitted ? [...titles, `and ${omitted} more`] : titles,
+            titles.length === 1 ? "notification" : "notifications",
+            titles,
           ),
         },
       });

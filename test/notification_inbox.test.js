@@ -1,8 +1,5 @@
 import { expect, it, vi } from "vitest";
-import {
-  createNotificationDelivery,
-  NotificationInbox,
-} from "../dist/core/agent/notification_inbox.js";
+import { NotificationInbox } from "../dist/core/agent/notification_inbox.js";
 import { createNotificationsPackage } from "../dist/core/code_mode/notifications.js";
 
 it("keeps unread and delivery state separate across package reads and concurrent arrivals", async () => {
@@ -20,7 +17,7 @@ it("keeps unread and delivery state separate across package reads and concurrent
   inbox.delivered(signal);
   const second = inbox.list()[1].id;
   expect(inbox.hasUndelivered()).toBe(true);
-  expect(inbox.signal().map((entry) => entry.id)).toEqual([first, second]);
+  expect(inbox.signal().map((entry) => entry.id)).toEqual([second]);
   expect(await read(first)).toMatchObject({ id: first, read: true, body: "details" });
   expect(inbox.list()[0]).toMatchObject({ read: true, body: "details" });
   expect((await list()).map((entry) => entry.id)).toEqual([second]);
@@ -37,31 +34,36 @@ it("keeps unread and delivery state separate across package reads and concurrent
   expect(inbox.list()).toHaveLength(3);
 });
 
-it("keeps pending entries and full bodies while bounding titles and delivery size", () => {
+it("presents every pending title once and evicts only delivered entries for a new batch", async () => {
   const inbox = new NotificationInbox();
-  inbox.add("first");
-  const first = inbox.list()[0].id;
-  for (let i = 0; i < 256; i++) inbox.add("x".repeat(1024), "y".repeat(16384));
-  expect(inbox.list()).toHaveLength(257);
-  expect(inbox.read(first)).toMatchObject({ read: true });
-  const delivery = createNotificationDelivery(inbox.signal());
-  expect(delivery.listed.map((entry) => entry.id)).toEqual(
-    inbox
-      .list()
-      .slice(-32)
-      .map((entry) => entry.id),
-  );
-  expect(delivery.omitted).toBe(256 - 32);
-  // History from before a restart names old IDs, so a new inbox must not reuse them.
-  const restarted = new NotificationInbox();
-  restarted.add("first");
-  expect(restarted.list()[0].id).not.toBe(first);
-  expect(
-    inbox
-      .list()
-      .slice(1)
-      .every((entry) => entry.title.length < 1024 && entry.body.length === 16384),
-  ).toBe(true);
+  await inbox.send(Array.from({ length: 256 }, (_, i) => ({ title: String(i) })));
+  const pending = inbox.signal();
+  expect(pending).toHaveLength(256);
+  await expect(inbox.send({ title: "overflow" })).rejects.toThrow();
+  inbox.delivered([pending[1]]);
+  await expect(inbox.send([{ title: "one" }, { title: "two" }])).rejects.toThrow();
+  expect(inbox.list()).toHaveLength(256);
+  await inbox.send({ title: "last" });
+  expect(inbox.signal().map((item) => item.title)).toEqual([
+    "0",
+    ...pending.slice(2).map((item) => item.title),
+    "last",
+  ]);
+});
+
+it("rejects excess UTF-8 bytes before accepting any part of a notification batch", async () => {
+  const inbox = new NotificationInbox();
+  const body = "€".repeat(65536);
+  const entry = { title: "x".repeat(1024), body };
+  await expect(inbox.send([entry, { ...entry, body: `${body}!` }])).rejects.toThrow();
+  expect(inbox.list()).toEqual([]);
+  await inbox.send(Array(42).fill(entry));
+  await expect(inbox.send(entry)).rejects.toThrow();
+  const [first] = inbox.list();
+  expect(first.title.length).toBeLessThan(1024);
+  expect((await inbox.read(first.id)).body).toBe(body);
+  await inbox.send(entry);
+  expect(inbox.list()).toHaveLength(42);
 });
 
 it("limits explicit notifications per job, including concurrent sends", async () => {

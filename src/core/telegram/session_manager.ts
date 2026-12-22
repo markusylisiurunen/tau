@@ -1864,7 +1864,7 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
               projectId: entry.record.projectId,
               timestamp: this.now().toISOString(),
               severity: "info",
-              text: `notification: ${event.titles.join("\n")}${event.omitted ? `\nand ${event.omitted} more` : ""}`,
+              text: `notification: ${event.titles.join("\n")}`,
             });
             break;
           case "notice.recorded":

@@ -20,8 +20,10 @@ import {
 } from "../core/utils/speech_to_text_keywords.js";
 import {
   type AutomationCommand,
+  type AutomationInstance,
   type AutomationStatus,
   automationCommand,
+  automationInstance,
   automationStatus,
 } from "./automations.js";
 import { environmentVariablesSchema } from "./environment_variables.js";
@@ -872,7 +874,7 @@ export type SessionProtocolSnapshot = SessionProtocolHeader & {
   catalog: SessionProtocolContentCatalogSnapshot;
   unavailable: Record<string, string>;
   inbox: InboxEntry[];
-  automations: AutomationStatus[];
+  automations: AutomationInstance[];
   clientKeys: Record<string, string>;
   agents: Record<string, SessionProtocolAgent>;
 };
@@ -2412,7 +2414,7 @@ const sessionSnapshotFields = {
   catalog: sessionProtocolContentCatalogSnapshotSchema,
   executionEnvironment: sessionProtocolExecutionEnvironmentSnapshotSchema,
   inbox: z.array(inboxEntry),
-  automations: z.array(automationStatus),
+  automations: z.array(automationInstance),
   clientKeys: clientKeysSchema,
 };
 
@@ -2766,14 +2768,13 @@ const sessionProtocolEventSchema = z.discriminatedUnion("type", [
   z.strictObject({
     type: z.literal("automations.changed"),
     ...agentEvent,
-    instances: z.array(automationStatus),
+    instances: z.array(automationInstance),
   }),
   z.strictObject({
     type: z.literal("notification.recorded"),
     ...messageEvent,
     content: inputContentSchema,
     titles: z.array(z.string()),
-    omitted: z.number().int().nonnegative(),
   }),
   z.strictObject({
     type: z.literal("system.recorded"),

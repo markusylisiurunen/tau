@@ -13,6 +13,12 @@ Tau loads this file into every session in the repository, so each line costs con
 - Leave out what capable agents do by default and how to use general-purpose tools.
 - Keep the map at directory level. A line that needs editing whenever the code changes belongs in the code.
 
+## Design choices
+
+- Use the same rules across callers, including foreground and background programs. Restrict a capability only when permissions or lifecycle require it.
+- Prefer generous, explicit limits to special cases for rare workloads. Check what each limit means in practice: how many hours of history survive at the expected run rate? Bound bytes separately so small records can stay useful longer. Reject excess work before accepting it.
+- Keep active work separate from its history. Finishing a task should release its resources without erasing the evidence needed to diagnose it.
+
 ## Breaking changes are expected
 
 Tau has not reached v1, so it changes contracts freely to keep them clean. Breaking callers is the normal way to make a change here: change the contract where it is owned and update every caller in the same change, instead of keeping the old shape alive beside the new one. Agents preserve compatibility by instinct, and here that instinct leaves behind code nobody needs.
@@ -163,7 +169,7 @@ The main agent and each native worker have an `AgentScheduler`. It serializes in
 - **Events.** The host, clients and JSONL replay apply ordered event batches with one deterministic reducer. Record facts, never snapshot diffs. The main agent and native workers share one state shape and log.
 - **Display.** Render from `timeline.items` and read tool outcomes from snapshot status. React to events such as `context.compacted` for the relevant agent, explicit SDK resyncs and notice kinds. Never infer transitions from text, IDs, counts or timing.
 - **Input.** Persist accepted input before starting work. A client key identifies one message for the life of the session, even after cancellation. Idle requires empty queues, and the idle reason describes the agent, not an individual request. If the idle write fails, the agent can be unavailable while still marked running. Stop waiting without inventing an idle event.
-- **Durable writes.** Serialize mutations per session. Commit related facts in one batch before publishing or acknowledging. Chain stored batches from the last durable revision, even across live updates. Roll back failed writes.
+- **Durable writes.** Read durable state from the committed session snapshot. A second mutable copy in the runtime can diverge on a concurrent update or failed write. Serialize mutations per session. Commit related facts in one batch before publishing or acknowledging. Chain stored batches from the last durable revision, even across live updates. Roll back failed writes.
 - **Recovery.** Reopen idle and move pending input into the conversation. Never repeat an admitted tool call: it may already have acted. Keep saved results and distinguish unknown outcomes from calls that never started.
 - **Streaming.** Publish previews through deltas only. Persist completed blocks, calls and starts before execution, never partial arguments. Live activity stays out of the log. Searchable history cannot recover a session.
 - **Retention.** Attached clients, a retention hold, and running work are independent reasons to stay loaded, and operations that use the execution environment count as running work. Retention duration is client policy, so the host has no default.
@@ -189,6 +195,7 @@ MCP OAuth authorization failed (access_denied)
 
 The convention is unusual, so keep to it in new text. User content, saved prompts, and model output keep their casing, and text for models and the docs use ordinary sentence case.
 
+- When a command takes a known ID, let people pick it without memorizing it. Use searchable slash submenus in the terminal and inline buttons in Telegram.
 - Feedback titles are short fragments without trailing punctuation, and failures read `failed to ...`. Diagnostics and IDs go in the content. Only failures use the error tone, not expected cancellation or nonfatal degradation.
 - Telegram messages are natural sentences that weave in identifiers and translate internal states, instead of metadata-style labels.
 - XML-like prompt tags use dash-case, as in `<available-skills>`.

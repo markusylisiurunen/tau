@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { Automations } from "../dist/core/automations.js";
 import { createAutomationsPackage } from "../dist/core/code_mode/automations.js";
 
@@ -51,3 +51,66 @@ it("shares the active limit across callers and frees capacity when a schedule st
     await registry.dispose();
   }
 });
+
+it.each([true, false])(
+  "keeps a single timer when a manual run races with enable (spans deadline: %s)",
+  async (spansDeadline) => {
+    vi.useFakeTimers({
+      toFake: ["Date", "setTimeout", "clearTimeout"],
+      now: Date.parse("2026-01-01T10:00:00Z"),
+    });
+    const registry = new Automations({
+      backend: {},
+      cwd: "/project",
+      home: "/home",
+      sessionId: "test",
+      packages: () => [],
+    });
+    const enabling = Promise.withResolvers();
+    const releaseEnable = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const releaseRun = Promise.withResolvers();
+    const finished = Promise.withResolvers();
+    registry.bind(async ([instance]) => {
+      if (!instance) return;
+      if (!instance.runId) {
+        enabling.resolve();
+        await releaseEnable.promise;
+      } else if (instance.running) {
+        started.resolve();
+        await releaseRun.promise;
+      } else finished.resolve();
+    });
+    const id = "test";
+    try {
+      const enable = registry.command(
+        {
+          action: "enable",
+          options: {
+            id,
+            code: "1;",
+            execution: { type: "cron", expression: "* * * * *", timezone: "UTC" },
+          },
+        },
+        "user",
+      );
+      await enabling.promise;
+      const run = registry.command({ action: "run", id }, "user");
+      await started.promise;
+      releaseEnable.resolve();
+      await enable;
+      if (spansDeadline) await vi.advanceTimersByTimeAsync(60000);
+      releaseRun.resolve();
+      await run;
+      await finished.promise;
+      await registry.command({ action: "disable", id }, "user");
+      await vi.advanceTimersByTimeAsync(120000);
+      expect(registry.runs.list()).toMatchObject([{ status: "succeeded" }]);
+    } finally {
+      releaseEnable.resolve();
+      releaseRun.resolve();
+      await registry.dispose();
+      vi.useRealTimers();
+    }
+  },
+);

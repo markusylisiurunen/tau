@@ -177,6 +177,17 @@ export class SessionProtocolHandler {
             );
           });
           return;
+        case "session.cancelNotification":
+          await this.withSession(request, async ({ session }) => {
+            this.sendMessage(
+              createSessionProtocolSuccessResponse(
+                request.id,
+                "session.cancelNotification",
+                await session.cancelNotification(request.params.notificationId),
+              ),
+            );
+          });
+          return;
         case "session.processPendingNotifications":
           await this.withSession(request, async ({ session }) => {
             this.sendMessage(

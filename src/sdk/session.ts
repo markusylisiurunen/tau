@@ -675,6 +675,15 @@ class TauSdkSessionImpl implements TauSdkSession {
     );
   }
 
+  async cancelNotification(notificationId: string) {
+    return this.command(
+      this.client.transport.request("session.cancelNotification", {
+        sessionId: this.sessionId,
+        notificationId,
+      }),
+    );
+  }
+
   async processPendingNotifications() {
     return this.command(
       this.client.transport.request("session.processPendingNotifications", {

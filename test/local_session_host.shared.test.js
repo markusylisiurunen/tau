@@ -5536,6 +5536,34 @@ it("keeps the committed inbox usable after rejected writes and concurrent delive
   }
 });
 
+it("commits SDK reminder cancellation once and releases a disconnected session", async () => {
+  const store = new MemorySessionStore();
+  const host = createHost(store);
+  const session = await host.createSession(localCreateInput);
+  const client = await createTauSdkClientFromTransport(
+    new InProcessSessionProtocolTransport({ host }),
+  );
+  try {
+    const observed = await client.sessions.observe(session.sessionId);
+    await observed.notify({ title: "mistake", at: new Date(Date.now() + 3600000).toISOString() });
+    const [{ id }] = observed.state.inbox;
+    host.releaseSession(session);
+    vi.spyOn(store, "commitSessionBatch").mockRejectedValueOnce(new Error("disk full"));
+    await expect(observed.cancelNotification(id)).rejects.toThrow();
+    expect(observed.state.inbox).toHaveLength(1);
+    expect(session.runtime.notifications.scheduled).toBe(true);
+    expect(await observed.cancelNotification(id)).toBe(true);
+    expect(await observed.cancelNotification(id)).toBe(false);
+    expect(observed.state.inbox).toEqual([]);
+    expect((await store.loadSession(session.sessionId)).inbox).toEqual([]);
+    await observed.unobserve();
+    await vi.waitFor(() => expect(session.isDisposed).toBe(true));
+  } finally {
+    await client.close();
+    await host.shutdown();
+  }
+});
+
 it.each([true, false])(
   "restores reminders paused and delivers once via SDK (already due: %s)",
   async (alreadyDue) => {
@@ -5674,6 +5702,13 @@ it("runs discovered programs against the session filesystem, reuses state and ke
     await expect(observed.automations({ action: "enable", id: "broken" })).rejects.toThrow(
       /broken/,
     );
+    const execution = { type: "cron", expression: "0 9 * * *", timezone: "Europe/Helsinky" };
+    writeFileSync(join(dir, "../broken/automation.json"), JSON.stringify({ execution }));
+    const listing = await observed.automations({ action: "list" });
+    expect(listing.find((item) => item.id === "broken").diagnostic).toContain(execution.timezone);
+    await expect(
+      observed.automations({ action: "enable", options: { code: "1;", id: "invalid", execution } }),
+    ).rejects.toThrow(/Europe\/Helsinky/);
     await observed.automations({ action: "disable", id: "ci" });
     expect(observed.state.automations).toEqual([]);
     expect(runs.list("ci")).toHaveLength(2);

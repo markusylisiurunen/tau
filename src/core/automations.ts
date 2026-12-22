@@ -58,8 +58,17 @@ export type AutomationRun = {
 function schedule(execution: Execution, start: number) {
   switch (execution.type) {
     case "cron": {
-      const cron = new Cron(execution.expression, { timezone: execution.timezone, paused: true });
-      return (now: number) => cron.nextRun(new Date(now))?.getTime();
+      try {
+        const cron = new Cron(execution.expression, { timezone: execution.timezone, paused: true });
+        const next = (now: number) => cron.nextRun(new Date(now))?.getTime();
+        // Croner validates the time zone only when calculating a date.
+        return { first: next(start), next };
+      } catch (error) {
+        throw new AutomationError(
+          `invalid cron schedule: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      }
     }
     case "interval": {
       const unit = execution.every.slice(-1);
@@ -67,10 +76,15 @@ function schedule(execution: Execution, start: number) {
       const ms = Number(execution.every.slice(0, -1)) * units[unit]!;
       if (!Number.isSafeInteger(ms) || Number.isNaN(new Date(start + ms).getTime()))
         throw new AutomationError("invalid interval");
-      return (now: number) => start + (Math.floor((now - start) / ms) + 1) * ms;
+      return {
+        first: start,
+        next: (now: number) => start + (Math.floor((now - start) / ms) + 1) * ms,
+      };
     }
-    default:
-      return () => undefined;
+    case "once":
+      return { first: Date.parse(execution.at), next: () => undefined };
+    case "continuous":
+      return { first: start, next: () => undefined };
   }
 }
 
@@ -209,7 +223,7 @@ export class Automations {
     if (command.action === "disable") {
       instance.status.enabled = false;
       delete instance.status.nextRun;
-      clearTimeout(instance.timer);
+      this.disarm(instance);
       instance.controller?.abort();
       // An automation may turn itself off from inside a pending bridge call.
       if (!instance.status.running) {
@@ -238,7 +252,7 @@ export class Automations {
       throw new AutomationError(`active automation limit reached (${MAX_ACTIVE_AUTOMATIONS})`);
     const { name, description, execution } = definition;
     const now = Date.now();
-    const next = schedule(execution, now);
+    const { first, next } = schedule(execution, now);
     const status: AutomationInstance = {
       id,
       name,
@@ -249,12 +263,6 @@ export class Automations {
       running: false,
     };
     const instance: Instance = { status, definition, next };
-    const first =
-      execution.type === "cron"
-        ? next(now)
-        : execution.type === "once"
-          ? Date.parse(execution.at)
-          : now;
     if (!manual && (first === undefined || (execution.type === "once" && first <= now)))
       throw new AutomationError("schedule has no future runs");
     this.instances.set(id, instance);
@@ -265,7 +273,7 @@ export class Automations {
         await this.changed();
         this.arm(instance);
       } catch (error) {
-        this.instances.delete(id);
+        if (this.instances.get(id) === instance) this.instances.delete(id);
         throw error;
       }
     }
@@ -274,10 +282,18 @@ export class Automations {
 
   private arm(instance: Instance) {
     const { status } = instance;
-    if (!status.enabled || status.nextRun === undefined) return;
+    this.disarm(instance);
+    if (
+      this.instances.get(status.id) !== instance ||
+      !status.enabled ||
+      status.running ||
+      status.nextRun === undefined
+    )
+      return;
     const at = status.nextRun;
-    instance.timer = setTimeout(
+    const timer = setTimeout(
       () => {
+        if (instance.timer !== timer) return;
         if (Date.now() < at) {
           this.arm(instance);
           return;
@@ -286,10 +302,16 @@ export class Automations {
       },
       Math.min(Math.max(0, at - Date.now()), 2147483647),
     );
+    instance.timer = timer;
+  }
+
+  private disarm(instance: Instance) {
+    clearTimeout(instance.timer);
+    delete instance.timer;
   }
 
   private launch(instance: Instance, at: number | undefined, manual: boolean) {
-    clearTimeout(instance.timer);
+    this.disarm(instance);
     const { status } = instance;
     const controller = new AbortController();
     instance.controller = controller;
@@ -307,16 +329,16 @@ export class Automations {
     instance.done = started
       .then(() => this.execute(instance, run.id, run.capture, controller.signal, at))
       .catch((error) => {
-        if (!controller.signal.aborted) {
-          status.error = (error instanceof Error ? error.message : String(error)).slice(-4096);
-          run.capture.appendText(`\n${status.error}`);
-        }
+        if (!controller.signal.aborted)
+          run.capture.appendText(`\n${error instanceof Error ? error.message : String(error)}`);
+        return "failed" as const;
       })
-      .finally(async () => {
-        this.runs.finish(
-          run.id,
-          controller.signal.aborted ? "cancelled" : status.error ? "failed" : "succeeded",
-        );
+      .then(async (result) => {
+        const outcome = controller.signal.aborted ? "cancelled" : result;
+        const output = this.runs.finish(run.id, outcome);
+        // A sliced string can keep a large log alive after its run leaves history.
+        if (outcome === "failed")
+          status.error = Buffer.from(output.slice(-4096)).toString() || "Automation failed";
         status.running = false;
         // Advance past slots missed during execution without queuing overlapping runs.
         if (status.nextRun !== undefined && status.nextRun <= Date.now())
@@ -340,7 +362,7 @@ export class Automations {
       })
       .catch((error) => {
         // If the host can no longer publish state, do not keep executing unseen.
-        clearTimeout(instance.timer);
+        this.disarm(instance);
         if (this.instances.get(status.id) === instance) this.instances.delete(status.id);
         status.enabled = false;
         delete status.nextRun;
@@ -385,6 +407,7 @@ export class Automations {
         };
       },
     };
+    let failed = false;
     try {
       const result = await executeCodeModeProgram(
         {
@@ -398,8 +421,7 @@ export class Automations {
         },
         capture,
       );
-      if (result.status === "failed")
-        status.error = capture.text.slice(-4096) || "Automation failed";
+      failed = result.status === "failed";
     } finally {
       if (setup) {
         await setup;
@@ -411,16 +433,17 @@ export class Automations {
         if (cleanup.exitCode !== 0) {
           const detail = cleanup.stderr || "Could not clean automation temp directory";
           capture.appendText(`\n${detail}`);
-          status.error ??= detail.slice(-4096);
+          failed = true;
         }
       }
     }
+    return failed ? ("failed" as const) : ("succeeded" as const);
   }
 
   async dispose() {
     this.closed = true;
     for (const instance of this.instances.values()) {
-      clearTimeout(instance.timer);
+      this.disarm(instance);
       instance.status.enabled = false;
       instance.controller?.abort();
     }

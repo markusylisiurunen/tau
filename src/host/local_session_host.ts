@@ -1058,6 +1058,11 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     return null;
   }
 
+  async cancelNotification(notificationId: string) {
+    this.assertActive();
+    return this.runtime.notifications?.cancel(notificationId) ?? false;
+  }
+
   async processPendingNotifications() {
     return this.admit(async () => {
       this.assertActive();

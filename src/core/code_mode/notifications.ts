@@ -5,6 +5,7 @@ import type { NotificationInbox } from "../agent/notification_inbox.js";
 import { type CodeModePackage, definePackage, method } from "./package.js";
 
 const MAX_JOB_NOTIFICATIONS = 128;
+const notificationId = z.string().min(1).max(256);
 
 export function createNotificationsPackage(
   inbox: NotificationInbox,
@@ -38,14 +39,22 @@ export function createNotificationsPackage(
         return null;
       }),
       list: method(
-        z.tuple([z.strictObject({ includeRead: z.boolean().optional() }).optional()]),
+        z.tuple([
+          z
+            .strictObject({
+              includeRead: z.boolean().optional(),
+              includeScheduled: z.boolean().optional(),
+            })
+            .optional(),
+        ]),
         ([options]) =>
           inbox
-            .list()
+            .list(options?.includeScheduled)
             .filter((entry) => options?.includeRead || !entry.read)
-            .map(({ id, title, read }) => ({ id, title, read })),
+            .map(({ body: _, ...summary }) => summary),
       ),
-      read: method(z.tuple([z.string().min(1).max(256)]), async ([id]) => {
+      cancel: method(z.tuple([notificationId]), ([id]) => inbox.cancel(id)),
+      read: method(z.tuple([notificationId]), async ([id]) => {
         const notification = await inbox.read(id);
         if (!notification) {
           throw codeModeError("unknown_notification", `Unknown notification ${id}.`);

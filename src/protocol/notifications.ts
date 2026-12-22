@@ -32,6 +32,7 @@ export type InboxEntry = z.infer<typeof inboxEntry>;
 export const inboxChange = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("add"), entries: z.array(inboxEntry) }),
   z.strictObject({ type: z.literal("read"), id: z.string() }),
+  z.strictObject({ type: z.literal("cancel"), id: z.string() }),
   z.strictObject({ type: z.literal("deliver"), ids: z.array(z.string()) }),
 ]);
 export type InboxChange = z.infer<typeof inboxChange>;
@@ -52,6 +53,7 @@ export function updateInbox(entries: InboxEntry[], change: InboxChange): InboxEn
       throw new InboxFullError("notification inbox full (256 entries or 8 MiB). batch rejected.");
     return retained;
   }
+  if (change.type === "cancel") return entries.filter((item) => item.id !== change.id);
   if (change.type === "read")
     return entries.map((item) => (item.id === change.id ? { ...item, read: true } : item));
   const ids = new Set(change.ids);

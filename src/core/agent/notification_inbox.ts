@@ -27,6 +27,7 @@ export class NotificationInbox {
   private local: InboxEntry[] = [];
   private timer?: NodeJS.Timeout;
   private store?: InboxStore;
+  private readonly cancelling = new Set<string>();
   private readonly listeners = new Set<() => void>();
 
   bind(store: InboxStore) {
@@ -84,7 +85,8 @@ export class NotificationInbox {
   async send(input: NotificationBatch) {
     const batch = notificationBatch.parse(input);
     const entries = (Array.isArray(batch) ? batch : [batch]).map((item) => ({
-      ...item,
+      ...(item.at !== undefined ? { at: item.at } : {}),
+      ...(item.body !== undefined ? { body: item.body } : {}),
       id: randomUUID(),
       title: truncateForTokens(item.title.replace(/[\r\n]+/g, " "), {
         maxTokens: MAX_NOTIFICATION_TITLE_TOKENS,
@@ -97,9 +99,32 @@ export class NotificationInbox {
     this.changed();
   }
 
-  list(): Notification[] {
+  async cancel(id: string): Promise<boolean> {
+    const entry = this.entries.find((item) => item.id === id);
+    if (
+      !entry ||
+      entry.read ||
+      entry.delivered ||
+      due(entry, Date.now()) ||
+      this.cancelling.has(id)
+    )
+      return false;
+    // A deadline can pass while the cancellation is being written. Resume delivery if it fails.
+    this.cancelling.add(id);
+    try {
+      await this.commit({ type: "cancel", id });
+      return true;
+    } finally {
+      this.cancelling.delete(id);
+      this.changed();
+    }
+  }
+
+  list(includeScheduled = false): Notification[] {
     const now = Date.now();
-    return this.entries.filter((e) => due(e, now)).map(({ delivered: _, ...item }) => item);
+    return this.entries
+      .filter((e) => includeScheduled || due(e, now))
+      .map(({ delivered: _, ...item }) => item);
   }
 
   async read(id: string): Promise<Notification | undefined> {
@@ -109,14 +134,18 @@ export class NotificationInbox {
     return { ...item, read: true };
   }
 
+  private ready(entry: InboxEntry, now: number) {
+    return !entry.read && !entry.delivered && due(entry, now) && !this.cancelling.has(entry.id);
+  }
+
   hasUndelivered() {
     const now = Date.now();
-    return this.entries.some((e) => !e.read && !e.delivered && due(e, now));
+    return this.entries.some((e) => this.ready(e, now));
   }
 
   signal() {
     const now = Date.now();
-    const pending = this.entries.filter((e) => !e.read && !e.delivered && due(e, now));
+    const pending = this.entries.filter((e) => this.ready(e, now));
     return pending.length ? pending : undefined;
   }
 

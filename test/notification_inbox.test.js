@@ -1,6 +1,21 @@
 import { expect, it, vi } from "vitest";
+import { runTauCodeMode } from "../dist/code_mode/runtime.js";
 import { NotificationInbox } from "../dist/core/agent/notification_inbox.js";
 import { createNotificationsPackage } from "../dist/core/code_mode/notifications.js";
+
+it("runs the documented read loop over a full inbox through the Code Mode bridge", async () => {
+  const inbox = new NotificationInbox();
+  inbox.add("job finished");
+  await inbox.send(
+    Array.from({ length: 255 }, (_, i) => ({ title: String(i), body: `body-${i}` })),
+  );
+  const pkg = createNotificationsPackage(inbox);
+  const code = pkg.documentation.split("```js\n")[1].split("```")[0];
+  const result = await runTauCodeMode({ packages: [pkg], timeoutMs: 10000, code });
+  expect(result.status).toBe("succeeded");
+  expect(inbox.list().every((item) => item.read)).toBe(true);
+  expect(result.result.content[0].text).toContain("body-254");
+});
 
 it("keeps unread and delivery state separate across package reads and concurrent arrivals", async () => {
   const inbox = new NotificationInbox();
@@ -95,12 +110,19 @@ it("wakes once when a batch is due and does not include future reminders in earl
         [
           { title: "one", at },
           { title: "two", at },
+          { title: "cancel me", at: new Date(Date.now() + 30000).toISOString() },
         ],
       ],
       { signal: new AbortController().signal },
     );
-    expect(inbox.list()).toEqual([]);
+    const context = { signal: new AbortController().signal };
+    expect(await api.list([], context)).toEqual([]);
+    const scheduled = await api.list([{ includeScheduled: true }], context);
+    expect(scheduled).toHaveLength(3);
+    expect(scheduled[0].at).toBe(at);
+    expect(await api.cancel([scheduled[2].id], context)).toBe(true);
     await vi.advanceTimersByTimeAsync(60_000);
+    expect(await api.cancel([scheduled[0].id], context)).toBe(false);
     expect(delivered).toMatchObject([[{ title: "one" }, { title: "two" }]]);
   } finally {
     inbox.dispose();

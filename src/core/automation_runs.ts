@@ -50,6 +50,7 @@ export class AutomationRuns {
       this.history.delete(oldest.summary.id);
       this.bytes -= oldest.bytes;
     }
+    return output;
   }
 
   list(automation?: string) {

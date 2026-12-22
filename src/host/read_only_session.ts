@@ -61,6 +61,7 @@ export function readOnlySession(
     autocompletePaths: reject,
     reload: reject,
     notify: reject,
+    cancelNotification: reject,
     processPendingNotifications: reject,
     automations: reject,
     compact: reject,

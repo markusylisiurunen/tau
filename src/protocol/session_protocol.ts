@@ -59,7 +59,7 @@ export const SESSION_PROTOCOL_MAX_SUBAGENT_TOOL_METADATA_BYTES = 8 * 1024;
 export const SESSION_PROTOCOL_MAX_SUBAGENT_NOTICE_CONTENT_BYTES = 32 * 1024;
 
 const SESSION_PROTOCOL_NOTICE_TITLE_MAX_CHARS = 512;
-const SESSION_PROTOCOL_NOTICE_CONTENT_MAX_ENTRIES = 16;
+export const SESSION_PROTOCOL_NOTICE_CONTENT_MAX_ENTRIES = 16;
 const SESSION_PROTOCOL_NOTICE_CONTENT_ENTRY_MAX_CHARS = 4_096;
 const UTF8_ENCODER = new TextEncoder();
 
@@ -88,6 +88,7 @@ export const SESSION_PROTOCOL_METHODS = [
   "session.autocompletePaths",
   "session.reload",
   "session.notify",
+  "session.cancelNotification",
   "session.processPendingNotifications",
   "session.automations",
   "session.compact",
@@ -323,7 +324,8 @@ export type SessionProtocolParamsByMethod = {
   "session.autocompletePaths": SessionProtocolAutocompletePathsParams;
   "session.reload": SessionProtocolReloadParams;
   "session.notify": SessionProtocolSessionIdParams & { messages: NotificationBatch };
-  "session.processPendingNotifications": SessionProtocolSessionIdParams & {};
+  "session.cancelNotification": SessionProtocolSessionIdParams & { notificationId: string };
+  "session.processPendingNotifications": SessionProtocolSessionIdParams;
   "session.automations": SessionProtocolSessionIdParams & { command: AutomationCommand };
   "session.compact": SessionProtocolCompactParams;
   "session.interruptSubagent": SessionProtocolInterruptSubagentParams;
@@ -1128,6 +1130,7 @@ export type SessionProtocolResultByMethod = {
   "session.autocompletePaths": SessionProtocolAutocompletePathsResult;
   "session.reload": SessionProtocolReloadResult;
   "session.notify": null;
+  "session.cancelNotification": boolean;
   "session.processPendingNotifications": boolean;
   "session.automations": AutomationStatus[];
   "session.compact": SessionProtocolCompactResult;
@@ -3786,6 +3789,12 @@ export function validateSessionProtocolParams(
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolParamsByMethod["session.notify"]>;
 export function validateSessionProtocolParams(
+  method: "session.cancelNotification",
+  params: unknown,
+): SessionProtocolParamsValidationResult<
+  SessionProtocolParamsByMethod["session.cancelNotification"]
+>;
+export function validateSessionProtocolParams(
   method: "session.processPendingNotifications",
   params: unknown,
 ): SessionProtocolParamsValidationResult<
@@ -3886,6 +3895,14 @@ export function validateSessionProtocolParams(
         ? { ok: true, value: parsed.data }
         : invalidParams(formatZodError(parsed.error));
     }
+    case "session.cancelNotification": {
+      const parsed = sessionProtocolSessionIdParamsSchema
+        .extend({ notificationId: nonEmptyStringSchema })
+        .safeParse(params);
+      return parsed.success
+        ? { ok: true, value: parsed.data }
+        : invalidParams(formatZodError(parsed.error));
+    }
     case "session.processPendingNotifications": {
       const parsed = sessionProtocolSessionIdParamsSchema.extend({}).safeParse(params);
       return parsed.success
@@ -3951,6 +3968,7 @@ export function validateSessionProtocolResult(
       return validateResult(method, result, sessionProtocolReloadResultSchema);
     case "session.notify":
       return validateResult(method, result, z.null());
+    case "session.cancelNotification":
     case "session.processPendingNotifications":
       return validateResult(method, result, z.boolean());
     case "session.automations":

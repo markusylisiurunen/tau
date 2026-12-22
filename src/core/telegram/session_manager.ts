@@ -1540,13 +1540,6 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
       this.log(entry, "info", message);
     }
 
-    const session = entry.tauSession;
-    if (session) {
-      for (const instance of session.state.automations) {
-        if (instance.enabled || instance.running)
-          await session.automations({ action: "disable", id: instance.id });
-      }
-    }
     await this.stopClient(entry, "session close");
     await this.runWorkspaceCleanup(entry);
 

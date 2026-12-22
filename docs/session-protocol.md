@@ -171,6 +171,7 @@ Every request has `params`, even if empty. All `session.*` methods take `session
 | `session.autocompletePaths` | Suggest paths from the execution environment. |
 | `session.reload` | Refresh the main agent and shared resources while all agents are idle. Return `{ revision, counts, warnings }`. |
 | `session.notify` | Enqueue `messages` (one notification or an array) and return `null` after saving. Each body can use 192 KiB. The inbox holds 256 entries or 8 MiB. If evicting old delivered entries cannot make room, the whole request fails. |
+| `session.cancelNotification` | Remove a future reminder by `notificationId`. Returns `true` if cancelled, `false` if missing or already due. |
 | `session.processPendingNotifications` | Resume automatic wake-ups and return whether this call started a turn. |
 | `session.automations` | Pass a `command` with action `list`, `inspect`, `enable`, `disable` or `run`. Returns an array of statuses. Invalid definitions have a `diagnostic` instead of an execution mode. |
 | `session.compact` | Compact while idle and return `{ revision }`. |

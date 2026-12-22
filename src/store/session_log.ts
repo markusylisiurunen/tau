@@ -4,6 +4,7 @@ import { chmod, type FileHandle, link, open, rm, writeFile } from "node:fs/promi
 import { z } from "zod";
 import {
   applySessionBatch,
+  SESSION_PROTOCOL_NOTICE_CONTENT_MAX_ENTRIES,
   type SessionProtocolBatch,
   type SessionProtocolHeader,
   type SessionProtocolSnapshot,
@@ -23,6 +24,25 @@ function parseHeader(value: unknown, sessionId: string): SessionProtocolHeader {
   const header = logHeaderSchema.parse(value);
   if (header.sessionId !== sessionId) throw new Error(`session log id mismatch: ${sessionId}`);
   return { sessionId, executionEnvironment: header.executionEnvironment };
+}
+
+function parseStoredBatch(raw: unknown) {
+  // Earlier v1 logs stored the number of unlisted titles separately.
+  if (raw && typeof raw === "object" && "events" in raw && Array.isArray(raw.events)) {
+    for (const event of raw.events) {
+      if (event?.type !== "notification.recorded" || !("omitted" in event)) continue;
+      const omitted = z.number().int().nonnegative().parse(event.omitted);
+      delete event.omitted;
+      if (omitted && Array.isArray(event.titles)) {
+        const shown = Math.min(
+          event.titles.length,
+          SESSION_PROTOCOL_NOTICE_CONTENT_MAX_ENTRIES - 1,
+        );
+        event.titles.splice(shown, 0, `and ${omitted + event.titles.length - shown} more`);
+      }
+    }
+  }
+  return storedSessionBatchSchema.parse(raw);
 }
 
 export async function readSessionHeader(path: string, sessionId: string) {
@@ -57,7 +77,7 @@ export class SessionLog {
       if (end === -1) break;
       const raw = JSON.parse(decoder.decode(bytes.subarray(offset, end)));
       state = state
-        ? applySessionBatch(state, storedSessionBatchSchema.parse(raw))
+        ? applySessionBatch(state, parseStoredBatch(raw))
         : parseHeader(raw, this.sessionId);
       offset = end + 1;
     }

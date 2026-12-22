@@ -6,11 +6,10 @@ List and read the notifications delivered to you, such as workers that became id
 import { printText } from "@tau/core";
 import { list, read } from "@tau/notifications";
 
-const notifications = await Promise.all(
-  (await list()).map(({ id }) => read(id)),
-);
-for (const { title, body } of notifications)
+for (const { id } of await list()) {
+  const { title, body } = await read(id);
   printText(`${title}\n${body ?? ""}`);
+}
 ```
 
 ## API
@@ -20,10 +19,17 @@ type Message = { title: string; body?: string; at?: string };
 function notify(message: Message | Message[]): Promise<null>;
 function list(options?: {
   includeRead?: boolean;
+  includeScheduled?: boolean;
 }): Promise<NotificationSummary[]>; // unread only by default
+function cancel(id: string): Promise<boolean>;
 function read(id: string): Promise<Notification>; // marks it read
 
-type NotificationSummary = { id: string; title: string; read: boolean };
+type NotificationSummary = {
+  id: string;
+  title: string;
+  read: boolean;
+  at?: string;
+};
 type Notification = NotificationSummary & { body?: string };
 ```
 
@@ -37,4 +43,4 @@ Call `await notify({ title, body })` from foreground code, a background job or a
 
 Each title appears once and is shortened to about 128 tokens. Each body can use 192 KiB (about 32,768 tokens). The inbox holds up to 256 notifications or 8 MiB. Older delivered entries can be evicted even if unread. If the batch would displace pending entries, the entire send fails.
 
-To schedule a reminder, supply `at` as an ISO timestamp with an offset. The inbox survives restarts. Pending notifications wait for the next turn after interruption or recovery. A stopped host cannot wake a session.
+To schedule a reminder, supply `at` as an ISO timestamp with an offset. Use `list({ includeScheduled: true })` to find future reminders. `cancel(id)` removes a reminder and returns `true` only before it’s due. The inbox survives restarts. Pending notifications wait for the next turn after interruption or recovery. A stopped host cannot wake a session.

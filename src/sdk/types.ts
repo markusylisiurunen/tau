@@ -210,6 +210,7 @@ export type TauSdkSession = {
   }): Promise<TauSdkAutocompletePathsResult>;
   reload(): Promise<TauSdkSessionReloadResult>;
   notify(messages: NotificationBatch): Promise<null>;
+  cancelNotification(notificationId: string): Promise<boolean>;
   processPendingNotifications(): Promise<boolean>;
   automations(command: AutomationCommand): Promise<AutomationStatus[]>;
   compact(): Promise<TauSdkSessionCompactResult>;

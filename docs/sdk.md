@@ -45,7 +45,7 @@ await session.automations({
 });
 ```
 
-Send an array to notify once about several events. For a reminder, add `at` with a time zone offset. After reopening a session, call `await session.processPendingNotifications()` to resume automatic delivery and start a turn if work is pending. Re-enable [automations](code-mode.md#automations) explicitly. Repeating an identical enable request does nothing while the instance is enabled. Once it stops, supply its options again. Observe `state.inbox` and `state.automations` for changes. Use `{ action: "list" }` to include definitions on disk and check `diagnostic` for invalid ones.
+Send an array to notify once about several events. For a reminder, add `at` with a time zone offset. To cancel it before it’s due, pass its ID from `session.state.inbox` to `await session.cancelNotification(id)`. After reopening a session, call `await session.processPendingNotifications()` to resume automatic delivery and start a turn if work is pending. Re-enable [automations](code-mode.md#automations) explicitly. Repeating an identical enable request does nothing while the instance is enabled. Once it stops, supply its options again. Observe `state.inbox` and `state.automations` for changes. Use `{ action: "list" }` to include definitions on disk and check `diagnostic` for invalid ones.
 
 ## Choose a client
 

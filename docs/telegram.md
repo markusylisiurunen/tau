@@ -152,6 +152,7 @@ A repository can include an executable `.tau/scripts/provision` with a shebang. 
 | `/effort [level]` | Set reasoning from the next model call, even while Tau is working. |
 | `/prompt [id]` | While idle, add a saved prompt without starting a turn. |
 | `/auto_compact [tokens\|default]` | Show or set the compaction threshold. |
+| `/automations` | List [automations](code-mode.md#automations), or append `enable NAME`, `disable ID` or `run ID`. Telegram shows notification titles when the agent receives them. |
 | `/compact` | Compact the conversation while the main agent is idle. |
 | `/interrupt` | Interrupt the main agent and cancel pending input. |
 | `/tts_on`, `/tts_off` | Turn voice replies on or off. |

@@ -2348,3 +2348,23 @@ describe("telegram adapter", () => {
     });
   }
 });
+
+it("routes automation commands to the active chat session without a model turn", async () => {
+  const chat = { id: 417, type: "private" };
+  const apiHarness = createApiHarness([
+    [
+      { update_id: 1, message: { chat, text: "/new" } },
+      { update_id: 2, message: { chat, text: "/automations enable summary" } },
+    ],
+  ]);
+  const { manager } = createSessionManagerHarness();
+  manager.automations = vi.fn(async () => "enabled");
+  const adapter = await startAdapter({ sessionManager: manager, api: apiHarness.api });
+  try {
+    await waitFor(() => manager.automations.mock.calls.length > 0);
+    expect(manager.automations).toHaveBeenCalledWith(expect.any(String), ["enable", "summary"]);
+    expect(manager.sendMessage).not.toHaveBeenCalled();
+  } finally {
+    await adapter.close();
+  }
+});

@@ -38,7 +38,35 @@ code({
 
 With `background: true`, `code` returns a job ID right away and the program has no overall deadline. The code job tools work like the [Bash job tools](tools.md#background-jobs). Stopping a program does not stop the Bash jobs or subagents it started.
 
-A background program can notify the main agent while it runs through `@tau/notifications`, or the agent can request a notification on success or failure with `notifyOnCompletion: true`. Both are opt-in. A notification can start a model turn even after you disconnect. [Session notifications](session-protocol.md) must be enabled. Jobs and pending notifications do not survive a host restart.
+A background program can notify the main agent while it runs through `@tau/notifications`, or the agent can request a notification on success or failure with `notifyOnCompletion: true`. Both are opt-in. A notification can start a model turn even after you disconnect. [Session notifications](session-protocol.md) must be enabled. The inbox survives a host restart, but jobs stop. After recovery or interruption, pending notifications wait for the next user turn or an explicit [SDK](sdk.md) wake-up.
+
+## Automations
+
+Use `/automations` in the terminal or Telegram to list programs. Put `automation.json` and `index.js` in an `automations/<name>/` directory under any [configuration directory](configuration.md), for example `.tau/automations/summary/`. The nearest definition wins. For example, to review commits on weekdays, create `summary` with this definition:
+
+```json
+{
+  "execution": {
+    "type": "cron",
+    "expression": "0 9 * * 1-5",
+    "timezone": "Europe/Helsinki"
+  }
+}
+```
+
+```js
+import { notify } from "@tau/notifications";
+await notify({
+  title: "Daily summary",
+  body: "Summarize commits from the last 24 hours.",
+});
+```
+
+Try `/automations run summary` once or use `/automations enable summary` to follow the schedule. Each run reads the current file. `/automations disable summary` cancels the run and its schedule. Interrupting the agent leaves automations running.
+
+`continuous` starts immediately and stops when the program exits. For `once`, set `at` to an ISO timestamp with an offset. An interval such as `{ "type": "interval", "every": "5m" }` runs immediately and then every five minutes. Recurring runs skip overlapping slots and keep their schedule after failures. Each failure notifies the main agent when notifications are enabled.
+
+Enabled instances keep a session open on a running host. They start disabled after recovery. The agent can also enable saved programs or inline code through `@tau/automations`.
 
 ## Your own APIs
 

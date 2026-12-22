@@ -19,6 +19,7 @@ import type {
 import { allEntries, mainAgent } from "../../protocol/session_protocol.js";
 import type { TauSdkClientTool, TauSdkSession } from "../../sdk/types.js";
 import { TauSessionProtocolResponseError } from "../../transport/errors.js";
+import { automationCommand } from "../commands/automations.js";
 import type { TelegramDirectoryProjectConfig, TelegramProjectConfig } from "../config/schema.js";
 import type { AutoCompactDefaults } from "../session/auto_compaction_threshold.js";
 import { extractAssistantText } from "../utils/messages.js";
@@ -403,7 +404,7 @@ export type TelegramSessionManagerEvent =
       sessionId: string;
       projectId: string;
       timestamp: string;
-      severity: "warn" | "error";
+      severity: "info" | "warn" | "error";
       text: string;
     }
   | {
@@ -457,6 +458,7 @@ export type TelegramTauSession = Pick<
   | "send"
   | "interrupt"
   | "resolvePrompt"
+  | "automations"
   | "compact"
   | "setPersona"
   | "setAutoCompactThreshold"
@@ -501,6 +503,7 @@ export type TelegramSessionManager = {
   ): Promise<TelegramSessionRecord>;
   interruptSession(sessionId: string): Promise<TelegramSessionInterruptResult>;
   recordPrompt(sessionId: string, promptId: string): Promise<string>;
+  automations(sessionId: string, args: string[]): Promise<string>;
   compactSession(sessionId: string): Promise<SessionProtocolCompactResult>;
   setPersona(
     sessionId: string,
@@ -825,6 +828,12 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     requireIdleSession();
     await session.send(prompt.text, { mode: "record" });
     return prompt.text;
+  }
+
+  async automations(sessionId: string, args: string[]) {
+    const session = this.requireSession(sessionId).tauSession;
+    if (!session) throw new TelegramSessionManagerError("not_ready", "session is still preparing");
+    return automationCommand(session, args);
   }
 
   async compactSession(sessionId: string): Promise<SessionProtocolCompactResult> {
@@ -1531,6 +1540,13 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
       this.log(entry, "info", message);
     }
 
+    const session = entry.tauSession;
+    if (session) {
+      for (const instance of session.state.automations) {
+        if (instance.enabled || instance.running)
+          await session.automations({ action: "disable", id: instance.id });
+      }
+    }
     await this.stopClient(entry, "session close");
     await this.runWorkspaceCleanup(entry);
 
@@ -1841,6 +1857,16 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
           case "agent.idle":
             this.handleIdle(entry, event.reason, state);
             break;
+          case "notification.recorded":
+            this.emit({
+              type: "session-notice",
+              sessionId: entry.record.id,
+              projectId: entry.record.projectId,
+              timestamp: this.now().toISOString(),
+              severity: "info",
+              text: `notification: ${event.titles.join("\n")}${event.omitted ? `\nand ${event.omitted} more` : ""}`,
+            });
+            break;
           case "notice.recorded":
             this.handleNotice(entry, event);
             break;
@@ -2007,6 +2033,12 @@ async function closeInactiveSessions(
   for (const { id } of manager.listSessions()) {
     const session = manager.getSession(id);
     if (!session || session.sending) continue;
+    const snapshot = manager.getSessionSnapshot(id);
+    if (
+      snapshot?.automations.some((item) => item.enabled || item.running) ||
+      snapshot?.inbox.some((item) => item.at && !item.delivered && !item.read)
+    )
+      continue;
     if (session.state === "waiting-input" || session.state === "failed") {
       closed.push(await manager.closeSession(id));
     }
@@ -2123,6 +2155,11 @@ class ScopedTelegramSessionManager implements TelegramSessionManager {
   async recordPrompt(sessionId: string, promptId: string): Promise<string> {
     this.requireSession(sessionId);
     return await this.sessionManager.recordPrompt(sessionId, promptId);
+  }
+
+  async automations(sessionId: string, args: string[]) {
+    this.requireSession(sessionId);
+    return this.sessionManager.automations(sessionId, args);
   }
 
   async compactSession(sessionId: string): Promise<SessionProtocolCompactResult> {

@@ -25,7 +25,7 @@ printText(`${branch.trim()}\n${status || "clean"}`);
 | Limit | Value |
 | --- | --- |
 | Source files | 64 per program, 1 MiB each, 8 MiB in total |
-| Package calls | 4,096 per program, 32 at a time |
+| Package calls | 8,192 per ordinary program, 32 at a time |
 | Arguments or result of one call | 64 MiB |
 | Printed images | 16 per program |
 
@@ -49,6 +49,7 @@ printText(formatFindings(JSON.parse(output), input.limit));
 
 ```ts
 const input: JsonValue; // the tool call's input, or null
+function sleep(milliseconds: number): Promise<null>; // cancelled when the program stops
 function printText(text: string): void;
 function printImage(image: Uint8Array | { data: string; mimeType: string }): Promise<void>;
 function truncate(text: string, limit: TruncateLimit): string;

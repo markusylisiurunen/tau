@@ -468,10 +468,10 @@ it("rejects the first request beyond the total bridge budget", async () => {
   const result = await runTauCodeMode({
     packages: [{ name: "linear", documentation: "# linear", api: { ping } }],
     timeoutMs: 60_000,
-    code: `import { ping } from "linear"; for (let i = 0; i < 4097; i++) await ping();`,
+    code: `import { ping } from "linear"; for (let i = 0; i < 8193; i++) await ping();`,
   });
   expect(result.status).toBe("failed");
-  expect(ping).toHaveBeenCalledTimes(4096);
+  expect(ping).toHaveBeenCalledTimes(8192);
 });
 
 it.each([32, 33])("enforces the concurrent bridge budget at %s requests", async (count) => {

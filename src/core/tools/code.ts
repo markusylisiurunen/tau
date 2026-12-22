@@ -4,12 +4,14 @@ import { z } from "zod";
 import { describeTauCodeModePackages } from "../../code_mode/runtime.js";
 import type { AgentCapabilities } from "../agent/capabilities.js";
 import type { NotificationInbox } from "../agent/notification_inbox.js";
+import type { AutomationRun, Automations } from "../automations.js";
 import {
   type AgentsPackageOptions,
   agentsPackageDescription,
   createAgentsPackage,
   createUnavailableAgentsPackage,
 } from "../code_mode/agents.js";
+import { createAutomationsPackage } from "../code_mode/automations.js";
 import { createBashPackage } from "../code_mode/bash.js";
 import { createFilesPackage } from "../code_mode/files.js";
 import { createHistoryPackage } from "../code_mode/history.js";
@@ -88,7 +90,8 @@ function getCodeSubject(raw: unknown): string {
 }
 
 /** The `code` tool with every Tau package. Capabilities decide which calls succeed. */
-export function createCodeToolDefinition(options: {
+type CodeOptions = {
+  automations?: Automations;
   backend: ToolExecutionBackend;
   cwd: string;
   config: SessionRuntimeSettings;
@@ -100,7 +103,13 @@ export function createCodeToolDefinition(options: {
   notifications: NotificationInbox;
   capabilities: AgentCapabilities;
   agents?: AgentsPackageOptions;
-}): AgentTool {
+};
+
+export function createCodeToolDefinition(options: CodeOptions) {
+  return createCodeTool(codeEnvironment(options));
+}
+
+export function codeEnvironment(options: CodeOptions) {
   const { agents, capabilities } = options;
   const models = createModelsPackage(options.backend, options.config, capabilities.models);
   const packages: CodeModePackage[] = [
@@ -118,25 +127,34 @@ export function createCodeToolDefinition(options: {
     createMcpPackage(options.mcp),
   ];
   const inbox = capabilities.completionNotifications.available ? options.notifications : undefined;
-  const notifications = createNotificationsPackage(options.notifications);
-  return createCodeTool({
+  function notifications(jobId?: string, run?: AutomationRun) {
+    if (!inbox) return createNotificationsPackage(options.notifications);
+    if (run) return createNotificationsPackage(inbox, { type: "automation", id: run.instanceId });
+    return createNotificationsPackage(
+      inbox,
+      jobId ? { type: "job", id: jobId } : { type: "foreground" },
+    );
+  }
+  return {
     backend: options.backend,
     cwd: options.cwd,
     codeJobs: options.codeJobs,
     inbox,
     summaries: [
       ...packages,
-      notifications,
+      ...(options.automations ? [createAutomationsPackage(options.automations)] : []),
+      notifications(),
       { name: "@tau/agents", description: agentsPackageDescription },
     ],
-    packagesFor: (jobId) => [
+    packagesFor: (jobId?: string, run?: AutomationRun) => [
       ...packages,
-      jobId && inbox ? createNotificationsPackage(inbox, jobId) : notifications,
+      ...(options.automations ? [createAutomationsPackage(options.automations, run)] : []),
+      notifications(jobId, run),
       agents
         ? createAgentsPackage(agents, capabilities)
         : createUnavailableAgentsPackage(capabilities.delegation),
     ],
-  });
+  };
 }
 
 export function createCodeTool(options: {

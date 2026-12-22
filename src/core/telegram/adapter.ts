@@ -1423,6 +1423,25 @@ class TelegramAdapterImpl {
         handler: async (chatId, args) => this.handlePrompt(chatId, args),
       },
       {
+        command: "/automations",
+        description: "list, enable or disable session automations",
+        handler: async (chatId, args) => {
+          const session = await this.requireActiveSession(chatId);
+          if (!session) return;
+          try {
+            await this.reply(
+              chatId,
+              await this.getSessionManagerForChat(chatId).automations(session.id, args),
+            );
+          } catch (error) {
+            await this.reply(
+              chatId,
+              `automation command failed: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        },
+      },
+      {
         command: "/compact",
         description: "compact session context",
         handler: async (chatId, args) => this.handleCompact(chatId, args),

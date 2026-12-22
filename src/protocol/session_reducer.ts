@@ -1,6 +1,7 @@
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { buildToolRecoveryUserMessage } from "../core/agent/tool_recovery.js";
 import { isModelMessage } from "../core/session/transcript.js";
+import { updateInbox } from "./notifications.js";
 import {
   type SessionProtocolAgent as Agent,
   type SessionProtocolBatch as Batch,
@@ -58,6 +59,8 @@ export function applySessionBatch(
       revision: toRevision,
       agents: { [main.agentId]: createAgent(main, 0) },
       clientKeys: {},
+      inbox: [],
+      automations: [],
       unavailable: {},
       costTotal: 0,
     };
@@ -67,6 +70,14 @@ export function applySessionBatch(
     if (event.type === "session.initialized") throw new Error("session already initialized");
     if (event.type === "catalog.changed") {
       session.catalog = event.catalog;
+      continue;
+    }
+    if (event.type === "inbox.changed") {
+      session.inbox = updateInbox(session.inbox, event.change);
+      continue;
+    }
+    if (event.type === "automations.changed") {
+      session.automations = event.instances;
       continue;
     }
     const { agentId } = event;

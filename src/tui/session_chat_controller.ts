@@ -5,6 +5,7 @@ import {
   formatAutoCompactThreshold,
   parseAutoCompactThreshold,
 } from "../core/commands/auto_compact.js";
+import { automationCommand } from "../core/commands/automations.js";
 import {
   type CommandDispatchContext,
   type CommandRegistry,
@@ -239,6 +240,17 @@ export class SessionChatController {
       exit: () => options.onExit?.(),
       newSession: () => this.createNewSession(),
       diff: (argsText) => this.startDiffReview(argsText),
+      automations: async (input) => {
+        const session = this.session;
+        try {
+          const result = await automationCommand(session, input.split(/\s+/).filter(Boolean));
+          if (!this.disposed && session === this.session)
+            this.view.addTranscriptNotice("automations", "default", result.split("\n"));
+        } catch (error) {
+          if (!this.disposed && session === this.session)
+            this.view.addTranscriptNotice("automations", "error", [formatSessionError(error)]);
+        }
+      },
       compact: () => this.compactSession(),
       reload: () => this.reloadContent(),
       listen: (action) => this.handleListenCommand(action),
@@ -2274,7 +2286,9 @@ export class SessionChatController {
       this.snapshot.executionEnvironment.cwd,
       this.snapshot.executionEnvironment.home,
     );
-    return this.isRemoteSessionTarget() ? `remote · ${cwd}` : cwd;
+    const label = this.isRemoteSessionTarget() ? `remote · ${cwd}` : cwd;
+    const count = this.snapshot.automations.filter((item) => item.enabled).length;
+    return count ? `${label} · ${count} automation${count === 1 ? "" : "s"}` : label;
   }
 
   private isRemoteSessionTarget(): boolean {

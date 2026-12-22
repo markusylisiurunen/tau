@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import {
   CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES,
@@ -120,6 +121,7 @@ export type CodeModeSources = {
 };
 
 export type CodeModeProgramOptions = {
+  automation?: boolean;
   packages: TauCodeModePackage[];
   /** Further `docs(page)` pages that are not packages, such as recipes. */
   pages?: Record<string, string>;
@@ -253,6 +255,12 @@ export async function executeCodeModeProgram(
 
   let imageCount = 0;
   const core: TauCodeModeApi = {
+    sleep: async ([ms], { signal }) => {
+      if (typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 0 || ms > 2147483647)
+        throw new Error("sleep expects milliseconds between 0 and 2147483647");
+      await delay(ms, undefined, { signal });
+      return null;
+    },
     docs: ([page = CORE_PACKAGE]) => {
       const documentation = typeof page === "string" ? pages.get(page) : undefined;
       if (documentation !== undefined) return documentation;
@@ -310,6 +318,7 @@ export async function executeCodeModeProgram(
     compiling = false;
     const worker = await executeCodeModeWorker({
       sandboxRunnerUrl,
+      automation: options.automation,
       workerData: { program, inputJson, apis },
       signal: runSignal,
       onOutput: (text, truncated) => {

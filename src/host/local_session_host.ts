@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-
 import type { AgentEvent } from "../core/agent/events.js";
 import { AgentScheduler, formatErrorDiagnostic } from "../core/agent/scheduler.js";
 import { parsePrompt } from "../core/config/content_loader.js";
@@ -43,6 +42,8 @@ import type {
   ExecutionEnvironment,
   ExecutionEnvironmentResolver,
 } from "../execution/execution_environment.js";
+import type { AutomationCommand } from "../protocol/automations.js";
+import type { NotificationBatch } from "../protocol/notifications.js";
 import type {
   SessionProtocolAutocompletePathsParams,
   SessionProtocolAutocompletePathsResult,
@@ -417,6 +418,7 @@ export class LocalSessionHost implements TauSessionHost {
         new AgentHistoryRecorder(historyWriter),
         resolveSubagentPrompt,
         initial,
+        (session) => this.scheduleEviction(session),
         this.sessionOptions.recordUsage ?? appendUsageLogEntry,
         lease,
         (session, error) => this.removeSession(session, error),
@@ -582,6 +584,9 @@ export class LocalSessionHost implements TauSessionHost {
 
   private isHeld(session: SessionHandle): boolean {
     return (
+      (session instanceof LocalHostedSessionHandle &&
+        (session.runtime.automations.active ||
+          session.runtime.notifications?.scheduled === true)) ||
       (this.sessionReferences.get(session) ?? 0) > 0 ||
       (this.retention.get(session)?.until ?? 0) > Date.now()
     );
@@ -843,6 +848,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     private readonly historyRecorder: AgentHistoryRecorder,
     private readonly resolveSubagentPrompt: ResolveSubagentPrompt,
     committedSnapshot: SessionProtocolSnapshot,
+    release: (session: LocalHostedSessionHandle) => void,
     private readonly recordUsage: UsageRecorder,
     private readonly lease: SessionLease,
     private readonly removeFromHost: (
@@ -851,10 +857,37 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     ) => void,
   ) {
     const reason = mainAgent(committedSnapshot).idleReason;
-    this.notificationWakePaused = !!reason && reason.status !== "completed";
+    runtime.notifications?.bind(committedSnapshot.inbox, (change) =>
+      this.enqueueMutation(() =>
+        this.commitEvents([
+          { type: "inbox.changed", agentId: this.sessionId, timestamp: Date.now(), change },
+        ]),
+      ).catch((error) => {
+        this.invalidateProjection(error);
+        throw error;
+      }),
+    );
+    // Restoring an inbox must not start a model turn on its own.
+    this.notificationWakePaused =
+      runtime.notifications?.hasUndelivered() === true ||
+      (!!reason && reason.status !== "completed");
+    runtime.automations.bind(async (instances) => {
+      await this.enqueueMutation(() =>
+        this.commitEvents([
+          {
+            type: "automations.changed",
+            agentId: this.sessionId,
+            timestamp: Date.now(),
+            instances,
+          },
+        ]),
+      );
+      if (!this.disposing && !runtime.automations.active) release(this);
+    });
     this.unsubscribeNotifications =
       runtime.notifications?.subscribe(() => {
         this.scheduleNotificationWake();
+        if (!runtime.notifications?.scheduled) release(this);
       }) ?? (() => {});
     this.persistedRevision = committedSnapshot.revision;
     this.committedSnapshot = committedSnapshot;
@@ -1009,6 +1042,31 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         return { messageId: await this.scheduler.send(text, mode, clientKey) };
       }),
     );
+  }
+
+  async notify(messages: NotificationBatch) {
+    this.assertActive();
+    const inbox = this.runtime.notifications;
+    if (!inbox) throw new Error("Notifications disabled");
+    inbox.send(messages);
+    await inbox.flushed();
+    return null;
+  }
+
+  async processPendingNotifications() {
+    return this.admit(async () => {
+      this.assertActive();
+      this.notificationWakePaused = false;
+      if (!this.canWakeForNotifications()) return false;
+      await this.start("notification");
+      return true;
+    });
+  }
+
+  async automations(command: AutomationCommand) {
+    this.assertActive();
+    if (command.action === "enable" || command.action === "run") this.assertExecutionAvailable();
+    return this.trackActiveWork(() => this.runtime.automations.command(command, "user"));
   }
 
   async retry(): Promise<void> {
@@ -1604,6 +1662,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     const errors: unknown[] = [];
     this.interruptActiveWork();
     try {
+      await this.runtime.automations.dispose();
+      this.runtime.notifications?.dispose();
       await this.runtime.jobs.dispose();
     } catch (error) {
       errors.push(error);
@@ -1900,15 +1960,23 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         break;
       }
       case "notification_message":
-        events.push({
-          type: "notification.recorded",
-          agentId,
-          timestamp: event.message.timestamp,
-          messageId: event.historyEntryId,
-          content: event.message.content,
-          titles: event.notificationTitles,
-          omitted: event.omittedNotifications,
-        });
+        events.push(
+          {
+            type: "inbox.changed",
+            agentId,
+            timestamp: event.message.timestamp,
+            change: { type: "deliver", ids: event.notificationIds },
+          },
+          {
+            type: "notification.recorded",
+            agentId,
+            timestamp: event.message.timestamp,
+            messageId: event.historyEntryId,
+            content: event.message.content,
+            titles: event.notificationTitles,
+            omitted: event.omittedNotifications,
+          },
+        );
         break;
       case "assistant_final": {
         await this.commitEvents([

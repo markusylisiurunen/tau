@@ -402,6 +402,7 @@ export class AgentRuntime {
       type: "notification_message",
       historyEntryId: this.createHistoryEntryId(historyEntryId),
       message,
+      notificationIds: notifications.map((item) => item.id),
       notificationTitles: delivery.listed.map((entry) => entry.title),
       omittedNotifications: delivery.omitted,
       ...this.nextContext(),

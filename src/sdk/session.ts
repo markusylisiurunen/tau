@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import type { AutomationCommand } from "../protocol/automations.js";
+import type { NotificationBatch } from "../protocol/notifications.js";
 import type {
   SessionProtocolClientToolCallMessage,
   SessionProtocolClientToolCancelMessage,
@@ -664,6 +666,26 @@ class TauSdkSessionImpl implements TauSdkSession {
   async reload() {
     return this.command(
       this.client.transport.request("session.reload", { sessionId: this.sessionId }),
+    );
+  }
+
+  async notify(messages: NotificationBatch) {
+    return this.command(
+      this.client.transport.request("session.notify", { sessionId: this.sessionId, messages }),
+    );
+  }
+
+  async processPendingNotifications() {
+    return this.command(
+      this.client.transport.request("session.processPendingNotifications", {
+        sessionId: this.sessionId,
+      }),
+    );
+  }
+
+  async automations(command: AutomationCommand) {
+    return this.command(
+      this.client.transport.request("session.automations", { sessionId: this.sessionId, command }),
     );
   }
 

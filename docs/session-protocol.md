@@ -7,14 +7,14 @@ Clients use this WebSocket protocol to control sessions on `tau serve`. Node app
 Each WebSocket text message is one JSON object. Authentication and deployment are in [remote sessions](remote-sessions.md). The server speaks first, and the versions must match exactly:
 
 ```json
-{ "version": 22, "type": "ready", "methods": ["initialize", "session.create"] }
+{ "version": 23, "type": "ready", "methods": ["initialize", "session.create"] }
 ```
 
 Check `version` before sending `initialize`, optionally advertising client tools:
 
 ```json
 {
-  "version": 22,
+  "version": 23,
   "type": "request",
   "id": "init-1",
   "method": "initialize",
@@ -26,7 +26,7 @@ Route responses by request `id` and updates by `sessionId`. Updates can arrive b
 
 ```json
 {
-  "version": 22,
+  "version": 23,
   "type": "response",
   "id": "req-42",
   "ok": false,
@@ -69,7 +69,7 @@ Ignore a `session.delta` if `toRevision` is at or below your snapshot's `revisio
 
 ```json
 {
-  "version": 22,
+  "version": 23,
   "type": "session.delta",
   "sessionId": "...",
   "fromRevision": 8,
@@ -104,7 +104,7 @@ Two channels carry live updates outside the snapshot:
 
 ```json
 {
-  "version": 22,
+  "version": 23,
   "type": "request",
   "id": "req-43",
   "method": "session.send",
@@ -170,6 +170,9 @@ Every request has `params`, even if empty. All `session.*` methods take `session
 | `session.resolvePrompt` | Load a prompt body. |
 | `session.autocompletePaths` | Suggest paths from the execution environment. |
 | `session.reload` | Refresh the main agent and shared resources while all agents are idle. Return `{ revision, counts, warnings }`. |
+| `session.notify` | Enqueue `messages` (one notification or an array) and return `null` after saving. |
+| `session.processPendingNotifications` | Resume automatic wake-ups and return whether this call started a turn. |
+| `session.automations` | Pass a `command` with action `list`, `inspect`, `enable`, `disable` or `run`. Returns an array of statuses. |
 | `session.compact` | Compact while idle and return `{ revision }`. |
 | `session.interruptSubagent` | Interrupt one subagent's run. |
 | `session.ephemeral.create` | Create an unsaved agent context. |

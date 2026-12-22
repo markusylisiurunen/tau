@@ -18,6 +18,7 @@ import {
 import { type AgentCapabilities, mainAgentCapabilities } from "../agent/capabilities.js";
 import type { AgentEventSink } from "../agent/events.js";
 import { NotificationInbox } from "../agent/notification_inbox.js";
+import { Automations } from "../automations.js";
 import type { SessionRuntimeSettings } from "../config/index.js";
 import type { OpenSubagentHistory } from "../history/recorder.js";
 import type { HistoryQuery } from "../history/types.js";
@@ -29,7 +30,9 @@ import type { SubagentStateStore } from "../subagents/state_store.js";
 import type { ResolveSubagentPrompt, SubagentEvent } from "../subagents/types.js";
 import { AgentJobRegistry } from "../tools/agent_jobs.js";
 import { ToolCatalog } from "../tools/catalog.js";
+import { codeEnvironment } from "../tools/code.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
+import { scopeToolExecutionBackend } from "../tools/execution_backend.js";
 import type { ToolRegistry } from "../tools/registry.js";
 import type { Persona, ReasoningEffort } from "../types.js";
 import type { UsageRecorder } from "../usage/logs.js";
@@ -83,6 +86,7 @@ export type CreateChatRuntimeOptions = {
 export class ChatRuntime {
   readonly agent: AgentRuntime;
   readonly jobs = new AgentJobRegistry();
+  readonly automations: Automations;
   readonly backgroundJobs = this.jobs.create();
   readonly supervisor: AgentSupervisor;
   /** Absent when the session has notifications turned off. */
@@ -169,6 +173,23 @@ export class ChatRuntime {
       openHistory: options.openSubagentHistory,
       ...(options.recordUsage ? { recordUsage: options.recordUsage } : {}),
       deps: this.deps,
+    });
+    const { cwd, home } = this.promptContext;
+    const backend = scopeToolExecutionBackend(this.backend, cwd);
+    this.automations = new Automations({
+      backend,
+      cwd,
+      home,
+      sessionId: options.sessionId,
+      inbox: this.notifications,
+      packages: (run) => {
+        const tools = this.toolOptions();
+        return codeEnvironment({
+          ...tools,
+          backend,
+          agents: { ...tools, callerId: this.sessionId },
+        }).packagesFor(undefined, run);
+      },
     });
     this.agent = this.supervisor.createMainRuntime({
       agentId: options.sessionId,
@@ -414,6 +435,7 @@ export class ChatRuntime {
       includeAgentContext: this.policy.includeAgentContext,
       modelResolver: (provider: string, id: string) => this.currentModelResolver(provider, id),
       supervisor: this.supervisor,
+      automations: this.automations,
       notifications: this.notifications ?? new NotificationInbox(),
       capabilities: this.capabilities,
       jobs: this.jobs,

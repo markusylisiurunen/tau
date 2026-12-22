@@ -18,9 +18,22 @@ import {
   SPEECH_TO_TEXT_MAX_VOCABULARY_CHARACTERS,
   speechToTextKeywordSchema,
 } from "../core/utils/speech_to_text_keywords.js";
+import {
+  type AutomationCommand,
+  type AutomationStatus,
+  automationCommand,
+  automationStatus,
+} from "./automations.js";
 import { environmentVariablesSchema } from "./environment_variables.js";
+import {
+  type InboxEntry,
+  inboxChange,
+  inboxEntry,
+  type NotificationBatch,
+  notificationBatch,
+} from "./notifications.js";
 
-export const SESSION_PROTOCOL_VERSION = 22 as const;
+export const SESSION_PROTOCOL_VERSION = 23 as const;
 export const MIN_AUTO_COMPACT_THRESHOLD_TOKENS = 50_000;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES = 16;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_CONTENT_BLOCKS = 1024;
@@ -72,6 +85,9 @@ export const SESSION_PROTOCOL_METHODS = [
   "session.resolvePrompt",
   "session.autocompletePaths",
   "session.reload",
+  "session.notify",
+  "session.processPendingNotifications",
+  "session.automations",
   "session.compact",
   "session.interruptSubagent",
   "session.ephemeral.create",
@@ -304,6 +320,9 @@ export type SessionProtocolParamsByMethod = {
   "session.resolvePrompt": SessionProtocolResolvePromptParams;
   "session.autocompletePaths": SessionProtocolAutocompletePathsParams;
   "session.reload": SessionProtocolReloadParams;
+  "session.notify": SessionProtocolSessionIdParams & { messages: NotificationBatch };
+  "session.processPendingNotifications": SessionProtocolSessionIdParams & {};
+  "session.automations": SessionProtocolSessionIdParams & { command: AutomationCommand };
   "session.compact": SessionProtocolCompactParams;
   "session.interruptSubagent": SessionProtocolInterruptSubagentParams;
   "session.ephemeral.create": SessionProtocolEphemeralCreateParams;
@@ -852,6 +871,8 @@ export type SessionProtocolSnapshot = SessionProtocolHeader & {
   costTotal: number;
   catalog: SessionProtocolContentCatalogSnapshot;
   unavailable: Record<string, string>;
+  inbox: InboxEntry[];
+  automations: AutomationStatus[];
   clientKeys: Record<string, string>;
   agents: Record<string, SessionProtocolAgent>;
 };
@@ -1104,6 +1125,9 @@ export type SessionProtocolResultByMethod = {
   "session.resolvePrompt": SessionProtocolResolvePromptResult;
   "session.autocompletePaths": SessionProtocolAutocompletePathsResult;
   "session.reload": SessionProtocolReloadResult;
+  "session.notify": null;
+  "session.processPendingNotifications": boolean;
+  "session.automations": AutomationStatus[];
   "session.compact": SessionProtocolCompactResult;
   "session.interruptSubagent": SessionProtocolInterruptSubagentResult;
   "session.ephemeral.create": SessionProtocolEphemeralCreateResult;
@@ -2387,6 +2411,8 @@ const sessionSnapshotFields = {
   costTotal: z.number().nonnegative(),
   catalog: sessionProtocolContentCatalogSnapshotSchema,
   executionEnvironment: sessionProtocolExecutionEnvironmentSnapshotSchema,
+  inbox: z.array(inboxEntry),
+  automations: z.array(automationStatus),
   clientKeys: clientKeysSchema,
 };
 
@@ -2733,6 +2759,16 @@ const sessionProtocolEventSchema = z.discriminatedUnion("type", [
     messageIds: z.array(messageId).min(1),
   }),
   z.strictObject({
+    type: z.literal("inbox.changed"),
+    ...agentEvent,
+    change: inboxChange,
+  }),
+  z.strictObject({
+    type: z.literal("automations.changed"),
+    ...agentEvent,
+    instances: z.array(automationStatus),
+  }),
+  z.strictObject({
     type: z.literal("notification.recorded"),
     ...messageEvent,
     content: inputContentSchema,
@@ -2875,6 +2911,7 @@ export function createInitialSessionBatch(options: {
 
 export function isDurableSessionEvent(event: SessionProtocolEvent): boolean {
   switch (event.type) {
+    case "automations.changed":
     case "agent.availabilityChanged":
     case "assistant.preview":
     case "tool.previewed":
@@ -3744,6 +3781,20 @@ export function validateSessionProtocolParams(
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolAutocompletePathsParams>;
 export function validateSessionProtocolParams(
+  method: "session.notify",
+  params: unknown,
+): SessionProtocolParamsValidationResult<SessionProtocolParamsByMethod["session.notify"]>;
+export function validateSessionProtocolParams(
+  method: "session.processPendingNotifications",
+  params: unknown,
+): SessionProtocolParamsValidationResult<
+  SessionProtocolParamsByMethod["session.processPendingNotifications"]
+>;
+export function validateSessionProtocolParams(
+  method: "session.automations",
+  params: unknown,
+): SessionProtocolParamsValidationResult<SessionProtocolParamsByMethod["session.automations"]>;
+export function validateSessionProtocolParams(
   method: "session.compact",
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolCompactParams>;
@@ -3826,6 +3877,28 @@ export function validateSessionProtocolParams(
       return validateResolvePromptParams(params);
     case "session.autocompletePaths":
       return validateAutocompletePathsParams(params);
+    case "session.notify": {
+      const parsed = sessionProtocolSessionIdParamsSchema
+        .extend({ messages: notificationBatch })
+        .safeParse(params);
+      return parsed.success
+        ? { ok: true, value: parsed.data }
+        : invalidParams(formatZodError(parsed.error));
+    }
+    case "session.processPendingNotifications": {
+      const parsed = sessionProtocolSessionIdParamsSchema.extend({}).safeParse(params);
+      return parsed.success
+        ? { ok: true, value: parsed.data }
+        : invalidParams(formatZodError(parsed.error));
+    }
+    case "session.automations": {
+      const parsed = sessionProtocolSessionIdParamsSchema
+        .extend({ command: automationCommand })
+        .safeParse(params);
+      return parsed.success
+        ? { ok: true, value: parsed.data }
+        : invalidParams(formatZodError(parsed.error));
+    }
     case "session.compact":
       return validateSessionIdParams("session.compact", params);
     case "session.interruptSubagent":
@@ -3875,6 +3948,12 @@ export function validateSessionProtocolResult(
       return validateResult(method, result, sessionProtocolUnobserveResultSchema);
     case "session.reload":
       return validateResult(method, result, sessionProtocolReloadResultSchema);
+    case "session.notify":
+      return validateResult(method, result, z.null());
+    case "session.processPendingNotifications":
+      return validateResult(method, result, z.boolean());
+    case "session.automations":
+      return validateResult(method, result, z.array(automationStatus));
     case "session.setPersona":
     case "session.compact":
       return validateResult(method, result, sessionProtocolRevisionResultSchema);

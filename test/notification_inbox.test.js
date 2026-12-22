@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   createNotificationDelivery,
   NotificationInbox,
@@ -37,13 +37,13 @@ it("keeps unread and delivery state separate across package reads and concurrent
   expect(inbox.list()).toHaveLength(3);
 });
 
-it("bounds retained source data and discards the oldest records", () => {
+it("keeps pending entries and full bodies while bounding titles and delivery size", () => {
   const inbox = new NotificationInbox();
   inbox.add("first");
   const first = inbox.list()[0].id;
   for (let i = 0; i < 256; i++) inbox.add("x".repeat(1024), "y".repeat(16384));
-  expect(inbox.list()).toHaveLength(256);
-  expect(inbox.read(first)).toBeUndefined();
+  expect(inbox.list()).toHaveLength(257);
+  expect(inbox.read(first)).toMatchObject({ read: true });
   const delivery = createNotificationDelivery(inbox.signal());
   expect(delivery.listed.map((entry) => entry.id)).toEqual(
     inbox
@@ -57,19 +57,51 @@ it("bounds retained source data and discards the oldest records", () => {
   restarted.add("first");
   expect(restarted.list()[0].id).not.toBe(first);
   expect(
-    inbox.list().every((entry) => entry.title.length < 1024 && entry.body.length < 16384),
+    inbox
+      .list()
+      .slice(1)
+      .every((entry) => entry.title.length < 1024 && entry.body.length === 16384),
   ).toBe(true);
 });
 
 it("limits explicit notifications per job, including concurrent sends", async () => {
   const inbox = new NotificationInbox();
   const sender = (id) => {
-    const { api } = createNotificationsPackage(inbox, id);
+    const { api } = createNotificationsPackage(inbox, { type: "job", id });
     return () => api.notify([{ title: "event" }], { signal: new AbortController().signal });
   };
   const send = sender("first");
-  await Promise.all(Array.from({ length: 32 }, send));
+  await Promise.all(Array.from({ length: 128 }, send));
   await expect(send()).rejects.toMatchObject({ code: "notification_limit" });
   await sender("second")();
-  expect(inbox.list()).toHaveLength(33);
+  expect(inbox.list()).toHaveLength(129);
+});
+
+it("wakes once when a batch is due and does not include future reminders in earlier turns", async () => {
+  vi.useFakeTimers();
+  const inbox = new NotificationInbox();
+  try {
+    const at = new Date(Date.now() + 60_000).toISOString();
+    const delivered = [];
+    inbox.subscribe(() => {
+      const items = inbox.signal();
+      if (items) delivered.push(items);
+    });
+    const { api } = createNotificationsPackage(inbox, { type: "foreground" });
+    await api.notify(
+      [
+        [
+          { title: "one", at },
+          { title: "two", at },
+        ],
+      ],
+      { signal: new AbortController().signal },
+    );
+    expect(inbox.list()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(delivered).toMatchObject([[{ title: "one" }, { title: "two" }]]);
+  } finally {
+    inbox.dispose();
+    vi.useRealTimers();
+  }
 });

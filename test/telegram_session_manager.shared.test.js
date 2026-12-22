@@ -1391,7 +1391,7 @@ describe("telegram session manager", () => {
     }
   });
 
-  it("delivers only main replies and warnings once across compaction and resync", async () => {
+  it("delivers main replies, notification titles and warnings once across compaction and resync", async () => {
     const harness = createClientHarness();
     const manager = createDemoSessionManager(harness);
     const events = [];
@@ -1444,6 +1444,10 @@ describe("telegram session manager", () => {
       expect(assistantProgressTexts(events)).toEqual(["main reply"]);
       expect(events.filter((event) => event.type === "session-response-completed")).toHaveLength(1);
       expect(events.filter((event) => event.type === "session-notice")).toEqual([
+        expect.objectContaining({
+          severity: "info",
+          text: expect.stringContaining("worker completed"),
+        }),
         expect.objectContaining({
           severity: "warn",
           text: expect.not.stringContaining("private details"),
@@ -1723,6 +1727,8 @@ describe("telegram session manager", () => {
   it("bulk-closes only inactive sessions belonging to the allowed owner and project", async () => {
     const sessions = [
       { id: "ready", projectId: "demo", ownerId: "ops", state: "waiting-input" },
+      { id: "watching", projectId: "demo", ownerId: "ops", state: "waiting-input" },
+      { id: "reminder", projectId: "demo", ownerId: "ops", state: "waiting-input" },
       { id: "sending", projectId: "demo", ownerId: "ops", state: "waiting-input", sending: true },
       { id: "running", projectId: "demo", ownerId: "ops", state: "running" },
       { id: "other-owner", projectId: "demo", ownerId: "docs", state: "waiting-input" },
@@ -1730,6 +1736,11 @@ describe("telegram session manager", () => {
     ];
     const manager = {
       listSessions: () => sessions,
+      getSessionSnapshot: (id) => ({
+        automations: id === "watching" ? [{ enabled: true }] : [],
+        inbox:
+          id === "reminder" ? [{ at: "2099-01-01T00:00:00Z", delivered: false, read: false }] : [],
+      }),
       getSession: (id) => sessions.find((session) => session.id === id),
       closeSession: vi.fn(async (id) => sessions.find((session) => session.id === id)),
       closeInactiveSessions: vi.fn(),

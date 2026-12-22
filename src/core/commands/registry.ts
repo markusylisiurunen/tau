@@ -11,6 +11,7 @@ export type Command = (
   | { type: "exit" }
   | { type: "new" }
   | { type: "diff"; argsText: string }
+  | { type: "automations"; input: string }
   | { type: "compact" }
   | { type: "reload" }
   | { type: "autoCompact"; input: string }
@@ -50,6 +51,7 @@ export interface CommandDispatchContext {
   exit: () => void;
   newSession: () => Promise<void>;
   diff: (argsText: string) => Promise<void> | void;
+  automations: (input: string) => Promise<void>;
   compact: () => Promise<void>;
   reload: () => Promise<void>;
   autoCompact: (input: string) => Promise<void>;
@@ -256,6 +258,18 @@ export function createCommandRegistry(): CommandRegistry<CommandDispatchContext>
     run: (ctx, command) => ctx.autoCompact(command.input),
   });
 
+  registry.register({
+    id: "automations",
+    usage: "/automations [enable NAME | disable ID | run ID]",
+    description: "list and control session automations",
+    argument: "none",
+    allowDuringStreaming: true,
+    parse: (raw) => {
+      const { command, extra } = splitCommandInput(raw);
+      return command === "/automations" ? { type: "automations", input: extra ?? "" } : null;
+    },
+    run: (ctx, command) => ctx.automations(command.input),
+  });
   registry.register({
     id: "compact",
     usage: "/compact",

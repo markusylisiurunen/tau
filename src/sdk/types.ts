@@ -1,4 +1,6 @@
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import type { AutomationCommand, AutomationStatus } from "../protocol/automations.js";
+import type { NotificationBatch } from "../protocol/notifications.js";
 import type {
   SessionProtocolAutocompletePathsResult,
   SessionProtocolCancelPendingMessagesResult,
@@ -207,6 +209,9 @@ export type TauSdkSession = {
     limit: number;
   }): Promise<TauSdkAutocompletePathsResult>;
   reload(): Promise<TauSdkSessionReloadResult>;
+  notify(messages: NotificationBatch): Promise<null>;
+  processPendingNotifications(): Promise<boolean>;
+  automations(command: AutomationCommand): Promise<AutomationStatus[]>;
   compact(): Promise<TauSdkSessionCompactResult>;
   interruptSubagent(subagentId: string): Promise<TauSdkSessionInterruptSubagentResult>;
   createEphemeralContext(options: {

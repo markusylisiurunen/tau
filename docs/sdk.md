@@ -35,6 +35,18 @@ Await `send()` before `waitForIdle()`. A send resolves once Tau saves the input.
 
 Workers can still be running when the wait ends. [`reload()`](sessions.md#reload) requires all agents to be idle.
 
+## Notify an agent and enable automations
+
+```ts
+await session.notify({ title: "CI failed", body: "Investigate run 123." });
+await session.automations({
+  action: "enable",
+  options: { name: "watch", id: "tau-ci", input: { repo: "tau" } },
+});
+```
+
+Send an array to notify once about several events. For a reminder, add `at` with a time zone offset. After reopening a session, call `await session.processPendingNotifications()` to resume automatic delivery and start a turn if work is pending. Re-enable [automations](code-mode.md#automations) explicitly. Enabling the same ID with identical options is safe to repeat. Observe `state.inbox` and `state.automations` for changes. Use `{ action: "list" }` to include definitions on disk.
+
 ## Choose a client
 
 | Function | Host | When to use it |

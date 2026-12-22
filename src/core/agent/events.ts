@@ -63,6 +63,7 @@ export type AgentEvent =
       historyEntryId: string;
       message: TextUserMessage;
       notificationTitles: string[];
+      notificationIds: string[];
       omittedNotifications: number;
     })
   | (AgentContext & {

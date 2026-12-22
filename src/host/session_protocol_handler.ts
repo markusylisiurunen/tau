@@ -164,6 +164,39 @@ export class SessionProtocolHandler {
         case "session.reload":
           await this.handleReload(request);
           return;
+        case "session.notify":
+          await this.withSession(request, async ({ session }) => {
+            this.sendMessage(
+              createSessionProtocolSuccessResponse(
+                request.id,
+                "session.notify",
+                await session.notify(request.params.messages),
+              ),
+            );
+          });
+          return;
+        case "session.processPendingNotifications":
+          await this.withSession(request, async ({ session }) => {
+            this.sendMessage(
+              createSessionProtocolSuccessResponse(
+                request.id,
+                "session.processPendingNotifications",
+                await session.processPendingNotifications(),
+              ),
+            );
+          });
+          return;
+        case "session.automations":
+          await this.withSession(request, async ({ session }) => {
+            this.sendMessage(
+              createSessionProtocolSuccessResponse(
+                request.id,
+                "session.automations",
+                await session.automations(request.params.command),
+              ),
+            );
+          });
+          return;
         case "session.compact":
           await this.handleCompact(request);
           return;

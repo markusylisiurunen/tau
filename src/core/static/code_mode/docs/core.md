@@ -25,7 +25,7 @@ printText(`${branch.trim()}\n${status || "clean"}`);
 | Limit | Value |
 | --- | --- |
 | Source files | 64 per program, 1 MiB each, 8 MiB in total |
-| Package calls | 8,192 per ordinary program, 32 at a time |
+| Package calls | 32 at a time |
 | Arguments or result of one call | 64 MiB |
 | Printed images | 16 per program |
 

@@ -193,12 +193,6 @@ function idleReason(result: AgentTurnResult): SessionProtocolIdleReason {
       message: result.blocked.message,
       details: { kind: "autoCompactionFailed" },
     };
-  if (result.limitReached)
-    return {
-      status: "failed",
-      message: result.limitReached.message,
-      details: { kind: "modelSubturnLimit" },
-    };
   const message = result.finalMessage;
   if (result.aborted || message?.stopReason === "aborted") return { status: "interrupted" };
   if (result.skipped) return { status: "completed" };

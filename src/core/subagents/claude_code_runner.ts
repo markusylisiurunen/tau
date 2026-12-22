@@ -73,7 +73,6 @@ export function claudeCodeOptions(input: ClaudeCodeInput, executable: string): O
     cwd: input.cwd,
     model: input.model,
     effort: input.effort,
-    maxTurns: 1024,
     includePartialMessages: true,
     pathToClaudeCodeExecutable: executable,
     env,

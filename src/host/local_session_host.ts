@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentEvent } from "../core/agent/events.js";
+import type { InboxStore } from "../core/agent/notification_inbox.js";
 import { AgentScheduler, formatErrorDiagnostic } from "../core/agent/scheduler.js";
 import { AutomationError } from "../core/automations.js";
 import { parsePrompt } from "../core/config/content_loader.js";
@@ -363,6 +364,11 @@ export class LocalSessionHost implements TauSessionHost {
       eventSink: async (event) => await hostedSession.enqueueRuntimeEvent(event),
       subagentEventSink: async (event) => await hostedSession.recordSubagentEvent(event),
       history: this.history.query(this.historyRemote),
+      inboxStore: {
+        entries: () => hostedSession.inboxStore.entries(),
+        commit: (change) => hostedSession.inboxStore.commit(change),
+        onError: (error) => hostedSession.inboxStore.onError(error),
+      },
       subagentStates: {
         transcript: (id) => hostedSession.transcript(id),
         read: (id) => hostedSession?.readAgent(id),
@@ -432,6 +438,7 @@ export class LocalSessionHost implements TauSessionHost {
         lease,
         (session, error) => this.removeSession(session, error),
       );
+      runtime.notifications?.start();
       return hostedSession;
     } catch (error) {
       runtime.dispose();
@@ -890,18 +897,6 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   ) {
     const reason = mainAgent(committedSnapshot).idleReason;
     this.committedSnapshot = committedSnapshot;
-    runtime.notifications?.bind({
-      entries: () => this.committedSnapshot.inbox,
-      commit: (change) =>
-        this.trackActiveWork(() =>
-          this.enqueueMutation(() =>
-            this.commitEvents([
-              { type: "inbox.changed", agentId: this.sessionId, timestamp: Date.now(), change },
-            ]),
-          ),
-        ),
-      onError: (error) => this.notificationError("save", error),
-    });
     // Recovery pauses even reminders whose deadlines are still in the future.
     this.notificationWakePaused =
       committedSnapshot.inbox.some((entry) => !entry.read && !entry.delivered) ||
@@ -909,9 +904,13 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     const automations = runtime.automations;
     automations?.bind(async (instances, failure) => {
       const timestamp = Date.now();
-      const events: SessionProtocolEvent[] = [
-        { type: "automations.changed", agentId: this.sessionId, timestamp, instances },
-      ];
+      const update: SessionProtocolEvent = {
+        type: "automations.changed",
+        agentId: this.sessionId,
+        timestamp,
+        instances,
+      };
+      const events: SessionProtocolEvent[] = [update];
       if (failure) {
         const { instanceId, runId, error } = failure;
         events.push({
@@ -929,8 +928,20 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           ]),
         });
       }
-      await this.enqueueMutation(() => this.commitEvents(events));
-      if (!this.disposing) release(this);
+      try {
+        await this.enqueueMutation(async () => {
+          try {
+            await this.commitEvents(events);
+          } catch (error) {
+            if (!failure) throw error;
+            // Live state must advance even if the durable notice could not be saved.
+            await this.commitEvents([update]);
+            this.reportError("save automation failure notice", error);
+          }
+        });
+      } finally {
+        if (!this.disposing) release(this);
+      }
     });
     this.unsubscribeNotifications =
       runtime.notifications?.subscribe(() => {
@@ -939,6 +950,19 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       }) ?? (() => {});
     this.persistedRevision = committedSnapshot.revision;
   }
+
+  readonly inboxStore: InboxStore = {
+    entries: () => this.committedSnapshot.inbox,
+    commit: (change) =>
+      this.trackActiveWork(() =>
+        this.enqueueMutation(() =>
+          this.commitEvents([
+            { type: "inbox.changed", agentId: this.sessionId, timestamp: Date.now(), change },
+          ]),
+        ),
+      ),
+    onError: (error) => this.reportError("save notification", error),
+  };
 
   get work() {
     return {
@@ -970,7 +994,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
       throw new PersonaSelectionError(this.bootstrap.selectionError);
   }
 
-  private notificationError(operation: "start" | "save", error: unknown) {
+  private reportError(operation: string, error: unknown) {
     this.emitEphemeral(
       createSessionProtocolEphemeralMessage({
         sessionId: this.sessionId,
@@ -980,7 +1004,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           tone: "error",
           durationMs: 5000,
           title: projectSessionProtocolNoticePresentation(
-            `failed to ${operation} notification: ${formatErrorDiagnostic(error)}`,
+            `failed to ${operation}: ${formatErrorDiagnostic(error)}`,
           ).title,
         },
       }),
@@ -1012,7 +1036,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           await this.start("notification");
         } catch (error) {
           this.notificationWakePaused = true;
-          this.notificationError("start", error);
+          this.reportError("start notification", error);
         }
       });
     }).catch((error) => this.invalidateProjection(error));
@@ -1128,7 +1152,25 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   async automations(command: AutomationCommand) {
     const automations = this.requireAutomations();
     if (command.action === "enable" || command.action === "run") this.assertExecutionAvailable();
-    return this.trackActiveWork(() => automations.command(command, "user"));
+    return this.trackActiveWork(async () => {
+      switch (command.action) {
+        case "list":
+          return automations.list();
+        case "enable":
+          return [
+            await automations.enable(
+              "options" in command ? command.options : { name: command.id },
+              "user",
+            ),
+          ];
+        case "run":
+          return [await automations.run(command.id, "user")];
+        case "disable":
+          return [await automations.disable(command.id, "user")];
+        case "inspect":
+          return [automations.inspect(command.id)];
+      }
+    });
   }
 
   async listAutomationRuns(instanceId?: string) {

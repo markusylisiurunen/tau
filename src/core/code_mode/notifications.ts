@@ -2,16 +2,18 @@ import { z } from "zod";
 import { codeModeError } from "../../code_mode/errors.js";
 import { notificationBatch } from "../../protocol/notifications.js";
 import type { NotificationInbox } from "../agent/notification_inbox.js";
+import type { AutomationRun } from "../automations.js";
 import { type CodeModePackage, definePackage, method } from "./package.js";
 
-const MAX_JOB_NOTIFICATIONS = 128;
+export type ProgramSource =
+  { type: "foreground" } | { type: "job"; id: string } | { type: "automation"; run: AutomationRun };
+
 const notificationId = z.string().min(1).max(256);
 
 export function createNotificationsPackage(
   inbox: NotificationInbox,
-  source?: { type: "foreground" } | { type: "job" | "automation"; id: string },
+  source?: ProgramSource,
 ): CodeModePackage {
-  let sent = 0;
   return definePackage(
     "notifications",
     "Read the session inbox, send notifications or schedule reminders.",
@@ -20,22 +22,13 @@ export function createNotificationsPackage(
         const messages = Array.isArray(input) ? input : [input];
         if (!source)
           throw codeModeError("unavailable", "Notifications are unavailable in this session.");
-        if (source.type !== "automation" && sent + messages.length > MAX_JOB_NOTIFICATIONS)
-          throw codeModeError(
-            "notification_limit",
-            `A program can send at most ${MAX_JOB_NOTIFICATIONS} notifications.`,
-          );
-        sent += messages.length;
         const prefix =
           source.type === "foreground"
             ? ""
-            : `${source.type === "job" ? "code job" : "automation"} ${source.id}: `;
-        try {
-          await inbox.send(messages.map((item) => ({ ...item, title: prefix + item.title })));
-        } catch (error) {
-          sent -= messages.length;
-          throw error;
-        }
+            : source.type === "job"
+              ? `code job ${source.id}: `
+              : `automation ${source.run.instanceId}: `;
+        await inbox.send(messages.map((item) => ({ ...item, title: prefix + item.title })));
         return null;
       }),
       list: method(

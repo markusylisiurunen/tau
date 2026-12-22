@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
+import { createMemoryInboxStore } from "../dist/core/agent/notification_inbox.js";
 import { McpManager } from "../dist/core/mcp/manager.js";
 import { resolveModel } from "../dist/core/models/catalog.js";
 import { personas } from "../dist/core/personas.js";
@@ -43,6 +44,7 @@ function createPromptContext(overrides = {}) {
 function createRuntime(overrides = {}) {
   return ChatRuntime.create({
     subagentStates: createMemorySubagentStateStore(),
+    inboxStore: createMemoryInboxStore(),
     sessionId: "session-1",
     createdAt: Date.parse("2026-01-01T00:00:00.000Z"),
     persona: createPersona(),

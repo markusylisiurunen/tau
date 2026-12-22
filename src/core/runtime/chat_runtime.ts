@@ -17,7 +17,11 @@ import {
 } from "../agent/agent_runtime.js";
 import { type AgentCapabilities, mainAgentCapabilities } from "../agent/capabilities.js";
 import type { AgentEventSink } from "../agent/events.js";
-import { NotificationInbox } from "../agent/notification_inbox.js";
+import {
+  createMemoryInboxStore,
+  type InboxStore,
+  NotificationInbox,
+} from "../agent/notification_inbox.js";
 import { Automations } from "../automations.js";
 import type { SessionRuntimeSettings } from "../config/index.js";
 import type { OpenSubagentHistory } from "../history/recorder.js";
@@ -67,6 +71,7 @@ export type CreateChatRuntimeOptions = {
   autoCompactDefaults?: AutoCompactDefaults;
   /** Whether the main agent gets notifications and starts turns on its own for them. */
   notifications: boolean;
+  inboxStore: InboxStore;
   automations: boolean;
   backend: ToolExecutionBackend;
   clientTools?: () => ReturnType<ToolRegistry["getEnabledTools"]>;
@@ -129,7 +134,7 @@ export class ChatRuntime {
     }
     this.notifications =
       (restored?.settings.notifications ?? options.notifications)
-        ? new NotificationInbox()
+        ? new NotificationInbox(options.inboxStore)
         : undefined;
     this.autoCompactDefaults = structuredClone(options.autoCompactDefaults);
     this.currentConfig = options.config;
@@ -190,7 +195,7 @@ export class ChatRuntime {
             ...tools,
             backend,
             agents: { ...tools, callerId: this.sessionId },
-          }).packagesFor(undefined, run);
+          }).packagesFor({ type: "automation", run });
         },
       });
     }
@@ -439,7 +444,7 @@ export class ChatRuntime {
       modelResolver: (provider: string, id: string) => this.currentModelResolver(provider, id),
       supervisor: this.supervisor,
       automations: this.automations,
-      notifications: this.notifications ?? new NotificationInbox(),
+      notifications: this.notifications ?? new NotificationInbox(createMemoryInboxStore()),
       capabilities: this.capabilities,
       jobs: this.jobs,
       ...this.backgroundJobs,

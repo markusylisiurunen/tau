@@ -20,8 +20,6 @@ if (
       typeof api.name !== "string" ||
       !Array.isArray(api.methods),
   ) ||
-  !Number.isSafeInteger(workerData.maxBridgeRequests) ||
-  workerData.maxBridgeRequests <= 0 ||
   !Number.isSafeInteger(workerData.maxConcurrentBridgeRequests) ||
   workerData.maxConcurrentBridgeRequests <= 0 ||
   !Number.isSafeInteger(workerData.maxBridgePayloadBytes) ||
@@ -84,11 +82,6 @@ function requestApi(methodId, argsJson) {
       new Error(
         `code-mode API arguments exceeded ${workerData.maxBridgePayloadBytes} bridge payload bytes; use file paths instead of inline media`,
       ),
-    );
-  }
-  if (nextRequestId > workerData.maxBridgeRequests) {
-    return Promise.reject(
-      new Error(`code-mode sandbox exceeded ${workerData.maxBridgeRequests} bridge requests`),
     );
   }
   if (pending.size >= workerData.maxConcurrentBridgeRequests) {

@@ -44,14 +44,13 @@ export function renderAutomationPanel(
   width: number,
   theme: Theme,
 ): string[] {
-  const active = instances.filter((item) => item.enabled || item.running);
-  if (!active.length || width <= 0) return [];
+  if (!instances.length || width <= 0) return [];
   const { palette } = theme;
   const lines = [
     renderHorizontalRule(width, { style: palette.editorAutomationBorder, left: "automations" }),
   ];
   const today = new Date().toDateString();
-  const rows = active.slice(0, MAX_ROWS).map((item) => ({
+  const rows = instances.slice(0, MAX_ROWS).map((item) => ({
     item,
     schedule: scheduleLabel(item),
     next: nextRunLabel(item, today),
@@ -76,9 +75,9 @@ export function renderAutomationPanel(
     const name = truncateFromEndByWidth(item.id, nameWidth).padEnd(nameWidth);
     lines.push(`${marker} ${name}${showMetadata ? GAP + palette.textMuted(metadata) : ""}`);
   }
-  if (active.length > MAX_ROWS) {
+  if (instances.length > MAX_ROWS) {
     lines.push(
-      palette.textMuted(truncateFromEndByWidth(`+${active.length - MAX_ROWS} more`, width)),
+      palette.textMuted(truncateFromEndByWidth(`+${instances.length - MAX_ROWS} more`, width)),
     );
   }
   return lines;

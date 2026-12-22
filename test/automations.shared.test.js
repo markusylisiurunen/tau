@@ -9,7 +9,7 @@ it.each(["enable", "run"])(
     const manifest = Promise.withResolvers();
     const backend = {
       listDir: async () => ({ entries: [{ name: "watch", isDirectory: true }] }),
-      readFile: async () => {
+      readFileBinary: async () => {
         reading.resolve();
         return manifest.promise;
       },
@@ -21,7 +21,9 @@ it.each(["enable", "run"])(
       const pending = api[action](["watch"], { signal: controller.signal });
       await reading.promise;
       controller.abort();
-      manifest.resolve({ content: JSON.stringify({ execution: { type: "continuous" } }) });
+      manifest.resolve({
+        content: Buffer.from(JSON.stringify({ execution: { type: "continuous" } })),
+      });
       await expect(pending).rejects.toMatchObject({ name: "AbortError" });
       expect(registry.activeCount).toBe(0);
       expect(registry.runs.list()).toEqual([]);
@@ -39,13 +41,11 @@ it("shares the active limit across callers and frees capacity when a schedule st
   const context = { signal: new AbortController().signal };
   try {
     await Promise.all(
-      Array.from({ length: 64 }, (_, i) =>
-        registry.command({ action: "enable", options: options(String(i)) }, "user"),
-      ),
+      Array.from({ length: 64 }, (_, i) => registry.enable(options(String(i)), "user")),
     );
     await api.enable([options("0")], context);
     await expect(api.enable([options("next")], context)).rejects.toThrow();
-    await registry.command({ action: "disable", id: "0" }, "user");
+    await registry.disable("0", "user");
     await expect(api.enable([options("next")], context)).resolves.toMatchObject({ enabled: true });
   } finally {
     await registry.dispose();
@@ -56,8 +56,7 @@ it("bounds inline source and shares the activation budget with JSON inputs until
   const registry = new Automations({});
   const execution = { type: "once", at: new Date(Date.now() + 3600000).toISOString() };
   const source = "é".repeat(4 * 1024 * 1024);
-  const enable = (id, code, input) =>
-    registry.command({ action: "enable", options: { id, code, input, execution } }, "user");
+  const enable = (id, code, input) => registry.enable({ id, code, input, execution }, "user");
   try {
     await expect(enable("large", `${source}x`)).rejects.toThrow("8 MiB");
     for (let i = 0; i < 7; i++) await enable(String(i), source);
@@ -65,8 +64,29 @@ it("bounds inline source and shares the activation budget with JSON inputs until
     await enable("last", source);
     await enable("last", source);
     await expect(enable("next", "1;")).rejects.toThrow("64 MiB");
-    await registry.command({ action: "disable", id: "last" }, "user");
+    await registry.disable("last", "user");
     await enable("next", "1;");
+  } finally {
+    await registry.dispose();
+  }
+});
+
+it("stops a recurring automation before execution if publishing its start fails", async () => {
+  const inbox = { add: vi.fn() };
+  const registry = new Automations({ inbox });
+  registry.bind(async () => {
+    throw new Error("publication failed");
+  });
+  try {
+    await expect(
+      registry.enable(
+        { id: "watch", code: "1;", execution: { type: "interval", every: "1h" } },
+        "user",
+      ),
+    ).rejects.toThrow();
+    expect(registry.activeCount).toBe(0);
+    expect(registry.runs.list()).toMatchObject([{ status: "cancelled" }]);
+    expect(inbox.add).not.toHaveBeenCalled();
   } finally {
     await registry.dispose();
   }
@@ -103,19 +123,16 @@ it.each([true, false])(
     });
     const id = "test";
     try {
-      const enable = registry.command(
+      const enable = registry.enable(
         {
-          action: "enable",
-          options: {
-            id,
-            code: "1;",
-            execution: { type: "cron", expression: "* * * * *", timezone: "UTC" },
-          },
+          id,
+          code: "1;",
+          execution: { type: "cron", expression: "* * * * *", timezone: "UTC" },
         },
         "user",
       );
       await enabling.promise;
-      const run = registry.command({ action: "run", id }, "user");
+      const run = registry.run(id, "user");
       await started.promise;
       releaseEnable.resolve();
       await enable;
@@ -123,7 +140,7 @@ it.each([true, false])(
       releaseRun.resolve();
       await run;
       await finished.promise;
-      await registry.command({ action: "disable", id }, "user");
+      await registry.disable(id, "user");
       await vi.advanceTimersByTimeAsync(120000);
       expect(registry.runs.list()).toMatchObject([{ status: "succeeded" }]);
     } finally {

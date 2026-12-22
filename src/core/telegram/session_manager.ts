@@ -2022,10 +2022,7 @@ async function closeInactiveSessions(
     const session = manager.getSession(id);
     if (!session || session.sending) continue;
     const snapshot = manager.getSessionSnapshot(id);
-    if (
-      snapshot?.automations.some((item) => item.enabled || item.running) ||
-      snapshot?.inbox.some(isPendingReminder)
-    )
+    if ((snapshot?.automations.length ?? 0) > 0 || snapshot?.inbox.some(isPendingReminder))
       continue;
     if (session.state === "waiting-input" || session.state === "failed") {
       closed.push(await manager.closeSession(id));

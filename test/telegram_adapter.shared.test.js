@@ -1774,7 +1774,13 @@ describe("telegram adapter", () => {
         const { manager } = managerHarness;
         const items = [
           { id: "summary", enabled: false, running: false, execution: { type: "cron" } },
-          { id: "watch", enabled: true, running: true, execution: { type: "continuous" } },
+          {
+            id: "watch",
+            startedBy: "user",
+            enabled: true,
+            running: true,
+            execution: { type: "continuous" },
+          },
         ];
         manager.automations = vi.fn(async (_sessionId, command) =>
           command.action === "list" ? items : items.filter((item) => item.id === command.id),

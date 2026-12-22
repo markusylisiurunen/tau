@@ -17,28 +17,38 @@ function due(entry: InboxEntry, now: number) {
   return !entry.at || Date.parse(entry.at) <= now;
 }
 
-type InboxStore = {
+export type InboxStore = {
   entries: () => InboxEntry[];
   commit: (change: InboxChange) => Promise<void>;
   onError: (error: unknown) => void;
 };
 
+export function createMemoryInboxStore(): InboxStore {
+  let entries: InboxEntry[] = [];
+  return {
+    entries: () => entries,
+    async commit(change) {
+      entries = updateInbox(entries, change);
+    },
+    onError: () => {},
+  };
+}
+
 /** Delivery records a model message. Reading a body is a separate, explicit action. */
 export class NotificationInbox {
-  private local: InboxEntry[] = [];
   private timer?: NodeJS.Timeout;
   private disposed = false;
-  private store?: InboxStore;
   private readonly cancelling = new Set<string>();
   private readonly listeners = new Set<() => void>();
 
-  bind(store: InboxStore) {
-    this.store = store;
+  constructor(private readonly store: InboxStore) {}
+
+  start() {
     this.arm();
   }
 
   private get entries() {
-    return this.store ? this.store.entries() : this.local;
+    return this.store.entries();
   }
 
   dispose() {
@@ -77,14 +87,9 @@ export class NotificationInbox {
     return this.entries.filter((entry) => isPendingReminder(entry) && !due(entry, now)).length;
   }
 
-  private async commit(change: InboxChange) {
-    if (this.store) await this.store.commit(change);
-    else this.local = updateInbox(this.local, change);
-  }
-
   // Completion callbacks have no caller to receive a rejected write.
   add(title: string, body?: string) {
-    void this.send({ title, body }).catch((error) => this.store?.onError(error));
+    void this.send({ title, body }).catch((error) => this.store.onError(error));
   }
 
   async send(input: NotificationBatch) {
@@ -100,7 +105,7 @@ export class NotificationInbox {
       read: false,
       delivered: false,
     }));
-    await this.commit({ type: "add", entries });
+    await this.store.commit({ type: "add", entries });
     this.changed();
   }
 
@@ -117,7 +122,7 @@ export class NotificationInbox {
     // A deadline can pass while the cancellation is being written. Resume delivery if it fails.
     this.cancelling.add(id);
     try {
-      await this.commit({ type: "cancel", id });
+      await this.store.commit({ type: "cancel", id });
       return true;
     } finally {
       this.cancelling.delete(id);
@@ -135,7 +140,7 @@ export class NotificationInbox {
   async read(id: string): Promise<Notification | undefined> {
     const item = this.list().find((e) => e.id === id);
     if (!item) return undefined;
-    if (!item.read) await this.commit({ type: "read", id });
+    if (!item.read) await this.store.commit({ type: "read", id });
     return { ...item, read: true };
   }
 
@@ -152,15 +157,6 @@ export class NotificationInbox {
     const now = Date.now();
     const pending = this.entries.filter((e) => this.ready(e, now));
     return pending.length ? pending : undefined;
-  }
-
-  // Hosted sessions already committed these IDs alongside the history message.
-  delivered(notifications: readonly Notification[]) {
-    if (!this.store)
-      this.local = updateInbox(this.local, {
-        type: "deliver",
-        ids: notifications.map((e) => e.id),
-      });
   }
 }
 

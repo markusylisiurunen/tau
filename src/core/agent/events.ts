@@ -15,9 +15,7 @@ import type { AgentUsageCheckpoint } from "./agent_runtime.js";
 
 export type AgentRunOutcome = "completed" | "interrupted" | "blocked" | "failed";
 
-export type AgentRunFailure =
-  | { reason: "model-subturn-limit"; message: string }
-  | { reason: "auto-compaction-failed"; message: string };
+export type AgentRunFailure = { reason: "auto-compaction-failed"; message: string };
 
 export type TextUserMessage = UserMessage & { content: TextContent[] };
 
@@ -162,4 +160,5 @@ export type AgentEvent =
     }
   | ({ type: "feedback" } & AgentFeedback);
 
+/** Commit notificationIds as delivered with the message before acknowledging notification_message. */
 export type AgentEventSink = (event: AgentEvent) => Promise<void>;

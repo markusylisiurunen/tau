@@ -1,5 +1,8 @@
 import { unavailable } from "../../dist/core/agent/capabilities.js";
-import { NotificationInbox } from "../../dist/core/agent/notification_inbox.js";
+import {
+  createMemoryInboxStore,
+  NotificationInbox,
+} from "../../dist/core/agent/notification_inbox.js";
 import { McpManager } from "../../dist/core/mcp/manager.js";
 import { createCodeTool } from "../../dist/core/tools/code.js";
 import { CodeJobRegistry } from "../../dist/core/tools/code_jobs.js";
@@ -19,7 +22,7 @@ export function codeToolDefaults() {
   return {
     history: {},
     mcp: new McpManager(),
-    notifications: new NotificationInbox(),
+    notifications: new NotificationInbox(createMemoryInboxStore()),
     capabilities: {
       delegation: unavailable("test"),
       completionNotifications: unavailable("test"),

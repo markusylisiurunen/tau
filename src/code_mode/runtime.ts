@@ -121,7 +121,6 @@ export type CodeModeSources = {
 };
 
 export type CodeModeProgramOptions = {
-  automation?: boolean;
   packages: TauCodeModePackage[];
   /** Further `docs(page)` pages that are not packages, such as recipes. */
   pages?: Record<string, string>;
@@ -318,7 +317,6 @@ export async function executeCodeModeProgram(
     compiling = false;
     const worker = await executeCodeModeWorker({
       sandboxRunnerUrl,
-      automation: options.automation,
       workerData: { program, inputJson, apis },
       signal: runSignal,
       onOutput: (text, truncated) => {

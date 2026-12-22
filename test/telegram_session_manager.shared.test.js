@@ -812,7 +812,9 @@ describe("telegram session manager", () => {
     const manager = createDemoSessionManager(harness, { cleanupWorkspacePath });
     const created = await manager.createSession({ projectId: "demo" });
     await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
-    harness.session.state.automations = [{ id: "finished", enabled: true, running: true }];
+    harness.session.state.automations = [
+      { id: "finished", startedBy: "user", enabled: true, running: true },
+    ];
     harness.session.automations = vi.fn().mockRejectedValue(new Error("unknown instance"));
     await manager.closeSession(created.id);
     expect(harness.client.close).toHaveBeenCalledBefore(cleanupWorkspacePath);

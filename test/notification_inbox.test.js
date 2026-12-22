@@ -1,10 +1,13 @@
 import { expect, it, vi } from "vitest";
 import { runTauCodeMode } from "../dist/code_mode/runtime.js";
-import { NotificationInbox } from "../dist/core/agent/notification_inbox.js";
+import {
+  createMemoryInboxStore,
+  NotificationInbox,
+} from "../dist/core/agent/notification_inbox.js";
 import { createNotificationsPackage } from "../dist/core/code_mode/notifications.js";
 
 it("runs the documented read loop over a full inbox through the Code Mode bridge", async () => {
-  const inbox = new NotificationInbox();
+  const inbox = new NotificationInbox(createMemoryInboxStore());
   inbox.add("job finished");
   await inbox.send(
     Array.from({ length: 255 }, (_, i) => ({ title: String(i), body: `body-${i}` })),
@@ -18,7 +21,8 @@ it("runs the documented read loop over a full inbox through the Code Mode bridge
 });
 
 it("keeps unread and delivery state separate across package reads and concurrent arrivals", async () => {
-  const inbox = new NotificationInbox();
+  const store = createMemoryInboxStore();
+  const inbox = new NotificationInbox(store);
   const { api } = createNotificationsPackage(inbox);
   const context = { signal: new AbortController().signal };
   const list = (options) => api.list(options ? [options] : [], context);
@@ -29,7 +33,7 @@ it("keeps unread and delivery state separate across package reads and concurrent
   expect(inbox.list()[0].read).toBe(false);
   const signal = inbox.signal();
   inbox.add("second");
-  inbox.delivered(signal);
+  await store.commit({ type: "deliver", ids: signal.map((item) => item.id) });
   const second = inbox.list()[1].id;
   expect(inbox.hasUndelivered()).toBe(true);
   expect(inbox.signal().map((entry) => entry.id)).toEqual([second]);
@@ -38,7 +42,7 @@ it("keeps unread and delivery state separate across package reads and concurrent
   expect((await list()).map((entry) => entry.id)).toEqual([second]);
   expect((await list({ includeRead: true })).map((entry) => entry.id)).toEqual([first, second]);
   expect(inbox.signal().map((entry) => entry.id)).toEqual([second]);
-  inbox.delivered(inbox.signal());
+  await store.commit({ type: "deliver", ids: [second] });
   expect(inbox.signal()).toBeUndefined();
   expect(inbox.list()[1].read).toBe(false);
   await expect(read("missing")).rejects.toMatchObject({ code: "unknown_notification" });
@@ -50,24 +54,27 @@ it("keeps unread and delivery state separate across package reads and concurrent
 });
 
 it("presents every pending title once and evicts only delivered entries for a new batch", async () => {
-  const inbox = new NotificationInbox();
-  await inbox.send(Array.from({ length: 256 }, (_, i) => ({ title: String(i) })));
+  const store = createMemoryInboxStore();
+  const inbox = new NotificationInbox(store);
+  const { api } = createNotificationsPackage(inbox, { type: "foreground" });
+  const send = (input) => api.notify([input], { signal: new AbortController().signal });
+  await send(Array.from({ length: 256 }, (_, i) => ({ title: `scheduled notification ${i}` })));
   const pending = inbox.signal();
   expect(pending).toHaveLength(256);
-  await expect(inbox.send({ title: "overflow" })).rejects.toThrow();
-  inbox.delivered([pending[1]]);
-  await expect(inbox.send([{ title: "one" }, { title: "two" }])).rejects.toThrow();
+  await expect(send({ title: "overflow" })).rejects.toThrow();
+  await store.commit({ type: "deliver", ids: [pending[1].id] });
+  await expect(send([{ title: "one" }, { title: "two" }])).rejects.toThrow();
   expect(inbox.list()).toHaveLength(256);
-  await inbox.send({ title: "last" });
+  await send({ title: "last" });
   expect(inbox.signal().map((item) => item.title)).toEqual([
-    "0",
+    "scheduled notification 0",
     ...pending.slice(2).map((item) => item.title),
     "last",
   ]);
 });
 
 it("rejects excess UTF-8 bytes before accepting any part of a notification batch", async () => {
-  const inbox = new NotificationInbox();
+  const inbox = new NotificationInbox(createMemoryInboxStore());
   const body = "€".repeat(65536);
   const entry = { title: "x".repeat(1024), body };
   await expect(inbox.send([entry, { ...entry, body: `${body}!` }])).rejects.toThrow();
@@ -81,25 +88,11 @@ it("rejects excess UTF-8 bytes before accepting any part of a notification batch
   expect(inbox.list()).toHaveLength(42);
 });
 
-it("limits explicit notifications per job, including concurrent sends", async () => {
-  const inbox = new NotificationInbox();
-  const sender = (id) => {
-    const { api } = createNotificationsPackage(inbox, { type: "job", id });
-    return () => api.notify([{ title: "event" }], { signal: new AbortController().signal });
-  };
-  const send = sender("first");
-  await Promise.all(Array.from({ length: 128 }, send));
-  await expect(send()).rejects.toMatchObject({ code: "notification_limit" });
-  await sender("second")();
-  expect(inbox.list()).toHaveLength(129);
-});
-
 it("does not rearm the inbox when a pending reminder write finishes after disposal", async () => {
   vi.useFakeTimers();
-  const inbox = new NotificationInbox();
   const write = Promise.withResolvers();
   let entries = [];
-  inbox.bind({
+  const inbox = new NotificationInbox({
     entries: () => entries,
     commit: async (change) => {
       await write.promise;
@@ -119,13 +112,13 @@ it("does not rearm the inbox when a pending reminder write finishes after dispos
 
 it("wakes once when a batch is due and does not include future reminders in earlier turns", async () => {
   vi.useFakeTimers();
-  const inbox = new NotificationInbox();
+  const inbox = new NotificationInbox(createMemoryInboxStore());
   try {
     const at = new Date(Date.now() + 60_000).toISOString();
     const delivered = [];
     inbox.subscribe(() => {
-      const items = inbox.signal();
-      if (items) delivered.push(items);
+      const delivery = inbox.signal();
+      if (delivery) delivered.push(delivery);
     });
     const { api } = createNotificationsPackage(inbox, { type: "foreground" });
     await api.notify(

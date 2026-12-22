@@ -3931,22 +3931,14 @@ export function validateSessionProtocolParams(
     case "session.loadStatus":
     case "session.collect":
       return validateSessionIdParams(method, params);
-    case "session.setRetention": {
-      const parsed = sessionProtocolSetRetentionParamsSchema.safeParse(params);
-      return parsed.success
-        ? { ok: true, value: parsed.data }
-        : invalidParams(formatZodError(parsed.error));
-    }
+    case "session.setRetention":
+      return parseParams(sessionProtocolSetRetentionParamsSchema, params);
     case "session.observe":
       return validateSessionIdParams("session.observe", params);
     case "session.unobserve":
       return validateSessionIdParams("session.unobserve", params);
-    case "session.send": {
-      const parsed = sessionProtocolSendParamsSchema.safeParse(params);
-      return parsed.success
-        ? { ok: true, value: parsed.data }
-        : invalidParams(formatZodError(parsed.error));
-    }
+    case "session.send":
+      return parseParams(sessionProtocolSendParamsSchema, params);
     case "session.exec":
       return validateExecParams(params);
     case "session.cancelExec":
@@ -3960,6 +3952,7 @@ export function validateSessionProtocolParams(
     case "session.interrupt":
     case "session.snapshot":
     case "session.reload":
+    case "session.processPendingNotifications":
       return validateSessionIdParams(method, params);
     case "session.setAutoCompactThreshold":
       return validateSetAutoCompactThresholdParams(params);
@@ -3971,52 +3964,31 @@ export function validateSessionProtocolParams(
       return validateResolvePromptParams(params);
     case "session.autocompletePaths":
       return validateAutocompletePathsParams(params);
-    case "session.notify": {
-      const parsed = sessionProtocolSessionIdParamsSchema
-        .extend({ messages: notificationBatch })
-        .safeParse(params);
-      return parsed.success
-        ? { ok: true, value: parsed.data }
-        : invalidParams(formatZodError(parsed.error));
-    }
-    case "session.cancelNotification": {
-      const parsed = sessionProtocolSessionIdParamsSchema
-        .extend({ notificationId: nonEmptyStringSchema })
-        .safeParse(params);
-      return parsed.success
-        ? { ok: true, value: parsed.data }
-        : invalidParams(formatZodError(parsed.error));
-    }
-    case "session.processPendingNotifications": {
-      const parsed = sessionProtocolSessionIdParamsSchema.extend({}).safeParse(params);
-      return parsed.success
-        ? { ok: true, value: parsed.data }
-        : invalidParams(formatZodError(parsed.error));
-    }
-    case "session.automations": {
-      const parsed = sessionProtocolSessionIdParamsSchema
-        .extend({ command: automationCommand })
-        .safeParse(params);
-      return parsed.success
-        ? { ok: true, value: parsed.data }
-        : invalidParams(formatZodError(parsed.error));
-    }
-    case "session.listAutomationRuns": {
-      const parsed = sessionProtocolSessionIdParamsSchema
-        .extend({ instanceId: automationId.optional() })
-        .safeParse(params);
-      return parsed.success
-        ? { ok: true, value: parsed.data }
-        : invalidParams(formatZodError(parsed.error));
-    }
-    case "session.readAutomationRun": {
-      const parsed = sessionProtocolSessionIdParamsSchema
-        .extend({ runId: nonEmptyStringSchema })
-        .safeParse(params);
-      return parsed.success
-        ? { ok: true, value: parsed.data }
-        : invalidParams(formatZodError(parsed.error));
-    }
+    case "session.notify":
+      return parseParams(
+        sessionProtocolSessionIdParamsSchema.extend({ messages: notificationBatch }),
+        params,
+      );
+    case "session.cancelNotification":
+      return parseParams(
+        sessionProtocolSessionIdParamsSchema.extend({ notificationId: nonEmptyStringSchema }),
+        params,
+      );
+    case "session.automations":
+      return parseParams(
+        sessionProtocolSessionIdParamsSchema.extend({ command: automationCommand }),
+        params,
+      );
+    case "session.listAutomationRuns":
+      return parseParams(
+        sessionProtocolSessionIdParamsSchema.extend({ instanceId: automationId.optional() }),
+        params,
+      );
+    case "session.readAutomationRun":
+      return parseParams(
+        sessionProtocolSessionIdParamsSchema.extend({ runId: nonEmptyStringSchema }),
+        params,
+      );
     case "session.compact":
       return validateSessionIdParams("session.compact", params);
     case "session.interruptSubagent":
@@ -4124,6 +4096,7 @@ function validateSessionIdParams<
     | "session.interrupt"
     | "session.snapshot"
     | "session.reload"
+    | "session.processPendingNotifications"
     | "session.compact",
 >(
   method: T,
@@ -4551,6 +4524,16 @@ function validateNoParams(
   }
 
   return { ok: true, value: {} };
+}
+
+function parseParams<T>(
+  schema: z.ZodType<T>,
+  params: unknown,
+): SessionProtocolParamsValidationResult<T> {
+  const parsed = schema.safeParse(params);
+  return parsed.success
+    ? { ok: true, value: parsed.data }
+    : invalidParams(formatZodError(parsed.error));
 }
 
 function validateResult<T extends SessionProtocolResultByMethod[SessionProtocolMethod]>(

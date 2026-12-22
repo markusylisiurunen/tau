@@ -13,6 +13,7 @@ import { TauSessionProtocolResponseError } from "../../transport/errors.js";
 import { formatAutoCompactThreshold, parseAutoCompactThreshold } from "../commands/auto_compact.js";
 import {
   type AutomationAction,
+  activeAutomations,
   automationActions,
   automationChoices,
   automationSummary,
@@ -58,7 +59,9 @@ function automationPanel(
   const keyboard: TelegramInlineKeyboardButton[][] = [];
   const labels = { enable: "enable", disable: "disable", run: "run once" };
   const size = 12;
-  const choices = automationChoices(items, action ?? "disable");
+  const choices = action
+    ? automationChoices(items, action).map((item) => item.id)
+    : activeAutomations(items).map(automationSummary);
   const start = Math.min(page, Math.max(0, Math.ceil(choices.length / size) - 1)) * size;
   const visible = choices.slice(start, start + size);
   let text: string;
@@ -66,10 +69,10 @@ function automationPanel(
     text = choices.length
       ? `choose an automation to ${labels[action]}.`
       : `no automations to ${labels[action]}.`;
-    for (const item of visible) keyboard.push([button(item.id, { action, id: item.id })]);
+    for (const id of visible) keyboard.push([button(id, { action, id })]);
   } else {
     text = choices.length
-      ? ["active automations", ...visible.map(automationSummary)].join("\n")
+      ? ["active automations", ...visible].join("\n")
       : "no active automations.";
     const invalid = items.filter((item) => "diagnostic" in item);
     if (invalid.length)

@@ -6,7 +6,7 @@ import {
 import { type AgentRunOptions, AgentRuntime, createAgentSpec } from "../agent/agent_runtime.js";
 import { workerCapabilities } from "../agent/capabilities.js";
 import type { AgentEvent } from "../agent/events.js";
-import { NotificationInbox } from "../agent/notification_inbox.js";
+import { createMemoryInboxStore, NotificationInbox } from "../agent/notification_inbox.js";
 import { NativeHistoryAdapter } from "../history/agent_history_recorder.js";
 import type { HistoryRecordSink } from "../history/recorder.js";
 import { personaFromConfig } from "../runtime/agent_config.js";
@@ -94,7 +94,7 @@ export class NativeSubagentRuntime implements SubagentRuntime {
             history: options.history,
             transcript: () => options.store.transcript(options.id),
             mcp: options.mcp,
-            notifications: new NotificationInbox(),
+            notifications: new NotificationInbox(createMemoryInboxStore()),
             capabilities,
             ...(agents ? { agents } : {}),
           }),

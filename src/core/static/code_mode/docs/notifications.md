@@ -39,7 +39,7 @@ Only the main agent receives notifications, and only when the session has them o
 
 For one notification when a job succeeds or fails, set `background: true` and `notifyOnCompletion: true` on `code`. Read the result with `read_code_job` using the job ID in the title. Stopping the job sends no completion notification.
 
-Call `await notify({ title, body })` from foreground code, a background job or an automation. Send an array for a single wake-up. Titles appear in the transcript and Telegram. Put full prompts and sensitive details in the body. Ordinary programs may send 128 notifications per run. Automations have no lifetime cap.
+Call `await notify({ title, body })` from foreground code, a background job or an automation. Send an array for a single wake-up. Titles appear in the transcript and Telegram. Put full prompts and sensitive details in the body.
 
 Each title appears once and is shortened to about 128 tokens. Each body can use 192 KiB (about 32,768 tokens). The inbox holds up to 256 notifications or 8 MiB. Older delivered entries can be evicted even if unread. If the batch would displace pending entries, the entire send fails.
 

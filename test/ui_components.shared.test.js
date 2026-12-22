@@ -285,6 +285,7 @@ test("the editor pane keeps automation rows aligned between workers and the edit
   const workerLines = workers.render(70).length + 1;
   const nextRun = new Date().setHours(14, 32, 10, 0);
   const interval = {
+    startedBy: "user",
     enabled: true,
     running: false,
     execution: { type: "interval", every: "1m" },
@@ -299,8 +300,13 @@ test("the editor pane keeps automation rows aligned between workers and the edit
       execution: { type: "cron", expression: "0 9 * * 1-5" },
       nextRun: new Date(2030, 0, 15, 9).getTime(),
     },
-    { id: "watch", enabled: true, running: true, execution: { type: "continuous" } },
-    { ...interval, id: "inactive", enabled: false },
+    {
+      id: "watch",
+      startedBy: "user",
+      enabled: true,
+      running: true,
+      execution: { type: "continuous" },
+    },
   ];
   pane.setAutomations(items);
   const [idle, failed, running] = pane.render(72).slice(workerLines + 1);

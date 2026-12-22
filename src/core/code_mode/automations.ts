@@ -5,18 +5,11 @@ import { definePackage, method } from "./package.js";
 
 export function createAutomationsPackage(registry: Automations, run?: AutomationRun) {
   const by = run ? "automation" : "agent";
-  const instance = (action: "run" | "disable" | "inspect") =>
-    method(
-      z.tuple([automationId]),
-      async ([id], { signal }) => (await registry.command({ action, id }, by, signal))[0],
-    );
   return definePackage(
     "automations",
     "List, enable, run, inspect or disable session automations.",
     {
-      list: method(z.tuple([]), (_, { signal }) =>
-        registry.command({ action: "list" }, by, signal),
-      ),
+      list: method(z.tuple([]), (_, { signal }) => registry.list(signal)),
       listRuns: method(
         z.tuple([z.strictObject({ automation: automationId.optional() }).optional()]),
         ([options]) => registry.runs.list(options?.automation),
@@ -33,12 +26,12 @@ export function createAutomationsPackage(registry: Automations, run?: Automation
           const activation = activationSchema.parse(
             typeof source === "string" ? { ...options, name: source } : source,
           );
-          return (await registry.command({ action: "enable", options: activation }, by, signal))[0];
+          return registry.enable(activation, by, signal);
         },
       ),
-      run: instance("run"),
-      disable: instance("disable"),
-      inspect: instance("inspect"),
+      run: method(z.tuple([automationId]), ([id], { signal }) => registry.run(id, by, signal)),
+      disable: method(z.tuple([automationId]), ([id]) => registry.disable(id, by)),
+      inspect: method(z.tuple([automationId]), ([id]) => registry.inspect(id)),
       context: method(z.tuple([]), () => {
         if (!run) throw new Error("Not running as an automation");
         return run.context();

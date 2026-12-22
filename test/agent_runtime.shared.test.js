@@ -1,7 +1,10 @@
 import { fauxToolCall } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import { AgentRuntime, createAgentSpec } from "../dist/core/agent/agent_runtime.js";
-import { NotificationInbox } from "../dist/core/agent/notification_inbox.js";
+import {
+  createMemoryInboxStore,
+  NotificationInbox,
+} from "../dist/core/agent/notification_inbox.js";
 import { personas } from "../dist/core/personas.js";
 import { COMPACTION_CONTINUATION_GUIDANCE } from "../dist/core/session/compaction.js";
 import { buildToolRunPresentation } from "../dist/core/tools/presentation.js";
@@ -94,7 +97,13 @@ function createRuntime(options = {}) {
   const persona = options.persona ?? createPersona();
   const tools = new ToolRegistry(options.tools ?? []);
   const events = [];
-  const eventSink = options.eventSink ?? (async (event) => events.push(event));
+  const eventSink =
+    options.eventSink ??
+    (async (event) => {
+      if (event.type === "notification_message")
+        await options.inboxStore.commit({ type: "deliver", ids: event.notificationIds });
+      events.push(event);
+    });
   const spec = createAgentSpec({
     autoCompactThresholdTokens: null,
     model: {
@@ -113,7 +122,6 @@ function createRuntime(options = {}) {
     streamOptions: { reasoning: persona.settings.reasoning },
   });
   if (options.retryPolicy) spec.retryPolicy = options.retryPolicy;
-  if (options.maxModelSubturns) spec.maxModelSubturns = options.maxModelSubturns;
   const runtime = new AgentRuntime({
     notifications: options.notifications,
     bindTools: options.bindTools,
@@ -151,10 +159,11 @@ function pendingInput(text) {
 
 describe("AgentRuntime", () => {
   it("coalesces dynamic notifications with steering without reading them or redirecting the task", async () => {
-    const notifications = new NotificationInbox();
+    const inboxStore = createMemoryInboxStore();
+    const notifications = new NotificationInbox(inboxStore);
     const gate = deferred();
     const started = deferred();
-    const { runtime, events, persona } = createRuntime({ notifications });
+    const { runtime, events, persona } = createRuntime({ notifications, inboxStore });
     const stream = setStreams(runtime, [
       {
         async *[Symbol.asyncIterator]() {
@@ -197,51 +206,34 @@ describe("AgentRuntime", () => {
     runtime.dispose();
   });
 
-  it.each(["stop", "limit"])(
-    "keeps notification continuations in the current turn (%s)",
-    async (ending) => {
-      const notifications = new NotificationInbox();
-      const tool = createTool("notify", async () => {
-        notifications.add("child finished");
-        return { content: [{ type: "text", text: "done" }], outcome: "succeeded" };
-      });
-      const { runtime, events, persona } = createRuntime({
-        notifications,
-        tools: [tool],
-        maxModelSubturns: 2,
-        retryPolicy: { maxRetries: 0 },
-      });
-      const toolMessage = createAssistant(
-        persona,
-        [fauxToolCall("notify", {}, { id: "notify-call" })],
-        { stopReason: "toolUse" },
-      );
-      const stream = setStreams(runtime, [
-        createToolStream(toolMessage),
-        ending === "limit"
-          ? createToolStream({
-              ...toolMessage,
-              content: [fauxToolCall("notify", {}, { id: "notify-again" })],
-            })
-          : createStream([], createAssistant(persona, "continued", { stopReason: ending })),
-      ]);
-      const result = await runtime.submit("task");
-      expect(stream).toHaveBeenCalledTimes(2);
-      expect(events.filter((event) => event.type === "run_finished")).toHaveLength(1);
-      expect(result.finalMessage.stopReason).toBe(ending === "limit" ? "toolUse" : ending);
-      if (ending === "limit") {
-        expect(result.limitReached.reason).toBe("model-subturn-limit");
-        expect(events.findLast((event) => event.type === "run_finished")).toMatchObject({
-          outcome: "failed",
-          failure: { reason: "model-subturn-limit" },
-        });
-        expect(notifications.hasUndelivered()).toBe(true);
-      } else {
-        expect(result.limitReached).toBeUndefined();
-      }
-      runtime.dispose();
-    },
-  );
+  it("keeps notification continuations in the current turn", async () => {
+    const inboxStore = createMemoryInboxStore();
+    const notifications = new NotificationInbox(inboxStore);
+    const tool = createTool("notify", async () => {
+      notifications.add("child finished");
+      return { content: [{ type: "text", text: "done" }], outcome: "succeeded" };
+    });
+    const { runtime, events, persona } = createRuntime({
+      notifications,
+      inboxStore,
+      tools: [tool],
+    });
+    const toolMessage = createAssistant(
+      persona,
+      [fauxToolCall("notify", {}, { id: "notify-call" })],
+      { stopReason: "toolUse" },
+    );
+    const stream = setStreams(runtime, [
+      createToolStream(toolMessage),
+      createStream([], createAssistant(persona, "continued")),
+    ]);
+    const result = await runtime.submit("task");
+    expect(stream).toHaveBeenCalledTimes(2);
+    expect(events.filter((event) => event.type === "run_finished")).toHaveLength(1);
+    expect(result.finalMessage.stopReason).toBe("stop");
+    expect(notifications.hasUndelivered()).toBe(false);
+    runtime.dispose();
+  });
 
   it("applies live reasoning and compaction settings before the next model call", async () => {
     const gate = deferred();
@@ -979,7 +971,7 @@ describe("AgentRuntime", () => {
   });
 
   it("budgets for incoming text and takes all input after compaction", async () => {
-    const { runtime, persona, events } = createRuntime({ maxModelSubturns: 1 });
+    const { runtime, persona, events } = createRuntime();
     const gate = deferred();
     const started = deferred();
     const stream = setStreams(runtime, [

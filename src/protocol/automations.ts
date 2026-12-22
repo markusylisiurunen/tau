@@ -1,20 +1,30 @@
 import { z } from "zod";
 
+export const MAX_AUTOMATION_DIAGNOSTIC_LENGTH = 4096;
+const description = z.string().max(4096).optional();
+const initiator = z.enum(["user", "agent", "automation"]);
+export type Initiator = z.infer<typeof initiator>;
 const id = z.string().regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}$/);
 
 export { id as automationId };
 export const executionSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("continuous") }),
-  z.strictObject({ type: z.literal("once"), at: z.iso.datetime({ offset: true }) }),
-  z.strictObject({ type: z.literal("interval"), every: z.string().regex(/^[1-9]\d*(s|m|h|d)$/) }),
+  z.strictObject({ type: z.literal("once"), at: z.iso.datetime({ offset: true }).max(64) }),
+  z.strictObject({
+    type: z.literal("interval"),
+    every: z
+      .string()
+      .max(32)
+      .regex(/^[1-9]\d*(s|m|h|d)$/),
+  }),
   z.strictObject({
     type: z.literal("cron"),
-    expression: z.string().min(1),
-    timezone: z.string().optional(),
+    expression: z.string().min(1).max(512),
+    timezone: z.string().max(128).optional(),
   }),
 ]);
 export const manifestSchema = z.strictObject({
-  description: z.string().optional(),
+  description,
   execution: executionSchema,
 });
 const options = { id, input: z.json().optional(), execution: executionSchema };
@@ -38,26 +48,27 @@ export const automationCommand = z.union([
 export type AutomationCommand = z.infer<typeof automationCommand>;
 export const automationInstance = z.strictObject({
   id,
-  name: z.string(),
-  description: z.string().optional(),
+  name: id,
+  description,
   execution: executionSchema,
   enabled: z.boolean(),
   running: z.boolean(),
-  startedBy: z.enum(["user", "agent", "automation"]).optional(),
+  startedBy: initiator,
   nextRun: z.number().optional(),
   lastRun: z.number().optional(),
-  error: z.string().optional(),
-  runId: z.string().optional(),
+  error: z.string().max(MAX_AUTOMATION_DIAGNOSTIC_LENGTH).optional(),
+  runId: z.string().max(128).optional(),
 });
 export type AutomationInstance = z.infer<typeof automationInstance>;
 export const automationStatus = z.union([
   automationInstance,
+  manifestSchema.extend({ id, name: id, enabled: z.literal(false), running: z.literal(false) }),
   z.strictObject({
     id,
     name: id,
     enabled: z.literal(false),
     running: z.literal(false),
-    diagnostic: z.string(),
+    diagnostic: z.string().max(MAX_AUTOMATION_DIAGNOSTIC_LENGTH),
   }),
 ]);
 export type AutomationStatus = z.infer<typeof automationStatus>;

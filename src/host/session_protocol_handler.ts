@@ -177,70 +177,34 @@ export class SessionProtocolHandler {
           await this.handleReload(request);
           return;
         case "session.notify":
-          await this.withSession(request, async ({ session }) => {
-            this.sendMessage(
-              createSessionProtocolSuccessResponse(
-                request.id,
-                "session.notify",
-                await session.notify(request.params.messages),
-              ),
-            );
-          });
+          await this.respondWithSession(request, (session) =>
+            session.notify(request.params.messages),
+          );
           return;
         case "session.cancelNotification":
-          await this.withSession(request, async ({ session }) => {
-            this.sendMessage(
-              createSessionProtocolSuccessResponse(
-                request.id,
-                "session.cancelNotification",
-                await session.cancelNotification(request.params.notificationId),
-              ),
-            );
-          });
+          await this.respondWithSession(request, (session) =>
+            session.cancelNotification(request.params.notificationId),
+          );
           return;
         case "session.processPendingNotifications":
-          await this.withSession(request, async ({ session }) => {
-            this.sendMessage(
-              createSessionProtocolSuccessResponse(
-                request.id,
-                "session.processPendingNotifications",
-                await session.processPendingNotifications(),
-              ),
-            );
-          });
+          await this.respondWithSession(request, (session) =>
+            session.processPendingNotifications(),
+          );
           return;
         case "session.automations":
-          await this.withSession(request, async ({ session }) => {
-            this.sendMessage(
-              createSessionProtocolSuccessResponse(
-                request.id,
-                "session.automations",
-                await session.automations(request.params.command),
-              ),
-            );
-          });
+          await this.respondWithSession(request, (session) =>
+            session.automations(request.params.command),
+          );
           return;
         case "session.listAutomationRuns":
-          await this.withSession(request, async ({ session }) => {
-            this.sendMessage(
-              createSessionProtocolSuccessResponse(
-                request.id,
-                "session.listAutomationRuns",
-                await session.listAutomationRuns(request.params.instanceId),
-              ),
-            );
-          });
+          await this.respondWithSession(request, (session) =>
+            session.listAutomationRuns(request.params.instanceId),
+          );
           return;
         case "session.readAutomationRun":
-          await this.withSession(request, async ({ session }) => {
-            this.sendMessage(
-              createSessionProtocolSuccessResponse(
-                request.id,
-                "session.readAutomationRun",
-                await session.readAutomationRun(request.params.runId),
-              ),
-            );
-          });
+          await this.respondWithSession(request, (session) =>
+            session.readAutomationRun(request.params.runId),
+          );
           return;
         case "session.compact":
           await this.handleCompact(request);
@@ -868,6 +832,17 @@ export class SessionProtocolHandler {
     this.sendMessage(
       createSessionProtocolSuccessResponse(request.id, "session.ephemeral.close", result),
     );
+  }
+
+  private respondWithSession<M extends keyof SessionProtocolResultByMethod>(
+    request: { id: SessionProtocolRequestId; method: M; params: { sessionId: string } },
+    run: (session: TauHostedSession) => Promise<SessionProtocolResultByMethod[M]>,
+  ) {
+    return this.withSession(request, async ({ session }) => {
+      this.sendMessage(
+        createSessionProtocolSuccessResponse(request.id, request.method, await run(session)),
+      );
+    });
   }
 
   private async withSession(

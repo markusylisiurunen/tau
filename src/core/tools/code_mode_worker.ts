@@ -3,7 +3,6 @@ import { StringDecoder } from "node:string_decoder";
 import { Worker } from "node:worker_threads";
 import { MAX_COMMAND_CAPTURE_BYTES } from "./execution_backend.js";
 
-export const CODE_MODE_MAX_BRIDGE_REQUESTS = 8192;
 export const CODE_MODE_MAX_CONCURRENT_BRIDGE_REQUESTS = 32;
 export const CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES = 64 * 1024 * 1024;
 
@@ -18,7 +17,6 @@ export type CodeModeBridgeRequest = {
 type CodeModeWorkerRequest = { type: "request" } & CodeModeBridgeRequest;
 
 type CodeModeWorkerOptions = {
-  automation?: boolean;
   sandboxRunnerUrl: URL;
   workerData: Record<string, unknown>;
   signal: AbortSignal;
@@ -63,13 +61,11 @@ function isWorkerRequest(value: unknown): value is CodeModeWorkerRequest {
 export function executeCodeModeWorker(
   options: CodeModeWorkerOptions,
 ): Promise<{ exitCode: number | null; truncated: boolean }> {
-  const limit = options.automation ? Number.MAX_SAFE_INTEGER : CODE_MODE_MAX_BRIDGE_REQUESTS;
   return new Promise((resolve, reject) => {
     const worker = new Worker(options.sandboxRunnerUrl, {
       workerData: {
         ...options.workerData,
         maxCaptureBytes: MAX_COMMAND_CAPTURE_BYTES,
-        maxBridgeRequests: limit,
         maxConcurrentBridgeRequests: CODE_MODE_MAX_CONCURRENT_BRIDGE_REQUESTS,
         maxBridgePayloadBytes: CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES,
       },
@@ -92,7 +88,6 @@ export function executeCodeModeWorker(
     let truncated = false;
     let settled = false;
     let terminating = false;
-    let bridgeRequestCount = 0;
     let workerError: Error | undefined;
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
@@ -180,11 +175,6 @@ export function executeCodeModeWorker(
             `code-mode sandbox exceeded ${CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES} bridge payload bytes; use attachment paths instead of inline media`,
           ),
         );
-        return;
-      }
-      bridgeRequestCount += 1;
-      if (bridgeRequestCount > limit) {
-        failWorker(new Error(`code-mode sandbox exceeded ${limit} bridge requests`));
         return;
       }
       if (inFlightRequests.size >= CODE_MODE_MAX_CONCURRENT_BRIDGE_REQUESTS) {

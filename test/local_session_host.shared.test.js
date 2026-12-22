@@ -610,13 +610,9 @@ describe("LocalSessionHost", () => {
     }
   });
 
-  it("wakes again for a notification arriving on the last automatic subturn", async () => {
+  it("handles a second notification arriving during an automatic turn", async () => {
     const host = createHost(new MemorySessionStore());
     const session = await host.createSession(localCreateInput);
-    const updateSpec = session.runtime.agent.updateSpec.bind(session.runtime.agent);
-    vi.spyOn(session.runtime.agent, "updateSpec").mockImplementation((spec) =>
-      updateSpec({ ...spec, maxModelSubturns: 1 }),
-    );
     let calls = 0;
     session.runtime.agent.spec.model.stream = () => ({
       async *[Symbol.asyncIterator]() {},
@@ -1766,8 +1762,8 @@ describe("LocalSessionHost", () => {
       const runTurn = vi.spyOn(session.runtime, "runTurn").mockImplementation(async () => {
         await gate.promise;
         return status === "failed"
-          ? { limitReached: { message: "limit" } }
-          : { blocked: { message: "summary" } };
+          ? { aborted: false, finalMessage: fauxAssistantMessage("", { stopReason: "error" }) }
+          : { aborted: false, blocked: { reason: "auto-compaction-failed", message: "summary" } };
       });
       const first = await session.send({ mode: "queue", text: "queue" });
       const second = await session.send({ mode: "steer", text: "steer" });
@@ -5667,6 +5663,45 @@ it("reports failed runs to SDK observers even with notifications off", async () 
   }
 });
 
+it.each([true, false])(
+  "publishes a stopped automation when its notice write fails (attached: %s)",
+  async (attached) => {
+    const store = new MemorySessionStore();
+    const host = createHost(store);
+    const session = await host.createSession({ ...localCreateInput, notifications: false });
+    const client = await createTauSdkClientFromTransport(
+      new InProcessSessionProtocolTransport({ host }),
+    );
+    try {
+      const observed = attached ? await client.sessions.observe(session.sessionId) : undefined;
+      const feedback = [];
+      session.onEphemeral(({ event }) => feedback.push(event));
+      vi.spyOn(store, "commitSessionBatch").mockRejectedValueOnce(new Error("disk full"));
+      await session.automations({
+        action: "enable",
+        options: {
+          id: "failing",
+          execution: { type: "continuous" },
+          code: 'throw Error("failed");',
+        },
+      });
+      host.releaseSession(session);
+      await vi.waitFor(() =>
+        expect(feedback).toMatchObject([{ type: "feedback.notice", tone: "error" }]),
+      );
+      if (observed) {
+        await vi.waitFor(() => expect(observed.state.automations).toEqual([]));
+        expect(host.loadStatus(session.sessionId).holds.automations).toBe(0);
+        await observed.unobserve();
+      }
+      await vi.waitFor(() => expect(session.isDisposed).toBe(true));
+    } finally {
+      await client.close();
+      await host.shutdown();
+    }
+  },
+);
+
 it("commits SDK reminder cancellation once and releases a disconnected session", async () => {
   const store = new MemorySessionStore();
   const host = createHost(store);
@@ -5839,6 +5874,17 @@ it("runs discovered programs against the session filesystem, reuses state and ke
     await expect(observed.automations({ action: "enable", id: "broken" })).rejects.toThrow(
       /broken/,
     );
+    for (const manifest of [
+      JSON.stringify({ description: "x".repeat(4097), execution: { type: "continuous" } }),
+      JSON.stringify({ execution: { type: "continuous" } }).padEnd(65537),
+    ]) {
+      writeFileSync(join(dir, "../broken/automation.json"), manifest);
+      const definitions = await observed.automations({ action: "list" });
+      expect(definitions.find((item) => item.id === "broken").diagnostic).toEqual(
+        expect.any(String),
+      );
+      await expect(observed.automations({ action: "enable", id: "broken" })).rejects.toThrow();
+    }
     const execution = { type: "cron", expression: "0 9 * * *", timezone: "Europe/Helsinky" };
     writeFileSync(join(dir, "../broken/automation.json"), JSON.stringify({ execution }));
     const listing = await observed.automations({ action: "list" });

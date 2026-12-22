@@ -195,4 +195,6 @@ Errors extend `TauSessionClientError`. `TauSessionProtocolResponseError` means t
 
 Use `session.interrupt()` for the main agent or manual compaction, `interruptSubagent(id)` for a worker, and an `AbortSignal` for `session.exec`. Always call `client.close()` in `finally`. It rejects open requests and waits for running client tool handlers.
 
+Use `await client.sessions.loadStatus(id)` to see what keeps a session loaded without attaching to it. When `collect(id)` returns `disposed: false`, its `status` gives the same breakdown.
+
 Before deleting a session's workspace, use `client.sessions.setRetention` and `client.sessions.collect` to [confirm the session is unloaded](session-protocol.md#keeping-a-session-loaded).

@@ -130,7 +130,8 @@ export type TauSessionHost = {
   releaseSession(session: TauHostedSession): void;
   listSessions(): Promise<SessionProtocolSessionSummary[]>;
   setRetention(sessionId: string, durationMs: number | null): { retainedUntil: number | null };
-  collectSession(sessionId: string): Promise<{ disposed: boolean }>;
+  loadStatus(sessionId: string): SessionProtocolResultByMethod["session.loadStatus"];
+  collectSession(sessionId: string): Promise<SessionProtocolResultByMethod["session.collect"]>;
   registerClientTools?(options: {
     tools: SessionProtocolClientToolDefinition[];
     sendCall: (message: SessionProtocolClientToolCallMessage) => void;

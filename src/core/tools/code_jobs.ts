@@ -142,12 +142,16 @@ export class CodeJobRegistry {
     );
   }
 
+  get runningCount(): number {
+    return [...this.jobs.values()].filter((job) => job.status === "running").length;
+  }
+
+  get pendingOutput(): boolean {
+    return !!this.trimming || this.pendingLogs.size > 0;
+  }
+
   get hasRunning(): boolean {
-    return (
-      !!this.trimming ||
-      this.pendingLogs.size > 0 ||
-      [...this.jobs.values()].some((job) => job.status === "running")
-    );
+    return this.pendingOutput || this.runningCount > 0;
   }
 
   async waitForIdle(): Promise<void> {

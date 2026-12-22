@@ -22,6 +22,7 @@ import type {
   SessionProtocolInitializeParams,
   SessionProtocolInterruptResult,
   SessionProtocolInterruptSubagentResult,
+  SessionProtocolLoadStatus,
   SessionProtocolMethod,
   SessionProtocolPendingUserMessagesState,
   SessionProtocolPersonaOverrides,
@@ -54,6 +55,8 @@ export type TauSdkSubagentActivitiesState = SessionProtocolSubagentActivitiesSta
 export type TauSdkReadyMessage = SessionProtocolReadyMessage;
 export type TauSdkCreateSessionInput = SessionProtocolCreateParams;
 export type TauSdkSessionSummary = SessionProtocolSessionSummary;
+export type TauSdkSessionLoadStatus = SessionProtocolLoadStatus;
+export type TauSdkSessionCollectResult = SessionProtocolResultByMethod["session.collect"];
 export type TauSdkSessionCancelPendingMessagesResult = SessionProtocolCancelPendingMessagesResult;
 export type TauSdkSessionIdleReason = SessionProtocolIdleReason;
 export type TauSdkSessionSendResult = SessionProtocolSendResult;
@@ -245,7 +248,8 @@ export type TauSdkSessionClient = {
     sessionId: string,
     durationMs: number | null,
   ): Promise<{ retainedUntil: number | null }>;
-  collect(sessionId: string): Promise<{ disposed: boolean }>;
+  loadStatus(sessionId: string): Promise<TauSdkSessionLoadStatus>;
+  collect(sessionId: string): Promise<TauSdkSessionCollectResult>;
   observe(sessionId: string): Promise<TauSdkSession>;
 };
 

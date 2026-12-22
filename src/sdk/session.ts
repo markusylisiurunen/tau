@@ -359,6 +359,10 @@ class TauSdkSessionClientImpl implements TauSdkSessionClient {
     return this.client.transport.request("session.setRetention", { sessionId, durationMs });
   }
 
+  loadStatus(sessionId: string) {
+    return this.client.transport.request("session.loadStatus", { sessionId });
+  }
+
   collect(sessionId: string) {
     return this.client.transport.request("session.collect", { sessionId });
   }

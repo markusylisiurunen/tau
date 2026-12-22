@@ -138,6 +138,8 @@ A client that advertised a tool receives `session.clientTool.call`. Answer with 
 
 A client observing a session, active retention, running work, enabled automations and future reminders each keep a session loaded. `session.setRetention` keeps an unattached session and its idle subagents available for a period. Retention exists only in memory and ends when the host shuts down.
 
+`session.loadStatus` checks the host without opening or observing the session. For `state: "loaded"`, `holds` reports client count, retention deadline, active automations and future reminders. `work` reports the main agent, subagents, background jobs, pending job output and other operations.
+
 Before deleting files that a session uses:
 
 1. Clear retention with `durationMs: null`, and unobserve.
@@ -156,7 +158,8 @@ Every request has `params`, even if empty. All `session.*` methods take `session
 | `session.observe` | Start updates and return starting states. |
 | `session.unobserve` | Stop updates without touching the session. |
 | `session.setRetention` | Set or clear the retention period. |
-| `session.collect` | Unload the session if nothing holds it, and report `disposed`. |
+| `session.loadStatus` | Check why the session is loaded. |
+| `session.collect` | Return `{ disposed: true }` once unloaded, or `{ disposed: false, status }` with the current load status. |
 | `session.send` | Save `text` with a `mode` and optional `clientKey`. |
 | `session.cancelPendingMessages` | Cancel and return pending steering and queued messages. |
 | `session.retry` | Continue from the current conversation while idle. |

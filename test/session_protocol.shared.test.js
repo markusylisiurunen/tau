@@ -96,7 +96,16 @@ describe("session_protocol", () => {
     ).toBe(true);
     expect(validateSessionProtocolParams("session.collect", { sessionId: "s" }).ok).toBe(true);
     expect(validateSessionProtocolParams("session.collect", { sessionId: "" }).ok).toBe(false);
+    expect(validateSessionProtocolParams("session.loadStatus", { sessionId: "" }).ok).toBe(false);
+    expect(validateSessionProtocolResult("session.loadStatus", { state: "loaded" }).ok).toBe(false);
     expect(validateSessionProtocolResult("session.collect", { disposed: true }).ok).toBe(true);
+    expect(validateSessionProtocolResult("session.collect", { disposed: false }).ok).toBe(false);
+    expect(
+      validateSessionProtocolResult("session.collect", {
+        disposed: false,
+        status: { state: "unloaded" },
+      }).ok,
+    ).toBe(false);
     expect(validateSessionProtocolResult("session.collect", { disposed: "true" }).ok).toBe(false);
     expect(validateSessionProtocolResult("session.setRetention", { retainedUntil: null }).ok).toBe(
       true,

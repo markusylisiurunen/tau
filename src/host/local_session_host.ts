@@ -67,6 +67,7 @@ import type {
   SessionProtocolIdleReason,
   SessionProtocolInterruptResult,
   SessionProtocolInterruptSubagentResult,
+  SessionProtocolLoadStatus,
   SessionProtocolNativeAgentConfig,
   SessionProtocolPendingUserMessage,
   SessionProtocolPersonaOverrides,
@@ -165,6 +166,10 @@ export type LocalHostedSession = TauHostedSession & {
 };
 
 type SessionHandle = LocalHostedSessionHandle | ReadOnlySession;
+
+function hasActivity(values: Record<string, number | boolean | null>) {
+  return Object.values(values).some(Boolean);
+}
 
 type SessionSource =
   | { input: SessionProtocolCreateParams; snapshot?: never }
@@ -571,34 +576,57 @@ export class LocalSessionHost implements TauSessionHost {
     return { retainedUntil: until };
   }
 
-  async collectSession(sessionId: string): Promise<{ disposed: boolean }> {
+  loadStatus(sessionId: string): SessionProtocolLoadStatus {
     this.assertHostActive();
-    if (this.openingSessions.has(sessionId)) return { disposed: false };
-    const session = this.sessions.get(sessionId);
-    if (session) {
-      if (this.isHeld(session) || session.hasActiveWork) return { disposed: false };
-      this.scheduleEviction(session);
+    const live = this.liveStatus(sessionId);
+    if (live) return live;
+    if (this.sessionEvictions.has(sessionId)) return { state: "disposing" };
+    if (this.disposalFailures.has(sessionId)) return { state: "disposalFailed" };
+    return { state: "unloaded" };
+  }
+
+  async collectSession(
+    sessionId: string,
+  ): Promise<SessionProtocolResultByMethod["session.collect"]> {
+    this.assertHostActive();
+    const status = this.liveStatus(sessionId);
+    if (status) {
+      if (status.state === "opening" || hasActivity(status.holds) || hasActivity(status.work))
+        return { disposed: false, status };
+      this.scheduleEviction(this.sessions.get(sessionId)!);
     }
     while (this.sessionEvictions.has(sessionId)) await this.sessionEvictions.get(sessionId);
     if (this.disposalFailures.has(sessionId)) throw this.disposalFailures.get(sessionId);
-    return {
-      disposed: !this.sessions.has(sessionId) && !this.openingSessions.has(sessionId),
-    };
+    const remaining = this.liveStatus(sessionId);
+    return remaining ? { disposed: false, status: remaining } : { disposed: true };
   }
 
-  private isHeld(session: SessionHandle): boolean {
-    return (
-      (session instanceof LocalHostedSessionHandle &&
-        (session.runtime.automations?.active ||
-          session.runtime.notifications?.scheduled === true)) ||
-      (this.sessionReferences.get(session) ?? 0) > 0 ||
-      (this.retention.get(session)?.until ?? 0) > Date.now()
-    );
+  private liveStatus(sessionId: string) {
+    if (this.openingSessions.has(sessionId)) return { state: "opening" } as const;
+    const session = this.sessions.get(sessionId);
+    if (session)
+      return { state: "loaded", holds: this.holds(session), work: session.work } as const;
+  }
+
+  private holds(session: SessionHandle) {
+    const runtime = session instanceof LocalHostedSessionHandle ? session.runtime : undefined;
+    const until = this.retention.get(session)?.until;
+    return {
+      clients: this.sessionReferences.get(session) ?? 0,
+      retainedUntil: until !== undefined && until > Date.now() ? until : null,
+      automations: runtime?.automations?.activeCount ?? 0,
+      scheduledReminders: runtime?.notifications?.scheduledCount ?? 0,
+    };
   }
 
   private scheduleEviction(session: SessionHandle): void {
     const { sessionId } = session;
-    if (this.sessionEvictions.has(sessionId) || this.isHeld(session) || this.shuttingDown) return;
+    if (
+      this.sessionEvictions.has(sessionId) ||
+      hasActivity(this.holds(session)) ||
+      this.shuttingDown
+    )
+      return;
     const eviction = this.evictReleasedSession(session);
     this.sessionEvictions.set(sessionId, eviction);
     void eviction.then(
@@ -618,8 +646,8 @@ export class LocalSessionHost implements TauSessionHost {
         await session.runtime.jobs.waitForIdle();
         await session.runtime.supervisor.waitForIdle();
         await session.waitForActiveWork();
-        if (this.shuttingDown || session.isDisposed || this.isHeld(session)) return;
-      } while (session.hasActiveWork);
+        if (this.shuttingDown || session.isDisposed || hasActivity(this.holds(session))) return;
+      } while (hasActivity(session.work));
     }
 
     this.removeSession(session);
@@ -902,24 +930,23 @@ class LocalHostedSessionHandle implements LocalHostedSession {
         });
       }
       await this.enqueueMutation(() => this.commitEvents(events));
-      if (!this.disposing && !automations.active) release(this);
+      if (!this.disposing) release(this);
     });
     this.unsubscribeNotifications =
       runtime.notifications?.subscribe(() => {
         this.scheduleNotificationWake();
-        if (!runtime.notifications?.scheduled) release(this);
+        release(this);
       }) ?? (() => {});
     this.persistedRevision = committedSnapshot.revision;
   }
 
-  get hasActiveWork(): boolean {
-    return (
-      this.scheduler.running ||
-      this.activeWorkPromises.size > 0 ||
-      this.runtime.isTurnRunning ||
-      this.runtime.jobs.hasRunning ||
-      this.runtime.supervisor.getActiveCount() > 0
-    );
+  get work() {
+    return {
+      mainAgent: this.scheduler.running || this.runtime.isTurnRunning,
+      subagents: this.runtime.supervisor.getActiveCount(),
+      ...this.runtime.jobs.activity,
+      operations: this.activeWorkPromises.size,
+    };
   }
 
   private get isRunning(): boolean {

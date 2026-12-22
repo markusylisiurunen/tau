@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { AutomationCommand, AutomationStatus } from "../../protocol/automations.js";
+import { isPendingReminder } from "../../protocol/notifications.js";
 import type {
   SessionProtocolCompactResult,
   SessionProtocolCreateParams,
@@ -2023,7 +2024,7 @@ async function closeInactiveSessions(
     const snapshot = manager.getSessionSnapshot(id);
     if (
       snapshot?.automations.some((item) => item.enabled || item.running) ||
-      snapshot?.inbox.some((item) => item.at && !item.delivered && !item.read)
+      snapshot?.inbox.some(isPendingReminder)
     )
       continue;
     if (session.state === "waiting-input" || session.state === "failed") {

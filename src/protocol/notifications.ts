@@ -30,6 +30,11 @@ export const inboxEntry = notificationInput.extend({
   delivered: z.boolean(),
 });
 export type InboxEntry = z.infer<typeof inboxEntry>;
+
+export function isPendingReminder(entry: InboxEntry): entry is InboxEntry & { at: string } {
+  return entry.at !== undefined && !entry.read && !entry.delivered;
+}
+
 export const inboxChange = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("add"), entries: z.array(inboxEntry) }),
   z.strictObject({ type: z.literal("read"), id: z.string() }),

@@ -23,7 +23,7 @@ it.each(["enable", "run"])(
       controller.abort();
       manifest.resolve({ content: JSON.stringify({ execution: { type: "continuous" } }) });
       await expect(pending).rejects.toMatchObject({ name: "AbortError" });
-      expect(registry.active).toBe(false);
+      expect(registry.activeCount).toBe(0);
       expect(registry.runs.list()).toEqual([]);
     } finally {
       await registry.dispose();

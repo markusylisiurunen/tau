@@ -4064,7 +4064,10 @@ describe("LocalSessionHost", () => {
 
     const firstRecovery = host.observeSession(sessionId);
     await restoreStarted.promise;
-    expect(await host.collectSession(sessionId)).toEqual({ disposed: false });
+    expect(await host.collectSession(sessionId)).toMatchObject({
+      disposed: false,
+      status: { state: "opening" },
+    });
     const secondRecovery = host.observeSession(sessionId);
     restoreReleased.resolve();
 
@@ -4171,7 +4174,10 @@ describe("LocalSessionHost", () => {
       await expect(reader.exec({ execId: "first", command: "pwd" })).rejects.toThrow();
       const second = await host.observeSession(sessionId);
       host.releaseSession(reader);
-      expect(await host.collectSession(sessionId)).toEqual({ disposed: false });
+      expect(await host.collectSession(sessionId)).toMatchObject({
+        disposed: false,
+        status: { holds: { clients: 1 } },
+      });
       expect((await second.snapshot()).unavailable[sessionId]).toBeTruthy();
       host.releaseSession(second);
       const restored = await host.observeSession(sessionId);
@@ -4268,7 +4274,10 @@ describe("LocalSessionHost", () => {
       host.releaseSession(detached);
       await vi.waitFor(() => expect(detached.isDisposed).toBe(true));
       expect(attached.isDisposed).toBe(false);
-      expect(await host.collectSession(attached.sessionId)).toEqual({ disposed: false });
+      expect(await host.collectSession(attached.sessionId)).toMatchObject({
+        disposed: false,
+        status: { holds: { clients: 1, retainedUntil: null } },
+      });
       host.releaseSession(attached);
       expect(await host.collectSession(attached.sessionId)).toEqual({ disposed: true });
     } finally {
@@ -4329,9 +4338,11 @@ describe("LocalSessionHost", () => {
         ).catch(() => undefined);
         await started.promise;
         expect(session.interruptActiveWork()).toBe(false);
-        expect(session.hasActiveWork).toBe(true);
         host.releaseSession(session);
-        expect(await host.collectSession(session.sessionId)).toEqual({ disposed: false });
+        expect(await host.collectSession(session.sessionId)).toMatchObject({
+          disposed: false,
+          status: { work: { operations: 1 } },
+        });
         expect(session.isDisposed).toBe(false);
         finish.resolve();
         await operation;
@@ -4361,6 +4372,7 @@ describe("LocalSessionHost", () => {
     host.releaseSession(session);
     await expect(host.collectSession(session.sessionId)).rejects.toThrow();
     await expect(host.collectSession(session.sessionId)).rejects.toThrow();
+    expect(host.loadStatus(session.sessionId).state).toBe("disposalFailed");
     await expect(host.shutdown()).rejects.toThrow();
   });
 
@@ -4383,6 +4395,7 @@ describe("LocalSessionHost", () => {
       const session = await host.createSession(localCreateInput);
       host.releaseSession(session);
       await started.promise;
+      expect(host.loadStatus(session.sessionId).state).toBe("disposing");
       const reopening = host.observeSession(session.sessionId);
       await new Promise((resolve) => setImmediate(resolve));
       expect(restore).not.toHaveBeenCalled();
@@ -4607,7 +4620,10 @@ describe("LocalSessionHost", () => {
       host.setRetention(session.sessionId, 60_000);
       host.releaseSession(session);
       host.setRetention(session.sessionId, null);
-      expect(await host.collectSession(session.sessionId)).toEqual({ disposed: false });
+      expect(await host.collectSession(session.sessionId)).toMatchObject({
+        disposed: false,
+        status: { work: { subagents: 1 } },
+      });
       expect(session.isDisposed).toBe(false);
       host.setRetention(session.sessionId, 60_000);
       gate.resolve();
@@ -4809,7 +4825,10 @@ describe("LocalSessionHost", () => {
       await run(session, "first turn");
       session.interruptActiveWork();
       host.releaseSession(session);
-      expect(await host.collectSession(session.sessionId)).toEqual({ disposed: false });
+      expect(await host.collectSession(session.sessionId)).toMatchObject({
+        disposed: false,
+        status: { work: { backgroundJobs: 1 } },
+      });
       expect(session.isDisposed).toBe(false);
       const reattached = await host.observeSession(session.sessionId);
       expect(reattached).toBe(session);
@@ -4896,7 +4915,10 @@ describe("LocalSessionHost", () => {
         new AbortController().signal,
       );
       host.releaseSession(session);
-      expect(await host.collectSession(session.sessionId)).toEqual({ disposed: false });
+      expect(await host.collectSession(session.sessionId)).toMatchObject({
+        disposed: false,
+        status: { work: { backgroundJobs: 1 } },
+      });
       complete();
       await vi.waitFor(() => expect(session.isDisposed).toBe(true));
     } finally {
@@ -5660,7 +5682,7 @@ it("commits SDK reminder cancellation once and releases a disconnected session",
     vi.spyOn(store, "commitSessionBatch").mockRejectedValueOnce(new Error("disk full"));
     await expect(observed.cancelNotification(id)).rejects.toThrow();
     expect(observed.state.inbox).toHaveLength(1);
-    expect(session.runtime.notifications.scheduled).toBe(true);
+    expect(host.loadStatus(session.sessionId).holds.scheduledReminders).toBe(1);
     expect(await observed.cancelNotification(id)).toBe(true);
     expect(await observed.cancelNotification(id)).toBe(false);
     expect(observed.state.inbox).toEqual([]);
@@ -5701,6 +5723,10 @@ it.each([true, false])(
         },
       });
       expect(observed.state.automations[0].enabled).toBe(true);
+      expect(await client.sessions.loadStatus(session.sessionId)).toMatchObject({
+        state: "loaded",
+        holds: { clients: 2, automations: 1, scheduledReminders: 2 },
+      });
     } finally {
       await client.close();
       await host.shutdown();
@@ -5717,6 +5743,9 @@ it.each([true, false])(
     try {
       const restored = await second.sessions.observe(session.sessionId);
       expect(restored.state.automations).toEqual([]);
+      expect(await second.sessions.loadStatus(session.sessionId)).toMatchObject({
+        holds: { automations: 0, scheduledReminders: alreadyDue ? 0 : 2 },
+      });
       expect(mainAgent(restored.state).lifecycle).toBe("idle");
       const model = vi.fn(() => ({
         async *[Symbol.asyncIterator]() {},
@@ -5883,7 +5912,10 @@ it("keeps a disconnected session alive for a nested automation and reports each 
       timeout: 2500,
     });
     await session.waitForActiveWork();
-    expect((await host.collectSession(session.sessionId)).disposed).toBe(false);
+    expect(await host.collectSession(session.sessionId)).toMatchObject({
+      disposed: false,
+      status: { holds: { clients: 0, automations: 1, scheduledReminders: 0 } },
+    });
     expect((await session.snapshot()).automations).toMatchObject([
       {
         enabled: true,

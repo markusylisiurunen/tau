@@ -76,6 +76,7 @@ export const SESSION_PROTOCOL_METHODS = [
   "session.create",
   "session.list",
   "session.setRetention",
+  "session.loadStatus",
   "session.collect",
   "session.observe",
   "session.unobserve",
@@ -316,6 +317,7 @@ export type SessionProtocolParamsByMethod = {
   "session.create": SessionProtocolCreateParams;
   "session.list": SessionProtocolListParams;
   "session.setRetention": SessionProtocolSetRetentionParams;
+  "session.loadStatus": SessionProtocolSessionIdParams;
   "session.collect": SessionProtocolSessionIdParams;
   "session.observe": SessionProtocolSessionIdParams;
   "session.unobserve": SessionProtocolUnobserveParams;
@@ -1125,7 +1127,8 @@ export type SessionProtocolResultByMethod = {
   "session.create": SessionProtocolCreateResult;
   "session.list": SessionProtocolListResult;
   "session.setRetention": { retainedUntil: number | null };
-  "session.collect": { disposed: boolean };
+  "session.loadStatus": SessionProtocolLoadStatus;
+  "session.collect": z.infer<typeof sessionProtocolCollectResultSchema>;
   "session.observe": SessionProtocolObserveResult;
   "session.unobserve": SessionProtocolUnobserveResult;
   "session.send": SessionProtocolSendResult;
@@ -3165,7 +3168,37 @@ const sessionProtocolSetRetentionResultSchema = z
   .object({ retainedUntil: z.number().int().nonnegative().nullable() })
   .strip();
 
-const sessionProtocolCollectResultSchema = z.object({ disposed: z.boolean() }).strip();
+const count = z.number().int().nonnegative();
+const openingSession = z.object({ state: z.literal("opening") });
+const loadedSession = z.object({
+  state: z.literal("loaded"),
+  holds: z.object({
+    clients: count,
+    retainedUntil: count.nullable(),
+    automations: count,
+    scheduledReminders: count,
+  }),
+  work: z.object({
+    mainAgent: z.boolean(),
+    subagents: count,
+    backgroundJobs: count,
+    pendingJobOutput: z.boolean(),
+    operations: count,
+  }),
+});
+const sessionProtocolLoadStatusSchema = z.discriminatedUnion("state", [
+  openingSession,
+  loadedSession,
+  z.object({ state: z.literal("disposing") }),
+  z.object({ state: z.literal("disposalFailed") }),
+  z.object({ state: z.literal("unloaded") }),
+]);
+export type SessionProtocolLoadStatus = z.infer<typeof sessionProtocolLoadStatusSchema>;
+
+const sessionProtocolCollectResultSchema = z.discriminatedUnion("disposed", [
+  z.object({ disposed: z.literal(true) }),
+  z.object({ disposed: z.literal(false), status: z.union([openingSession, loadedSession]) }),
+]);
 
 const sessionProtocolSetRetentionParamsSchema = z
   .object({
@@ -3751,7 +3784,7 @@ export function validateSessionProtocolParams(
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolSetRetentionParams>;
 export function validateSessionProtocolParams(
-  method: "session.collect",
+  method: "session.loadStatus" | "session.collect",
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolSessionIdParams>;
 export function validateSessionProtocolParams(
@@ -3895,6 +3928,7 @@ export function validateSessionProtocolParams(
       return validateInitializeParams(params);
     case "session.create":
       return validateCreateParams(params);
+    case "session.loadStatus":
     case "session.collect":
       return validateSessionIdParams(method, params);
     case "session.setRetention": {
@@ -4015,6 +4049,8 @@ export function validateSessionProtocolResult(
       return validateResult(method, result, sessionProtocolCreateResultSchema);
     case "session.setRetention":
       return validateResult(method, result, sessionProtocolSetRetentionResultSchema);
+    case "session.loadStatus":
+      return validateResult(method, result, sessionProtocolLoadStatusSchema);
     case "session.collect":
       return validateResult(method, result, sessionProtocolCollectResultSchema);
     case "session.observe":
@@ -4079,6 +4115,7 @@ export function validateSessionProtocolResult(
 
 function validateSessionIdParams<
   T extends
+    | "session.loadStatus"
     | "session.collect"
     | "session.observe"
     | "session.unobserve"

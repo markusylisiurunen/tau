@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   type InboxChange,
   type InboxEntry,
+  isPendingReminder,
   type NotificationBatch,
   notificationBatch,
   updateInbox,
@@ -57,7 +58,7 @@ export class NotificationInbox {
     const now = Date.now();
     let next = Infinity;
     for (const entry of this.entries)
-      if (entry.at && !entry.read && !entry.delivered) {
+      if (isPendingReminder(entry)) {
         const at = Date.parse(entry.at);
         if (at > now) next = Math.min(next, at);
       }
@@ -71,10 +72,9 @@ export class NotificationInbox {
     for (const listener of this.listeners) listener();
   }
 
-  get scheduled() {
-    return this.entries.some(
-      (entry) => entry.at && !entry.read && !entry.delivered && !due(entry, Date.now()),
-    );
+  get scheduledCount() {
+    const now = Date.now();
+    return this.entries.filter((entry) => isPendingReminder(entry) && !due(entry, now)).length;
   }
 
   private async commit(change: InboxChange) {

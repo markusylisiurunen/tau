@@ -93,6 +93,15 @@ export class SessionProtocolHandler {
             ),
           );
           return;
+        case "session.loadStatus":
+          this.sendMessage(
+            createSessionProtocolSuccessResponse(
+              request.id,
+              request.method,
+              this.host.loadStatus(request.params.sessionId),
+            ),
+          );
+          return;
         case "session.collect":
           this.sendMessage(
             createSessionProtocolSuccessResponse(

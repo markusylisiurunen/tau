@@ -113,8 +113,8 @@ export class Automations {
     this.publish = publish;
   }
 
-  get active() {
-    return this.instances.size > 0;
+  get activeCount() {
+    return this.instances.size;
   }
 
   private async changed(failure?: StoppedFailure) {

@@ -1,6 +1,8 @@
 import { dirname } from "node:path";
+import type { AutomationCommand } from "../../protocol/automations.js";
 import type { Skill } from "../types.js";
 import { formatPathForDisplay } from "../utils/format.js";
+import { type AutomationAction, automationActions } from "./automations.js";
 
 export type Command = (
   | { type: "help" }
@@ -11,7 +13,8 @@ export type Command = (
   | { type: "exit" }
   | { type: "new" }
   | { type: "diff"; argsText: string }
-  | { type: "automations"; input: string }
+  | { type: "automations" }
+  | { type: `${AutomationAction}-automation`; id: string }
   | { type: "compact" }
   | { type: "reload" }
   | { type: "autoCompact"; input: string }
@@ -25,7 +28,8 @@ export type Command = (
 ) & { extra?: string };
 
 export type CommandId = Command["type"];
-export type CommandArgument = "none" | "persona" | "prompt" | "theme";
+export type CommandArgument =
+  "none" | "persona" | "prompt" | "theme" | `${AutomationAction}-automation`;
 
 export interface CommandInfo {
   id: CommandId;
@@ -51,7 +55,7 @@ export interface CommandDispatchContext {
   exit: () => void;
   newSession: () => Promise<void>;
   diff: (argsText: string) => Promise<void> | void;
-  automations: (input: string) => Promise<void>;
+  automations: (command: AutomationCommand) => Promise<void>;
   compact: () => Promise<void>;
   reload: () => Promise<void>;
   autoCompact: (input: string) => Promise<void>;
@@ -260,16 +264,36 @@ export function createCommandRegistry(): CommandRegistry<CommandDispatchContext>
 
   registry.register({
     id: "automations",
-    usage: "/automations [enable NAME | disable ID | run ID]",
-    description: "list and control session automations",
+    usage: "/automations",
+    description: "list session automations and their schedules",
+    autocompleteDescription: "show automation status and next runs",
     argument: "none",
     allowDuringStreaming: true,
-    parse: (raw) => {
-      const { command, extra } = splitCommandInput(raw);
-      return command === "/automations" ? { type: "automations", input: extra ?? "" } : null;
-    },
-    run: (ctx, command) => ctx.automations(command.input),
+    parse: (raw) => (raw.trim() === "/automations" ? { type: "automations" } : null),
+    run: (ctx) => ctx.automations({ action: "list" }),
   });
+
+  for (const action of automationActions) {
+    const type = `${action}-automation` as const;
+    const description =
+      action === "run" ? "run an automation once" : `${action} a session automation`;
+    registry.register({
+      id: type,
+      usage: `/${type}:<id>`,
+      description,
+      autocompleteDescription: description,
+      argument: type,
+      allowDuringStreaming: true,
+      parse: (raw) => {
+        const prefix = `/${type}:`;
+        if (!raw.startsWith(prefix)) return null;
+        const id = raw.slice(prefix.length);
+        return id && !/\s/.test(id) ? { type, id } : null;
+      },
+      run: (ctx, command) => ctx.automations({ action, id: command.id }),
+    });
+  }
+
   registry.register({
     id: "compact",
     usage: "/compact",

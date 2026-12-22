@@ -30,6 +30,7 @@ type Definition = {
   input?: Activation["input"];
 };
 type Instance = {
+  options: Activation;
   definition: Definition;
   status: AutomationStatus;
   timer?: NodeJS.Timeout;
@@ -161,7 +162,14 @@ export class Automations {
       }
       return structuredClone([...this.instances.values()].map((i) => i.status).concat(results));
     }
-    if (command.action === "enable") return [await this.enable(command.options, by, false)];
+    if (command.action === "enable") {
+      // A picker selects an instance by ID without exposing its code or input to the client.
+      const options =
+        "options" in command
+          ? command.options
+          : (this.instances.get(command.id)?.options ?? { name: command.id });
+      return [await this.enable(options, by, false)];
+    }
     const instance = this.instances.get(command.id);
     if (command.action === "run" && !instance)
       return [await this.enable({ name: command.id }, by, true)];
@@ -203,7 +211,7 @@ export class Automations {
       enabled: !manual,
       running: false,
     };
-    const instance: Instance = { status, definition, next };
+    const instance: Instance = { options, status, definition, next };
     const first =
       execution.type === "cron"
         ? next(now)

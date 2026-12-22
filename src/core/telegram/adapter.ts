@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { basename, extname } from "node:path";
 import { z } from "zod";
+import type { AutomationStatus } from "../../protocol/automations.js";
 import type {
   SessionProtocolNativeAgent,
   SessionProtocolPersonaOverrides,
@@ -10,6 +11,12 @@ import type {
 import { mainAgent } from "../../protocol/session_protocol.js";
 import { TauSessionProtocolResponseError } from "../../transport/errors.js";
 import { formatAutoCompactThreshold, parseAutoCompactThreshold } from "../commands/auto_compact.js";
+import {
+  type AutomationAction,
+  automationActions,
+  automationChoices,
+  automationSummary,
+} from "../commands/automations.js";
 import type { TelegramBotConfig, TelegramProjectConfig } from "../config/schema.js";
 import { getEffectiveAutoCompactThresholdTokens } from "../session/auto_compaction_threshold.js";
 import { formatAdaptiveNumber, formatTokenWindow } from "../utils/format.js";
@@ -32,6 +39,52 @@ import {
   type TelegramSessionRecord,
 } from "./session_manager.js";
 import { type GenerateTelegramVoiceOptions, generateTelegramVoice } from "./tts.js";
+
+type AutomationButton =
+  { page: number; action?: AutomationAction } | { action: AutomationAction; id: string };
+
+function automationPanel(
+  items: AutomationStatus[],
+  action: AutomationAction | undefined,
+  page: number,
+) {
+  const token = randomUUID();
+  const buttons: AutomationButton[] = [];
+  const button = (text: string, selection: AutomationButton) => {
+    const index = buttons.length;
+    buttons.push(selection);
+    return { text, callback_data: `automation:${token}:${index}` };
+  };
+  const keyboard: TelegramInlineKeyboardButton[][] = [];
+  const labels = { enable: "enable", disable: "disable", run: "run once" };
+  const size = 12;
+  const choices = automationChoices(items, action ?? "disable");
+  const start = Math.min(page, Math.max(0, Math.ceil(choices.length / size) - 1)) * size;
+  const visible = choices.slice(start, start + size);
+  let text: string;
+  if (action) {
+    text = choices.length
+      ? `choose an automation to ${labels[action]}.`
+      : `no automations to ${labels[action]}.`;
+    for (const item of visible) keyboard.push([button(item.id, { action, id: item.id })]);
+  } else {
+    text = choices.length
+      ? ["active automations", ...visible.map(automationSummary)].join("\n")
+      : "no active automations.";
+    keyboard.push(
+      automationActions
+        .filter((key) => automationChoices(items, key).length)
+        .map((key) => button(labels[key], { action: key, page: 0 })),
+    );
+  }
+  const navigation = [];
+  if (start > 0) navigation.push(button("previous", { action, page: start / size - 1 }));
+  if (action) navigation.push(button("back", { page: 0 }));
+  if (start + size < choices.length)
+    navigation.push(button("next", { action, page: start / size + 1 }));
+  if (navigation.length) keyboard.push(navigation);
+  return { text, replyMarkup: { inline_keyboard: keyboard }, token, buttons };
+}
 
 type TelegramChat = {
   id: number;
@@ -1253,6 +1306,10 @@ class TelegramAdapterImpl {
   private readonly commandHandlers: Map<string, TelegramCommandHandler>;
   private readonly callbackActionHandlers: Map<QuickAction, TelegramCommandHandler>;
   private readonly abortController = new AbortController();
+  private readonly automationPickers = new Map<
+    number,
+    { sessionId: string; token: string; buttons: AutomationButton[] }
+  >();
   private readonly personaPickers = new Map<
     number,
     {
@@ -1424,21 +1481,10 @@ class TelegramAdapterImpl {
       },
       {
         command: "/automations",
-        description: "list, enable or disable session automations",
-        handler: async (chatId, args) => {
+        description: "view and control session automations",
+        handler: async (chatId) => {
           const session = await this.requireActiveSession(chatId);
-          if (!session) return;
-          try {
-            await this.reply(
-              chatId,
-              await this.getSessionManagerForChat(chatId).automations(session.id, args),
-            );
-          } catch (error) {
-            await this.reply(
-              chatId,
-              `automation command failed: ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
+          if (session) await this.showAutomations(chatId, session.id, { page: 0 });
         },
       },
       {
@@ -2135,6 +2181,27 @@ class TelegramAdapterImpl {
     callbackData: string,
     messageId?: number,
   ): Promise<boolean> {
+    if (callbackData.startsWith("automation:")) {
+      const picker = this.automationPickers.get(chatId);
+      const match = /^automation:([^:]+):(\d+)$/.exec(callbackData);
+      const button =
+        match && picker?.token === match[1] ? picker?.buttons[Number(match[2])] : undefined;
+      if (
+        !picker ||
+        !button ||
+        messageId === undefined ||
+        this.getActiveSession(chatId)?.id !== picker.sessionId
+      ) {
+        await this.reply(
+          chatId,
+          "this automation picker has expired. use /automations to open a new one.",
+        );
+        return true;
+      }
+      this.automationPickers.delete(chatId);
+      await this.showAutomations(chatId, picker.sessionId, button, messageId);
+      return true;
+    }
     if (callbackData.startsWith("persona:")) {
       await this.handlePersonaCallback(chatId, callbackData, messageId);
       return true;
@@ -2257,6 +2324,42 @@ class TelegramAdapterImpl {
             },
           },
     );
+  }
+
+  private async showAutomations(
+    chatId: number,
+    sessionId: string,
+    selection: AutomationButton,
+    messageId?: number,
+  ) {
+    const manager = this.getSessionManagerForChat(chatId);
+    try {
+      if ("id" in selection) {
+        await manager.automations(sessionId, selection);
+        const verb = { enable: "enabled", disable: "disabled", run: "started" }[selection.action];
+        await this.sendSelectionResult(chatId, `${verb} ${selection.id}.`, messageId);
+        return;
+      }
+      const items = await manager.automations(sessionId, { action: "list" });
+      if (this.getActiveSession(chatId)?.id !== sessionId) return;
+      if (!items.length) {
+        await this.sendSelectionResult(chatId, "no automations available.", messageId);
+        return;
+      }
+      const { text, replyMarkup, token, buttons } = automationPanel(
+        items,
+        selection.action,
+        selection.page,
+      );
+      this.automationPickers.set(chatId, { sessionId, token, buttons });
+      if (messageId === undefined) await this.reply(chatId, text, { replyMarkup });
+      else
+        await this.sendWithRetry((signal) =>
+          this.api.editMessage(chatId, messageId, text, { replyMarkup, signal }),
+        );
+    } catch (error) {
+      await this.reply(chatId, this.formatManagerError(error));
+    }
   }
 
   private async handlePersona(chatId: number, args: string[]): Promise<void> {

@@ -5,7 +5,11 @@ import {
   formatAutoCompactThreshold,
   parseAutoCompactThreshold,
 } from "../core/commands/auto_compact.js";
-import { automationCommand } from "../core/commands/automations.js";
+import {
+  type AutomationAction,
+  automationChoices,
+  automationSummary,
+} from "../core/commands/automations.js";
 import {
   type CommandDispatchContext,
   type CommandRegistry,
@@ -240,12 +244,16 @@ export class SessionChatController {
       exit: () => options.onExit?.(),
       newSession: () => this.createNewSession(),
       diff: (argsText) => this.startDiffReview(argsText),
-      automations: async (input) => {
+      automations: async (command) => {
         const session = this.session;
         try {
-          const result = await automationCommand(session, input.split(/\s+/).filter(Boolean));
+          const results = await session.automations(command);
           if (!this.disposed && session === this.session)
-            this.view.addTranscriptNotice("automations", "default", result.split("\n"));
+            this.view.addTranscriptNotice(
+              "automations",
+              "default",
+              results.length ? results.map(automationSummary) : ["no automations available"],
+            );
         } catch (error) {
           if (!this.disposed && session === this.session)
             this.view.addTranscriptNotice("automations", "error", [formatSessionError(error)]);
@@ -537,6 +545,7 @@ export class SessionChatController {
   }
 
   getAutocompleteSources(): {
+    automations: (action: AutomationAction) => Promise<Array<{ id: string; label: string }>>;
     personas: () => Array<{ id: string; label?: string }>;
     prompts: () => Array<{ id: string; label: string }>;
     themes: () => Array<{ id: string }>;
@@ -544,6 +553,27 @@ export class SessionChatController {
     skills: () => string[];
   } {
     return {
+      automations: async (action) => {
+        const session = this.session;
+        try {
+          const items =
+            action === "disable"
+              ? session.state.automations
+              : await session.automations({ action: "list" });
+          if (this.disposed || session !== this.session) return [];
+          const choices = automationChoices(items, action);
+          if (!choices.length)
+            this.view.showFooterNotice(`no automations to ${action}.`, "default");
+          return choices.map((item) => ({
+            id: item.id,
+            label: item.description || item.execution.type,
+          }));
+        } catch (error) {
+          if (!this.disposed && session === this.session)
+            this.view.showFooterNotice(formatSessionError(error), "error");
+          return [];
+        }
+      },
       personas: () =>
         this.snapshot.catalog.personas.map((persona) => ({
           id: persona.id,

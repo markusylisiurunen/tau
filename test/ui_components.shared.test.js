@@ -75,7 +75,7 @@ function createSlashProvider(options = {}) {
     () => options.themes ?? [],
     () => options.files ?? [],
     () => options.skills ?? [],
-    () => options.agents ?? [],
+    options.automations,
   );
 }
 
@@ -325,6 +325,28 @@ test("CustomEditor refreshes autocomplete after word and line deletion", async (
   await waitForAutocomplete();
   expect(editor.getText()).toBe("");
   expect(editor.isShowingAutocomplete()).toBe(false);
+});
+
+test("CustomEditor opens a searchable automation picker and submits the selected instance", async () => {
+  const editor = new CustomEditor(createUiTheme("plain"));
+  const automations = vi.fn(async () => [{ id: "daily" }, { id: "weekly-summary" }]);
+  editor.setAutocompleteProvider(createSlashProvider({ automations }));
+  const onSubmit = vi.fn();
+  editor.onSubmit = onSubmit;
+  for (const char of "/enable-aut") editor.handleInput(char);
+  await waitForAutocomplete();
+  editor.handleInput("\r");
+  await waitForAutocomplete();
+  expect(editor.getText()).toBe("/enable-automation:");
+  expect(onSubmit).not.toHaveBeenCalled();
+  for (const char of "wks") editor.handleInput(char);
+  await waitForAutocomplete();
+  editor.handleInput("\r");
+  expect(automations.mock.calls).toEqual([["enable"]]);
+  const registry = createCommandRegistry();
+  const context = { automations: vi.fn() };
+  await registry.dispatch(registry.parse(onSubmit.mock.calls[0][0]), context);
+  expect(context.automations).toHaveBeenCalledWith({ action: "enable", id: "weekly-summary" });
 });
 
 test("CustomEditor keeps the exact file mention match from the real provider", async () => {

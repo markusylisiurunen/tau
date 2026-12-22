@@ -42,7 +42,9 @@ A background program can notify the main agent while it runs through `@tau/notif
 
 ## Automations
 
-Use `/automations` in the terminal or Telegram to list programs. Put `automation.json` and `index.js` in an `automations/<name>/` directory under any [configuration directory](configuration.md), for example `.tau/automations/summary/`. The nearest definition wins. For example, to review commits on weekdays, create `summary` with this definition:
+In the terminal, `/automations` shows each program’s status and next run. Choose `/enable-automation`, `/disable-automation` or `/run-automation`, then scroll or type part of a name and press Enter. In Telegram, send `/automations`, tap an action and pick a program.
+
+Put `automation.json` and `index.js` in an `automations/<name>/` directory under any [configuration directory](configuration.md), for example `.tau/automations/summary/`. The nearest definition wins. For example, to review commits on weekdays, create `summary` with this definition:
 
 ```json
 {
@@ -62,7 +64,7 @@ await notify({
 });
 ```
 
-Try `/automations run summary` once or use `/automations enable summary` to follow the schedule. Each run reads the current file. `/automations disable summary` cancels the run and its schedule. Interrupting the agent leaves automations running.
+Run `summary` once to try it, or enable it to follow the schedule. Each run reads the current file. Disabling an automation cancels the current run and its schedule. Interrupting the agent leaves automations running.
 
 `continuous` starts immediately and stops when the program exits. For `once`, set `at` to an ISO timestamp with an offset. An interval such as `{ "type": "interval", "every": "5m" }` runs immediately and then every five minutes. Recurring runs skip overlapping slots and keep their schedule after failures. Each failure notifies the main agent when notifications are enabled.
 

@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import type { AutomationCommand, AutomationStatus } from "../../protocol/automations.js";
 import type {
   SessionProtocolCompactResult,
   SessionProtocolCreateParams,
@@ -19,7 +20,6 @@ import type {
 import { allEntries, mainAgent } from "../../protocol/session_protocol.js";
 import type { TauSdkClientTool, TauSdkSession } from "../../sdk/types.js";
 import { TauSessionProtocolResponseError } from "../../transport/errors.js";
-import { automationCommand } from "../commands/automations.js";
 import type { TelegramDirectoryProjectConfig, TelegramProjectConfig } from "../config/schema.js";
 import type { AutoCompactDefaults } from "../session/auto_compaction_threshold.js";
 import { extractAssistantText } from "../utils/messages.js";
@@ -503,7 +503,7 @@ export type TelegramSessionManager = {
   ): Promise<TelegramSessionRecord>;
   interruptSession(sessionId: string): Promise<TelegramSessionInterruptResult>;
   recordPrompt(sessionId: string, promptId: string): Promise<string>;
-  automations(sessionId: string, args: string[]): Promise<string>;
+  automations(sessionId: string, command: AutomationCommand): Promise<AutomationStatus[]>;
   compactSession(sessionId: string): Promise<SessionProtocolCompactResult>;
   setPersona(
     sessionId: string,
@@ -830,10 +830,10 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     return prompt.text;
   }
 
-  async automations(sessionId: string, args: string[]) {
+  async automations(sessionId: string, command: AutomationCommand) {
     const session = this.requireSession(sessionId).tauSession;
     if (!session) throw new TelegramSessionManagerError("not_ready", "session is still preparing");
-    return automationCommand(session, args);
+    return session.automations(command);
   }
 
   async compactSession(sessionId: string): Promise<SessionProtocolCompactResult> {
@@ -2157,9 +2157,9 @@ class ScopedTelegramSessionManager implements TelegramSessionManager {
     return await this.sessionManager.recordPrompt(sessionId, promptId);
   }
 
-  async automations(sessionId: string, args: string[]) {
+  async automations(sessionId: string, command: AutomationCommand) {
     this.requireSession(sessionId);
-    return this.sessionManager.automations(sessionId, args);
+    return this.sessionManager.automations(sessionId, command);
   }
 
   async compactSession(sessionId: string): Promise<SessionProtocolCompactResult> {

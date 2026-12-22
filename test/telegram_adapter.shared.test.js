@@ -1762,6 +1762,58 @@ describe("telegram adapter", () => {
       });
     };
 
+    it.each([
+      ["enable", "summary"],
+      ["disable", "watch"],
+      ["run once", "summary"],
+    ])(
+      "filters automation choices for %s and accepts the selection only once",
+      async (label, id) => {
+        const apiHarness = createApiHarness([]);
+        const managerHarness = createSessionManagerHarness();
+        const { manager } = managerHarness;
+        const items = [
+          { id: "summary", enabled: false, running: false, execution: { type: "cron" } },
+          { id: "watch", enabled: true, running: true, execution: { type: "continuous" } },
+        ];
+        manager.automations = vi.fn(async (_sessionId, command) =>
+          command.action === "list" ? items : items.filter((item) => item.id === command.id),
+        );
+        let choices;
+        const adapter = await runUpdates(apiHarness, managerHarness, {}, [
+          () => [message(1, "/new"), message(2, "/automations")],
+          async () => {
+            await waitFor(() => pickers(apiHarness).length === 1);
+            const action = buttons(pickers(apiHarness)[0]).find((button) => button.text === label);
+            return [press(3, action.callback_data)];
+          },
+          async () => {
+            await waitFor(() => apiHarness.api.editMessage.mock.calls.length === 1);
+            choices =
+              apiHarness.api.editMessage.mock.calls[0][3].replyMarkup.inline_keyboard.flat();
+            const data = choices.find((button) => button.text === id).callback_data;
+            return [press(4, data), press(5, data)];
+          },
+        ]);
+        try {
+          await waitFor(() => apiHarness.answerCallbackQueryCalls.length === 3);
+          expect(choices.map((button) => button.text)).not.toContain(
+            items.find((item) => item.id !== id).id,
+          );
+          const mutations = manager.automations.mock.calls.filter(
+            ([, command]) => command.action !== "list",
+          );
+          expect(mutations).toEqual([["s1", { action: label === "run once" ? "run" : label, id }]]);
+          expect(apiHarness.api.editMessage.mock.calls.map(([, messageId]) => messageId)).toEqual([
+            42, 42,
+          ]);
+          expect(manager.sendMessage).not.toHaveBeenCalled();
+        } finally {
+          await adapter.close();
+        }
+      },
+    );
+
     it("offers only supported efforts and applies a pick like a typed value", async () => {
       const apiHarness = createApiHarness([]);
       const managerHarness = createSessionManagerHarness([], {
@@ -2346,25 +2398,5 @@ describe("telegram adapter", () => {
       }
       return handler({ call: count, init });
     });
-  }
-});
-
-it("routes automation commands to the active chat session without a model turn", async () => {
-  const chat = { id: 417, type: "private" };
-  const apiHarness = createApiHarness([
-    [
-      { update_id: 1, message: { chat, text: "/new" } },
-      { update_id: 2, message: { chat, text: "/automations enable summary" } },
-    ],
-  ]);
-  const { manager } = createSessionManagerHarness();
-  manager.automations = vi.fn(async () => "enabled");
-  const adapter = await startAdapter({ sessionManager: manager, api: apiHarness.api });
-  try {
-    await waitFor(() => manager.automations.mock.calls.length > 0);
-    expect(manager.automations).toHaveBeenCalledWith(expect.any(String), ["enable", "summary"]);
-    expect(manager.sendMessage).not.toHaveBeenCalled();
-  } finally {
-    await adapter.close();
   }
 });

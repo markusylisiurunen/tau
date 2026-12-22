@@ -30,12 +30,10 @@ export const activationSchema = z.union([
   z.strictObject({ ...options, code: z.string().trim().min(1) }),
 ]);
 export type Activation = z.infer<typeof activationSchema>;
-export const automationCommand = z.discriminatedUnion("action", [
+export const automationCommand = z.union([
   z.strictObject({ action: z.literal("list") }),
   z.strictObject({ action: z.literal("enable"), options: activationSchema }),
-  z.strictObject({ action: z.literal("disable"), id }),
-  z.strictObject({ action: z.literal("run"), id }),
-  z.strictObject({ action: z.literal("inspect"), id }),
+  z.strictObject({ action: z.enum(["enable", "disable", "run", "inspect"]), id }),
 ]);
 export type AutomationCommand = z.infer<typeof automationCommand>;
 export const automationStatus = z.strictObject({

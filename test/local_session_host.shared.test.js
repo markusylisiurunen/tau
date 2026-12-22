@@ -5602,6 +5602,20 @@ it("runs discovered programs against the session filesystem, reuses state and ke
     });
     expect((await store.loadSession(session.sessionId)).automations).toEqual([]);
     await observed.automations({ action: "disable", id: "ci" });
+    writeFileSync(path, `import {input, printText} from '@tau/core'; printText(input.repo);`);
+    await observed.automations({ action: "enable", id: "ci" });
+    await vi.waitFor(
+      () =>
+        expect(observed.state.automations[0]).toMatchObject({
+          enabled: true,
+          running: false,
+          name: "poll",
+          output: expect.stringContaining("tau"),
+        }),
+      { timeout: 5000 },
+    );
+    await observed.automations({ action: "disable", id: "ci" });
+
     await observed.automations({
       action: "enable",
       options: {

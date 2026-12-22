@@ -116,6 +116,38 @@ describe("FileSessionStore", () => {
     });
   });
 
+  it("reopens v1 logs from before the automation switch and preserves notification counts", async () => {
+    await withTempStore(async (_, directory) => {
+      const { header, batch } = createProtocolSession();
+      delete batch.events[0].automationsEnabled;
+      const path = logPath(directory, header.sessionId);
+      const first = { format: "tau-session-log", version: 1, ...header };
+      await writeFile(path, `${JSON.stringify(first)}\n${JSON.stringify(batch)}\n`);
+      const events = [{ omitted: 0 }, { omitted: 3 }, {}].map((fields, index) => ({
+        type: "notification.recorded",
+        agentId: header.sessionId,
+        timestamp: index + 1,
+        messageId: `notice-${index}`,
+        content: [{ type: "text", text: "notification" }],
+        titles: [`job ${index}`],
+        ...fields,
+      }));
+      await appendFile(path, `${JSON.stringify({ fromRevision: 1, toRevision: 2, events })}\n`);
+      const original = await readFile(path, "utf8");
+      const restored = await new FileSessionStore({ directory }).loadSession(header.sessionId);
+      expect(restored.automationsEnabled).toBe(true);
+      const notices = restored.agents[header.sessionId].timeline.items.filter(
+        (item) => item.type === "notice",
+      );
+      expect(notices.map((item) => item.notice.content)).toEqual([
+        ["job 0"],
+        ["job 1", "and 3 more"],
+        ["job 2"],
+      ]);
+      expect(await readFile(path, "utf8")).toBe(original);
+    });
+  });
+
   it("leaves incompatible logs, snapshots and worker files untouched and out of listings", async () => {
     await withTempStore(async (store, directory) => {
       const old = join(directory, "b2xk.json");

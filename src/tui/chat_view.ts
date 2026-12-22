@@ -4,6 +4,7 @@ import { resolveThemeTokensForAppearance, type ThemeDefinition } from "../core/c
 import type { RecordingShortcut } from "../core/config/schema.js";
 import type { ReasoningEffort } from "../core/types.js";
 import type { SpeechCleanupStyle } from "../core/utils/speech_cleanup.js";
+import type { AutomationInstance } from "../protocol/automations.js";
 import type {
   SessionProtocolFeedbackTone,
   SessionProtocolPendingUserMessage,
@@ -15,13 +16,13 @@ import { ChatContainerComponent } from "./ui/chat_container.js";
 import type { AssistantMessageModel, ChatMessageModel } from "./ui/chat_message_model.js";
 import type { EditorTextPreview } from "./ui/components/editor.js";
 import { CustomEditor, type EditorSubmissionMode } from "./ui/custom_editor.js";
+import { EditorPaneComponent } from "./ui/editor_pane.js";
 import {
   DEFAULT_FOOTER_NOTICE_DURATION_MS,
   FooterComponent,
   type FooterStatus,
 } from "./ui/footer.js";
 import { PendingMessagesComponent } from "./ui/pending_messages.js";
-import { SubagentEditorPaneComponent } from "./ui/subagent_editor_pane.js";
 import { SubagentPanelComponent, type SubagentPanelSnapshot } from "./ui/subagent_panel.js";
 import {
   coercePaletteOverrides,
@@ -44,6 +45,7 @@ export type ChatViewEditorStatus = {
 );
 
 export type ChatViewStatus = {
+  automations: readonly AutomationInstance[];
   footer: FooterStatus;
   editor: ChatViewEditorStatus;
 };
@@ -113,7 +115,7 @@ export class TuiChatView implements ChatView {
   private pendingMessages: PendingMessagesComponent;
   private subagentPanel: SubagentPanelComponent;
   private editor: CustomEditor;
-  private editorPane: SubagentEditorPaneComponent;
+  private editorPane: EditorPaneComponent;
   private uiTheme: Theme;
   private readonly terminalColors: TerminalColors;
   private readonly themes: ThemeDefinition[];
@@ -139,11 +141,7 @@ export class TuiChatView implements ChatView {
     this.subagentPanel = new SubagentPanelComponent(this.uiTheme);
     this.editor = new CustomEditor(this.uiTheme);
     this.editor.onUiChange = () => this.ui.requestRender();
-    this.editorPane = new SubagentEditorPaneComponent(
-      this.uiTheme,
-      this.subagentPanel,
-      this.editor,
-    );
+    this.editorPane = new EditorPaneComponent(this.uiTheme, this.subagentPanel, this.editor);
     this.toolUiRouter = new ToolUiRouter({
       chatContainer: this.chatContainer,
       requestRender: () => this.ui.requestRender(),
@@ -239,6 +237,7 @@ export class TuiChatView implements ChatView {
     this.lastStatus = status;
     this.setRecordingIndicatorActive(status.editor.mode === "recording");
     this.footer.setStatus(status.footer);
+    this.editorPane.setAutomations(status.automations);
 
     this.updateEditorVisualState(status.editor);
     this.ui.requestRender();

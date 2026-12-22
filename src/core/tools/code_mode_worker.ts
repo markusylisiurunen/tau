@@ -3,7 +3,6 @@ import { StringDecoder } from "node:string_decoder";
 import { Worker } from "node:worker_threads";
 import { MAX_COMMAND_CAPTURE_BYTES } from "./execution_backend.js";
 
-export const CODE_MODE_MAX_BRIDGE_REQUESTS = 4096;
 export const CODE_MODE_MAX_CONCURRENT_BRIDGE_REQUESTS = 32;
 export const CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES = 64 * 1024 * 1024;
 
@@ -67,7 +66,6 @@ export function executeCodeModeWorker(
       workerData: {
         ...options.workerData,
         maxCaptureBytes: MAX_COMMAND_CAPTURE_BYTES,
-        maxBridgeRequests: CODE_MODE_MAX_BRIDGE_REQUESTS,
         maxConcurrentBridgeRequests: CODE_MODE_MAX_CONCURRENT_BRIDGE_REQUESTS,
         maxBridgePayloadBytes: CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES,
       },
@@ -90,7 +88,6 @@ export function executeCodeModeWorker(
     let truncated = false;
     let settled = false;
     let terminating = false;
-    let bridgeRequestCount = 0;
     let workerError: Error | undefined;
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
@@ -177,13 +174,6 @@ export function executeCodeModeWorker(
           new Error(
             `code-mode sandbox exceeded ${CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES} bridge payload bytes; use attachment paths instead of inline media`,
           ),
-        );
-        return;
-      }
-      bridgeRequestCount += 1;
-      if (bridgeRequestCount > CODE_MODE_MAX_BRIDGE_REQUESTS) {
-        failWorker(
-          new Error(`code-mode sandbox exceeded ${CODE_MODE_MAX_BRIDGE_REQUESTS} bridge requests`),
         );
         return;
       }

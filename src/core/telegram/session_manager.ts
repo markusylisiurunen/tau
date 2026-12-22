@@ -3,6 +3,8 @@ import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import type { AutomationCommand, AutomationStatus } from "../../protocol/automations.js";
+import { isPendingReminder } from "../../protocol/notifications.js";
 import type {
   SessionProtocolCompactResult,
   SessionProtocolCreateParams,
@@ -342,7 +344,6 @@ type SessionEntry = {
   workspaceCleanupPromise?: Promise<void>;
   emittedToolEvents: Set<string>;
   emittedAssistantMessageIds: Set<string>;
-  emittedNoticeKinds: Set<SessionProtocolTimelineNotice["kind"]>;
   finalAssistantResponse?: { messageId: string; text: string };
   pendingClientKeys: Set<string>;
   pendingTurnNotifications: Map<string, PersistedTelegramTurnNotification>;
@@ -403,7 +404,7 @@ export type TelegramSessionManagerEvent =
       sessionId: string;
       projectId: string;
       timestamp: string;
-      severity: "warn" | "error";
+      severity: "info" | "warn" | "error";
       text: string;
     }
   | {
@@ -423,12 +424,6 @@ export type TelegramSessionManagerEvent =
       text: string;
     }
   | TelegramSessionProvisionFailure;
-
-function shouldDeliverTelegramTimelineNotice(
-  notice: SessionProtocolTimelineNotice,
-): notice is SessionProtocolTimelineNotice & { severity: "warn" | "error" } {
-  return notice.severity !== "info";
-}
 
 function formatTelegramTimelineNotice(notice: SessionProtocolTimelineNotice): string {
   const title = notice.title.trim();
@@ -457,6 +452,7 @@ export type TelegramTauSession = Pick<
   | "send"
   | "interrupt"
   | "resolvePrompt"
+  | "automations"
   | "compact"
   | "setPersona"
   | "setAutoCompactThreshold"
@@ -501,6 +497,7 @@ export type TelegramSessionManager = {
   ): Promise<TelegramSessionRecord>;
   interruptSession(sessionId: string): Promise<TelegramSessionInterruptResult>;
   recordPrompt(sessionId: string, promptId: string): Promise<string>;
+  automations(sessionId: string, command: AutomationCommand): Promise<AutomationStatus[]>;
   compactSession(sessionId: string): Promise<SessionProtocolCompactResult>;
   setPersona(
     sessionId: string,
@@ -615,7 +612,6 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
       cancelRequested: false,
       emittedToolEvents: new Set(),
       emittedAssistantMessageIds: new Set(),
-      emittedNoticeKinds: new Set(),
       pendingClientKeys: new Set(),
       pendingTurnNotifications: new Map(),
       emittedTurnNotificationIds: new Set(),
@@ -827,6 +823,12 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     return prompt.text;
   }
 
+  async automations(sessionId: string, command: AutomationCommand) {
+    const session = this.requireSession(sessionId).tauSession;
+    if (!session) throw new TelegramSessionManagerError("not_ready", "session is still preparing");
+    return session.automations(command);
+  }
+
   async compactSession(sessionId: string): Promise<SessionProtocolCompactResult> {
     const entry = this.requireSession(sessionId);
     if (entry.activeSubmit) throw new TelegramSessionManagerError("busy", "session is busy");
@@ -938,7 +940,6 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
         cancelRequested: false,
         emittedToolEvents: new Set(),
         emittedAssistantMessageIds: new Set(),
-        emittedNoticeKinds: new Set(),
         pendingClientKeys: new Set(activeTurnIds),
         pendingTurnNotifications: new Map(
           pendingTurnNotifications.map((notification) => [
@@ -1797,8 +1798,10 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
       if (message.role === "assistant") entry.emittedAssistantMessageIds.add(id);
     }
     this.handleSnapshotFacets(entry, agent, true);
-    for (const item of agent.timeline.items) {
-      if (item.type === "notice") this.handleNotice(entry, item.notice, recovering);
+    if (!recovering) {
+      for (const item of agent.timeline.items) {
+        if (item.type === "notice") this.handleNotice(entry, item.notice);
+      }
     }
     let accepted = false;
     for (const key of entry.pendingClientKeys) {
@@ -1841,6 +1844,9 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
           case "agent.idle":
             this.handleIdle(entry, event.reason, state);
             break;
+          case "notification.recorded":
+            this.emitNotificationTitles(entry, event.titles);
+            break;
           case "notice.recorded":
             this.handleNotice(entry, event);
             break;
@@ -1870,8 +1876,11 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     if (started) entry.finalAssistantResponse = undefined;
     if (current.lifecycle === "running") this.setState(entry, "running");
     this.handleSnapshotFacets(entry, current, false);
+    const seen = new Set(
+      previous.timeline.items.filter((item) => item.type === "notice").map((item) => item.id),
+    );
     for (const item of current.timeline.items) {
-      if (item.type === "notice") this.handleNotice(entry, item.notice);
+      if (item.type === "notice" && !seen.has(item.id)) this.handleNotice(entry, item.notice);
     }
     for (const message of allEntries(current)) this.handleAssistantMessageProgress(entry, message);
     if (current.lifecycle === "idle" && (started || previous.lifecycle === "running")) {
@@ -1879,23 +1888,28 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     }
   }
 
-  private handleNotice(
+  private handleNotice(entry: SessionEntry, notice: SessionProtocolTimelineNotice): void {
+    if (notice.kind === "notifications") this.emitNotificationTitles(entry, notice.content);
+    else if (notice.severity !== "info")
+      this.emitNotice(entry, notice.severity, formatTelegramTimelineNotice(notice));
+  }
+
+  private emitNotificationTitles(entry: SessionEntry, titles: string[]): void {
+    this.emitNotice(entry, "info", `notification: ${titles.join("\n")}`);
+  }
+
+  private emitNotice(
     entry: SessionEntry,
-    notice: SessionProtocolTimelineNotice,
-    historical = false,
+    severity: SessionProtocolTimelineNotice["severity"],
+    text: string,
   ): void {
-    if (!shouldDeliverTelegramTimelineNotice(notice) || entry.emittedNoticeKinds.has(notice.kind)) {
-      return;
-    }
-    entry.emittedNoticeKinds.add(notice.kind);
-    if (historical) return;
     this.emit({
       type: "session-notice",
       sessionId: entry.record.id,
       projectId: entry.record.projectId,
       timestamp: this.now().toISOString(),
-      severity: notice.severity,
-      text: formatTelegramTimelineNotice(notice),
+      severity,
+      text,
     });
   }
 
@@ -2007,6 +2021,9 @@ async function closeInactiveSessions(
   for (const { id } of manager.listSessions()) {
     const session = manager.getSession(id);
     if (!session || session.sending) continue;
+    const snapshot = manager.getSessionSnapshot(id);
+    if ((snapshot?.automations.length ?? 0) > 0 || snapshot?.inbox.some(isPendingReminder))
+      continue;
     if (session.state === "waiting-input" || session.state === "failed") {
       closed.push(await manager.closeSession(id));
     }
@@ -2123,6 +2140,11 @@ class ScopedTelegramSessionManager implements TelegramSessionManager {
   async recordPrompt(sessionId: string, promptId: string): Promise<string> {
     this.requireSession(sessionId);
     return await this.sessionManager.recordPrompt(sessionId, promptId);
+  }
+
+  async automations(sessionId: string, command: AutomationCommand) {
+    this.requireSession(sessionId);
+    return this.sessionManager.automations(sessionId, command);
   }
 
   async compactSession(sessionId: string): Promise<SessionProtocolCompactResult> {

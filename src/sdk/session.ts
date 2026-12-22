@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import type { AutomationCommand } from "../protocol/automations.js";
+import type { NotificationBatch } from "../protocol/notifications.js";
 import type {
   SessionProtocolClientToolCallMessage,
   SessionProtocolClientToolCancelMessage,
@@ -357,6 +359,10 @@ class TauSdkSessionClientImpl implements TauSdkSessionClient {
     return this.client.transport.request("session.setRetention", { sessionId, durationMs });
   }
 
+  loadStatus(sessionId: string) {
+    return this.client.transport.request("session.loadStatus", { sessionId });
+  }
+
   collect(sessionId: string) {
     return this.client.transport.request("session.collect", { sessionId });
   }
@@ -664,6 +670,53 @@ class TauSdkSessionImpl implements TauSdkSession {
   async reload() {
     return this.command(
       this.client.transport.request("session.reload", { sessionId: this.sessionId }),
+    );
+  }
+
+  async notify(messages: NotificationBatch) {
+    return this.command(
+      this.client.transport.request("session.notify", { sessionId: this.sessionId, messages }),
+    );
+  }
+
+  async cancelNotification(notificationId: string) {
+    return this.command(
+      this.client.transport.request("session.cancelNotification", {
+        sessionId: this.sessionId,
+        notificationId,
+      }),
+    );
+  }
+
+  async processPendingNotifications() {
+    return this.command(
+      this.client.transport.request("session.processPendingNotifications", {
+        sessionId: this.sessionId,
+      }),
+    );
+  }
+
+  async automations(command: AutomationCommand) {
+    return this.command(
+      this.client.transport.request("session.automations", { sessionId: this.sessionId, command }),
+    );
+  }
+
+  async listAutomationRuns(instanceId?: string) {
+    return this.command(
+      this.client.transport.request("session.listAutomationRuns", {
+        sessionId: this.sessionId,
+        instanceId,
+      }),
+    );
+  }
+
+  async readAutomationRun(runId: string) {
+    return this.command(
+      this.client.transport.request("session.readAutomationRun", {
+        sessionId: this.sessionId,
+        runId,
+      }),
     );
   }
 

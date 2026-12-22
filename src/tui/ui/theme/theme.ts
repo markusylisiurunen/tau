@@ -31,6 +31,10 @@ export interface Palette {
   // Editor
   editorBorder: (text: string) => string;
   editorSubagentBorder: (text: string) => string;
+  editorAutomationBorder: (text: string) => string;
+  automationIdle: (text: string) => string;
+  automationRunning: (text: string) => string;
+  automationFailed: (text: string) => string;
   editorBorderBash: (text: string) => string;
   editorBorderRecording: (text: string) => string;
   editorPlaceholder: (text: string) => string;

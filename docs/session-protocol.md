@@ -7,14 +7,14 @@ Clients use this WebSocket protocol to control sessions on `tau serve`. Node app
 Each WebSocket text message is one JSON object. Authentication and deployment are in [remote sessions](remote-sessions.md). The server speaks first, and the versions must match exactly:
 
 ```json
-{ "version": 22, "type": "ready", "methods": ["initialize", "session.create"] }
+{ "version": 23, "type": "ready", "methods": ["initialize", "session.create"] }
 ```
 
 Check `version` before sending `initialize`, optionally advertising client tools:
 
 ```json
 {
-  "version": 22,
+  "version": 23,
   "type": "request",
   "id": "init-1",
   "method": "initialize",
@@ -26,7 +26,7 @@ Route responses by request `id` and updates by `sessionId`. Updates can arrive b
 
 ```json
 {
-  "version": 22,
+  "version": 23,
   "type": "response",
   "id": "req-42",
   "ok": false,
@@ -49,11 +49,12 @@ type CreateParams = {
   reasoning?: Reasoning;
   autoCompactThresholdTokens?: number | null;
   notifications?: boolean; // default true
+  automations?: boolean; // default true
 };
 type CreateResult = { sessionId: string };
 ```
 
-By default, workers and [background code jobs](code-mode.md#background-programs) can wake the main agent. Set `notifications: false` if your automation needs the agent to wait for results before it stops.
+By default, workers, [code programs](code-mode.md#background-programs) and session clients can wake the main agent. Set `notifications: false` to prevent automatic turns. Set `automations: false` separately to prevent agents and clients from starting session automations.
 
 After `session.create`, call `session.observe` to start updates. Install the returned `snapshot` and `subagentActivities` before processing later messages. Several clients can change the same session, so render observed state instead of predicting the effect of commands.
 
@@ -69,7 +70,7 @@ Ignore a `session.delta` if `toRevision` is at or below your snapshot's `revisio
 
 ```json
 {
-  "version": 22,
+  "version": 23,
   "type": "session.delta",
   "sessionId": "...",
   "fromRevision": 8,
@@ -104,7 +105,7 @@ Two channels carry live updates outside the snapshot:
 
 ```json
 {
-  "version": 22,
+  "version": 23,
   "type": "request",
   "id": "req-43",
   "method": "session.send",
@@ -135,7 +136,9 @@ A client that advertised a tool receives `session.clientTool.call`. Answer with 
 
 ## Keeping a session loaded
 
-A host keeps a session loaded while a client observes it, retention is active, or work is running. `session.setRetention` keeps an unattached session and its idle subagents available for a period. Retention exists only in memory and ends when the host shuts down.
+A client observing a session, active retention, running work, enabled automations and future reminders each keep a session loaded. `session.setRetention` keeps an unattached session and its idle subagents available for a period. Retention exists only in memory and ends when the host shuts down.
+
+`session.loadStatus` checks the host without opening or observing the session. For `state: "loaded"`, `holds` reports client count, retention deadline, active automations and future reminders. `work` reports the main agent, subagents, background jobs, pending job output and other operations.
 
 Before deleting files that a session uses:
 
@@ -155,7 +158,8 @@ Every request has `params`, even if empty. All `session.*` methods take `session
 | `session.observe` | Start updates and return starting states. |
 | `session.unobserve` | Stop updates without touching the session. |
 | `session.setRetention` | Set or clear the retention period. |
-| `session.collect` | Unload the session if nothing holds it, and report `disposed`. |
+| `session.loadStatus` | Check why the session is loaded. |
+| `session.collect` | Return `{ disposed: true }` once unloaded, or `{ disposed: false, status }` with the current load status. |
 | `session.send` | Save `text` with a `mode` and optional `clientKey`. |
 | `session.cancelPendingMessages` | Cancel and return pending steering and queued messages. |
 | `session.retry` | Continue from the current conversation while idle. |
@@ -170,6 +174,12 @@ Every request has `params`, even if empty. All `session.*` methods take `session
 | `session.resolvePrompt` | Load a prompt body. |
 | `session.autocompletePaths` | Suggest paths from the execution environment. |
 | `session.reload` | Refresh the main agent and shared resources while all agents are idle. Return `{ revision, counts, warnings }`. |
+| `session.notify` | Enqueue `messages` (one notification or an array) and return `null` after saving. Each body can use 192 KiB. The inbox holds 256 entries or 8 MiB. If evicting old delivered entries cannot make room, the whole request fails. |
+| `session.cancelNotification` | Remove a future reminder by `notificationId`. Returns `true` if cancelled, `false` if missing or already due. |
+| `session.processPendingNotifications` | Resume automatic wake-ups and return whether this call started a turn. |
+| `session.automations` | Pass a `command` with action `list`, `inspect`, `enable`, `disable` or `run`. Returns an array of statuses. Invalid definitions have a `diagnostic` instead of an execution mode. |
+| `session.listAutomationRuns` | List live and recent run summaries, optionally filtered by `instanceId`. |
+| `session.readAutomationRun` | Read a `runId` with captured output. Returns `not_found` if the run is no longer available or unknown. |
 | `session.compact` | Compact while idle and return `{ revision }`. |
 | `session.interruptSubagent` | Interrupt one subagent's run. |
 | `session.ephemeral.create` | Create an unsaved agent context. |

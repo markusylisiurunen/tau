@@ -5,7 +5,10 @@ import {
   unavailable,
   workerCapabilities,
 } from "../dist/core/agent/capabilities.js";
-import { NotificationInbox } from "../dist/core/agent/notification_inbox.js";
+import {
+  createMemoryInboxStore,
+  NotificationInbox,
+} from "../dist/core/agent/notification_inbox.js";
 import { createTranscriptPackage } from "../dist/core/code_mode/transcript.js";
 import { McpManager } from "../dist/core/mcp/manager.js";
 import { personas } from "../dist/core/personas.js";
@@ -371,7 +374,7 @@ describe("AgentSupervisor", () => {
       });
     try {
       const main = ToolCatalog.createSessionRegistry({
-        notifications: new NotificationInbox(),
+        notifications: new NotificationInbox(createMemoryInboxStore()),
         backend: createLocalToolExecutionBackend(),
         jobs: new AgentJobRegistry(),
         cwd: "/repo",
@@ -657,7 +660,7 @@ it("isolates main and sibling jobs while retaining child jobs across follow-ups"
     codeJobs: mainJobs.codeJobs,
     history: {},
     mcp: () => new McpManager(),
-    notifications: new NotificationInbox(),
+    notifications: new NotificationInbox(createMemoryInboxStore()),
     capabilities: workerCapabilities({ delegation: unavailable("test"), config: {} }),
   });
   const execute = (registry, name, args) =>
@@ -919,7 +922,7 @@ it("cancels a background program's wait without stopping its worker", async () =
     .mockImplementation(() => createStream(createAssistant("done"), gate));
   try {
     const registry = ToolCatalog.createSessionRegistry({
-      notifications: new NotificationInbox(),
+      notifications: new NotificationInbox(createMemoryInboxStore()),
       backend: createLocalToolExecutionBackend(),
       jobs,
       codeJobs,

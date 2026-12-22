@@ -1,52 +1,56 @@
 import { z } from "zod";
 import { codeModeError } from "../../code_mode/errors.js";
-import { MAX_NOTIFICATIONS, type NotificationInbox } from "../agent/notification_inbox.js";
+import { notificationBatch } from "../../protocol/notifications.js";
+import type { NotificationInbox } from "../agent/notification_inbox.js";
+import type { AutomationRun } from "../automations.js";
 import { type CodeModePackage, definePackage, method } from "./package.js";
 
-const MAX_JOB_NOTIFICATIONS = 32;
+export type ProgramSource =
+  { type: "foreground" } | { type: "job"; id: string } | { type: "automation"; run: AutomationRun };
+
+const notificationId = z.string().min(1).max(256);
 
 export function createNotificationsPackage(
   inbox: NotificationInbox,
-  jobId?: string,
+  source?: ProgramSource,
 ): CodeModePackage {
-  let sent = 0;
   return definePackage(
     "notifications",
-    "Read notifications from workers and code jobs, or notify yourself from a background code job.",
+    "Read the session inbox, send notifications or schedule reminders.",
     {
-      notify: method(
-        z.tuple([z.strictObject({ title: z.string().trim().min(1), body: z.string().optional() })]),
-        ([{ title, body }]) => {
-          if (!jobId)
-            throw codeModeError(
-              "unavailable",
-              "Only background code jobs of the main agent in sessions with notifications enabled can notify.",
-            );
-          if (sent >= MAX_JOB_NOTIFICATIONS)
-            throw codeModeError(
-              "notification_limit",
-              `A code job can send at most ${MAX_JOB_NOTIFICATIONS} notifications.`,
-            );
-          sent++;
-          inbox.add(`code job ${jobId}: ${title}`, body);
-          return null;
-        },
-      ),
+      notify: method(z.tuple([notificationBatch]), async ([input]) => {
+        const messages = Array.isArray(input) ? input : [input];
+        if (!source)
+          throw codeModeError("unavailable", "Notifications are unavailable in this session.");
+        const prefix =
+          source.type === "foreground"
+            ? ""
+            : source.type === "job"
+              ? `code job ${source.id}: `
+              : `automation ${source.run.instanceId}: `;
+        await inbox.send(messages.map((item) => ({ ...item, title: prefix + item.title })));
+        return null;
+      }),
       list: method(
-        z.tuple([z.strictObject({ includeRead: z.boolean().optional() }).optional()]),
+        z.tuple([
+          z
+            .strictObject({
+              includeRead: z.boolean().optional(),
+              includeScheduled: z.boolean().optional(),
+            })
+            .optional(),
+        ]),
         ([options]) =>
           inbox
-            .list()
+            .list(options?.includeScheduled)
             .filter((entry) => options?.includeRead || !entry.read)
-            .map(({ id, title, read }) => ({ id, title, read })),
+            .map(({ body: _, ...summary }) => summary),
       ),
-      read: method(z.tuple([z.string().min(1).max(256)]), ([id]) => {
-        const notification = inbox.read(id);
+      cancel: method(z.tuple([notificationId]), ([id]) => inbox.cancel(id)),
+      read: method(z.tuple([notificationId]), async ([id]) => {
+        const notification = await inbox.read(id);
         if (!notification) {
-          throw codeModeError(
-            "unknown_notification",
-            `Unknown notification ${id}. Only the ${MAX_NOTIFICATIONS} newest are kept, and none survive a restart.`,
-          );
+          throw codeModeError("unknown_notification", `Unknown notification ${id}.`);
         }
         return notification;
       }),

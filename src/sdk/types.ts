@@ -1,5 +1,12 @@
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type {
+  AutomationCommand,
+  AutomationRun,
+  AutomationRunSummary,
+  AutomationStatus,
+} from "../protocol/automations.js";
+import type { NotificationBatch } from "../protocol/notifications.js";
+import type {
   SessionProtocolAutocompletePathsResult,
   SessionProtocolCancelPendingMessagesResult,
   SessionProtocolClientToolDefinition,
@@ -15,6 +22,7 @@ import type {
   SessionProtocolInitializeParams,
   SessionProtocolInterruptResult,
   SessionProtocolInterruptSubagentResult,
+  SessionProtocolLoadStatus,
   SessionProtocolMethod,
   SessionProtocolPendingUserMessagesState,
   SessionProtocolPersonaOverrides,
@@ -47,6 +55,8 @@ export type TauSdkSubagentActivitiesState = SessionProtocolSubagentActivitiesSta
 export type TauSdkReadyMessage = SessionProtocolReadyMessage;
 export type TauSdkCreateSessionInput = SessionProtocolCreateParams;
 export type TauSdkSessionSummary = SessionProtocolSessionSummary;
+export type TauSdkSessionLoadStatus = SessionProtocolLoadStatus;
+export type TauSdkSessionCollectResult = SessionProtocolResultByMethod["session.collect"];
 export type TauSdkSessionCancelPendingMessagesResult = SessionProtocolCancelPendingMessagesResult;
 export type TauSdkSessionIdleReason = SessionProtocolIdleReason;
 export type TauSdkSessionSendResult = SessionProtocolSendResult;
@@ -207,6 +217,12 @@ export type TauSdkSession = {
     limit: number;
   }): Promise<TauSdkAutocompletePathsResult>;
   reload(): Promise<TauSdkSessionReloadResult>;
+  notify(messages: NotificationBatch): Promise<null>;
+  cancelNotification(notificationId: string): Promise<boolean>;
+  processPendingNotifications(): Promise<boolean>;
+  automations(command: AutomationCommand): Promise<AutomationStatus[]>;
+  listAutomationRuns(instanceId?: string): Promise<AutomationRunSummary[]>;
+  readAutomationRun(runId: string): Promise<AutomationRun>;
   compact(): Promise<TauSdkSessionCompactResult>;
   interruptSubagent(subagentId: string): Promise<TauSdkSessionInterruptSubagentResult>;
   createEphemeralContext(options: {
@@ -232,7 +248,8 @@ export type TauSdkSessionClient = {
     sessionId: string,
     durationMs: number | null,
   ): Promise<{ retainedUntil: number | null }>;
-  collect(sessionId: string): Promise<{ disposed: boolean }>;
+  loadStatus(sessionId: string): Promise<TauSdkSessionLoadStatus>;
+  collect(sessionId: string): Promise<TauSdkSessionCollectResult>;
   observe(sessionId: string): Promise<TauSdkSession>;
 };
 

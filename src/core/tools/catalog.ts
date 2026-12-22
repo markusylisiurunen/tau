@@ -1,5 +1,6 @@
 import { type AgentCapabilities, mainAgentCapabilities } from "../agent/capabilities.js";
-import { NotificationInbox } from "../agent/notification_inbox.js";
+import { createMemoryInboxStore, NotificationInbox } from "../agent/notification_inbox.js";
+import type { Automations } from "../automations.js";
 import type { AgentsPackageOptions } from "../code_mode/agents.js";
 import type { SessionConfig, SessionRuntimeSettings } from "../config/index.js";
 import type { HistoryQuery } from "../history/types.js";
@@ -36,6 +37,7 @@ export type AgentToolsOptions = {
   mcp: () => McpManager;
   /** The agent's own inbox, which is empty for agents nothing notifies. */
   notifications: NotificationInbox;
+  automations?: Automations;
   capabilities: AgentCapabilities;
   /** Required exactly when `capabilities.delegation` is available. */
   agents?: AgentsPackageOptions;
@@ -92,7 +94,7 @@ export const ToolCatalog = {
         onEvent: () => {},
         onCompletion: () => {},
       }),
-      notifications: new NotificationInbox(),
+      notifications: new NotificationInbox(createMemoryInboxStore()),
       capabilities: mainAgentCapabilities({ notifications: true, config: options.config }),
     });
   },

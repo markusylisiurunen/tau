@@ -4,18 +4,20 @@ import { z } from "zod";
 import { describeTauCodeModePackages } from "../../code_mode/runtime.js";
 import type { AgentCapabilities } from "../agent/capabilities.js";
 import type { NotificationInbox } from "../agent/notification_inbox.js";
+import type { Automations } from "../automations.js";
 import {
   type AgentsPackageOptions,
   agentsPackageDescription,
   createAgentsPackage,
   createUnavailableAgentsPackage,
 } from "../code_mode/agents.js";
+import { createAutomationsPackage } from "../code_mode/automations.js";
 import { createBashPackage } from "../code_mode/bash.js";
 import { createFilesPackage } from "../code_mode/files.js";
 import { createHistoryPackage } from "../code_mode/history.js";
 import { createMcpPackage } from "../code_mode/mcp.js";
 import { createModelsPackage } from "../code_mode/models.js";
-import { createNotificationsPackage } from "../code_mode/notifications.js";
+import { createNotificationsPackage, type ProgramSource } from "../code_mode/notifications.js";
 import type { CodeModePackage } from "../code_mode/package.js";
 import { createPdfPackage } from "../code_mode/pdf.js";
 import { createTranscriptPackage } from "../code_mode/transcript.js";
@@ -87,8 +89,8 @@ function getCodeSubject(raw: unknown): string {
   return "(invalid code)";
 }
 
-/** The `code` tool with every Tau package. Capabilities decide which calls succeed. */
-export function createCodeToolDefinition(options: {
+type CodeOptions = {
+  automations?: Automations;
   backend: ToolExecutionBackend;
   cwd: string;
   config: SessionRuntimeSettings;
@@ -100,7 +102,14 @@ export function createCodeToolDefinition(options: {
   notifications: NotificationInbox;
   capabilities: AgentCapabilities;
   agents?: AgentsPackageOptions;
-}): AgentTool {
+};
+
+/** The `code` tool with every Tau package. Capabilities decide which calls succeed. */
+export function createCodeToolDefinition(options: CodeOptions) {
+  return createCodeTool(codeEnvironment(options));
+}
+
+export function codeEnvironment(options: CodeOptions) {
   const { agents, capabilities } = options;
   const models = createModelsPackage(options.backend, options.config, capabilities.models);
   const packages: CodeModePackage[] = [
@@ -118,25 +127,33 @@ export function createCodeToolDefinition(options: {
     createMcpPackage(options.mcp),
   ];
   const inbox = capabilities.completionNotifications.available ? options.notifications : undefined;
-  const notifications = createNotificationsPackage(options.notifications);
-  return createCodeTool({
+  return {
     backend: options.backend,
     cwd: options.cwd,
     codeJobs: options.codeJobs,
     inbox,
     summaries: [
       ...packages,
-      notifications,
+      ...(options.automations ? [createAutomationsPackage(options.automations)] : []),
+      createNotificationsPackage(options.notifications),
       { name: "@tau/agents", description: agentsPackageDescription },
     ],
-    packagesFor: (jobId) => [
+    packagesFor: (source: ProgramSource) => [
       ...packages,
-      jobId && inbox ? createNotificationsPackage(inbox, jobId) : notifications,
+      ...(options.automations
+        ? [
+            createAutomationsPackage(
+              options.automations,
+              source.type === "automation" ? source.run : undefined,
+            ),
+          ]
+        : []),
+      createNotificationsPackage(options.notifications, inbox ? source : undefined),
       agents
         ? createAgentsPackage(agents, capabilities)
         : createUnavailableAgentsPackage(capabilities.delegation),
     ],
-  });
+  };
 }
 
 export function createCodeTool(options: {
@@ -145,7 +162,7 @@ export function createCodeTool(options: {
   codeJobs: CodeJobRegistry;
   summaries: ReadonlyArray<{ name: string; description: string }>;
   inbox?: NotificationInbox;
-  packagesFor(jobId?: string): CodeModePackage[];
+  packagesFor(source: ProgramSource): CodeModePackage[];
 }): AgentTool {
   const schema: Tool = {
     name: TOOL_NAME_CODE,
@@ -255,16 +272,16 @@ export function createCodeTool(options: {
           signal: context.signal,
         });
         context.signal.throwIfAborted();
-        const createRun = (jobId?: string): CodeProgramRun => ({
+        const createRun = (source: ProgramSource): CodeProgramRun => ({
           program,
-          packages: options.packagesFor(jobId),
+          packages: options.packagesFor(source),
           input: args.input,
         });
         if (timeoutMs === undefined) {
           const jobId = options.codeJobs.start({
             source,
             backend: options.backend,
-            createRun,
+            createRun: (id) => createRun({ type: "job", id }),
             onCompletion:
               args.notifyOnCompletion && inbox
                 ? (id, status) => inbox.add(`code job ${id} ${status}`)
@@ -289,7 +306,7 @@ export function createCodeTool(options: {
             },
           }));
         }
-        run = createRun();
+        run = createRun({ type: "foreground" });
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         const outcome = context.signal.aborted ? "cancelled" : "failed";

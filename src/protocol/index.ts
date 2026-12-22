@@ -62,6 +62,7 @@ export type {
   SessionProtocolInterruptSubagentResult,
   SessionProtocolListParams,
   SessionProtocolListResult,
+  SessionProtocolLoadStatus,
   SessionProtocolLocalExecutionEnvironmentInput,
   SessionProtocolLocalExecutionEnvironmentSnapshot,
   SessionProtocolMessage,

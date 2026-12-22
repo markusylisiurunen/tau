@@ -17,6 +17,13 @@ export {
   TAU_CODE_MODE_DEFAULT_TIMEOUT_MS,
 } from "../code_mode/runtime.js";
 export type {
+  Activation,
+  AutomationCommand,
+  AutomationRun,
+  AutomationRunSummary,
+  AutomationStatus,
+} from "../protocol/automations.js";
+export type {
   SessionProtocolAgent,
   SessionProtocolAgentConfig,
   SessionProtocolAgentRun,
@@ -45,6 +52,7 @@ export type {
   SessionProtocolTimelineNotice,
   SessionProtocolWindow,
 } from "../protocol/index.js";
+export type { InboxEntry, NotificationBatch } from "../protocol/notifications.js";
 export {
   agentSystemPrompt,
   allEntries,
@@ -124,6 +132,7 @@ export type {
   TauSdkSessionCancelPendingMessagesResult,
   TauSdkSessionChange,
   TauSdkSessionClient,
+  TauSdkSessionCollectResult,
   TauSdkSessionCompactResult,
   TauSdkSessionExecOptions,
   TauSdkSessionExecResult,
@@ -131,6 +140,7 @@ export type {
   TauSdkSessionInterruptResult,
   TauSdkSessionInterruptSubagentResult,
   TauSdkSessionListener,
+  TauSdkSessionLoadStatus,
   TauSdkSessionProtocolMethod,
   TauSdkSessionReloadResult,
   TauSdkSessionRetryResult,

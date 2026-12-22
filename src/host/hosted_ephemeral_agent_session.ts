@@ -12,7 +12,7 @@ import {
   workerCapabilities,
 } from "../core/agent/capabilities.js";
 import type { AgentEvent } from "../core/agent/events.js";
-import { NotificationInbox } from "../core/agent/notification_inbox.js";
+import { createMemoryInboxStore, NotificationInbox } from "../core/agent/notification_inbox.js";
 import type { SessionRuntimeSettings } from "../core/config/index.js";
 import type { HistoryQuery } from "../core/history/types.js";
 import type { McpManager } from "../core/mcp/manager.js";
@@ -205,7 +205,7 @@ export class HostedEphemeralAgentSession {
           history: this.options.history,
           transcript: () => transcript,
           mcp: this.options.mcp,
-          notifications: new NotificationInbox(),
+          notifications: new NotificationInbox(createMemoryInboxStore()),
           capabilities: ephemeralCapabilities(this.options.config),
         }),
       },
@@ -295,7 +295,6 @@ class EphemeralAgentThread {
     const result = await this.runtime.submit(message);
     if (result.aborted) throw new Error("ephemeral agent thread was interrupted");
     if (result.blocked) throw new Error(result.blocked.message);
-    if (result.limitReached) throw new Error(result.limitReached.message);
     if (result.finalMessage?.stopReason === "error") {
       throw new Error(result.finalMessage.errorMessage ?? "model provider returned an error");
     }

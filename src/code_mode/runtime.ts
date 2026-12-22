@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import {
   CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES,
@@ -253,6 +254,12 @@ export async function executeCodeModeProgram(
 
   let imageCount = 0;
   const core: TauCodeModeApi = {
+    sleep: async ([ms], { signal }) => {
+      if (typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 0 || ms > 2147483647)
+        throw new Error("sleep expects milliseconds between 0 and 2147483647");
+      await delay(ms, undefined, { signal });
+      return null;
+    },
     docs: ([page = CORE_PACKAGE]) => {
       const documentation = typeof page === "string" ? pages.get(page) : undefined;
       if (documentation !== undefined) return documentation;

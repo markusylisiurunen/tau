@@ -48,22 +48,17 @@ import type {
   AgentContext,
   AgentEvent,
   AgentEventSink,
+  AgentRunFailure,
   CompletedToolRun,
   TextUserMessage,
 } from "./events.js";
 import { memoryConversation } from "./memory.js";
-import {
-  createNotificationDelivery,
-  formatNotificationDelivery,
-  type NotificationInbox,
-} from "./notification_inbox.js";
+import { formatNotificationDelivery, type NotificationInbox } from "./notification_inbox.js";
 import { buildToolRecoveryUserMessage } from "./tool_recovery.js";
 
 const DEFAULT_RETRY_POLICY = { maxRetries: 1, delayMs: 3_000 } as const;
 const COMPACTION_MAX_ATTEMPTS = 2;
 const COMPACTION_REQUEST_TEXT = "Compact the context.";
-
-const DEFAULT_MAX_MODEL_SUBTURNS = 1024;
 
 export type HistoryEntry = SessionProtocolMessage;
 
@@ -92,7 +87,6 @@ export type AgentSpec = {
     maxRetries: number;
     delayMs: number;
   };
-  maxModelSubturns: number;
   autoCompactThresholdTokens: number | null;
 };
 
@@ -109,21 +103,10 @@ type AgentRuntimeOptions = {
 
 class CompactionSummaryError extends Error {}
 
-type AutoCompactionBlockedTurn = {
-  reason: "auto-compaction-failed";
-  message: string;
-};
-
-type ModelSubturnLimit = {
-  reason: "model-subturn-limit";
-  message: string;
-};
-
 export type AgentTurnResult = {
   skipped?: true;
   aborted: boolean;
-  blocked?: AutoCompactionBlockedTurn;
-  limitReached?: ModelSubturnLimit;
+  blocked?: AgentRunFailure;
   finalMessage?: AssistantMessage;
 };
 
@@ -163,7 +146,6 @@ export function createAgentSpec(options: {
     tools: options.tools,
     streamOptions: structuredClone(options.streamOptions),
     retryPolicy: { ...DEFAULT_RETRY_POLICY },
-    maxModelSubturns: DEFAULT_MAX_MODEL_SUBTURNS,
     autoCompactThresholdTokens: options.autoCompactThresholdTokens,
   };
 }
@@ -386,27 +368,25 @@ export class AgentRuntime {
     return result;
   }
 
-  async commitNotifications(historyEntryId?: string): Promise<boolean> {
+  private async commitNotifications(historyEntryId?: string): Promise<boolean> {
     this.assertHistoryMutable();
     const inbox = this.notifications;
     if (!inbox) return false;
     const notifications = inbox.signal();
     if (!notifications) return false;
-    const delivery = createNotificationDelivery(notifications);
     const message: TextUserMessage = {
       role: "user",
-      content: [{ type: "text", text: formatNotificationDelivery(delivery) }],
+      content: [{ type: "text", text: formatNotificationDelivery(notifications) }],
       timestamp: this.clock.now(),
     };
     await this.commitHistoryMessage({
       type: "notification_message",
       historyEntryId: this.createHistoryEntryId(historyEntryId),
       message,
-      notificationTitles: delivery.listed.map((entry) => entry.title),
-      omittedNotifications: delivery.omitted,
+      notificationIds: notifications.map((item) => item.id),
+      notificationTitles: notifications.map((entry) => entry.title),
       ...this.nextContext(),
     });
-    inbox.delivered(notifications);
     return true;
   }
 
@@ -424,17 +404,16 @@ export class AgentRuntime {
     this.activeAbortController = controller;
     try {
       const result = await this.runModelLoop(controller, options);
-      const failure = result.blocked ?? result.limitReached;
       await this.deliver({
         type: "run_finished",
         outcome: result.aborted
           ? "interrupted"
           : result.blocked
             ? "blocked"
-            : result.limitReached || result.finalMessage?.stopReason === "error"
+            : result.finalMessage?.stopReason === "error"
               ? "failed"
               : "completed",
-        ...(failure ? { failure } : {}),
+        ...(result.blocked ? { failure: result.blocked } : {}),
       });
       return result;
     } finally {
@@ -635,14 +614,14 @@ export class AgentRuntime {
     const { pendingInput, notificationHistoryEntryId, retry } = options;
     let lastFinalMessage: AssistantMessage | undefined;
     let needsContinuation = false;
-    const { maxModelSubturns } = this.currentSpec;
-    let step = 0;
-    while (step < maxModelSubturns && !signal.aborted) {
+    let firstCall = true;
+    while (!signal.aborted) {
       const incoming = pendingInput?.peek() ?? [];
       const hasInput = incoming.some((input) => !input.record);
-      if (step > 0 && !needsContinuation && !hasInput && !this.notifications?.signal()) break;
+      if (!firstCall && !needsContinuation && !hasInput && !this.notifications?.hasUndelivered())
+        break;
       this.refreshTools();
-      if (this.shouldRunAutoCompaction(incoming, step > 0)) {
+      if (this.shouldRunAutoCompaction(incoming, !firstCall)) {
         const failure = await this.compactAtBoundary(signal);
         if (failure) return failure;
         if (signal.aborted) break;
@@ -650,16 +629,16 @@ export class AgentRuntime {
 
       if (pendingInput && !(await pendingInput.reserve(incoming))) continue;
       for (const { text, historyEntryId, record } of incoming) {
-        const steering = step > 0 && !record;
+        const steering = !firstCall && !record;
         await this.commitUserText(steering ? formatSteeringUserMessage(text) : text, {
           historyEntryId,
         });
       }
       const notified = await this.commitNotifications(
-        step === 0 ? notificationHistoryEntryId : undefined,
+        firstCall ? notificationHistoryEntryId : undefined,
       );
       if (!hasInput && !notified && !needsContinuation) {
-        if (step > 0) break;
+        if (!firstCall) break;
         if (!retry && (pendingInput || notificationHistoryEntryId))
           return { aborted: signal.aborted, skipped: true };
       }
@@ -697,17 +676,7 @@ export class AgentRuntime {
         continueAfterToolRecovery ||
         (finalMessage?.stopReason === "toolUse" &&
           finalMessage.content.some((content) => content.type === "toolCall"));
-      step++;
-      if (step === maxModelSubturns && needsContinuation) {
-        return {
-          aborted: false,
-          finalMessage,
-          limitReached: {
-            reason: "model-subturn-limit",
-            message: `stopped after ${maxModelSubturns} model attempt${maxModelSubturns === 1 ? "" : "s"} without producing a final response`,
-          },
-        };
-      }
+      firstCall = false;
     }
     return {
       aborted: signal.aborted,
@@ -754,8 +723,7 @@ export class AgentRuntime {
         ),
       );
     const notifications = this.notifications?.signal();
-    if (notifications)
-      estimate += tokenCount(formatNotificationDelivery(createNotificationDelivery(notifications)));
+    if (notifications) estimate += tokenCount(formatNotificationDelivery(notifications));
     return estimate >= threshold;
   }
 

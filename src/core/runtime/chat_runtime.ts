@@ -17,7 +17,12 @@ import {
 } from "../agent/agent_runtime.js";
 import { type AgentCapabilities, mainAgentCapabilities } from "../agent/capabilities.js";
 import type { AgentEventSink } from "../agent/events.js";
-import { NotificationInbox } from "../agent/notification_inbox.js";
+import {
+  createMemoryInboxStore,
+  type InboxStore,
+  NotificationInbox,
+} from "../agent/notification_inbox.js";
+import { Automations } from "../automations.js";
 import type { SessionRuntimeSettings } from "../config/index.js";
 import type { OpenSubagentHistory } from "../history/recorder.js";
 import type { HistoryQuery } from "../history/types.js";
@@ -29,7 +34,9 @@ import type { SubagentStateStore } from "../subagents/state_store.js";
 import type { ResolveSubagentPrompt, SubagentEvent } from "../subagents/types.js";
 import { AgentJobRegistry } from "../tools/agent_jobs.js";
 import { ToolCatalog } from "../tools/catalog.js";
+import { codeEnvironment } from "../tools/code.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
+import { scopeToolExecutionBackend } from "../tools/execution_backend.js";
 import type { ToolRegistry } from "../tools/registry.js";
 import type { Persona, ReasoningEffort } from "../types.js";
 import type { UsageRecorder } from "../usage/logs.js";
@@ -64,6 +71,8 @@ export type CreateChatRuntimeOptions = {
   autoCompactDefaults?: AutoCompactDefaults;
   /** Whether the main agent gets notifications and starts turns on its own for them. */
   notifications: boolean;
+  inboxStore: InboxStore;
+  automations: boolean;
   backend: ToolExecutionBackend;
   clientTools?: () => ReturnType<ToolRegistry["getEnabledTools"]>;
   modelResolver: ModelResolver;
@@ -83,6 +92,7 @@ export type CreateChatRuntimeOptions = {
 export class ChatRuntime {
   readonly agent: AgentRuntime;
   readonly jobs = new AgentJobRegistry();
+  readonly automations: Automations | undefined;
   readonly backgroundJobs = this.jobs.create();
   readonly supervisor: AgentSupervisor;
   /** Absent when the session has notifications turned off. */
@@ -124,7 +134,7 @@ export class ChatRuntime {
     }
     this.notifications =
       (restored?.settings.notifications ?? options.notifications)
-        ? new NotificationInbox()
+        ? new NotificationInbox(options.inboxStore)
         : undefined;
     this.autoCompactDefaults = structuredClone(options.autoCompactDefaults);
     this.currentConfig = options.config;
@@ -170,6 +180,25 @@ export class ChatRuntime {
       ...(options.recordUsage ? { recordUsage: options.recordUsage } : {}),
       deps: this.deps,
     });
+    if (options.automations) {
+      const { cwd, home } = this.promptContext;
+      const backend = scopeToolExecutionBackend(this.backend, cwd);
+      this.automations = new Automations({
+        backend,
+        cwd,
+        home,
+        sessionId: options.sessionId,
+        inbox: this.notifications,
+        packages: (run) => {
+          const tools = this.toolOptions();
+          return codeEnvironment({
+            ...tools,
+            backend,
+            agents: { ...tools, callerId: this.sessionId },
+          }).packagesFor({ type: "automation", run });
+        },
+      });
+    }
     this.agent = this.supervisor.createMainRuntime({
       agentId: options.sessionId,
       notifications: this.notifications,
@@ -414,7 +443,8 @@ export class ChatRuntime {
       includeAgentContext: this.policy.includeAgentContext,
       modelResolver: (provider: string, id: string) => this.currentModelResolver(provider, id),
       supervisor: this.supervisor,
-      notifications: this.notifications ?? new NotificationInbox(),
+      automations: this.automations,
+      notifications: this.notifications ?? new NotificationInbox(createMemoryInboxStore()),
       capabilities: this.capabilities,
       jobs: this.jobs,
       ...this.backgroundJobs,

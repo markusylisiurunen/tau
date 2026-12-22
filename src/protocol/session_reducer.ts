@@ -1,6 +1,7 @@
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { buildToolRecoveryUserMessage } from "../core/agent/tool_recovery.js";
 import { isModelMessage } from "../core/session/transcript.js";
+import { updateInbox } from "./notifications.js";
 import {
   type SessionProtocolAgent as Agent,
   type SessionProtocolBatch as Batch,
@@ -8,7 +9,6 @@ import {
   type SessionProtocolEvent as Event,
   type SessionProtocolTimelineItem as Item,
   type SessionProtocolNativeAgent as NativeAgent,
-  projectSessionProtocolNoticePresentation,
   type SessionProtocolSnapshot as Session,
   type SessionProtocolDeltaMessage,
   type SessionProtocolHeader,
@@ -58,6 +58,9 @@ export function applySessionBatch(
       revision: toRevision,
       agents: { [main.agentId]: createAgent(main, 0) },
       clientKeys: {},
+      inbox: [],
+      automationsEnabled: initial.automationsEnabled,
+      automations: [],
       unavailable: {},
       costTotal: 0,
     };
@@ -67,6 +70,14 @@ export function applySessionBatch(
     if (event.type === "session.initialized") throw new Error("session already initialized");
     if (event.type === "catalog.changed") {
       session.catalog = event.catalog;
+      continue;
+    }
+    if (event.type === "inbox.changed") {
+      session.inbox = updateInbox(session.inbox, event.change);
+      continue;
+    }
+    if (event.type === "automations.changed") {
+      session.automations = event.instances;
       continue;
     }
     const { agentId } = event;
@@ -243,7 +254,7 @@ function applyAgentEvent(session: Session, agent: Agent, event: AgentEvent) {
       appendMessage(agent, event.messageId, event.message);
       return;
     case "notification.recorded": {
-      const { messageId, content, titles, omitted } = event;
+      const { messageId, content, titles } = event;
       appendMessage(agent, messageId, { role: "user", timestamp, content });
       appendItem(agent, {
         type: "notice",
@@ -252,10 +263,8 @@ function applyAgentEvent(session: Session, agent: Agent, event: AgentEvent) {
         notice: {
           kind: "notifications",
           severity: "info",
-          ...projectSessionProtocolNoticePresentation(
-            titles.length === 1 && !omitted ? "notification" : "notifications",
-            omitted ? [...titles, `and ${omitted} more`] : titles,
-          ),
+          title: titles.length === 1 ? "notification" : "notifications",
+          content: titles,
         },
       });
       return;
@@ -568,12 +577,18 @@ function applyAgentEvent(session: Session, agent: Agent, event: AgentEvent) {
       return;
     }
     case "notice.recorded": {
-      const { noticeId: id, kind, severity, title, content } = event;
+      const {
+        type: _type,
+        agentId: _agentId,
+        timestamp: _timestamp,
+        noticeId: id,
+        ...notice
+      } = event;
       appendItem(agent, {
         type: "notice",
         id,
         createdAt: timestamp,
-        notice: { kind, severity, title, ...(content ? { content } : {}) },
+        notice,
       });
       return;
     }

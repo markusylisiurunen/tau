@@ -36,8 +36,19 @@ export class AgentJobRegistry {
     this.agents.delete(jobs);
   }
 
+  get activity() {
+    let backgroundJobs = 0;
+    let pendingJobOutput = false;
+    for (const { bashJobs, codeJobs } of this.agents) {
+      backgroundJobs += bashJobs.runningCount + codeJobs.runningCount;
+      pendingJobOutput ||= bashJobs.pendingOutput || codeJobs.pendingOutput;
+    }
+    return { backgroundJobs, pendingJobOutput };
+  }
+
   get hasRunning(): boolean {
-    return [...this.agents].some((jobs) => jobs.bashJobs.hasRunning || jobs.codeJobs.hasRunning);
+    const { backgroundJobs, pendingJobOutput } = this.activity;
+    return backgroundJobs > 0 || pendingJobOutput;
   }
 
   async waitForIdle(): Promise<void> {

@@ -5,6 +5,7 @@ import {
   formatAutoCompactThreshold,
   parseAutoCompactThreshold,
 } from "../core/commands/auto_compact.js";
+import { type AutomationAction, automationChoices } from "../core/commands/automations.js";
 import {
   type CommandDispatchContext,
   type CommandRegistry,
@@ -239,6 +240,19 @@ export class SessionChatController {
       exit: () => options.onExit?.(),
       newSession: () => this.createNewSession(),
       diff: (argsText) => this.startDiffReview(argsText),
+      automations: async (command) => {
+        const session = this.session;
+        try {
+          await session.automations(command);
+          if (!this.disposed && session === this.session && command.action === "run")
+            this.view.showFooterNotice(`started ${command.id}`, "default");
+        } catch (error) {
+          if (!this.disposed && session === this.session)
+            this.view.addTranscriptNotice(`failed to ${command.action} automation`, "error", [
+              formatSessionError(error),
+            ]);
+        }
+      },
       compact: () => this.compactSession(),
       reload: () => this.reloadContent(),
       listen: (action) => this.handleListenCommand(action),
@@ -525,6 +539,7 @@ export class SessionChatController {
   }
 
   getAutocompleteSources(): {
+    automations: (action: AutomationAction) => Promise<Array<{ id: string; label: string }>>;
     personas: () => Array<{ id: string; label?: string }>;
     prompts: () => Array<{ id: string; label: string }>;
     themes: () => Array<{ id: string }>;
@@ -532,6 +547,31 @@ export class SessionChatController {
     skills: () => string[];
   } {
     return {
+      automations: async (action) => {
+        const session = this.session;
+        try {
+          const items =
+            action === "disable"
+              ? session.state.automations
+              : await session.automations({ action: "list" });
+          if (this.disposed || session !== this.session) return [];
+          const choices = automationChoices(items, action).map((item) => ({
+            id: item.id,
+            label: item.description || item.execution.type,
+          }));
+          for (const item of items) {
+            if ("diagnostic" in item)
+              choices.push({ id: item.id, label: `invalid: ${item.diagnostic}` });
+          }
+          if (!choices.length)
+            this.view.showFooterNotice(`no automations to ${action}.`, "default");
+          return choices;
+        } catch (error) {
+          if (!this.disposed && session === this.session)
+            this.view.showFooterNotice(formatSessionError(error), "error");
+          return [];
+        }
+      },
       personas: () =>
         this.snapshot.catalog.personas.map((persona) => ({
           id: persona.id,
@@ -1648,10 +1688,11 @@ export class SessionChatController {
           !previous || toolChanged(previous, agent, tool),
         );
       } else if (item.type === "notice") {
-        const { title, content, severity } = item.notice;
+        const { title, content, severity, kind } = item.notice;
         render(item.id, () => ({
           type: "transcript_notice",
           title,
+          showAll: kind === "notifications",
           ...(content ? { content } : {}),
           tone: severity === "error" ? "error" : "default",
         }));
@@ -2163,6 +2204,7 @@ export class SessionChatController {
     const activityLabel = this.getActivityLabel();
     const { policy, settings } = mainAgent(this.snapshot);
     this.view.updateStatus({
+      automations: this.snapshot.automations,
       footer: activityLabel
         ? { type: "activity", label: activityLabel }
         : {

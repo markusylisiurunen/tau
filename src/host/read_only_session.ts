@@ -1,7 +1,14 @@
 import { applySessionBatch, type SessionProtocolSnapshot } from "../protocol/session_protocol.js";
 import { SessionRuntimeNotLoadedError, type TauHostedSession } from "./session_host.js";
 
-export type ReadOnlySession = TauHostedSession & { readonly hasActiveWork: false };
+const idle = {
+  mainAgent: false,
+  subagents: 0,
+  backgroundJobs: 0,
+  pendingJobOutput: false,
+  operations: 0,
+} as const;
+export type ReadOnlySession = TauHostedSession & { readonly work: typeof idle };
 
 export function readOnlySession(
   snapshot: SessionProtocolSnapshot,
@@ -26,7 +33,7 @@ export function readOnlySession(
   let disposal: Promise<void> | undefined;
   return {
     sessionId: snapshot.sessionId,
-    hasActiveWork: false,
+    work: idle,
     get isDisposed() {
       return disposal !== undefined;
     },
@@ -60,6 +67,12 @@ export function readOnlySession(
     resolvePrompt: reject,
     autocompletePaths: reject,
     reload: reject,
+    notify: reject,
+    cancelNotification: reject,
+    processPendingNotifications: reject,
+    automations: reject,
+    listAutomationRuns: reject,
+    readAutomationRun: reject,
     compact: reject,
     interruptSubagent: reject,
     createEphemeralContext: reject,

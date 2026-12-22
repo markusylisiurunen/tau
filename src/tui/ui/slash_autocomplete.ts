@@ -1,4 +1,5 @@
 import type { AutocompleteProvider } from "@earendil-works/pi-tui";
+import { type AutomationAction, automationActions } from "../../core/commands/automations.js";
 import type { CommandRegistry } from "../../core/commands/index.js";
 import { fuzzyFilter } from "../../core/utils/fuzzy.js";
 import type { TuiAutocompleteItem } from "./autocomplete_item.js";
@@ -37,7 +38,7 @@ export interface PersonaSuggestion {
   label?: string;
 }
 
-export interface PromptSuggestion {
+export interface LabeledSuggestion {
   id: string;
   label: string;
 }
@@ -55,15 +56,16 @@ type MentionKindSuggestion = {
 export class SlashAutocompleteProvider<Ctx = unknown> implements AutocompleteProvider {
   private commandRegistry: CommandRegistry<Ctx>;
   private getPersonas: () => PersonaSuggestion[];
-  private getPrompts: () => PromptSuggestion[];
+  private getPrompts: () => LabeledSuggestion[];
   private getThemes: () => ThemeSuggestion[];
   private getPaths: (query: string, limit: number, signal: AbortSignal) => Promise<string[]>;
+  private automationMenu?: { action: AutomationAction; choices: Promise<LabeledSuggestion[]> };
   private getSkills: () => string[];
 
   constructor(
     commandRegistry: CommandRegistry<Ctx>,
     personas: () => PersonaSuggestion[],
-    prompts: () => PromptSuggestion[] = () => [],
+    prompts: () => LabeledSuggestion[] = () => [],
     themes: () => ThemeSuggestion[] = () => [],
     paths: (
       query: string,
@@ -71,6 +73,7 @@ export class SlashAutocompleteProvider<Ctx = unknown> implements AutocompletePro
       signal: AbortSignal,
     ) => Promise<string[]> = async () => [],
     skills: () => string[] = () => [],
+    private readonly getAutomations?: (action: AutomationAction) => Promise<LabeledSuggestion[]>,
   ) {
     this.commandRegistry = commandRegistry;
     this.getPersonas = personas;
@@ -89,6 +92,20 @@ export class SlashAutocompleteProvider<Ctx = unknown> implements AutocompletePro
     const line = lines[cursorLine] ?? "";
     const beforeCursor = line.slice(0, cursorCol);
 
+    if (this.getAutomations) {
+      for (const action of automationActions) {
+        const prefix = `/${action}-automation:`;
+        if (!beforeCursor.startsWith(prefix)) continue;
+        const query = beforeCursor.slice(prefix.length);
+        if (!query || this.automationMenu?.action !== action) {
+          this.automationMenu = { action, choices: this.getAutomations(action) };
+        }
+        const choices = await this.automationMenu.choices;
+        if (_options.signal.aborted) return null;
+        return this.buildArgSuggestions(query, choices);
+      }
+      this.automationMenu = undefined;
+    }
     const mentionSuggestions = await this.getMentionSuggestions(beforeCursor, _options.signal);
     if (mentionSuggestions) return mentionSuggestions;
 
@@ -289,7 +306,9 @@ export class SlashAutocompleteProvider<Ctx = unknown> implements AutocompletePro
             ? this.getPersonas().length > 0
             : command.argument === "prompt"
               ? this.getPrompts().length > 0
-              : this.getThemes().length > 0;
+              : command.argument === "theme"
+                ? this.getThemes().length > 0
+                : !!this.getAutomations;
         if (!hasChildren) continue;
 
         candidates.push({
@@ -331,10 +350,7 @@ export class SlashAutocompleteProvider<Ctx = unknown> implements AutocompletePro
 
     const lowerBeforePrefix = beforePrefix.toLowerCase();
     const isArgCompletion =
-      lowerBeforePrefix.endsWith("/persona:") ||
-      lowerBeforePrefix.endsWith("/prompt:") ||
-      lowerBeforePrefix.endsWith("/theme:") ||
-      /\/auto-speak\s+$/.test(lowerBeforePrefix);
+      /^\/[a-z-]+:$/.test(lowerBeforePrefix) || /\/auto-speak\s+$/.test(lowerBeforePrefix);
 
     if (isArgCompletion) {
       return item.value;

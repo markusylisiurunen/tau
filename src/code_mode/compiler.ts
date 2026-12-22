@@ -3,7 +3,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { type BuildContext, context, type Plugin, stop } from "esbuild";
 import type { CodeModeSources } from "./runtime.js";
 
-const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
+export const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
 const MAX_FILES = 64;
 const WRAPPER = "<program>";
 

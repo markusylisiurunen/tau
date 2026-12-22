@@ -18,9 +18,30 @@ import {
   SPEECH_TO_TEXT_MAX_VOCABULARY_CHARACTERS,
   speechToTextKeywordSchema,
 } from "../core/utils/speech_to_text_keywords.js";
+import {
+  type AutomationCommand,
+  type AutomationInstance,
+  type AutomationRun,
+  type AutomationRunSummary,
+  type AutomationStatus,
+  automationCommand,
+  automationId,
+  automationInstance,
+  automationRun,
+  automationRunSummary,
+  automationStatus,
+} from "./automations.js";
 import { environmentVariablesSchema } from "./environment_variables.js";
+import {
+  type InboxEntry,
+  inboxChange,
+  inboxEntry,
+  MAX_INBOX_ENTRIES,
+  type NotificationBatch,
+  notificationBatch,
+} from "./notifications.js";
 
-export const SESSION_PROTOCOL_VERSION = 22 as const;
+export const SESSION_PROTOCOL_VERSION = 23 as const;
 export const MIN_AUTO_COMPACT_THRESHOLD_TOKENS = 50_000;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES = 16;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_CONTENT_BLOCKS = 1024;
@@ -55,6 +76,7 @@ export const SESSION_PROTOCOL_METHODS = [
   "session.create",
   "session.list",
   "session.setRetention",
+  "session.loadStatus",
   "session.collect",
   "session.observe",
   "session.unobserve",
@@ -72,6 +94,12 @@ export const SESSION_PROTOCOL_METHODS = [
   "session.resolvePrompt",
   "session.autocompletePaths",
   "session.reload",
+  "session.notify",
+  "session.cancelNotification",
+  "session.processPendingNotifications",
+  "session.automations",
+  "session.listAutomationRuns",
+  "session.readAutomationRun",
   "session.compact",
   "session.interruptSubagent",
   "session.ephemeral.create",
@@ -162,6 +190,8 @@ export type SessionProtocolCreateParams = {
    * its own for them. Defaults to true.
    */
   notifications?: boolean;
+  /** Whether agents and clients can run session automations. Defaults to true. */
+  automations?: boolean;
 };
 export type SessionProtocolSetRetentionParams = {
   sessionId: string;
@@ -287,6 +317,7 @@ export type SessionProtocolParamsByMethod = {
   "session.create": SessionProtocolCreateParams;
   "session.list": SessionProtocolListParams;
   "session.setRetention": SessionProtocolSetRetentionParams;
+  "session.loadStatus": SessionProtocolSessionIdParams;
   "session.collect": SessionProtocolSessionIdParams;
   "session.observe": SessionProtocolSessionIdParams;
   "session.unobserve": SessionProtocolUnobserveParams;
@@ -304,6 +335,12 @@ export type SessionProtocolParamsByMethod = {
   "session.resolvePrompt": SessionProtocolResolvePromptParams;
   "session.autocompletePaths": SessionProtocolAutocompletePathsParams;
   "session.reload": SessionProtocolReloadParams;
+  "session.notify": SessionProtocolSessionIdParams & { messages: NotificationBatch };
+  "session.cancelNotification": SessionProtocolSessionIdParams & { notificationId: string };
+  "session.processPendingNotifications": SessionProtocolSessionIdParams;
+  "session.automations": SessionProtocolSessionIdParams & { command: AutomationCommand };
+  "session.listAutomationRuns": SessionProtocolSessionIdParams & { instanceId?: string };
+  "session.readAutomationRun": SessionProtocolSessionIdParams & { runId: string };
   "session.compact": SessionProtocolCompactParams;
   "session.interruptSubagent": SessionProtocolInterruptSubagentParams;
   "session.ephemeral.create": SessionProtocolEphemeralCreateParams;
@@ -852,6 +889,9 @@ export type SessionProtocolSnapshot = SessionProtocolHeader & {
   costTotal: number;
   catalog: SessionProtocolContentCatalogSnapshot;
   unavailable: Record<string, string>;
+  inbox: InboxEntry[];
+  automationsEnabled: boolean;
+  automations: AutomationInstance[];
   clientKeys: Record<string, string>;
   agents: Record<string, SessionProtocolAgent>;
 };
@@ -1087,7 +1127,8 @@ export type SessionProtocolResultByMethod = {
   "session.create": SessionProtocolCreateResult;
   "session.list": SessionProtocolListResult;
   "session.setRetention": { retainedUntil: number | null };
-  "session.collect": { disposed: boolean };
+  "session.loadStatus": SessionProtocolLoadStatus;
+  "session.collect": z.infer<typeof sessionProtocolCollectResultSchema>;
   "session.observe": SessionProtocolObserveResult;
   "session.unobserve": SessionProtocolUnobserveResult;
   "session.send": SessionProtocolSendResult;
@@ -1104,6 +1145,12 @@ export type SessionProtocolResultByMethod = {
   "session.resolvePrompt": SessionProtocolResolvePromptResult;
   "session.autocompletePaths": SessionProtocolAutocompletePathsResult;
   "session.reload": SessionProtocolReloadResult;
+  "session.notify": null;
+  "session.cancelNotification": boolean;
+  "session.processPendingNotifications": boolean;
+  "session.automations": AutomationStatus[];
+  "session.listAutomationRuns": AutomationRunSummary[];
+  "session.readAutomationRun": AutomationRun;
   "session.compact": SessionProtocolCompactResult;
   "session.interruptSubagent": SessionProtocolInterruptSubagentResult;
   "session.ephemeral.create": SessionProtocolEphemeralCreateResult;
@@ -1924,6 +1971,7 @@ const sessionProtocolCreateParamsSchema = z
     autoCompactThresholdTokens: autoCompactThresholdTokensSchema.optional(),
     reasoning: sessionProtocolReasoningEffortSchema.optional(),
     notifications: z.boolean().optional(),
+    automations: z.boolean().optional(),
   })
   .strip();
 
@@ -2170,10 +2218,27 @@ const noticeFields = {
     .max(SESSION_PROTOCOL_NOTICE_CONTENT_MAX_ENTRIES)
     .optional(),
 };
-const sessionProtocolNoticeSchema = z.strictObject({
-  kind: z.enum(["historyUnavailable", "notifications"]),
+const historyNotice = z.strictObject({ kind: z.literal("historyUnavailable"), ...noticeFields });
+const automationFailureNotice = z.strictObject({
   ...noticeFields,
+  kind: z.literal("automationFailed"),
+  severity: z.literal("error"),
+  instanceId: automationId,
+  runId: nonEmptyStringSchema,
 });
+const notificationTitles = z
+  .array(z.string().max(SESSION_PROTOCOL_NOTICE_CONTENT_ENTRY_MAX_CHARS))
+  .max(MAX_INBOX_ENTRIES);
+const sessionProtocolNoticeSchema = z.discriminatedUnion("kind", [
+  historyNotice,
+  automationFailureNotice,
+  z.strictObject({
+    kind: z.literal("notifications"),
+    severity: z.literal("info"),
+    title: noticeTitleSchema,
+    content: notificationTitles,
+  }),
+]);
 const operationKindSchema = z.enum(["autoCompaction", "manualCompaction", "reload"]);
 const operationOutcomeSchema = z.discriminatedUnion("status", [
   z.strictObject({ status: z.literal("succeeded") }),
@@ -2387,6 +2452,9 @@ const sessionSnapshotFields = {
   costTotal: z.number().nonnegative(),
   catalog: sessionProtocolContentCatalogSnapshotSchema,
   executionEnvironment: sessionProtocolExecutionEnvironmentSnapshotSchema,
+  inbox: z.array(inboxEntry),
+  automationsEnabled: z.boolean(),
+  automations: z.array(automationInstance),
   clientKeys: clientKeysSchema,
 };
 
@@ -2651,10 +2719,16 @@ const previewUpdateSchema = z.union([
   z.strictObject({ replace: z.string() }),
 ]);
 const agentEvent = { agentId, timestamp };
+const noticeEvent = {
+  type: z.literal("notice.recorded"),
+  ...agentEvent,
+  noticeId: nonEmptyStringSchema,
+};
 const messageEvent = { ...agentEvent, messageId };
 const sessionProtocolEventSchema = z.discriminatedUnion("type", [
   z.strictObject({
     type: z.literal("session.initialized"),
+    automationsEnabled: z.boolean(),
     timestamp,
     attributes: sessionAttributesSchema,
     catalog: sessionProtocolContentCatalogSnapshotSchema,
@@ -2733,11 +2807,20 @@ const sessionProtocolEventSchema = z.discriminatedUnion("type", [
     messageIds: z.array(messageId).min(1),
   }),
   z.strictObject({
+    type: z.literal("inbox.changed"),
+    ...agentEvent,
+    change: inboxChange,
+  }),
+  z.strictObject({
+    type: z.literal("automations.changed"),
+    ...agentEvent,
+    instances: z.array(automationInstance),
+  }),
+  z.strictObject({
     type: z.literal("notification.recorded"),
     ...messageEvent,
     content: inputContentSchema,
-    titles: z.array(z.string()),
-    omitted: z.number().int().nonnegative(),
+    titles: notificationTitles,
   }),
   z.strictObject({
     type: z.literal("system.recorded"),
@@ -2821,13 +2904,10 @@ const sessionProtocolEventSchema = z.discriminatedUnion("type", [
     operationId: nonEmptyStringSchema,
     outcome: operationOutcomeSchema,
   }),
-  z.strictObject({
-    type: z.literal("notice.recorded"),
-    ...agentEvent,
-    noticeId: nonEmptyStringSchema,
-    kind: z.literal("historyUnavailable"),
-    ...noticeFields,
-  }),
+  z.discriminatedUnion("kind", [
+    historyNotice.extend(noticeEvent),
+    automationFailureNotice.extend(noticeEvent),
+  ]),
 ]);
 
 const batchFields = {
@@ -2861,13 +2941,14 @@ export function createInitialSessionBatch(options: {
   attributes: Record<string, string>;
   catalog: SessionProtocolContentCatalogSnapshot;
   config: SessionProtocolNativeAgentConfig;
+  automationsEnabled: boolean;
 }): SessionProtocolBatch {
-  const { sessionId, timestamp, attributes, catalog, config } = options;
+  const { sessionId, timestamp, attributes, catalog, config, automationsEnabled } = options;
   return sessionProtocolBatchSchema.parse({
     fromRevision: 0,
     toRevision: 1,
     events: [
-      { type: "session.initialized", timestamp, attributes, catalog },
+      { type: "session.initialized", timestamp, attributes, catalog, automationsEnabled },
       { type: "agent.created", timestamp, agentId: sessionId, parentId: null, config },
     ],
   });
@@ -2875,6 +2956,7 @@ export function createInitialSessionBatch(options: {
 
 export function isDurableSessionEvent(event: SessionProtocolEvent): boolean {
   switch (event.type) {
+    case "automations.changed":
     case "agent.availabilityChanged":
     case "assistant.preview":
     case "tool.previewed":
@@ -3086,7 +3168,37 @@ const sessionProtocolSetRetentionResultSchema = z
   .object({ retainedUntil: z.number().int().nonnegative().nullable() })
   .strip();
 
-const sessionProtocolCollectResultSchema = z.object({ disposed: z.boolean() }).strip();
+const count = z.number().int().nonnegative();
+const openingSession = z.object({ state: z.literal("opening") });
+const loadedSession = z.object({
+  state: z.literal("loaded"),
+  holds: z.object({
+    clients: count,
+    retainedUntil: count.nullable(),
+    automations: count,
+    scheduledReminders: count,
+  }),
+  work: z.object({
+    mainAgent: z.boolean(),
+    subagents: count,
+    backgroundJobs: count,
+    pendingJobOutput: z.boolean(),
+    operations: count,
+  }),
+});
+const sessionProtocolLoadStatusSchema = z.discriminatedUnion("state", [
+  openingSession,
+  loadedSession,
+  z.object({ state: z.literal("disposing") }),
+  z.object({ state: z.literal("disposalFailed") }),
+  z.object({ state: z.literal("unloaded") }),
+]);
+export type SessionProtocolLoadStatus = z.infer<typeof sessionProtocolLoadStatusSchema>;
+
+const sessionProtocolCollectResultSchema = z.discriminatedUnion("disposed", [
+  z.object({ disposed: z.literal(true) }),
+  z.object({ disposed: z.literal(false), status: z.union([openingSession, loadedSession]) }),
+]);
 
 const sessionProtocolSetRetentionParamsSchema = z
   .object({
@@ -3672,7 +3784,7 @@ export function validateSessionProtocolParams(
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolSetRetentionParams>;
 export function validateSessionProtocolParams(
-  method: "session.collect",
+  method: "session.loadStatus" | "session.collect",
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolSessionIdParams>;
 export function validateSessionProtocolParams(
@@ -3744,6 +3856,38 @@ export function validateSessionProtocolParams(
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolAutocompletePathsParams>;
 export function validateSessionProtocolParams(
+  method: "session.notify",
+  params: unknown,
+): SessionProtocolParamsValidationResult<SessionProtocolParamsByMethod["session.notify"]>;
+export function validateSessionProtocolParams(
+  method: "session.cancelNotification",
+  params: unknown,
+): SessionProtocolParamsValidationResult<
+  SessionProtocolParamsByMethod["session.cancelNotification"]
+>;
+export function validateSessionProtocolParams(
+  method: "session.processPendingNotifications",
+  params: unknown,
+): SessionProtocolParamsValidationResult<
+  SessionProtocolParamsByMethod["session.processPendingNotifications"]
+>;
+export function validateSessionProtocolParams(
+  method: "session.automations",
+  params: unknown,
+): SessionProtocolParamsValidationResult<SessionProtocolParamsByMethod["session.automations"]>;
+export function validateSessionProtocolParams(
+  method: "session.listAutomationRuns",
+  params: unknown,
+): SessionProtocolParamsValidationResult<
+  SessionProtocolParamsByMethod["session.listAutomationRuns"]
+>;
+export function validateSessionProtocolParams(
+  method: "session.readAutomationRun",
+  params: unknown,
+): SessionProtocolParamsValidationResult<
+  SessionProtocolParamsByMethod["session.readAutomationRun"]
+>;
+export function validateSessionProtocolParams(
   method: "session.compact",
   params: unknown,
 ): SessionProtocolParamsValidationResult<SessionProtocolCompactParams>;
@@ -3784,24 +3928,17 @@ export function validateSessionProtocolParams(
       return validateInitializeParams(params);
     case "session.create":
       return validateCreateParams(params);
+    case "session.loadStatus":
     case "session.collect":
       return validateSessionIdParams(method, params);
-    case "session.setRetention": {
-      const parsed = sessionProtocolSetRetentionParamsSchema.safeParse(params);
-      return parsed.success
-        ? { ok: true, value: parsed.data }
-        : invalidParams(formatZodError(parsed.error));
-    }
+    case "session.setRetention":
+      return parseParams(sessionProtocolSetRetentionParamsSchema, params);
     case "session.observe":
       return validateSessionIdParams("session.observe", params);
     case "session.unobserve":
       return validateSessionIdParams("session.unobserve", params);
-    case "session.send": {
-      const parsed = sessionProtocolSendParamsSchema.safeParse(params);
-      return parsed.success
-        ? { ok: true, value: parsed.data }
-        : invalidParams(formatZodError(parsed.error));
-    }
+    case "session.send":
+      return parseParams(sessionProtocolSendParamsSchema, params);
     case "session.exec":
       return validateExecParams(params);
     case "session.cancelExec":
@@ -3815,6 +3952,7 @@ export function validateSessionProtocolParams(
     case "session.interrupt":
     case "session.snapshot":
     case "session.reload":
+    case "session.processPendingNotifications":
       return validateSessionIdParams(method, params);
     case "session.setAutoCompactThreshold":
       return validateSetAutoCompactThresholdParams(params);
@@ -3826,6 +3964,31 @@ export function validateSessionProtocolParams(
       return validateResolvePromptParams(params);
     case "session.autocompletePaths":
       return validateAutocompletePathsParams(params);
+    case "session.notify":
+      return parseParams(
+        sessionProtocolSessionIdParamsSchema.extend({ messages: notificationBatch }),
+        params,
+      );
+    case "session.cancelNotification":
+      return parseParams(
+        sessionProtocolSessionIdParamsSchema.extend({ notificationId: nonEmptyStringSchema }),
+        params,
+      );
+    case "session.automations":
+      return parseParams(
+        sessionProtocolSessionIdParamsSchema.extend({ command: automationCommand }),
+        params,
+      );
+    case "session.listAutomationRuns":
+      return parseParams(
+        sessionProtocolSessionIdParamsSchema.extend({ instanceId: automationId.optional() }),
+        params,
+      );
+    case "session.readAutomationRun":
+      return parseParams(
+        sessionProtocolSessionIdParamsSchema.extend({ runId: nonEmptyStringSchema }),
+        params,
+      );
     case "session.compact":
       return validateSessionIdParams("session.compact", params);
     case "session.interruptSubagent":
@@ -3858,6 +4021,8 @@ export function validateSessionProtocolResult(
       return validateResult(method, result, sessionProtocolCreateResultSchema);
     case "session.setRetention":
       return validateResult(method, result, sessionProtocolSetRetentionResultSchema);
+    case "session.loadStatus":
+      return validateResult(method, result, sessionProtocolLoadStatusSchema);
     case "session.collect":
       return validateResult(method, result, sessionProtocolCollectResultSchema);
     case "session.observe":
@@ -3875,6 +4040,17 @@ export function validateSessionProtocolResult(
       return validateResult(method, result, sessionProtocolUnobserveResultSchema);
     case "session.reload":
       return validateResult(method, result, sessionProtocolReloadResultSchema);
+    case "session.notify":
+      return validateResult(method, result, z.null());
+    case "session.cancelNotification":
+    case "session.processPendingNotifications":
+      return validateResult(method, result, z.boolean());
+    case "session.automations":
+      return validateResult(method, result, z.array(automationStatus));
+    case "session.listAutomationRuns":
+      return validateResult(method, result, z.array(automationRunSummary));
+    case "session.readAutomationRun":
+      return validateResult(method, result, automationRun);
     case "session.setPersona":
     case "session.compact":
       return validateResult(method, result, sessionProtocolRevisionResultSchema);
@@ -3911,6 +4087,7 @@ export function validateSessionProtocolResult(
 
 function validateSessionIdParams<
   T extends
+    | "session.loadStatus"
     | "session.collect"
     | "session.observe"
     | "session.unobserve"
@@ -3919,6 +4096,7 @@ function validateSessionIdParams<
     | "session.interrupt"
     | "session.snapshot"
     | "session.reload"
+    | "session.processPendingNotifications"
     | "session.compact",
 >(
   method: T,
@@ -4346,6 +4524,16 @@ function validateNoParams(
   }
 
   return { ok: true, value: {} };
+}
+
+function parseParams<T>(
+  schema: z.ZodType<T>,
+  params: unknown,
+): SessionProtocolParamsValidationResult<T> {
+  const parsed = schema.safeParse(params);
+  return parsed.success
+    ? { ok: true, value: parsed.data }
+    : invalidParams(formatZodError(parsed.error));
 }
 
 function validateResult<T extends SessionProtocolResultByMethod[SessionProtocolMethod]>(

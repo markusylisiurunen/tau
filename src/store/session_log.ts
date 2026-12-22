@@ -25,6 +25,21 @@ function parseHeader(value: unknown, sessionId: string): SessionProtocolHeader {
   return { sessionId, executionEnvironment: header.executionEnvironment };
 }
 
+function parseStoredBatch(raw: unknown) {
+  // Earlier v1 logs predate the automation switch and stored unlisted title counts separately.
+  if (raw && typeof raw === "object" && "events" in raw && Array.isArray(raw.events)) {
+    for (const event of raw.events) {
+      if (event?.type === "session.initialized" && !("automationsEnabled" in event))
+        event.automationsEnabled = true;
+      if (event?.type !== "notification.recorded" || !("omitted" in event)) continue;
+      const omitted = z.number().int().nonnegative().parse(event.omitted);
+      delete event.omitted;
+      if (omitted && Array.isArray(event.titles)) event.titles.push(`and ${omitted} more`);
+    }
+  }
+  return storedSessionBatchSchema.parse(raw);
+}
+
 export async function readSessionHeader(path: string, sessionId: string) {
   const file = await open(path, "r");
   try {
@@ -57,7 +72,7 @@ export class SessionLog {
       if (end === -1) break;
       const raw = JSON.parse(decoder.decode(bytes.subarray(offset, end)));
       state = state
-        ? applySessionBatch(state, storedSessionBatchSchema.parse(raw))
+        ? applySessionBatch(state, parseStoredBatch(raw))
         : parseHeader(raw, this.sessionId);
       offset = end + 1;
     }

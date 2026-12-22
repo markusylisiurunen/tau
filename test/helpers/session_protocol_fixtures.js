@@ -73,6 +73,7 @@ export function createProtocolSession(overrides = {}) {
   };
   const batch = createInitialSessionBatch({
     sessionId: header.sessionId,
+    automationsEnabled: overrides.automationsEnabled ?? true,
     timestamp: overrides.createdAt ?? 0,
     attributes: overrides.attributes ?? { source: "test" },
     catalog: createProtocolCatalog(overrides.catalog),

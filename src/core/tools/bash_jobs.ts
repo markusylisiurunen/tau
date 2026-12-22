@@ -176,11 +176,16 @@ export class BashJobRegistry {
     return this.read([id])[0];
   }
 
+  get runningCount(): number {
+    return [...this.jobs.values()].filter((job) => job.state.status === "running").length;
+  }
+
+  get pendingOutput(): boolean {
+    return this.pendingLogs.size > 0;
+  }
+
   get hasRunning(): boolean {
-    return (
-      this.pendingLogs.size > 0 ||
-      [...this.jobs.values()].some((job) => job.state.status === "running")
-    );
+    return this.pendingOutput || this.runningCount > 0;
   }
 
   async waitForIdle(): Promise<void> {

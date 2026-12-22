@@ -806,6 +806,16 @@ describe("telegram session manager", () => {
     expect(logs.some((entry) => entry.message === "interrupt requested")).toBe(true);
   });
 
+  it("closes the owning host before workspace cleanup", async () => {
+    const harness = createClientHarness();
+    const cleanupWorkspacePath = vi.fn(async () => {});
+    const manager = createDemoSessionManager(harness, { cleanupWorkspacePath });
+    const created = await manager.createSession({ projectId: "demo" });
+    await waitFor(() => manager.getSession(created.id)?.state === "waiting-input");
+    await manager.closeSession(created.id);
+    expect(harness.client.close).toHaveBeenCalledBefore(cleanupWorkspacePath);
+  });
+
   it("falls back to computed workspace path when closed during preparation", async () => {
     const workspaceDeferred = deferred();
     const clientHarness = createClientHarness();
@@ -1210,6 +1220,16 @@ describe("telegram session manager", () => {
           },
           {
             type: "notice",
+            id: "recovered-notification",
+            notice: {
+              kind: "notifications",
+              severity: "info",
+              title: "notification",
+              content: ["historical"],
+            },
+          },
+          {
+            type: "notice",
             id: "recovered-warning",
             notice: {
               kind: "historyUnavailable",
@@ -1391,7 +1411,7 @@ describe("telegram session manager", () => {
     }
   });
 
-  it("delivers only main replies and warnings once across compaction and resync", async () => {
+  it("delivers main replies, notification titles and warnings once across compaction and resync", async () => {
     const harness = createClientHarness();
     const manager = createDemoSessionManager(harness);
     const events = [];
@@ -1419,7 +1439,6 @@ describe("telegram session manager", () => {
           messageId: "injected",
           content: [{ type: "text", text: "notification" }],
           titles: ["worker completed"],
-          omitted: 0,
         },
         {
           type: "notice.recorded",
@@ -1440,14 +1459,36 @@ describe("telegram session manager", () => {
         messageId: "handoff",
         content: [{ type: "text", text: "summary" }],
       });
+      const previous = harness.session.state;
+      harness.publish(
+        applySessionBatch(previous, {
+          fromRevision: previous.revision,
+          toRevision: previous.revision + 1,
+          events: [
+            {
+              type: "notification.recorded",
+              agentId: harness.session.id,
+              timestamp: 100,
+              messageId: "missed",
+              content: [{ type: "text", text: "notification" }],
+              titles: ["one", "two"],
+            },
+          ],
+        }),
+      );
       harness.publish(structuredClone(harness.session.state));
       expect(assistantProgressTexts(events)).toEqual(["main reply"]);
       expect(events.filter((event) => event.type === "session-response-completed")).toHaveLength(1);
       expect(events.filter((event) => event.type === "session-notice")).toEqual([
         expect.objectContaining({
+          severity: "info",
+          text: expect.stringContaining("worker completed"),
+        }),
+        expect.objectContaining({
           severity: "warn",
           text: expect.not.stringContaining("private details"),
         }),
+        expect.objectContaining({ severity: "info", text: "notification: one\ntwo" }),
       ]);
     } finally {
       await manager.close();
@@ -1723,6 +1764,8 @@ describe("telegram session manager", () => {
   it("bulk-closes only inactive sessions belonging to the allowed owner and project", async () => {
     const sessions = [
       { id: "ready", projectId: "demo", ownerId: "ops", state: "waiting-input" },
+      { id: "watching", projectId: "demo", ownerId: "ops", state: "waiting-input" },
+      { id: "reminder", projectId: "demo", ownerId: "ops", state: "waiting-input" },
       { id: "sending", projectId: "demo", ownerId: "ops", state: "waiting-input", sending: true },
       { id: "running", projectId: "demo", ownerId: "ops", state: "running" },
       { id: "other-owner", projectId: "demo", ownerId: "docs", state: "waiting-input" },
@@ -1730,6 +1773,11 @@ describe("telegram session manager", () => {
     ];
     const manager = {
       listSessions: () => sessions,
+      getSessionSnapshot: (id) => ({
+        automations: id === "watching" ? [{ enabled: true }] : [],
+        inbox:
+          id === "reminder" ? [{ at: "2099-01-01T00:00:00Z", delivered: false, read: false }] : [],
+      }),
       getSession: (id) => sessions.find((session) => session.id === id),
       closeSession: vi.fn(async (id) => sessions.find((session) => session.id === id)),
       closeInactiveSessions: vi.fn(),

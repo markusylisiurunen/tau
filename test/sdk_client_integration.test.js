@@ -57,17 +57,32 @@ describe("sdk client integration", () => {
           executionEnvironment: { kind: "local", cwd: home },
         });
         const before = session.state;
-        expect(
-          (await client.sessions.setRetention(session.id, 259_200_000)).retainedUntil,
-        ).toBeGreaterThan(Date.now());
+        const { retainedUntil } = await client.sessions.setRetention(session.id, 259_200_000);
+        expect(retainedUntil).toBeGreaterThan(Date.now());
         await session.unobserve();
-        expect(await client.sessions.collect(session.id)).toEqual({ disposed: false });
+        const status = await client.sessions.loadStatus(session.id);
+        expect(status).toEqual({
+          state: "loaded",
+          holds: { clients: 0, retainedUntil, automations: 0, scheduledReminders: 0 },
+          work: {
+            mainAgent: false,
+            subagents: 0,
+            backgroundJobs: 0,
+            pendingJobOutput: false,
+            operations: 0,
+          },
+        });
+        expect(await client.sessions.collect(session.id)).toEqual({ disposed: false, status });
         const observed = await client.sessions.observe(session.id);
         expect(observed.state).toEqual(before);
         await client.sessions.setRetention(session.id, null);
-        expect(await client.sessions.collect(session.id)).toEqual({ disposed: false });
+        expect(await client.sessions.collect(session.id)).toMatchObject({
+          disposed: false,
+          status: { holds: { clients: 1, retainedUntil: null } },
+        });
         await observed.unobserve();
         expect(await client.sessions.collect(session.id)).toEqual({ disposed: true });
+        expect(await client.sessions.loadStatus(session.id)).toEqual({ state: "unloaded" });
         await expect(client.sessions.setRetention(session.id, 1000)).rejects.toMatchObject({
           code: "not_found",
         });

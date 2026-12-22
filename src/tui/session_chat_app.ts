@@ -240,6 +240,7 @@ export class SessionChatApp {
             return await sources.autocompletePaths(query, limit);
           },
           sources.skills,
+          sources.automations,
         ),
       );
       const handlers = controller.getInputHandlers();

@@ -1,4 +1,11 @@
 import type {
+  AutomationCommand,
+  AutomationRun,
+  AutomationRunSummary,
+  AutomationStatus,
+} from "../protocol/automations.js";
+import type { NotificationBatch } from "../protocol/notifications.js";
+import type {
   SessionProtocolAutocompletePathsParams,
   SessionProtocolAutocompletePathsResult,
   SessionProtocolCancelPendingMessagesResult,
@@ -96,6 +103,12 @@ export type TauHostedSession = {
     options: Omit<SessionProtocolAutocompletePathsParams, "sessionId">,
   ): Promise<SessionProtocolAutocompletePathsResult>;
   reload(): Promise<SessionProtocolReloadResult>;
+  notify(messages: NotificationBatch): Promise<null>;
+  cancelNotification(notificationId: string): Promise<boolean>;
+  processPendingNotifications(): Promise<boolean>;
+  automations(command: AutomationCommand): Promise<AutomationStatus[]>;
+  listAutomationRuns(instanceId?: string): Promise<AutomationRunSummary[]>;
+  readAutomationRun(runId: string): Promise<AutomationRun>;
   compact(): Promise<SessionProtocolCompactResult>;
   interruptSubagent(subagentId: string): Promise<SessionProtocolInterruptSubagentResult>;
   createEphemeralContext(
@@ -117,7 +130,8 @@ export type TauSessionHost = {
   releaseSession(session: TauHostedSession): void;
   listSessions(): Promise<SessionProtocolSessionSummary[]>;
   setRetention(sessionId: string, durationMs: number | null): { retainedUntil: number | null };
-  collectSession(sessionId: string): Promise<{ disposed: boolean }>;
+  loadStatus(sessionId: string): SessionProtocolResultByMethod["session.loadStatus"];
+  collectSession(sessionId: string): Promise<SessionProtocolResultByMethod["session.collect"]>;
   registerClientTools?(options: {
     tools: SessionProtocolClientToolDefinition[];
     sendCall: (message: SessionProtocolClientToolCallMessage) => void;

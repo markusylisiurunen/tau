@@ -35,6 +35,22 @@ Await `send()` before `waitForIdle()`. A send resolves once Tau saves the input.
 
 Workers can still be running when the wait ends. [`reload()`](sessions.md#reload) requires all agents to be idle.
 
+## Notify an agent and enable automations
+
+```ts
+await session.notify({ title: "CI failed", body: "Investigate run 123." });
+await session.automations({
+  action: "enable",
+  options: { name: "watch", id: "tau-ci", input: { repo: "tau" } },
+});
+```
+
+Send an array to notify once about several events. For a reminder, add `at` with a time zone offset. To cancel it before it’s due, pass its ID from `session.state.inbox` to `await session.cancelNotification(id)`. After reopening a session, call `await session.processPendingNotifications()` to resume automatic delivery and start a turn if work is pending.
+
+Set `automations: false` at session creation to disable [automations](code-mode.md#automations) for agents and clients, independently of `notifications`. This choice survives restarts. Check `session.state.automationsEnabled` for availability and `session.state.automations` for active instances. Use `{ action: "list" }` to include definitions on disk. After a host restart, re-enable instances with their original options. Repeating an identical enable request while active does nothing.
+
+`await session.listAutomationRuns()` lists running and recently finished runs. Pass an instance ID to filter, for example `session.listAutomationRuns("tau-ci")`. `await session.readAutomationRun(runId)` includes captured `output` and a `truncated` flag. Run history lasts only while the session stays loaded.
+
 ## Choose a client
 
 | Function | Host | When to use it |
@@ -55,6 +71,8 @@ Sessions read configuration from their execution environment. Pass `onDiagnostic
 | Stop work | `interrupt`, `interruptSubagent` |
 | Read state | `state`, `subscribe`, `waitForIdle`, `subagentActivities` |
 | Change settings | `setPersona`, `setReasoning`, `setAutoCompactThreshold`, `reload` |
+| Manage notifications | `notify`, `cancelNotification`, `processPendingNotifications` |
+| Manage automations | `automations`, `listAutomationRuns`, `readAutomationRun` |
 | Manage context | `compact` |
 | Use the environment | `exec`, `autocompletePaths`, `resolvePrompt` |
 | Call a model | `sample`, `createEphemeralContext`, `submitEphemeralThread`, `closeEphemeralContext` |
@@ -176,5 +194,7 @@ The server listens on loopback and has no authentication, so put it behind a pro
 Errors extend `TauSessionClientError`. `TauSessionProtocolResponseError` means the host returned an error, so branch on its `code`. `TauTransportError` means the connection failed.
 
 Use `session.interrupt()` for the main agent or manual compaction, `interruptSubagent(id)` for a worker, and an `AbortSignal` for `session.exec`. Always call `client.close()` in `finally`. It rejects open requests and waits for running client tool handlers.
+
+Use `await client.sessions.loadStatus(id)` to see what keeps a session loaded without attaching to it. When `collect(id)` returns `disposed: false`, its `status` gives the same breakdown.
 
 Before deleting a session's workspace, use `client.sessions.setRetention` and `client.sessions.collect` to [confirm the session is unloaded](session-protocol.md#keeping-a-session-loaded).

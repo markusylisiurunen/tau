@@ -9,6 +9,7 @@ export const TRANSCRIPT_NOTICE_CONTENT_MAX_LINE_CHARS = 256;
 export type TranscriptNoticeModel = {
   title: string;
   content?: string[];
+  showAll?: boolean;
   tone: SessionProtocolFeedbackTone;
 };
 
@@ -30,7 +31,9 @@ export class TranscriptNoticeComponent
     this.clear();
     this.addChild(new Text(titleStyle(model.title), 1, 0));
 
-    const content = projectTranscriptNoticeContent(model.content ?? []);
+    const content = model.showAll
+      ? (model.content ?? [])
+      : projectTranscriptNoticeContent(model.content ?? []);
     if (content.length > 0) {
       this.addChild(new Text(this.theme.palette.textDim(content.join("\n")), 1, 0));
     }

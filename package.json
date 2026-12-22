@@ -42,6 +42,7 @@
     "@fly/sprites": "^0.3.0",
     "chalk": "^6.0.1",
     "colorjs.io": "^0.7.1",
+    "croner": "^11.2.0",
     "esbuild": "0.28.2",
     "file-type": "^22.4.0",
     "ses": "2.4.1",

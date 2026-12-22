@@ -1,4 +1,7 @@
+import { AutomationRunNotFoundError } from "../core/automation_runs.js";
+import { AutomationError } from "../core/automations.js";
 import { PersonaSelectionError } from "../core/persona_selection.js";
+import { InboxFullError, NotificationsDisabledError } from "../protocol/notifications.js";
 import {
   createSessionProtocolErrorResponse,
   createSessionProtocolReadyMessage,
@@ -90,6 +93,15 @@ export class SessionProtocolHandler {
             ),
           );
           return;
+        case "session.loadStatus":
+          this.sendMessage(
+            createSessionProtocolSuccessResponse(
+              request.id,
+              request.method,
+              this.host.loadStatus(request.params.sessionId),
+            ),
+          );
+          return;
         case "session.collect":
           this.sendMessage(
             createSessionProtocolSuccessResponse(
@@ -164,6 +176,36 @@ export class SessionProtocolHandler {
         case "session.reload":
           await this.handleReload(request);
           return;
+        case "session.notify":
+          await this.respondWithSession(request, (session) =>
+            session.notify(request.params.messages),
+          );
+          return;
+        case "session.cancelNotification":
+          await this.respondWithSession(request, (session) =>
+            session.cancelNotification(request.params.notificationId),
+          );
+          return;
+        case "session.processPendingNotifications":
+          await this.respondWithSession(request, (session) =>
+            session.processPendingNotifications(),
+          );
+          return;
+        case "session.automations":
+          await this.respondWithSession(request, (session) =>
+            session.automations(request.params.command),
+          );
+          return;
+        case "session.listAutomationRuns":
+          await this.respondWithSession(request, (session) =>
+            session.listAutomationRuns(request.params.instanceId),
+          );
+          return;
+        case "session.readAutomationRun":
+          await this.respondWithSession(request, (session) =>
+            session.readAutomationRun(request.params.runId),
+          );
+          return;
         case "session.compact":
           await this.handleCompact(request);
           return;
@@ -188,8 +230,8 @@ export class SessionProtocolHandler {
       }
     } catch (error) {
       if (
-        error instanceof SessionRuntimeNotLoadedError &&
-        request.method === "session.setRetention"
+        error instanceof AutomationRunNotFoundError ||
+        (error instanceof SessionRuntimeNotLoadedError && request.method === "session.setRetention")
       ) {
         this.sendMessage(
           createSessionProtocolErrorResponse(
@@ -211,6 +253,9 @@ export class SessionProtocolHandler {
         return;
       }
       if (
+        error instanceof AutomationError ||
+        error instanceof InboxFullError ||
+        error instanceof NotificationsDisabledError ||
         error instanceof PersonaSelectionError ||
         error instanceof SessionRetryUnavailableError ||
         error instanceof SessionRuntimeNotLoadedError
@@ -787,6 +832,17 @@ export class SessionProtocolHandler {
     this.sendMessage(
       createSessionProtocolSuccessResponse(request.id, "session.ephemeral.close", result),
     );
+  }
+
+  private respondWithSession<M extends keyof SessionProtocolResultByMethod>(
+    request: { id: SessionProtocolRequestId; method: M; params: { sessionId: string } },
+    run: (session: TauHostedSession) => Promise<SessionProtocolResultByMethod[M]>,
+  ) {
+    return this.withSession(request, async ({ session }) => {
+      this.sendMessage(
+        createSessionProtocolSuccessResponse(request.id, request.method, await run(session)),
+      );
+    });
   }
 
   private async withSession(

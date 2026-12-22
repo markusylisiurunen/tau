@@ -108,21 +108,13 @@ export function renderChatMessage(
       };
     }
     case "transcript_notice": {
-      const component = new TranscriptNoticeComponent(theme, {
-        title: model.title,
-        ...(model.content ? { content: model.content } : {}),
-        tone: model.tone,
-      });
+      const component = new TranscriptNoticeComponent(theme, model);
       return {
         component,
         isAssistant: false,
         update: (nextModel) => {
           if (nextModel.type !== "transcript_notice") return false;
-          component.update({
-            title: nextModel.title,
-            ...(nextModel.content ? { content: nextModel.content } : {}),
-            tone: nextModel.tone,
-          });
+          component.update(nextModel);
           return true;
         },
       };

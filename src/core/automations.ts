@@ -1,6 +1,7 @@
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Cron } from "croner";
+import { MAX_SOURCE_BYTES } from "../code_mode/compiler.js";
 import type { CodeModeOutput } from "../code_mode/output.js";
 import { executeCodeModeProgram, type TauCodeModePackage } from "../code_mode/runtime.js";
 import {
@@ -23,6 +24,7 @@ import {
 } from "./tools/execution_backend.js";
 
 const MAX_ACTIVE_AUTOMATIONS = 64;
+const MAX_ACTIVATION_BYTES = 64 * 1024 * 1024;
 
 export class AutomationError extends Error {}
 
@@ -35,8 +37,11 @@ type Definition = {
   source: { code: string } | { file: string };
   input?: Activation["input"];
 };
+type StoppedFailure = { instanceId: string; runId: string; error: string };
+type Publish = (instances: AutomationInstance[], failure?: StoppedFailure) => Promise<void>;
 type Instance = {
   definition: Definition;
+  bytes: number;
   status: AutomationInstance;
   timer?: NodeJS.Timeout;
   controller?: AbortController;
@@ -92,7 +97,7 @@ export class Automations {
   readonly runs = new AutomationRuns();
   private readonly instances = new Map<string, Instance>();
   private closed = false;
-  private publish?: (instances: AutomationInstance[]) => Promise<void>;
+  private publish?: Publish;
   constructor(
     private readonly options: {
       backend: ToolExecutionBackend;
@@ -104,7 +109,7 @@ export class Automations {
     },
   ) {}
 
-  bind(publish: (instances: AutomationInstance[]) => Promise<void>) {
+  bind(publish: Publish) {
     this.publish = publish;
   }
 
@@ -112,8 +117,11 @@ export class Automations {
     return this.instances.size > 0;
   }
 
-  private async changed() {
-    return this.publish?.(structuredClone([...this.instances.values()].map((i) => i.status)));
+  private async changed(failure?: StoppedFailure) {
+    return this.publish?.(
+      structuredClone([...this.instances.values()].map((i) => i.status)),
+      failure,
+    );
   }
 
   private async discover(signal?: AbortSignal) {
@@ -250,7 +258,15 @@ export class Automations {
     }
     if (this.instances.size >= MAX_ACTIVE_AUTOMATIONS)
       throw new AutomationError(`active automation limit reached (${MAX_ACTIVE_AUTOMATIONS})`);
-    const { name, description, execution } = definition;
+    const { name, description, execution, source, input } = definition;
+    const sourceBytes = "code" in source ? Buffer.byteLength(source.code) : 0;
+    if (sourceBytes > MAX_SOURCE_BYTES) throw new AutomationError("inline program exceeds 8 MiB");
+    const bytes =
+      sourceBytes + (input === undefined ? 0 : Buffer.byteLength(JSON.stringify(input)));
+    let total = bytes;
+    for (const active of this.instances.values()) total += active.bytes;
+    if (total > MAX_ACTIVATION_BYTES)
+      throw new AutomationError("active automation code and inputs exceed 64 MiB");
     const now = Date.now();
     const { first, next } = schedule(execution, now);
     const status: AutomationInstance = {
@@ -262,7 +278,7 @@ export class Automations {
       enabled: !manual,
       running: false,
     };
-    const instance: Instance = { status, definition, next };
+    const instance: Instance = { status, definition, bytes, next };
     if (!manual && (first === undefined || (execution.type === "once" && first <= now)))
       throw new AutomationError("schedule has no future runs");
     this.instances.set(id, instance);
@@ -358,7 +374,11 @@ export class Automations {
           );
         }
         this.arm(instance);
-        await this.changed();
+        await this.changed(
+          status.error && !status.enabled
+            ? { instanceId: status.id, runId: run.id, error: status.error }
+            : undefined,
+        );
       })
       .catch((error) => {
         // If the host can no longer publish state, do not keep executing unseen.

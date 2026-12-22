@@ -94,6 +94,29 @@ it("limits explicit notifications per job, including concurrent sends", async ()
   expect(inbox.list()).toHaveLength(129);
 });
 
+it("does not rearm the inbox when a pending reminder write finishes after disposal", async () => {
+  vi.useFakeTimers();
+  const inbox = new NotificationInbox();
+  const write = Promise.withResolvers();
+  let entries = [];
+  inbox.bind({
+    entries: () => entries,
+    commit: async (change) => {
+      await write.promise;
+      entries = change.entries;
+    },
+  });
+  try {
+    const pending = inbox.send({ title: "later", at: new Date(Date.now() + 60000).toISOString() });
+    inbox.dispose();
+    write.resolve();
+    await pending;
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("wakes once when a batch is due and does not include future reminders in earlier turns", async () => {
   vi.useFakeTimers();
   const inbox = new NotificationInbox();

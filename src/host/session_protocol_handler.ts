@@ -1,6 +1,6 @@
 import { AutomationError } from "../core/automations.js";
 import { PersonaSelectionError } from "../core/persona_selection.js";
-import { InboxFullError } from "../protocol/notifications.js";
+import { InboxFullError, NotificationsDisabledError } from "../protocol/notifications.js";
 import {
   createSessionProtocolErrorResponse,
   createSessionProtocolReadyMessage,
@@ -259,6 +259,7 @@ export class SessionProtocolHandler {
       if (
         error instanceof AutomationError ||
         error instanceof InboxFullError ||
+        error instanceof NotificationsDisabledError ||
         error instanceof PersonaSelectionError ||
         error instanceof SessionRetryUnavailableError ||
         error instanceof SessionRuntimeNotLoadedError

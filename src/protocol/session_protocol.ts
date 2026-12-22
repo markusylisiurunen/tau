@@ -23,6 +23,7 @@ import {
   type AutomationInstance,
   type AutomationStatus,
   automationCommand,
+  automationId,
   automationInstance,
   automationStatus,
 } from "./automations.js";
@@ -31,6 +32,7 @@ import {
   type InboxEntry,
   inboxChange,
   inboxEntry,
+  MAX_INBOX_ENTRIES,
   type NotificationBatch,
   notificationBatch,
 } from "./notifications.js";
@@ -2199,10 +2201,27 @@ const noticeFields = {
     .max(SESSION_PROTOCOL_NOTICE_CONTENT_MAX_ENTRIES)
     .optional(),
 };
-const sessionProtocolNoticeSchema = z.strictObject({
-  kind: z.enum(["historyUnavailable", "notifications"]),
+const historyNotice = z.strictObject({ kind: z.literal("historyUnavailable"), ...noticeFields });
+const automationFailureNotice = z.strictObject({
   ...noticeFields,
+  kind: z.literal("automationFailed"),
+  severity: z.literal("error"),
+  instanceId: automationId,
+  runId: nonEmptyStringSchema,
 });
+const notificationTitles = z
+  .array(z.string().max(SESSION_PROTOCOL_NOTICE_CONTENT_ENTRY_MAX_CHARS))
+  .max(MAX_INBOX_ENTRIES);
+const sessionProtocolNoticeSchema = z.discriminatedUnion("kind", [
+  historyNotice,
+  automationFailureNotice,
+  z.strictObject({
+    kind: z.literal("notifications"),
+    severity: z.literal("info"),
+    title: noticeTitleSchema,
+    content: notificationTitles,
+  }),
+]);
 const operationKindSchema = z.enum(["autoCompaction", "manualCompaction", "reload"]);
 const operationOutcomeSchema = z.discriminatedUnion("status", [
   z.strictObject({ status: z.literal("succeeded") }),
@@ -2682,6 +2701,11 @@ const previewUpdateSchema = z.union([
   z.strictObject({ replace: z.string() }),
 ]);
 const agentEvent = { agentId, timestamp };
+const noticeEvent = {
+  type: z.literal("notice.recorded"),
+  ...agentEvent,
+  noticeId: nonEmptyStringSchema,
+};
 const messageEvent = { ...agentEvent, messageId };
 const sessionProtocolEventSchema = z.discriminatedUnion("type", [
   z.strictObject({
@@ -2777,7 +2801,7 @@ const sessionProtocolEventSchema = z.discriminatedUnion("type", [
     type: z.literal("notification.recorded"),
     ...messageEvent,
     content: inputContentSchema,
-    titles: z.array(z.string()),
+    titles: notificationTitles,
   }),
   z.strictObject({
     type: z.literal("system.recorded"),
@@ -2861,13 +2885,10 @@ const sessionProtocolEventSchema = z.discriminatedUnion("type", [
     operationId: nonEmptyStringSchema,
     outcome: operationOutcomeSchema,
   }),
-  z.strictObject({
-    type: z.literal("notice.recorded"),
-    ...agentEvent,
-    noticeId: nonEmptyStringSchema,
-    kind: z.literal("historyUnavailable"),
-    ...noticeFields,
-  }),
+  z.discriminatedUnion("kind", [
+    historyNotice.extend(noticeEvent),
+    automationFailureNotice.extend(noticeEvent),
+  ]),
 ]);
 
 const batchFields = {

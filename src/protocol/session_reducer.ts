@@ -9,7 +9,6 @@ import {
   type SessionProtocolEvent as Event,
   type SessionProtocolTimelineItem as Item,
   type SessionProtocolNativeAgent as NativeAgent,
-  projectSessionProtocolNoticePresentation,
   type SessionProtocolSnapshot as Session,
   type SessionProtocolDeltaMessage,
   type SessionProtocolHeader,
@@ -263,10 +262,8 @@ function applyAgentEvent(session: Session, agent: Agent, event: AgentEvent) {
         notice: {
           kind: "notifications",
           severity: "info",
-          ...projectSessionProtocolNoticePresentation(
-            titles.length === 1 ? "notification" : "notifications",
-            titles,
-          ),
+          title: titles.length === 1 ? "notification" : "notifications",
+          content: titles,
         },
       });
       return;
@@ -579,12 +576,18 @@ function applyAgentEvent(session: Session, agent: Agent, event: AgentEvent) {
       return;
     }
     case "notice.recorded": {
-      const { noticeId: id, kind, severity, title, content } = event;
+      const {
+        type: _type,
+        agentId: _agentId,
+        timestamp: _timestamp,
+        noticeId: id,
+        ...notice
+      } = event;
       appendItem(agent, {
         type: "notice",
         id,
         createdAt: timestamp,
-        notice: { kind, severity, title, ...(content ? { content } : {}) },
+        notice,
       });
       return;
     }

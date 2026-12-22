@@ -30,6 +30,7 @@ import { InProcessSessionProtocolTransport } from "../dist/transport/in_process_
 import * as listenCapture from "../dist/tui/listen_capture.js";
 import { SessionChatController } from "../dist/tui/session_chat_controller.js";
 import { runSpeechPlaybackTask } from "../dist/tui/speech_playback.js";
+import { renderChatMessage } from "../dist/tui/ui/chat_message_model.js";
 import { CustomEditor } from "../dist/tui/ui/custom_editor.js";
 import { createUiTheme } from "../dist/tui/ui/theme/index.js";
 import {
@@ -823,6 +824,33 @@ describe("SessionChatController", () => {
       await controller.dispose();
     },
   );
+
+  it("renders every title in a full notification delivery", async () => {
+    const { session, controller, view } = await createControllerHarness();
+    controller.start();
+    try {
+      const titles = Array.from({ length: 256 }, (_, i) => `report-${i}`);
+      session.publish([
+        {
+          type: "notification.recorded",
+          messageId: "delivery",
+          content: [{ type: "text", text: "notification" }],
+          titles,
+        },
+      ]);
+      const { component } = renderChatMessage(view.messages.at(-1).model, {
+        theme: createUiTheme("plain"),
+      });
+      expect(
+        component
+          .render(80)
+          .join("\n")
+          .match(/report-\d+/g),
+      ).toEqual(titles);
+    } finally {
+      await controller.dispose();
+    }
+  });
 
   it("updates terminal status when a resync reports a completed run", async () => {
     const { session, controller, view } = await createControllerHarness();

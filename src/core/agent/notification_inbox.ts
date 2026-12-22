@@ -26,6 +26,7 @@ type InboxStore = {
 export class NotificationInbox {
   private local: InboxEntry[] = [];
   private timer?: NodeJS.Timeout;
+  private disposed = false;
   private store?: InboxStore;
   private readonly cancelling = new Set<string>();
   private readonly listeners = new Set<() => void>();
@@ -40,7 +41,9 @@ export class NotificationInbox {
   }
 
   dispose() {
+    this.disposed = true;
     clearTimeout(this.timer);
+    this.listeners.clear();
   }
 
   subscribe(listener: () => void) {
@@ -49,6 +52,7 @@ export class NotificationInbox {
   }
 
   private arm() {
+    if (this.disposed) return;
     clearTimeout(this.timer);
     const now = Date.now();
     let next = Infinity;
@@ -62,6 +66,7 @@ export class NotificationInbox {
   }
 
   private changed() {
+    if (this.disposed) return;
     this.arm();
     for (const listener of this.listeners) listener();
   }

@@ -1223,6 +1223,16 @@ describe("telegram session manager", () => {
           },
           {
             type: "notice",
+            id: "recovered-notification",
+            notice: {
+              kind: "notifications",
+              severity: "info",
+              title: "notification",
+              content: ["historical"],
+            },
+          },
+          {
+            type: "notice",
             id: "recovered-warning",
             notice: {
               kind: "historyUnavailable",
@@ -1452,6 +1462,23 @@ describe("telegram session manager", () => {
         messageId: "handoff",
         content: [{ type: "text", text: "summary" }],
       });
+      const previous = harness.session.state;
+      harness.publish(
+        applySessionBatch(previous, {
+          fromRevision: previous.revision,
+          toRevision: previous.revision + 1,
+          events: [
+            {
+              type: "notification.recorded",
+              agentId: harness.session.id,
+              timestamp: 100,
+              messageId: "missed",
+              content: [{ type: "text", text: "notification" }],
+              titles: ["one", "two"],
+            },
+          ],
+        }),
+      );
       harness.publish(structuredClone(harness.session.state));
       expect(assistantProgressTexts(events)).toEqual(["main reply"]);
       expect(events.filter((event) => event.type === "session-response-completed")).toHaveLength(1);
@@ -1464,6 +1491,7 @@ describe("telegram session manager", () => {
           severity: "warn",
           text: expect.not.stringContaining("private details"),
         }),
+        expect.objectContaining({ severity: "info", text: "notification: one\ntwo" }),
       ]);
     } finally {
       await manager.close();

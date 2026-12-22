@@ -1688,10 +1688,11 @@ export class SessionChatController {
           !previous || toolChanged(previous, agent, tool),
         );
       } else if (item.type === "notice") {
-        const { title, content, severity } = item.notice;
+        const { title, content, severity, kind } = item.notice;
         render(item.id, () => ({
           type: "transcript_notice",
           title,
+          showAll: kind === "notifications",
           ...(content ? { content } : {}),
           tone: severity === "error" ? "error" : "default",
         }));

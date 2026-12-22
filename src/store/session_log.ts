@@ -4,7 +4,6 @@ import { chmod, type FileHandle, link, open, rm, writeFile } from "node:fs/promi
 import { z } from "zod";
 import {
   applySessionBatch,
-  SESSION_PROTOCOL_NOTICE_CONTENT_MAX_ENTRIES,
   type SessionProtocolBatch,
   type SessionProtocolHeader,
   type SessionProtocolSnapshot,
@@ -33,13 +32,7 @@ function parseStoredBatch(raw: unknown) {
       if (event?.type !== "notification.recorded" || !("omitted" in event)) continue;
       const omitted = z.number().int().nonnegative().parse(event.omitted);
       delete event.omitted;
-      if (omitted && Array.isArray(event.titles)) {
-        const shown = Math.min(
-          event.titles.length,
-          SESSION_PROTOCOL_NOTICE_CONTENT_MAX_ENTRIES - 1,
-        );
-        event.titles.splice(shown, 0, `and ${omitted + event.titles.length - shown} more`);
-      }
+      if (omitted && Array.isArray(event.titles)) event.titles.push(`and ${omitted} more`);
     }
   }
   return storedSessionBatchSchema.parse(raw);

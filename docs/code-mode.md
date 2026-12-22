@@ -66,9 +66,9 @@ await notify({
 
 Run `summary` once to try it, or enable it to follow the schedule. Each run reads the current file. Disabling an automation cancels the current run and its schedule. Interrupting the agent leaves automations running.
 
-`continuous` starts immediately and stops when the program exits. For `once`, set `at` to a future ISO timestamp with an offset. An interval such as `{ "type": "interval", "every": "5m" }` runs immediately and then every five minutes. Tau skips any scheduled run, including a one-off, if the same automation is still running. Recurring schedules continue after failures. Each failure notifies the main agent when notifications are enabled.
+Cron schedules use the Tau host’s time zone unless you specify `timezone`. `continuous` starts immediately and stops when the program exits. For `once`, set `at` to a future ISO timestamp with an offset. An interval such as `{ "type": "interval", "every": "5m" }` runs immediately and then every five minutes. Tau skips any scheduled run, including a one-off, if the same automation is still running. Recurring schedules continue after failures. Each failure notifies the main agent when notifications are enabled.
 
-Up to 64 active automations keep a session open on a running host. Finished and disabled instances leave the active list. The agent can inspect captured logs through `listRuns()` and `readRun(id)` in `@tau/automations`. The session keeps up to 8,192 completed runs or 64 MiB, whichever fills first. Recovery clears run history and leaves automations off.
+Up to 64 active automations keep a session open on a running host. Their inline code and JSON inputs share a 64 MiB limit. Finished and disabled instances leave the active list. The agent can inspect captured logs through `listRuns()` and `readRun(id)` in `@tau/automations`. The session keeps up to 8,192 completed runs or 64 MiB, whichever fills first. Recovery clears run history and leaves automations off.
 
 ## Your own APIs
 

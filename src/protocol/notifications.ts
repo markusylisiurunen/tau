@@ -6,6 +6,7 @@ export const MAX_INBOX_BYTES = 8 * 1024 * 1024;
 export const MAX_NOTIFICATION_BODY_BYTES = tokensToBytes(32_768);
 
 export class InboxFullError extends Error {}
+export class NotificationsDisabledError extends Error {}
 
 export const notificationInput = z.strictObject({
   title: z.string().trim().min(1),
@@ -36,16 +37,30 @@ export const inboxChange = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("deliver"), ids: z.array(z.string()) }),
 ]);
 export type InboxChange = z.infer<typeof inboxChange>;
+
+// Unchanged entries are shared across revisions, including during log replay.
+const entrySizes = new WeakMap<InboxEntry, number>();
+function entryBytes(entry: InboxEntry) {
+  let bytes = entrySizes.get(entry);
+  if (bytes === undefined) {
+    bytes = Buffer.byteLength(JSON.stringify(entry));
+    entrySizes.set(entry, bytes);
+  }
+  return bytes;
+}
+
 export function updateInbox(entries: InboxEntry[], change: InboxChange): InboxEntry[] {
   if (change.type === "add") {
     const next = entries.concat(change.entries);
     let count = next.length;
-    let bytes = Buffer.byteLength(JSON.stringify(next));
+    // JSON array brackets and separators, plus each entry.
+    let bytes = 2 + Math.max(0, count - 1);
+    for (const entry of next) bytes += entryBytes(entry);
     const fits = () => count <= MAX_INBOX_ENTRIES && bytes <= MAX_INBOX_BYTES;
     if (fits()) return next;
     const retained = next.filter((item) => {
       if (fits() || (!item.delivered && !item.read)) return true;
-      bytes -= Buffer.byteLength(JSON.stringify(item)) + 1;
+      bytes -= entryBytes(item) + (count > 1 ? 1 : 0);
       count--;
       return false;
     });

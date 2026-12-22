@@ -52,6 +52,26 @@ it("shares the active limit across callers and frees capacity when a schedule st
   }
 });
 
+it("bounds inline source and shares the activation budget with JSON inputs until disable", async () => {
+  const registry = new Automations({});
+  const execution = { type: "once", at: new Date(Date.now() + 3600000).toISOString() };
+  const source = "é".repeat(4 * 1024 * 1024);
+  const enable = (id, code, input) =>
+    registry.command({ action: "enable", options: { id, code, input, execution } }, "user");
+  try {
+    await expect(enable("large", `${source}x`)).rejects.toThrow("8 MiB");
+    for (let i = 0; i < 7; i++) await enable(String(i), source);
+    await expect(enable("last", source, null)).rejects.toThrow("64 MiB");
+    await enable("last", source);
+    await enable("last", source);
+    await expect(enable("next", "1;")).rejects.toThrow("64 MiB");
+    await registry.command({ action: "disable", id: "last" }, "user");
+    await enable("next", "1;");
+  } finally {
+    await registry.dispose();
+  }
+});
+
 it.each([true, false])(
   "keeps a single timer when a manual run races with enable (spans deadline: %s)",
   async (spansDeadline) => {

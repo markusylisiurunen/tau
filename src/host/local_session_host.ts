@@ -43,7 +43,7 @@ import type {
   ExecutionEnvironmentResolver,
 } from "../execution/execution_environment.js";
 import type { AutomationCommand } from "../protocol/automations.js";
-import type { NotificationBatch } from "../protocol/notifications.js";
+import { type NotificationBatch, NotificationsDisabledError } from "../protocol/notifications.js";
 import type {
   SessionProtocolAutocompletePathsParams,
   SessionProtocolAutocompletePathsResult,
@@ -874,17 +874,29 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     this.notificationWakePaused =
       committedSnapshot.inbox.some((entry) => !entry.read && !entry.delivered) ||
       (!!reason && reason.status !== "completed");
-    runtime.automations.bind(async (instances) => {
-      await this.enqueueMutation(() =>
-        this.commitEvents([
-          {
-            type: "automations.changed",
-            agentId: this.sessionId,
-            timestamp: Date.now(),
-            instances,
-          },
-        ]),
-      );
+    runtime.automations.bind(async (instances, failure) => {
+      const timestamp = Date.now();
+      const events: SessionProtocolEvent[] = [
+        { type: "automations.changed", agentId: this.sessionId, timestamp, instances },
+      ];
+      if (failure) {
+        const { instanceId, runId, error } = failure;
+        events.push({
+          type: "notice.recorded",
+          agentId: this.sessionId,
+          timestamp,
+          noticeId: `automation:${runId}`,
+          kind: "automationFailed",
+          instanceId,
+          runId,
+          severity: "error",
+          ...projectSessionProtocolNoticePresentation(`automation ${instanceId} failed`, [
+            `run ${runId}`,
+            error.trim(),
+          ]),
+        });
+      }
+      await this.enqueueMutation(() => this.commitEvents(events));
       if (!this.disposing && !runtime.automations.active) release(this);
     });
     this.unsubscribeNotifications =
@@ -1053,7 +1065,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   async notify(messages: NotificationBatch) {
     this.assertActive();
     const inbox = this.runtime.notifications;
-    if (!inbox) throw new Error("Notifications disabled");
+    if (!inbox)
+      throw new NotificationsDisabledError("notifications are turned off for this session");
     await inbox.send(messages);
     return null;
   }

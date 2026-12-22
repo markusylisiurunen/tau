@@ -22,6 +22,8 @@ type Execution =
   | { type: "once"; at: string }; // future ISO timestamp with offset
 ```
 
+For a local time such as 09:00 in Helsinki, set `timezone` to an IANA name like `Europe/Helsinki`. The default may differ from the user’s time zone.
+
 Inside an automation, `await context()` returns `name`, `instanceId`, `runId`, `stateDir` (persists per session and instance), `tempDir` (removed after this run), and optional `scheduledAt`. Use `@tau/files` for state and `@tau/notifications` to request work. A failure is not a request to restart a user-enabled program.
 
 ## Run history

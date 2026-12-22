@@ -29,6 +29,7 @@ import {
   applySessionProtocolDelta,
   currentEntries,
   mainAgent,
+  SESSION_PROTOCOL_ERROR_CODES,
   SESSION_PROTOCOL_MAX_SUBAGENT_ASSISTANT_TEXT_BYTES,
   SESSION_PROTOCOL_MAX_SUBAGENT_NOTICE_CONTENT_BYTES,
   SESSION_PROTOCOL_MAX_SUBAGENT_SHORT_TEXT_BYTES,
@@ -5532,6 +5533,45 @@ it("keeps the committed inbox usable after rejected writes and concurrent delive
     expect((await inbox.read(stored[0].id)).read).toBe(true);
   } finally {
     resume.resolve();
+    await host.shutdown();
+  }
+});
+
+it("reports failed runs to SDK observers even with notifications off", async () => {
+  const store = new MemorySessionStore();
+  const host = createHost(store);
+  const session = await host.createSession({ ...localCreateInput, notifications: false });
+  const client = await createTauSdkClientFromTransport(
+    new InProcessSessionProtocolTransport({ host }),
+  );
+  try {
+    const observed = await client.sessions.observe(session.sessionId);
+    await expect(observed.notify({ title: "test" })).rejects.toMatchObject({
+      code: SESSION_PROTOCOL_ERROR_CODES.invalidRequest,
+      message: expect.stringContaining("notifications are turned off"),
+    });
+    const [started] = await observed.automations({
+      action: "enable",
+      options: {
+        id: "example",
+        execution: { type: "continuous" },
+        code: 'throw Error("missing data");',
+      },
+    });
+    await vi.waitFor(() => expect(observed.state.automations).toEqual([]));
+    const notice = mainAgent(observed.state).timeline.items.at(-1).notice;
+    expect(notice).toMatchObject({
+      kind: "automationFailed",
+      severity: "error",
+      instanceId: "example",
+      runId: started.runId,
+      content: expect.arrayContaining([expect.stringContaining("missing data")]),
+    });
+    expect(
+      mainAgent(await store.loadSession(session.sessionId)).timeline.items.at(-1).notice,
+    ).toEqual(notice);
+  } finally {
+    await client.close();
     await host.shutdown();
   }
 });

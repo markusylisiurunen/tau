@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { requireCapability } from "../agent/capabilities.js";
 import { resolveOpenRouterModel } from "../models/openrouter.js";
-import type { Transcript } from "../session/transcript.js";
+import { Transcript } from "../session/transcript.js";
 import {
   answerTranscriptRequest,
   locatedEntrySchema,
@@ -44,21 +44,21 @@ const pageSchema = selection
     "from must not exceed to",
   );
 
-export function createTranscriptPackage(
-  transcript: () => Transcript,
-  models: ModelInference,
-  supervisor?: ScopedAgentSupervisor,
-) {
+export type TranscriptSource = Transcript | ScopedAgentSupervisor;
+
+export function createTranscriptPackage(source: TranscriptSource, models: ModelInference) {
   async function query<R extends TranscriptRequest>(
     agentId: string | undefined,
     request: R,
     signal: AbortSignal,
   ): Promise<TranscriptAnswers[R["type"]]> {
     signal.throwIfAborted();
-    if (agentId === undefined) return answerTranscriptRequest(transcript().entries(), request);
-    if (!supervisor)
-      throw new AgentRequestError("unknown_agent", `Unknown subagent ID: ${agentId}`);
-    return supervisor.readTranscript(agentId, request, signal);
+    if (source instanceof Transcript) {
+      if (agentId !== undefined)
+        throw new AgentRequestError("unknown_agent", `Unknown agent ID: ${agentId}`);
+      return answerTranscriptRequest(source.entries(), request);
+    }
+    return source.readTranscript(agentId ?? source.callerId, request, signal);
   }
 
   function entries({ agentId, epoch }: z.output<typeof selection>, signal: AbortSignal) {
@@ -68,9 +68,14 @@ export function createTranscriptPackage(
 
   return definePackage(
     "transcript",
-    "Read your conversation or a descendant's, search by meaning, and map earlier context windows into chapters.",
+    "See the agent tree, read any conversation in this session, search by meaning, and map earlier context windows into chapters.",
     {
       ...formattingMethods(locatedEntrySchema),
+      tree: method(z.tuple([]), () => {
+        if (source instanceof Transcript)
+          throw new AgentRequestError("unavailable", "This conversation has no agent tree.");
+        return source.transcriptTree();
+      }),
       search: method(
         z.tuple([z.string().trim().min(1), analysis]),
         async ([question, options], { signal }) => {

@@ -62,7 +62,7 @@ To browse, open the service's address and sign in with username `tau` and the vi
 
 ## How replication behaves
 
-Each host writes to local SQLite first and sends changes to the service in the background. An outage does not affect sessions, and pending changes are sent later. With a remote target, `@tau/history` searches and reads use the service only, and do not fall back to local results. `read` from `@tau/history` can ask for local data with `source: "local"`.
+Each host writes to local SQLite first and sends changes to the service in the background. An outage does not affect sessions, and pending changes are sent later. With a remote target, `@tau/history` searches and reads use the service only, and do not fall back to local results.
 
 Entries over 1 MiB are shortened in the remote copy, and summaries can lag behind transcripts.
 

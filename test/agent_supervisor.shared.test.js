@@ -1012,7 +1012,7 @@ describe("nested supervision", () => {
     return { supervisor, spawn };
   }
 
-  it("scopes every operation to descendants and enforces leaf policy", async () => {
+  it("shares transcripts across the session but restricts management to descendants", async () => {
     const { supervisor, spawn } = pool();
     try {
       const a = spawn();
@@ -1039,6 +1039,11 @@ describe("nested supervision", () => {
       expect(prompt.split("<subagent-role>")).toHaveLength(2);
       expect(() => spawn(b.id)).toThrow(expect.objectContaining({ code: "operation_failed" }));
       // A leaf keeps the same tools, and delegation calls fail instead.
+      supervisor
+        .transcript("main")
+        .update([
+          { id: "request", message: { role: "user", content: "original task", timestamp: 1 } },
+        ]);
       const leafTools = getRecord(supervisor, b.id).runtime.agent.spec.tools;
       const leafContext = {
         agentId: b.id,
@@ -1059,25 +1064,42 @@ describe("nested supervision", () => {
             timeout: 10_000,
             code: `import { list } from "@tau/agents";
               import { printText } from "@tau/core";
-              import { read } from "@tau/transcript";
-              const result = [(await read()).entries.at(-1).id];
-              for (const call of [list, () => read({ agentId: "${a.id}" })]) {
-                try { await call(); } catch (error) { result.push(error.code); }
+              import { read, tree } from "@tau/transcript";
+              const root = await tree();
+              const result = [root, (await read()).entries.at(-1).id];
+              for (const agentId of [root.agentId, "${a.id}", "${sibling.id}"]) {
+                result.push((await read({ agentId })).entries.at(-1).id);
               }
+              try { await list(); } catch (error) { result.push(error.code); }
               printText(JSON.stringify(result));`,
           },
         },
         leafContext,
       );
       expect(JSON.parse(toolBody(listed))).toEqual([
+        {
+          agentId: "main",
+          title: "Main agent",
+          isSelf: false,
+          children: [
+            {
+              agentId: a.id,
+              title: a.title,
+              isSelf: false,
+              children: [{ agentId: b.id, title: b.title, isSelf: true, children: [] }],
+            },
+            { agentId: sibling.id, title: sibling.title, isSelf: false, children: [] },
+          ],
+        },
         supervisor.transcript(b.id).entries().at(-1).id,
+        "request",
+        supervisor.transcript(a.id).entries().at(-1).id,
+        supervisor.transcript(sibling.id).entries().at(-1).id,
         "unavailable",
-        "unknown_agent",
       ]);
       for (const id of [a.id, sibling.id, "main"]) {
         for (const call of [
           () => scope.read(id),
-          () => scope.readTranscript(id, { type: "reply" }),
           () => scope.getSnapshot(id),
           () => scope.getLastResponse(id),
           () => scope.sendInput({ id, mode: "queue", prompt: "no" }),
@@ -1087,11 +1109,7 @@ describe("nested supervision", () => {
           expect(call).toThrow(expect.objectContaining({ code: "unknown_agent" }));
         }
       }
-      const { api } = createTranscriptPackage(
-        () => supervisor.transcript(a.id),
-        { availability: AVAILABLE },
-        scope,
-      );
+      const { api } = createTranscriptPackage(scope, { availability: AVAILABLE });
       const target = { agentId: b.id };
       const own = await api.read([], leafContext);
       const child = await api.read([target], leafContext);
@@ -1103,18 +1121,21 @@ describe("nested supervision", () => {
         answer.content,
       );
       await expect(api.readText([answer.id, target], leafContext)).resolves.toBe("done");
-      for (const agentId of [a.id, sibling.id, "main", "another-session"]) {
-        await expect(api.read([{ agentId }], leafContext)).rejects.toMatchObject({
+      for (const agentId of [a.id, sibling.id, "main"]) {
+        const page = await api.read([{ agentId }], leafContext);
+        expect(page.entries).toEqual(supervisor.transcript(agentId).entries());
+      }
+      const agentId = "another-session";
+      await expect(api.read([{ agentId }], leafContext)).rejects.toMatchObject({
+        code: "unknown_agent",
+      });
+      await expect(
+        api.search(["task", { agentId, model: "openai/gpt-6-luna-decisions" }], leafContext),
+      ).rejects.toMatchObject({ code: "unknown_agent" });
+      for (const method of [api.get, api.readContent, api.readText]) {
+        await expect(method([answer.id, { agentId }], leafContext)).rejects.toMatchObject({
           code: "unknown_agent",
         });
-        await expect(
-          api.search(["task", { agentId, model: "openai/gpt-6-luna-decisions" }], leafContext),
-        ).rejects.toMatchObject({ code: "unknown_agent" });
-        for (const method of [api.get, api.readContent, api.readText]) {
-          await expect(method([answer.id, { agentId }], leafContext)).rejects.toMatchObject({
-            code: "unknown_agent",
-          });
-        }
       }
     } finally {
       supervisor.dispose();

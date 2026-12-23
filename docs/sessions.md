@@ -21,7 +21,7 @@ Use `/compact` while the main agent is idle. Tau also checks the context size be
 
 The minimum is 50,000 tokens, and the last value is also the maximum. A threshold change applies to the next model call. Applying a persona clears the session override. A lower threshold can reduce the cost of later requests, but each summary also costs tokens.
 
-Each native agent can read its own earlier messages with `@tau/transcript` in [code mode](code-mode.md), even after a restart or when searchable [history](history.md) is offline. When an agent calls `search` or `chapters`, Tau sends the selected conversation text, including tool arguments and results, to the chosen model through OpenRouter.
+Each native agent can read earlier messages from any agent in the same session with `@tau/transcript` in [code mode](code-mode.md), even after a restart or when searchable [history](history.md) is offline. When an agent calls `search` or `chapters`, Tau sends the selected conversation text, including tool arguments and results, to the chosen model through OpenRouter.
 
 ## Reload
 

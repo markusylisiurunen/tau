@@ -553,7 +553,7 @@ export class AgentSupervisor {
     signal?: AbortSignal,
   ): Promise<TranscriptAnswers[R["type"]]> {
     signal?.throwIfAborted();
-    if (this.unavailable.has(id) && this.options.store.read(id)) {
+    if (id === this.mainAgentId || (this.unavailable.has(id) && this.options.store.read(id))) {
       return answerTranscriptRequest(this.transcript(id).entries(), request);
     }
     return this.requireRecord(id).runtime.readTranscript(request, signal);
@@ -943,6 +943,13 @@ function idleReason(outcome: SubagentRuntimeOutcome): SessionProtocolIdleReason 
   return { status: "failed", message, details };
 }
 
+type TranscriptTree = {
+  agentId: string;
+  title: string;
+  isSelf: boolean;
+  children: TranscriptTree[];
+};
+
 export class ScopedAgentSupervisor {
   constructor(
     private readonly supervisor: AgentSupervisor,
@@ -986,8 +993,17 @@ export class ScopedAgentSupervisor {
     for (const id of ids) this.check(id);
     return this.supervisor.waitForAgents(ids, signal);
   }
+  transcriptTree(): TranscriptTree {
+    const children = Map.groupBy(this.supervisor.list(), (agent) => agent.parentId);
+    const node = (agentId: string, title: string): TranscriptTree => ({
+      agentId,
+      title,
+      isSelf: agentId === this.callerId,
+      children: (children.get(agentId) ?? []).map((child) => node(child.id, child.title)),
+    });
+    return node(this.supervisor.mainAgentId, "Main agent");
+  }
   readTranscript<R extends TranscriptRequest>(id: string, request: R, signal?: AbortSignal) {
-    this.check(id);
     return this.supervisor.readTranscript(id, request, signal);
   }
   getSnapshot(id: string) {

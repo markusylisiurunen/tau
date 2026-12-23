@@ -75,7 +75,7 @@ it("exposes saved message blocks across windows and keeps hidden user instructio
     ],
     { call: { status: "succeeded" } },
   );
-  const api = createTranscriptPackage(() => transcript, {
+  const api = createTranscriptPackage(transcript, {
     availability: unavailable("offline"),
   }).api;
   await expect(api.chapters([{ model: "openai/gpt-6-luna" }], context)).rejects.toMatchObject({
@@ -297,7 +297,7 @@ it("locates evidence across windows and opens the corresponding chapter by posit
     AVAILABLE,
     fetchImpl,
   );
-  const { api } = createTranscriptPackage(() => transcript, inference);
+  const { api } = createTranscriptPackage(transcript, inference);
   const result = await api.search(["Did the user approve pushing?", decisions], context);
   expect(result.matches).toMatchObject([
     { entry: { id: "d", epoch: 2, index: 1, total: 1 }, relevance: 0.99 },
@@ -331,7 +331,7 @@ it("limits concurrent search batches and cancels outstanding calls on failure", 
   const error = new Error("provider error");
   let started = 0;
   let cancelled = 0;
-  const { api } = createTranscriptPackage(() => transcript, {
+  const { api } = createTranscriptPackage(transcript, {
     availability: AVAILABLE,
     async decisions(_, __, signal) {
       if (++started === 1) throw error;

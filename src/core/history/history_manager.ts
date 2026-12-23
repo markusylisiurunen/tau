@@ -104,15 +104,13 @@ export class HistoryManager {
   }
 
   query(remote?: HistoryRemoteTarget): HistoryQuery {
-    const remoteClient = remote ? new RemoteHistoryClient(remote) : undefined;
+    if (remote) return new RemoteHistoryClient(remote);
     return {
-      search: async (input, signal) => {
-        if (remoteClient) return await remoteClient.search(input, signal);
+      search: async (input) => {
         await this.flushRecording();
         return await this.local.search(input);
       },
-      read: async (input, signal) => {
-        if (remoteClient && input.source !== "local") return await remoteClient.read(input, signal);
+      read: async (input) => {
         await this.flushRecording();
         return await this.local.read(input);
       },

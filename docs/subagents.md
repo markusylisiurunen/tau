@@ -45,7 +45,7 @@ Each native worker compacts independently. A subagent without an override uses i
 
 ## Managing subagents
 
-In [code mode](code-mode.md), agents use `@tau/agents` to manage workers and read their latest replies. With `@tau/transcript` they can inspect their own messages and those of their descendants, including tool calls and results from failed or interrupted turns.
+In [code mode](code-mode.md), agents use `@tau/agents` to manage workers and read their latest replies. With `@tau/transcript`, they can call `tree()` to see the agent hierarchy and inspect any conversation in the session, including tool calls and results from failed or interrupted turns.
 
 ```js
 import { spawn } from "@tau/agents";

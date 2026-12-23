@@ -529,7 +529,7 @@ describe("session history", () => {
     }
   });
 
-  it("routes local-only reads through SQLite even with remote history configured", async () => {
+  it("uses the configured remote for Code Mode history reads and searches", async () => {
     const store = new LocalHistoryStore(":memory:");
     const history = new HistoryManager(store);
     const remoteRead = vi.spyOn(RemoteHistoryClient.prototype, "read").mockResolvedValue({
@@ -548,30 +548,20 @@ describe("session history", () => {
       .spyOn(RemoteHistoryClient.prototype, "search")
       .mockResolvedValue({ sessions: [] });
     try {
-      history
-        .openSession({ sessionId: "parent", attributes: {}, createdAt: 1 })
-        .append([createTextEntry("entry", "user", "local context", 2)]);
       const query = history.query({ endpoint: "https://history.example.com", apiKey: "secret" });
       const capability = createHistoryPackage(query);
       const context = { signal: new AbortController().signal };
-      const page = await capability.api.read(["parent", { source: "local" }], context);
-      expect(page.entries.map((entry) => entry.id)).toEqual(["entry"]);
-      expect(remoteRead).not.toHaveBeenCalled();
       await expect(
-        query.read({ sessionId: "missing", source: "local", limit: 25 }),
-      ).rejects.toThrow();
-      expect(remoteRead).not.toHaveBeenCalled();
+        capability.api.read(["parent", { source: "local" }], context),
+      ).rejects.toMatchObject({ code: "invalid_arguments" });
       await expect(
         capability.api.read(["parent", { afterEntryId: "entry", cursor: "cursor" }], context),
       ).rejects.toThrow();
       expect(remoteRead).not.toHaveBeenCalled();
-      await query.read({ sessionId: "parent", limit: 25 }, context.signal);
+      await capability.api.read(["parent", { limit: 25 }], context);
       expect(remoteRead).toHaveBeenCalledWith({ sessionId: "parent", limit: 25 }, context.signal);
-      await query.search({ limit: 10 }, context.signal);
+      await capability.api.search([], context);
       expect(remoteSearch).toHaveBeenCalledWith({ limit: 10 }, context.signal);
-      await expect(
-        capability.api.read([{ sessionId: "parent", source: "remote" }], context),
-      ).rejects.toThrow();
     } finally {
       history.close();
       remoteRead.mockRestore();

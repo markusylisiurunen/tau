@@ -203,7 +203,7 @@ export class HostedEphemeralAgentSession {
           bashJobs: jobs.bashJobs,
           codeJobs: jobs.codeJobs,
           history: this.options.history,
-          transcript: () => transcript,
+          transcript,
           mcp: this.options.mcp,
           notifications: new NotificationInbox(createMemoryInboxStore()),
           capabilities: ephemeralCapabilities(this.options.config),

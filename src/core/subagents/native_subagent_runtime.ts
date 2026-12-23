@@ -92,7 +92,7 @@ export class NativeSubagentRuntime implements SubagentRuntime {
             bashJobs: this.jobs.bashJobs,
             codeJobs: this.jobs.codeJobs,
             history: options.history,
-            transcript: () => options.store.transcript(options.id),
+            transcript: options.supervisor.scope(options.id),
             mcp: options.mcp,
             notifications: new NotificationInbox(createMemoryInboxStore()),
             capabilities,

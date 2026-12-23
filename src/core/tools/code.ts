@@ -20,12 +20,11 @@ import { createModelsPackage } from "../code_mode/models.js";
 import { createNotificationsPackage, type ProgramSource } from "../code_mode/notifications.js";
 import type { CodeModePackage } from "../code_mode/package.js";
 import { createPdfPackage } from "../code_mode/pdf.js";
-import { createTranscriptPackage } from "../code_mode/transcript.js";
+import { createTranscriptPackage, type TranscriptSource } from "../code_mode/transcript.js";
 import { createWebPackage } from "../code_mode/web.js";
 import type { SessionRuntimeSettings } from "../config/index.js";
 import type { HistoryQuery } from "../history/types.js";
 import type { McpManager } from "../mcp/manager.js";
-import type { Transcript } from "../session/transcript.js";
 import { formatZodError } from "../utils/zod.js";
 import type { BashJobRegistry } from "./bash_jobs.js";
 import type { CodeJobRegistry } from "./code_jobs.js";
@@ -97,7 +96,7 @@ type CodeOptions = {
   bashJobs: BashJobRegistry;
   codeJobs: CodeJobRegistry;
   history: HistoryQuery;
-  transcript: () => Transcript;
+  transcript: TranscriptSource;
   mcp: () => McpManager;
   notifications: NotificationInbox;
   capabilities: AgentCapabilities;
@@ -119,11 +118,7 @@ export function codeEnvironment(options: CodeOptions) {
     createWebPackage(options.backend, options.config, capabilities.web),
     models,
     createHistoryPackage(options.history),
-    createTranscriptPackage(
-      options.transcript,
-      models.inference,
-      agents?.supervisor.scope(agents.callerId),
-    ),
+    createTranscriptPackage(options.transcript, models.inference),
     createMcpPackage(options.mcp),
   ];
   const inbox = capabilities.completionNotifications.available ? options.notifications : undefined;

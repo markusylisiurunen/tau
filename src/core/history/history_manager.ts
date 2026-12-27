@@ -104,17 +104,32 @@ export class HistoryManager {
   }
 
   query(remote?: HistoryRemoteTarget): HistoryQuery {
-    const remoteClient = remote ? new RemoteHistoryClient(remote) : undefined;
+    if (remote) return new RemoteHistoryClient(remote);
+    const beforeQuery = async (signal?: AbortSignal) => {
+      signal?.throwIfAborted();
+      await this.flushRecording();
+      signal?.throwIfAborted();
+    };
     return {
-      search: async (input, signal) => {
-        if (remoteClient) return await remoteClient.search(input, signal);
-        await this.flushRecording();
-        return await this.local.search(input);
+      list: async (input, signal) => {
+        await beforeQuery(signal);
+        return this.local.list(input);
       },
       read: async (input, signal) => {
-        if (remoteClient && input.source !== "local") return await remoteClient.read(input, signal);
-        await this.flushRecording();
-        return await this.local.read(input);
+        await beforeQuery(signal);
+        return this.local.read(input);
+      },
+      sessions: async (sessionIds, signal) => {
+        await beforeQuery(signal);
+        return this.local.sessions(sessionIds);
+      },
+      get: async (sessionId, entryId, signal) => {
+        await beforeQuery(signal);
+        return this.local.get(sessionId, entryId);
+      },
+      tree: async (sessionId, signal) => {
+        await beforeQuery(signal);
+        return this.local.tree(sessionId);
       },
     };
   }

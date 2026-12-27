@@ -75,10 +75,10 @@ it("exposes saved message blocks across windows and keeps hidden user instructio
     ],
     { call: { status: "succeeded" } },
   );
-  const api = createTranscriptPackage(() => transcript, {
+  const api = createTranscriptPackage(transcript, {
     availability: unavailable("offline"),
   }).api;
-  await expect(api.chapters([{ model: "openai/gpt-6-luna" }], context)).rejects.toMatchObject({
+  await expect(api.chapters([], context)).rejects.toMatchObject({
     code: "unavailable",
   });
   const all = transcript.entries();
@@ -216,7 +216,7 @@ it("inlines small nontext blocks and measures the entire entry in UTF-8 bytes", 
   expect(answerTranscriptRequest([entry], { type: "readText", id: "u" })).toBe("");
   const text = { type: "text", text: "界".repeat(1000) };
   entry.content.push(text);
-  text.text += "x".repeat(4096 - Buffer.byteLength(JSON.stringify(entry)));
+  text.text += "x".repeat(16 * 1024 - Buffer.byteLength(JSON.stringify(entry)));
   expect(read()).toEqual(entry);
   text.text += "x";
   expect(read()).toMatchObject({ id: "u", truncated: true });
@@ -224,7 +224,7 @@ it("inlines small nontext blocks and measures the entire entry in UTF-8 bytes", 
 
 it("locates evidence across windows and opens the corresponding chapter by position", async () => {
   const user = (id, text) => ({ id, message: { role: "user", timestamp: 1, content: text } });
-  const long = "x".repeat(100000);
+  const long = "x".repeat(52_000);
   const transcript = Transcript.fromWindows(
     [
       [
@@ -238,8 +238,6 @@ it("locates evidence across windows and opens the corresponding chapter by posit
     ],
     {},
   );
-  const decisions = { model: "typesafe/jev-1.16" };
-  const chat = { model: "google/gemini-helium", reasoning: "low" };
   let starts = [1, 2];
   let batches = 0;
   const fetchImpl = async (_, { body }) => {
@@ -248,6 +246,8 @@ it("locates evidence across windows and opens the corresponding chapter by posit
       batches++;
       const [header, ...lines] = request.state.split("\n");
       expect(JSON.parse(header).question).toBe("Did the user approve pushing?");
+      expect(lines.shift()).toBe(new Date(1).toISOString());
+      expect(Buffer.byteLength(lines.join("\n"))).toBeLessThanOrEqual(65_536 * 6);
       const messages = lines.map((line) => {
         const [index, role, text] = line.split("\t");
         expect(role).toBe("user");
@@ -269,11 +269,12 @@ it("locates evidence across windows and opens the corresponding chapter by posit
         usage: { input_tokens: 10, output_tokens: 1 },
       });
     }
-    expect(request.reasoning.effort).toBe(chat.reasoning);
+    expect(request.reasoning.effort).toBe("low");
     const lines = request.messages.at(-1).content[0].text.split("\n");
     const previous = lines[0].startsWith("{")
       ? JSON.parse(lines.shift()).previousChapter
       : undefined;
+    expect(lines.shift()).toBe(new Date(1).toISOString());
     const indices = lines.map((line) => Number(line.split("\t")[0]));
     if (previous) {
       expect(previous.firstIndex).toBe(2);
@@ -297,17 +298,14 @@ it("locates evidence across windows and opens the corresponding chapter by posit
     AVAILABLE,
     fetchImpl,
   );
-  const { api } = createTranscriptPackage(() => transcript, inference);
-  const result = await api.search(["Did the user approve pushing?", decisions], context);
+  const { api } = createTranscriptPackage(transcript, inference);
+  const result = await api.search(["Did the user approve pushing?"], context);
   expect(result.matches).toMatchObject([
     { entry: { id: "d", epoch: 2, index: 1, total: 1 }, relevance: 0.99 },
     { entry: { id: "b", epoch: 1, index: 2, total: 9, truncated: true }, relevance: 0.8 },
   ]);
   expect(result.usage).toEqual({ inputTokens: 10 * batches, outputTokens: batches });
-  const { chapters } = await api.chapters(
-    [{ ...chat, epoch: result.matches[1].entry.epoch }],
-    context,
-  );
+  const { chapters } = await api.chapters([{ epoch: result.matches[1].entry.epoch }], context);
   expect(chapters).toMatchObject([
     { firstId: "a", lastId: "a", firstIndex: 1, lastIndex: 1 },
     { firstId: "b", lastId: "more", firstIndex: 2, lastIndex: 8, epoch: 1, total: 9 },
@@ -319,11 +317,39 @@ it("locates evidence across windows and opens the corresponding chapter by posit
     transcript.items.slice(1, 8).map((item) => item.id),
   );
   starts = [1, 2, 2];
-  await expect(api.chapters([{ ...chat, epoch }], context)).rejects.toThrow();
+  await expect(api.chapters([{ epoch }], context)).rejects.toThrow();
+});
+
+it("gives search ten neighboring entries on each side but scores each entry once", async () => {
+  const entries = Array.from({ length: 450 }, (_, i) => ({
+    id: String(i + 1),
+    message: { role: "user", timestamp: i, content: "test" },
+  }));
+  const ranges = [];
+  const scored = [];
+  const { api } = createTranscriptPackage(Transcript.fromWindows([entries], {}), {
+    availability: AVAILABLE,
+    async decisions(state, { questions }) {
+      const indices = Array.from(state.matchAll(/^(\d+)\t/gm), (match) => Number(match[1]));
+      const ids = Object.keys(questions);
+      ranges.push([indices[0], indices.at(-1), ids.length]);
+      scored.push(...ids);
+      return {
+        answers: Object.fromEntries(ids.map((id) => [id, { type: "noul", noul: 0 }])),
+      };
+    },
+  });
+  await api.search(["test"], context);
+  expect(ranges).toEqual([
+    [1, 210, 200],
+    [191, 410, 200],
+    [391, 450, 50],
+  ]);
+  expect(scored).toEqual(entries.map(({ id }) => `m${id}`));
 });
 
 it("limits concurrent search batches and cancels outstanding calls on failure", async () => {
-  const entries = Array.from({ length: 801 }, (_, i) => ({
+  const entries = Array.from({ length: 1601 }, (_, i) => ({
     id: String(i),
     message: { role: "user", timestamp: i, content: "test" },
   }));
@@ -331,7 +357,7 @@ it("limits concurrent search batches and cancels outstanding calls on failure", 
   const error = new Error("provider error");
   let started = 0;
   let cancelled = 0;
-  const { api } = createTranscriptPackage(() => transcript, {
+  const { api } = createTranscriptPackage(transcript, {
     availability: AVAILABLE,
     async decisions(_, __, signal) {
       if (++started === 1) throw error;
@@ -340,11 +366,9 @@ it("limits concurrent search batches and cancels outstanding calls on failure", 
       signal.throwIfAborted();
     },
   });
-  await expect(
-    api.search(["test", { model: "openai/gpt-6-luna-decisions" }], context),
-  ).rejects.toBe(error);
-  expect(started).toBe(4);
-  expect(cancelled).toBe(3);
+  await expect(api.search(["test"], context)).rejects.toBe(error);
+  expect(started).toBe(8);
+  expect(cancelled).toBe(7);
 });
 
 it("keeps history calls and results together and resolves the same references in overlapping chunks", async () => {
@@ -360,16 +384,15 @@ it("keeps history calls and results together and resolves the same references in
     result: [{ type: "text", text: "a\nb" }],
   }));
   const [full] = await api.format([entries], context);
+  expect(full).not.toHaveProperty("epoch");
   expect(full.text.split("\n").slice(0, 2)).toEqual([
     '1\ttool_call\tc1\tbash\t{"command":"ls"}',
     '1\ttool_result\tc1\tsucceeded\t"a\\nb"',
   ]);
   const maxTokens = Math.ceil(Buffer.byteLength(full.text.split("\n").slice(0, 6).join("\n")) / 6);
-  const [{ epoch, chunks, entryIds, callIds }] = await api.chunk(
-    [entries, { maxTokens, overlap: 1 }],
-    context,
-  );
-  expect(epoch).toBe(1);
+  const [group] = await api.chunk([entries, { maxTokens, overlap: 1 }], context);
+  expect(group).not.toHaveProperty("epoch");
+  const { chunks, entryIds, callIds } = group;
   expect(entryIds[3]).toBe(callIds.c3);
   expect(chunks[1]).toMatchObject({
     firstIndex: 3,
@@ -379,4 +402,267 @@ it("keeps history calls and results together and resolves the same references in
   });
   expect(chunks.every((c) => c.estimatedTokens <= maxTokens)).toBe(true);
   expect(chunks[1].text).toBe(full.text.split("\n").slice(2, 8).join("\n"));
+});
+
+it("screens only summaries, isolates each tail and accounts for every unscreened ID", async () => {
+  const ids = ["a", "b", "a", "stale", "long", "absent", "gone", "broken"];
+  const calls = [];
+  const reads = [];
+  const history = {
+    async sessions(batch) {
+      return batch
+        .filter((id) => id !== "gone")
+        .map((sessionId) => ({
+          sessionId,
+          createdAt: 0,
+          updatedAt: 3,
+          lastEntryId: ["a", "b"].includes(sessionId) ? "first" : "last",
+          digest:
+            sessionId === "absent"
+              ? undefined
+              : { title: sessionId, summary: "earlier", updatedThroughEntryId: "first" },
+        }));
+    },
+    async read({ sessionId, afterEntryId }) {
+      reads.push([sessionId, afterEntryId]);
+      if (sessionId === "broken") throw new Error("offline");
+      return {
+        session: { lastEntryId: "last" },
+        entries: [
+          {
+            type: "user",
+            timestamp: 3,
+            id: "last",
+            sourceIds: [],
+            content: sessionId === "long" ? "x".repeat(120000) : "changed my mind",
+          },
+        ],
+      };
+    },
+  };
+  const { api } = createHistoryPackage(history, {
+    availability: AVAILABLE,
+    async decisions({ sessions }) {
+      calls.push(sessions);
+      const answers = Object.fromEntries(
+        sessions.map(({ id, title, tail }) => [
+          id,
+          { type: "noul", noul: tail ? 0.9 : title === "a" ? 0.7 : 0.01 },
+        ]),
+      );
+      return { answers, usage: { inputTokens: 10, outputTokens: 1, cost: 0.01 } };
+    },
+  });
+  const result = await api.find(["What changed?", { mode: "summary", sessionIds: ids }], context);
+  expect(calls).toMatchObject([
+    [{ title: "a" }, { title: "b" }],
+    [{ title: "stale", tail: expect.stringContaining("changed my mind") }],
+  ]);
+  expect(reads).toEqual([
+    ["stale", "first"],
+    ["long", "first"],
+    ["broken", "first"],
+  ]);
+  expect(result).toMatchObject({
+    matches: [
+      { sessionId: "stale", relevance: 0.9 },
+      { sessionId: "a", relevance: 0.7 },
+    ],
+    unevaluated: [
+      { sessionId: "absent", reason: "missing_summary" },
+      { sessionId: "long", reason: "tail_too_large" },
+    ],
+    failed: [
+      { sessionId: "gone", code: "not_found" },
+      { sessionId: "broken", message: "offline" },
+    ],
+    usage: { inputTokens: 20, outputTokens: 2, cost: 0.02 },
+  });
+});
+
+it("keeps history evidence and chapter references stable across pages as a session grows", async () => {
+  const sessionId = "recorded";
+  const entries = [
+    "2026-04-04T23:55Z",
+    "2026-04-04T23:56Z",
+    "2026-04-05T00:01Z",
+    "2026-04-05T00:31Z",
+    "2026-04-05T00:32Z",
+  ].map((time, i) => ({
+    id: `u${i}`,
+    timestamp: Date.parse(time),
+    type: "user",
+    sourceIds: [],
+    content: i === 3 ? "long".repeat(5_000) : "short",
+  }));
+  const { api } = createHistoryPackage(
+    {
+      async read({ cursor }) {
+        return cursor
+          ? { session: { lastEntryId: "u4" }, entries: entries.slice(2) }
+          : { session: { lastEntryId: "u3" }, entries: entries.slice(0, 2), nextCursor: "next" };
+      },
+    },
+    {
+      availability: AVAILABLE,
+      async decisions(state, { questions }) {
+        expect(Object.keys(questions)).toEqual(["m1", "m2", "m3", "m4"]);
+        expect(state.split("\n").filter((line) => line.startsWith("2026-"))).toEqual(
+          [0, 2, 3].map((i) => new Date(entries[i].timestamp).toISOString()),
+        );
+        return {
+          answers: Object.fromEntries(
+            Object.keys(questions).map((id) => [id, { type: "noul", noul: id === "m4" ? 0.9 : 0 }]),
+          ),
+        };
+      },
+      async chat() {
+        return {
+          status: "complete",
+          answer: { chapters: [{ firstIndex: 1, title: "Scope", points: ["Check"] }] },
+        };
+      },
+    },
+  );
+  const { matches } = await api.search(["what happened?", { sessionId }], context);
+  expect(matches).toMatchObject([{ entry: { id: "u3", truncated: true }, relevance: 0.9 }]);
+  const { chapters } = await api.chapters([{ sessionId }], context);
+  expect(chapters[0]).not.toHaveProperty("epoch");
+  expect(chapters).toMatchObject([{ firstId: "u0", lastId: "u3", total: 4 }]);
+});
+
+it.each([
+  {
+    count: 60,
+    bytes: 8_000,
+    ranges: [
+      [1, 49],
+      [30, 60],
+    ],
+  },
+  {
+    count: 40,
+    bytes: 19_000,
+    ranges: [
+      [1, 20],
+      [11, 30],
+      [21, 40],
+    ],
+  },
+])("bounds discovery overlap for $bytes-byte messages", async ({ count, bytes, ranges }) => {
+  const entries = Array.from({ length: count }, (_, i) => ({
+    id: String(i + 1),
+    sourceIds: [],
+    timestamp: i,
+    type: "user",
+    content: "x".repeat(bytes),
+  }));
+  const chunks = [];
+  const { api } = createHistoryPackage(
+    {
+      async read() {
+        return {
+          session: { lastEntryId: entries.at(-1).id, createdAt: 0, updatedAt: count },
+          entries,
+        };
+      },
+    },
+    {
+      availability: AVAILABLE,
+      async decisions({ sessions: [{ transcript }] }) {
+        chunks.push(transcript);
+        return { answers: { s0: { type: "noul", noul: 0.9 } } };
+      },
+    },
+  );
+  await api.find(["test", { sessionIds: ["recorded"], mode: "transcript" }], context);
+  const indices = chunks.map((chunk) => {
+    expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(65_536 * 6);
+    return Array.from(chunk.matchAll(/^(\d+)\t/gm), (match) => Number(match[1]));
+  });
+  expect(indices.map((ids) => [ids[0], ids.at(-1)])).toEqual(ranges);
+});
+
+it("discards a partial transcript score when a later chunk fails, without losing other sessions", async () => {
+  const { api } = createHistoryPackage(
+    {
+      async read({ sessionId }) {
+        const entries = Array.from({ length: sessionId === "broken" ? 6 : 1 }, (_, i) => ({
+          id: `${i}`,
+          sourceIds: [],
+          timestamp: 1,
+          type: "user",
+          content: `${sessionId} ${"x".repeat(95000)} ${i}`,
+        }));
+        return { session: { lastEntryId: entries.at(-1).id, createdAt: 0, updatedAt: 2 }, entries };
+      },
+    },
+    {
+      availability: AVAILABLE,
+      async decisions({ sessions: [{ transcript }] }) {
+        if (transcript.includes(' 5"')) throw new Error("chunk failed");
+        return {
+          answers: { s0: { type: "noul", noul: 0.92 } },
+          usage: { inputTokens: 1, outputTokens: 1 },
+        };
+      },
+    },
+  );
+  const result = await api.find(
+    ["evidence", { sessionIds: ["broken", "ok"], mode: "transcript" }],
+    context,
+  );
+  expect(result.matches).toEqual([{ sessionId: "ok", relevance: 0.92 }]);
+  expect(result.failed).toMatchObject([{ sessionId: "broken", message: "chunk failed" }]);
+  expect(result.usage.inputTokens).toBeGreaterThan(1);
+});
+
+it("isolates moderated inputs but stops discovery on an account-level 403", async () => {
+  const history = {
+    async read({ sessionId }) {
+      return {
+        session: { lastEntryId: "u", createdAt: 0, updatedAt: 1 },
+        entries: [{ id: "u", type: "user", timestamp: 1, sourceIds: [], content: sessionId }],
+      };
+    },
+  };
+  const fetchImpl = async (_, { body }) => {
+    const { state, model } = JSON.parse(body);
+    const { transcript } = JSON.parse(state).sessions[0];
+    if (transcript.includes("denied")) {
+      return Response.json(
+        { error: { code: 403, metadata: { limit_source: "key" } } },
+        { status: 403 },
+      );
+    }
+    if (transcript.includes("blocked")) {
+      return Response.json(
+        {
+          error: { code: 403, metadata: { reasons: ["policy"], flagged_input: "sensitive text" } },
+        },
+        { status: transcript.includes("embedded") ? 200 : 403 },
+      );
+    }
+    return Response.json({
+      model,
+      answers: { s0: { type: "noul", noul: 0.9 } },
+      usage: { input_tokens: 10, output_tokens: 1 },
+    });
+  };
+  const { inference } = createModelsPackage(
+    {},
+    { apiKeys: { openrouter: "fake" } },
+    AVAILABLE,
+    fetchImpl,
+  );
+  const { api } = createHistoryPackage(history, inference);
+  const find = (sessionIds) => api.find(["test", { sessionIds, mode: "transcript" }], context);
+  const result = await find(["ok", "blocked", "embedded-blocked"]);
+  expect(result.matches).toEqual([{ sessionId: "ok", relevance: 0.9 }]);
+  expect(result.failed.map(({ sessionId, code }) => [sessionId, code]).sort()).toEqual([
+    ["blocked", "moderation"],
+    ["embedded-blocked", "moderation"],
+  ]);
+  expect(JSON.stringify(result)).not.toContain("sensitive text");
+  await expect(find(["ok", "denied"])).rejects.toMatchObject({ status: 403 });
 });

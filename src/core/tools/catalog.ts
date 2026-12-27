@@ -2,11 +2,11 @@ import { type AgentCapabilities, mainAgentCapabilities } from "../agent/capabili
 import { createMemoryInboxStore, NotificationInbox } from "../agent/notification_inbox.js";
 import type { Automations } from "../automations.js";
 import type { AgentsPackageOptions } from "../code_mode/agents.js";
+import type { TranscriptSource } from "../code_mode/transcript.js";
 import type { SessionConfig, SessionRuntimeSettings } from "../config/index.js";
 import type { HistoryQuery } from "../history/types.js";
 import { McpManager } from "../mcp/manager.js";
 import type { ModelResolver } from "../models/catalog.js";
-import { Transcript } from "../session/transcript.js";
 import { AgentSupervisor } from "../subagents/agent_supervisor.js";
 import { createMemorySubagentStateStore } from "../subagents/state_store.js";
 import type { InheritedPrompt, ResolveSubagentPrompt } from "../subagents/types.js";
@@ -33,7 +33,7 @@ export type AgentToolsOptions = {
   bashJobs: BashJobRegistry;
   codeJobs: CodeJobRegistry;
   history: HistoryQuery;
-  transcript: () => Transcript;
+  transcript: TranscriptSource;
   mcp: () => McpManager;
   /** The agent's own inbox, which is empty for agents nothing notifies. */
   notifications: NotificationInbox;
@@ -80,7 +80,6 @@ export const ToolCatalog = {
     const mcp = new McpManager(options.config.mcpServers);
     return this.createSessionRegistry({
       ...options,
-      transcript: () => new Transcript(),
       jobs,
       ...jobs.create(),
       mcp: () => mcp,
@@ -101,7 +100,7 @@ export const ToolCatalog = {
 
   /** The main agent's tools, which also include the attached clients' tools. */
   createSessionRegistry(
-    options: Omit<AgentToolsOptions, "agents"> & {
+    options: Omit<AgentToolsOptions, "agents" | "transcript"> & {
       persona: Persona;
       parentPrompt: InheritedPrompt;
       includeAgentContext: boolean;
@@ -117,6 +116,7 @@ export const ToolCatalog = {
     return new ToolRegistry([
       ...createAgentTools({
         ...options,
+        transcript: options.supervisor.scope(options.supervisor.mainAgentId),
         agents: { ...options, callerId: options.supervisor.mainAgentId },
       }),
       ...(options.clientTools?.() ?? []),

@@ -65,16 +65,16 @@ function* messageBlocks(blocks: MessageBlock[], limit: number) {
   }
 }
 
-function formatWindow(entries: readonly Entry[], options: Options) {
+export function formatWindow(entries: readonly Entry[], options: Options, offset = 0) {
   const entryIds: Record<number, string> = {};
   const calls = new Map<string, string>();
   function callId(id: string) {
-    if (!calls.has(id)) calls.set(id, `c${calls.size + 1}`);
+    if (!calls.has(id)) calls.set(id, `c${offset + calls.size + 1}`);
     return calls.get(id)!;
   }
   let previous = 0;
   const items = entries.map((entry, i) => {
-    const index = "index" in entry ? entry.index : i + 1;
+    const index = "index" in entry ? entry.index : offset + i + 1;
     if (index <= previous)
       throw codeModeError(
         "invalid_arguments",
@@ -127,7 +127,7 @@ function formatWindow(entries: readonly Entry[], options: Options) {
         entry.content.map((block) => (block.type === "toolCall" ? block : blockText(block))),
       );
     }
-    return { index, text: rows.join("\n") };
+    return { index, timestamp: entry.timestamp, text: rows.join("\n") };
   });
   const callIds = Object.fromEntries(Array.from(calls, ([id, ref]) => [ref, id]));
   return { items, entryIds, callIds };
@@ -138,36 +138,84 @@ function join(items: { text: string }[]) {
   return { text, estimatedTokens: Math.ceil(Buffer.byteLength(text) / BYTES_PER_TOKEN) };
 }
 
-function* split(
-  items: ReturnType<typeof formatWindow>["items"],
-  { maxTokens = 128_000, overlap = 0 }: Options,
-  maxEntries: number,
+type Row = ReturnType<typeof formatWindow>["items"][number];
+
+// Model input needs a new time anchor even when a chunk starts mid-conversation.
+export function datedText(rows: readonly Row[]) {
+  const lines: string[] = [];
+  let last: number | undefined;
+  for (const { timestamp, text } of rows) {
+    if (timestamp !== undefined) {
+      if (
+        last === undefined ||
+        Math.floor(timestamp / 86_400_000) !== Math.floor(last / 86_400_000) ||
+        timestamp - last >= 30 * 60_000
+      ) {
+        lines.push(new Date(timestamp).toISOString());
+      }
+      last = timestamp;
+    }
+    lines.push(text);
+  }
+  return lines.join("\n");
+}
+
+const chunkTokens = 65_536;
+// Leave at least half the search budget for primary entries, even with long messages.
+export const searchChunks = { overlap: 10, maxTokensPerSide: chunkTokens / 4 };
+
+export function* split(
+  items: readonly Row[],
+  {
+    maxTokens = chunkTokens,
+    overlap = 0,
+    maxTokensPerSide = maxTokens,
+  }: Options & {
+    maxTokensPerSide?: number;
+  },
+  maxEntries = Infinity,
 ) {
   const budget = tokensToBytes(maxTokens);
+  const sideBudget = tokensToBytes(maxTokensPerSide);
   const sizes = items.map((item) => Buffer.byteLength(item.text) + 1);
   let start = 0;
   while (start < items.length) {
-    let end = start + 1;
     let left = start;
-    let right = end;
-    let bytes = sizes[start]! - 1;
-    // Reserve context on both sides first. Only the primary entry may exceed the budget.
-    for (let i = 0; i < overlap; i++) {
-      const before = left;
-      const after = right;
-      if (left > 0 && bytes + sizes[left - 1]! <= budget) bytes += sizes[--left]!;
-      if (right < items.length && bytes + sizes[right]! <= budget) bytes += sizes[right++]!;
-      if (before === left && after === right) break;
-    }
-    while (end < items.length && end - start < maxEntries) {
-      if (right < items.length) {
-        if (bytes + sizes[right]! > budget) break;
-        bytes += sizes[right++]!;
+    let end = start + 1;
+    // Only the first primary entry may exceed the budget.
+    let remaining = budget - (sizes[start]! - 1);
+    // Alternate sides so a large requested overlap cannot crowd out all following entries.
+    let before = sideBudget;
+    while (left > 0 && start - left < overlap) {
+      const size = sizes[left - 1]!;
+      if (size > before || size > remaining) break;
+      left--;
+      before -= size;
+      remaining -= size;
+      if (end < items.length && end - start < maxEntries && sizes[end]! <= remaining) {
+        remaining -= sizes[end++]!;
       }
-      end++;
+    }
+    while (end < items.length && end - start < maxEntries && sizes[end]! <= remaining) {
+      remaining -= sizes[end++]!;
+    }
+
+    let right = end;
+    if (end - start === maxEntries) {
+      // The question limit was reached. Add context from the remaining space.
+      let after = Math.min(remaining, sideBudget);
+      while (right < items.length && right - end < overlap && sizes[right]! <= after) {
+        after -= sizes[right++]!;
+      }
+    } else if (end < items.length) {
+      // The token limit was reached. Keep a suffix as context and score it next time.
+      let after = sideBudget;
+      while (end > start + 1 && right - end < overlap && sizes[end - 1]! <= after) {
+        after -= sizes[--end]!;
+      }
     }
     yield {
-      ...join(items.slice(left, right)),
+      rows: items.slice(left, right),
       firstIndex: items[start]!.index,
       lastIndex: items[end - 1]!.index,
       contextFirstIndex: items[left]!.index,
@@ -177,32 +225,29 @@ function* split(
   }
 }
 
-export function transcriptChunks(
-  window: readonly Entry[],
-  options: Options = {},
-  maxEntries = Infinity,
-) {
-  const { items, ...refs } = formatWindow(window, options);
-  return { ...refs, chunks: split(items, options, maxEntries) };
+function* formattedGroups(input: Entry[], options: Options = {}) {
+  const groups = Map.groupBy(input, (entry) => ("epoch" in entry ? entry.epoch : undefined));
+  for (const [epoch, entries] of groups) {
+    const formatted = formatWindow(entries, options);
+    yield epoch === undefined ? formatted : { epoch, ...formatted };
+  }
 }
 
 export function formattingMethods(schema: z.ZodType<Entry>) {
   const entries = z.array(schema);
-  const windows = (input: Entry[]) =>
-    Map.groupBy(input, (entry) => ("epoch" in entry ? entry.epoch : 1));
   return {
     format: method(z.tuple([entries, formatOptions.optional()]), ([input, options]) =>
-      Array.from(windows(input), ([epoch, window]) => {
-        const { items, ...refs } = formatWindow(window, options ?? {});
-        return { epoch, ...refs, ...join(items) };
-      }),
+      Array.from(formattedGroups(input, options), ({ items, ...refs }) => ({
+        ...refs,
+        ...join(items),
+      })),
     ),
     chunk: method(z.tuple([entries, chunkOptions.optional()]), ([input, options]) => {
       // Overlap can multiply a small input far beyond what the bridge can return.
       let remaining = CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES;
-      return Array.from(windows(input), ([epoch, window]) => {
-        const { chunks, ...refs } = transcriptChunks(window, options);
-        const parts = Array.from(chunks, (part) => {
+      return Array.from(formattedGroups(input, options), ({ items, ...refs }) => {
+        const parts = Array.from(split(items, options ?? {}), ({ rows, ...bounds }) => {
+          const part = { ...join(rows), ...bounds };
           remaining -= Buffer.byteLength(part.text);
           if (remaining < 0)
             throw codeModeError(
@@ -211,7 +256,7 @@ export function formattingMethods(schema: z.ZodType<Entry>) {
             );
           return part;
         });
-        return { epoch, ...refs, chunks: parts };
+        return { ...refs, chunks: parts };
       });
     }),
   };

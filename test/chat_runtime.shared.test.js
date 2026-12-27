@@ -57,7 +57,7 @@ function createRuntime(overrides = {}) {
     subagentEventSink: async () => {},
     openSubagentHistory: () => async () => {},
     history: {
-      search: async () => ({ sessions: [] }),
+      list: async () => ({ sessions: [] }),
       read: async () => {
         throw new Error("missing history session");
       },

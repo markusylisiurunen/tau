@@ -194,6 +194,7 @@ export class ChatRuntime {
           return codeEnvironment({
             ...tools,
             backend,
+            transcript: this.supervisor.scope(this.sessionId),
             agents: { ...tools, callerId: this.sessionId },
           }).packagesFor({ type: "automation", run });
         },
@@ -449,7 +450,6 @@ export class ChatRuntime {
       jobs: this.jobs,
       ...this.backgroundJobs,
       history: this.historyQuery,
-      transcript: () => this.supervisor.transcript(this.sessionId),
       clientTools: this.clientTools,
       mcp: () => this.mcp,
       ...(this.resolveSubagentPrompt ? { resolveSubagentPrompt: this.resolveSubagentPrompt } : {}),

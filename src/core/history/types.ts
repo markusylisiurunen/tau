@@ -23,32 +23,25 @@ export type HistoryDigest = {
 export type HistorySessionDescriptor = z.infer<typeof historySessionDescriptorSchema>;
 
 // Absent means "none": only sessions without a parent.
-export type HistorySearchParent = "none" | "any" | { sessionId: string };
+export type HistoryListParent = "none" | "any" | { sessionId: string };
 
-export type HistoryTimeRange = {
-  field: "createdAt" | "updatedAt";
+export type HistoryListInput = {
+  order?: "sessionId";
+  attributes?: HistoryAttributeFilters;
+  parent?: HistoryListParent;
   since?: number;
   until?: number;
-};
-
-export type HistorySearchInput = {
-  order?: "sessionId";
-  query?: string;
-  attributes?: HistoryAttributeFilters;
-  parent?: HistorySearchParent;
-  timeRange?: HistoryTimeRange;
   limit: number;
   cursor?: string;
 };
 
-export type HistorySearchResult = {
+export type HistoryListResult = {
   sessions: HistorySessionDescriptor[];
   nextCursor?: string;
 };
 
 export type HistoryReadInput = {
   sessionId: string;
-  source?: "local";
   limit: number;
 } & ({ cursor?: string; afterEntryId?: never } | { afterEntryId: string; cursor?: never });
 
@@ -84,7 +77,17 @@ export type HistoryReplicationOperation =
       entries: HistoryEntry[];
     };
 
+export type HistoryTree = {
+  sessionId: string;
+  title?: string;
+  isTarget: boolean;
+  children: HistoryTree[];
+};
+
 export interface HistoryQuery {
-  search(input: HistorySearchInput, signal?: AbortSignal): Promise<HistorySearchResult>;
+  sessions(sessionIds: string[], signal?: AbortSignal): Promise<HistorySessionDescriptor[]>;
+  get(sessionId: string, entryId: string, signal?: AbortSignal): Promise<HistoryEntry>;
+  tree(sessionId: string, signal?: AbortSignal): Promise<HistoryTree>;
+  list(input: HistoryListInput, signal?: AbortSignal): Promise<HistoryListResult>;
   read(input: HistoryReadInput, signal?: AbortSignal): Promise<HistoryReadResult>;
 }

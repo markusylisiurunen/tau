@@ -93,7 +93,7 @@ export function formatCapabilitiesForPrompt(capabilities: AgentCapabilities): st
   }
   if (!models.available) {
     lines.push(
-      `- Chat and decisions in \`@tau/models\`, and search and chapters in \`@tau/transcript\`: ${models.reason}. You can still list models.`,
+      `- Chat and decisions in \`@tau/models\`, find in \`@tau/history\`, and search and chapters in both \`@tau/history\` and \`@tau/transcript\`: ${models.reason}. You can still list models.`,
     );
   }
   if (!lines.length) return undefined;

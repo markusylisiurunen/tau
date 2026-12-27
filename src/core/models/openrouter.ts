@@ -187,7 +187,26 @@ export class OpenRouterMissingKeyError extends Error {
   }
 }
 
-function requestFailure(status: number): Error {
+export class OpenRouterRequestError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly code?: "moderation",
+  ) {
+    super(message);
+  }
+}
+
+const moderationError = z.object({ metadata: z.object({ reasons: z.array(z.string()) }) });
+
+function requestFailure(status: number, error?: unknown): Error {
+  if (status === 403 && moderationError.safeParse(error).success) {
+    return new OpenRouterRequestError(
+      status,
+      "OpenRouter flagged the input for moderation",
+      "moderation",
+    );
+  }
   const kind =
     status === 401
       ? "authentication failed; check OPENROUTER_API_KEY or global apiKeys.openrouter"
@@ -200,7 +219,10 @@ function requestFailure(status: number): Error {
             : status >= 500
               ? "provider or OpenRouter service failure"
               : "request rejected";
-  return new Error(`OpenRouter ${kind} (status ${status}); no automatic retry`);
+  return new OpenRouterRequestError(
+    status,
+    `OpenRouter ${kind} (status ${status}); no automatic retry`,
+  );
 }
 
 async function requestOpenRouter(
@@ -226,6 +248,17 @@ async function requestOpenRouter(
     },
   );
   if (!response.ok) {
+    if (response.status === 403) {
+      // A moderation response can contain the flagged text. Keep only the classification.
+      let error: unknown;
+      try {
+        const bytes = await readMediaResponse(response, 64 * 1024);
+        error = JSON.parse(decodeOpenRouterText(bytes)).error;
+      } catch {
+        options.signal.throwIfAborted();
+      }
+      throw requestFailure(response.status, error);
+    }
     await response.body?.cancel();
     throw requestFailure(response.status);
   }
@@ -235,7 +268,7 @@ async function requestOpenRouter(
   );
   if (value && typeof value === "object" && "error" in value) {
     const error = z.object({ code: z.number().int() }).safeParse(value.error);
-    if (error.success) throw requestFailure(error.data.code);
+    if (error.success) throw requestFailure(error.data.code, value.error);
     throw new Error("OpenRouter returned a provider error; no automatic retry");
   }
   return value;

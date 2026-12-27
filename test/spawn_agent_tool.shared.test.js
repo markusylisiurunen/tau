@@ -38,7 +38,7 @@ function fixture(overrides = {}) {
     parentPrompt: { shared: "child instructions", environment: "parent directory" },
     includeAgentContext: true,
     persona: { ...personas[0], subagentLaunchModels: [] },
-    modelResolver: loadModelResolver().resolveModel,
+    modelResolver: loadModelResolver(),
     ...rest,
     supervisor,
   };
@@ -96,11 +96,7 @@ describe("agents capability", () => {
   });
 
   it("reports exact native and Claude overrides accepted by spawn", async () => {
-    const resolveModel = loadModelResolver().resolveModel;
-    const { api, options, supervisor } = fixture({
-      modelResolver: (provider, modelId) =>
-        modelId === "missing-model" ? undefined : resolveModel(provider, modelId),
-    });
+    const { api, options, supervisor } = fixture();
     options.persona.subagentLaunchModels = [
       "openai/gpt-6.2-sol:high",
       "claude-code/claude-sonnet-5-6:medium",

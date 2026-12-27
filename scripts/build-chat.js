@@ -12,7 +12,7 @@ const moduleUrls = {
       const source = await readFile(path, "utf8");
       if (!source.includes("import.meta.url")) return { contents: source };
       const dependency = path.match(
-        /\/node_modules\/(@earendil-works\/pi-(?:ai|tui))\/dist\/(.+)$/,
+        /\/node_modules\/(@earendil-works\/pi-(?:ai|mcp|tui))\/dist\/(.+)$/,
       );
       const base = dependency
         ? `import.meta.resolve(${JSON.stringify(dependency[1])})`

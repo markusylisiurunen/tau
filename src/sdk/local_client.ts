@@ -3,7 +3,7 @@ import type { HostConfig } from "../core/config/ownership.js";
 import { resolveHistoryRemoteTarget } from "../core/history/config.js";
 import { HistoryManager } from "../core/history/history_manager.js";
 import { getDefaultHistoryDatabasePath } from "../core/history/local_history_store.js";
-import { type LoadedModelResolver, loadModelResolver } from "../core/models/catalog.js";
+import { loadModelResolver, type ModelResolver } from "../core/models/catalog.js";
 import {
   getDefaultModelCatalogStorePath,
   RemoteModelCatalog,
@@ -23,7 +23,7 @@ import { createTauSdkClientFromTransport, resolveTauSdkInitializeParams } from "
 import type { TauSdkClient, TauSdkClientOptions } from "./types.js";
 
 type LocalRuntimeOptions = {
-  initialSession?: { local: PreparedLocalSession; modelResolver: LoadedModelResolver };
+  initialSession?: { local: PreparedLocalSession; modelResolver: ModelResolver };
   remoteModelCatalog?: RemoteModelCatalog;
   autoCompactDefaults?: AutoCompactDefaults;
   initialPersonaSelection?: { personaId: string | null } & SessionProtocolPersonaOverrides;

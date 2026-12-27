@@ -1,5 +1,5 @@
 import { loadRuntimeConfig, toSessionRuntimeConfig } from "../core/config/runtime.js";
-import type { LoadedModelResolver } from "../core/models/catalog.js";
+import type { ModelResolver } from "../core/models/catalog.js";
 import {
   inspectSessionFiles,
   type RuntimePromptBootstrap,
@@ -55,10 +55,7 @@ export class ToolBackendExecutionEnvironment<TSnapshot extends BackendExecutionS
     });
   }
 
-  async inspectSession(options: {
-    includeAgentContext: boolean;
-    modelResolver: LoadedModelResolver;
-  }) {
+  async inspectSession(options: { includeAgentContext: boolean; modelResolver: ModelResolver }) {
     const { machine, promptBootstrap, configDeps } = await this.inspectFiles(
       options.includeAgentContext,
     );

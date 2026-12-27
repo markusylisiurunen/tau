@@ -14,20 +14,20 @@
   "dependencies": {
     "@base-ui/react": "^1.10.0",
     "@pierre/diffs": "1.7.3",
-    "lucide-react": "^1.94.0",
+    "lucide-react": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
-    "shiki": "^4.7.0"
+    "shiki": "^4.8.2"
   },
   "devDependencies": {
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.1",
+    "@vitejs/plugin-react": "^6.4.0",
     "agentation": "^3.1.2",
     "typescript": "^7.1.2",
-    "vite": "^8.4.4"
+    "vite": "^8.4.5"
   },
   "allowScripts": {
     "fsevents@2.3.3": true

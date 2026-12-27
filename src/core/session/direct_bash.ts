@@ -21,7 +21,7 @@ export type DirectBashExecutionOptions = {
   command: string;
   backend: ToolExecutionBackend;
   signal?: AbortSignal;
-  workingDirectory: string;
+  workingDirectoryLabel: string;
   actionLabel: string;
   addToContext: boolean;
   addUserText?: (text: string) => string | Promise<string>;
@@ -71,7 +71,7 @@ export async function runDirectBashCommand(
     content: options.addToContext ? userMessageText : "",
     status: label,
     durationMs,
-    workingDirectory: options.workingDirectory,
+    workingDirectoryLabel: options.workingDirectoryLabel,
     actionLabel: options.actionLabel,
     detailTruncation: {
       maxLines: 33,

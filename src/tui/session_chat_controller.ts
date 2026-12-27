@@ -35,7 +35,11 @@ import {
 import { TOOL_NAME_BASH } from "../core/tools/tool_names.js";
 import { REASONING_LEVELS, type ReasoningEffort } from "../core/types.js";
 import { listProjectInstructionFiles } from "../core/utils/context_builder.js";
-import { formatAdaptiveNumber, formatCwd, formatTokenWindow } from "../core/utils/format.js";
+import {
+  formatAdaptiveNumber,
+  formatPathForDisplay,
+  formatTokenWindow,
+} from "../core/utils/format.js";
 import { extractAssistantText } from "../core/utils/messages.js";
 import {
   cleanupSpeechTranscript,
@@ -355,10 +359,7 @@ export class SessionChatController {
   }
 
   showSessionConfigWarnings(diagnostic: { cwd: string; warnings: string[] }): void {
-    const directory = formatPathForSessionDisplay(
-      diagnostic.cwd,
-      this.snapshot.executionEnvironment.home,
-    );
+    const directory = formatPathForDisplay(diagnostic.cwd, this.snapshot.executionEnvironment.home);
     this.view.addTranscriptNotice(
       diagnostic.warnings.length === 1 ? "configuration warning" : "configuration warnings",
       "default",
@@ -507,8 +508,7 @@ export class SessionChatController {
         recordingShortcut: this.config.speech.recordingShortcut
           ? `${this.config.speech.recordingShortcut.gesture === "double-tap" ? "double-tap " : ""}${this.config.speech.recordingShortcut.key}`
           : "ctrl+y",
-        formatPath: (path) =>
-          formatPathForSessionDisplay(path, this.snapshot.executionEnvironment.home),
+        formatPath: (path) => formatPathForDisplay(path, this.snapshot.executionEnvironment.home),
       }),
     });
   }
@@ -622,7 +622,7 @@ export class SessionChatController {
 
     const contextFiles = this.getContextFilePaths()
       .sort((a, b) => b.split("/").length - a.split("/").length || a.localeCompare(b))
-      .map((path) => formatPathForSessionDisplay(path, this.snapshot.executionEnvironment.home));
+      .map((path) => formatPathForDisplay(path, this.snapshot.executionEnvironment.home));
     if (contextFiles.length > 0) {
       lines.push("", "context files:");
       for (const contextFile of contextFiles) {
@@ -668,7 +668,8 @@ export class SessionChatController {
     options: { addToContext: boolean; labelOverride: string },
   ): Promise<void> {
     const toolCallId = randomUUID();
-    const workingDirectory = this.snapshot.executionEnvironment.cwd;
+    const { cwd, home } = this.snapshot.executionEnvironment;
+    const workingDirectoryLabel = formatPathForDisplay(cwd, home);
     // Alongside other work, the output is recorded in the background so this card can finish.
     // During a turn, it joins the turn at its next step.
     const duringTurn = this.isSessionOperationActive();
@@ -681,7 +682,7 @@ export class SessionChatController {
       presentation: buildToolRunPresentation({
         toolName: TOOL_NAME_BASH,
         subject: command,
-        metadata: [formatCwd(workingDirectory)],
+        metadata: [workingDirectoryLabel],
       }),
     });
     this.refreshStatus();
@@ -689,12 +690,12 @@ export class SessionChatController {
     try {
       const backend = createSdkToolExecutionBackend({
         executionEnvironment: this.session,
-        cwd: this.snapshot.executionEnvironment.cwd,
+        cwd,
       });
       const result = await runDirectBashCommand({
         command,
         backend,
-        workingDirectory,
+        workingDirectoryLabel,
         actionLabel: options.labelOverride,
         addToContext: options.addToContext,
         addUserText: async (text) => {
@@ -722,7 +723,7 @@ export class SessionChatController {
           toolName: TOOL_NAME_BASH,
           subject: command,
           details: [{ text: reason }],
-          metadata: [formatCwd(workingDirectory)],
+          metadata: [workingDirectoryLabel],
         }),
       });
     } finally {
@@ -2312,7 +2313,7 @@ export class SessionChatController {
   }
 
   private getFooterCwdLabel(): string {
-    const cwd = formatPathForSessionDisplay(
+    const cwd = formatPathForDisplay(
       this.snapshot.executionEnvironment.cwd,
       this.snapshot.executionEnvironment.home,
     );
@@ -2659,19 +2660,6 @@ function toolChanged(
     previous.tools[tool.id] !== tool ||
     tool.facetIds.some((id) => previous.facets[id] !== current.facets[id])
   );
-}
-
-function formatPathForSessionDisplay(path: string, home: string): string {
-  if (!home) {
-    return path;
-  }
-  if (path === home) {
-    return "~";
-  }
-  if (path.startsWith(`${home}/`)) {
-    return `~${path.slice(home.length)}`;
-  }
-  return path;
 }
 
 function formatContextFileReloadSummary(count: number): string[] {

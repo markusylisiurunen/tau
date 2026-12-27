@@ -25,7 +25,7 @@ import { createWebPackage } from "../code_mode/web.js";
 import type { SessionRuntimeSettings } from "../config/index.js";
 import type { HistoryQuery } from "../history/types.js";
 import type { McpManager } from "../mcp/manager.js";
-import { formatCwd } from "../utils/format.js";
+import { formatPathForDisplay } from "../utils/format.js";
 import { formatZodError } from "../utils/zod.js";
 import type { BashJobRegistry } from "./bash_jobs.js";
 import type { CodeJobRegistry } from "./code_jobs.js";
@@ -108,6 +108,7 @@ type CodeOptions = {
   automations?: Automations;
   backend: ToolExecutionBackend;
   cwd: string;
+  home: string;
   config: SessionRuntimeSettings;
   bashJobs: BashJobRegistry;
   codeJobs: CodeJobRegistry;
@@ -141,6 +142,7 @@ export function codeEnvironment(options: CodeOptions) {
   return {
     backend: options.backend,
     cwd: options.cwd,
+    home: options.home,
     codeJobs: options.codeJobs,
     inbox,
     summaries: [
@@ -170,6 +172,7 @@ export function codeEnvironment(options: CodeOptions) {
 export function createCodeTool(options: {
   backend: ToolExecutionBackend;
   cwd: string;
+  home: string;
   codeJobs: CodeJobRegistry;
   summaries: ReadonlyArray<{ name: string; description: string }>;
   inbox?: NotificationInbox;
@@ -315,7 +318,7 @@ export function createCodeTool(options: {
                 subject: `code job ${jobId}`,
                 details: details.map((text) => ({ text, wrap: "character" })),
                 metadata: [
-                  formatCwd(options.cwd),
+                  formatPathForDisplay(options.cwd, options.home),
                   ...resultMetadata(text),
                   ...(args.notifyOnCompletion ? ["notify"] : []),
                 ],

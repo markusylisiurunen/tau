@@ -3,7 +3,7 @@ import type { Tool, ToolCall } from "@earendil-works/pi-ai";
 import stripAnsi from "strip-ansi";
 import { Type } from "typebox";
 import { z } from "zod";
-import { formatCwd } from "../utils/format.js";
+import { formatPathForDisplay } from "../utils/format.js";
 import { bytesToTokens } from "../utils/token.js";
 import { formatBytes, type TruncationResult, truncateForTokens } from "../utils/truncate.js";
 import { formatZodError } from "../utils/zod.js";
@@ -169,7 +169,7 @@ export function buildBashPresentation(args: {
   content: ModelContent;
   status: string | undefined;
   durationMs: number;
-  workingDirectory?: string;
+  workingDirectoryLabel?: string;
   actionLabel?: string;
   detailTruncation?: Exclude<ToolCardDetailTruncation, false>;
 }): ToolRunPresentation {
@@ -190,7 +190,7 @@ export function buildBashPresentation(args: {
       truncated: projection.truncated || captureTruncated,
       durationMs,
       status: args.status,
-      workingDirectory: args.workingDirectory,
+      workingDirectoryLabel: args.workingDirectoryLabel,
     }),
     ...(args.detailTruncation ? { detailTruncation: args.detailTruncation } : {}),
     actionOverrides: args.actionLabel
@@ -299,8 +299,7 @@ function getBashSubject(raw: unknown): string {
 
 export function createBashToolDefinition(
   backend: ToolExecutionBackend,
-  cwd: string,
-  jobs: BashJobRegistry,
+  { cwd, home, bashJobs }: { cwd: string; home: string; bashJobs: BashJobRegistry },
 ): AgentTool {
   return {
     schema: BASH_TOOL,
@@ -314,7 +313,7 @@ export function createBashToolDefinition(
         presentation: buildToolRunPresentation({
           toolName: TOOL_NAME_BASH,
           subject: getBashSubject(toolCall.arguments),
-          metadata: [formatCwd(workingDirectory)],
+          metadata: [formatPathForDisplay(workingDirectory, home)],
         }),
       };
     },
@@ -333,6 +332,7 @@ export function createBashToolDefinition(
         workingDirectory: parsedArgs.ok ? parsedArgs.data.workingDirectory : undefined,
       });
 
+      const workingDirectoryLabel = formatPathForDisplay(effectiveWorkingDirectory, home);
       const blocked = (
         reason: string,
         semanticOutcome: ToolExecutionOutcome["outcome"] = "blocked",
@@ -346,7 +346,7 @@ export function createBashToolDefinition(
             toolName: TOOL_NAME_BASH,
             subject: commandForDisplay,
             details: [{ text: reason }],
-            metadata: [formatCwd(effectiveWorkingDirectory)],
+            metadata: [workingDirectoryLabel],
           }),
           reason,
         };
@@ -364,7 +364,7 @@ export function createBashToolDefinition(
         async () => {
           try {
             if (parsedArgs.data.background) {
-              const id = await jobs.start(backend, command, effectiveWorkingDirectory, signal);
+              const id = await bashJobs.start(backend, command, effectiveWorkingDirectory, signal);
               const text = `Started Bash job ${id} in ${JSON.stringify(effectiveWorkingDirectory)}.`;
               const outcome = createTextToolOutcome(text, "succeeded");
               const uiEvent: ToolActivity = {
@@ -377,7 +377,7 @@ export function createBashToolDefinition(
                   subject: `bash job ${id}`,
                   operation: "background",
                   details: [{ text: `command: ${JSON.stringify(command)}`, wrap: "character" }],
-                  metadata: [formatCwd(effectiveWorkingDirectory), ...resultMetadata(text)],
+                  metadata: [workingDirectoryLabel, ...resultMetadata(text)],
                   actionOverrides: { succeeded: "started" },
                 }),
               };
@@ -432,7 +432,7 @@ export function createBashToolDefinition(
               content: toolText,
               status: label,
               durationMs,
-              workingDirectory: effectiveWorkingDirectory,
+              workingDirectoryLabel,
             });
 
             const outcome = createTextToolOutcome(
@@ -465,7 +465,7 @@ export function createBashToolDefinition(
           presentation: buildToolRunPresentation({
             toolName: TOOL_NAME_BASH,
             subject: command,
-            metadata: [formatCwd(effectiveWorkingDirectory)],
+            metadata: [workingDirectoryLabel],
           }),
         },
       );

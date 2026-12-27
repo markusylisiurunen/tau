@@ -10,7 +10,6 @@ import {
   SESSION_PROTOCOL_MAX_CLIENT_TOOL_PRESENTATION_METADATA_VALUE_BYTES,
   SESSION_PROTOCOL_MAX_CLIENT_TOOL_PRESENTATION_SUBJECT_BYTES,
 } from "../../protocol/session_protocol.js";
-import { formatCwd } from "../utils/format.js";
 import { formatTokenEstimate } from "../utils/token.js";
 import { TRUNCATION_MARKER } from "../utils/truncate.js";
 import {
@@ -345,13 +344,13 @@ export function executionMetadata(args: {
   content: ModelContent;
   truncated: boolean;
   status: string | undefined;
-  workingDirectory?: string;
+  workingDirectoryLabel?: string;
   durationMs: number;
 }): string[] {
   const parts: string[] = [];
   if (args.status) parts.push(args.status);
   if (args.truncated) parts.push(TRUNCATION_MARKER);
-  if (args.workingDirectory) parts.push(formatCwd(args.workingDirectory));
+  if (args.workingDirectoryLabel) parts.push(args.workingDirectoryLabel);
   parts.push(formatToolDurationMs(args.durationMs));
   return [...parts, ...resultMetadata(args.content)];
 }

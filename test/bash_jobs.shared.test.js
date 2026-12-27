@@ -40,7 +40,10 @@ it("rejects timeout options on background jobs before launch", async () => {
     return { exitCode: 0, aborted: false, timedOut: false, closeSignal: null, truncated: false };
   });
   const jobs = new BashJobRegistry();
-  const bash = createBashToolDefinition({ runBash }, "/Workspace", jobs);
+  const bash = createBashToolDefinition(
+    { runBash },
+    { cwd: "/remote/work", home: "/remote", bashJobs: jobs },
+  );
   try {
     for (const timeout of [1000, undefined]) {
       const events = [];
@@ -65,6 +68,7 @@ it("rejects timeout options on background jobs before launch", async () => {
       { ...context(), emitActivity: async (event) => events.push(event) },
     );
     expect(runBash.mock.calls[0][1].timeoutMs).toBeUndefined();
+    expect(events.at(-1).presentation.metadata).toContain("~/work");
     expect(events.at(-1).presentation).toMatchObject({
       operation: "background",
       subject: expect.stringContaining("bash job "),
@@ -87,7 +91,11 @@ it("propagates the turn's abort reason when interrupted during background launch
     },
   };
   try {
-    const bash = createBashToolDefinition(backend, process.cwd(), jobs);
+    const bash = createBashToolDefinition(backend, {
+      cwd: process.cwd(),
+      home: "/remote",
+      bashJobs: jobs,
+    });
     const launch = bash.execute(
       { id: "launch", name: "bash", arguments: { command: "server", background: true } },
       context(turn.signal),
@@ -106,7 +114,11 @@ it("survives turn cancellation, waits without killing, and stops independently",
   const other = new BashJobRegistry();
   const turn = new AbortController();
   try {
-    const bash = createBashToolDefinition(backend, process.cwd(), jobs);
+    const bash = createBashToolDefinition(backend, {
+      cwd: process.cwd(),
+      home: "/remote",
+      bashJobs: jobs,
+    });
     const outcome = await bash.execute(
       {
         id: "start",

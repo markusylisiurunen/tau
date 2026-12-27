@@ -88,6 +88,7 @@ export class NativeSubagentRuntime implements SubagentRuntime {
           tools: ToolCatalog.createSubagentRegistry({
             backend: options.backend,
             cwd: config.workingDirectory,
+            home: options.agents.home,
             config: options.config,
             bashJobs: this.jobs.bashJobs,
             codeJobs: this.jobs.codeJobs,

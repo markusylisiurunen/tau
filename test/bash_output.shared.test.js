@@ -49,7 +49,10 @@ async function runTool(tool, toolCall, signal = new AbortController().signal) {
 describe("bash output policy", () => {
   it("rejects a foreground call without a timeout before launching it", async () => {
     const runBash = vi.fn();
-    const tool = createBashToolDefinition({ ...backend, runBash }, "/project");
+    const tool = createBashToolDefinition(
+      { ...backend, runBash },
+      { cwd: "/project", home: "/remote" },
+    );
     const result = await runTool(tool, {
       id: "missing-timeout",
       name: "bash",
@@ -97,7 +100,7 @@ describe("bash output policy", () => {
             };
           },
         },
-        "/project",
+        { cwd: "/project", home: "/remote" },
       );
       const result = await runTool(tool, {
         id: "bash-terminated",
@@ -130,7 +133,7 @@ describe("bash output policy", () => {
       const output = half + middle + half;
       const tool = createBashToolDefinition(
         { ...backend, writeFile, runBash: async () => ({ ...(await backend.runBash()), output }) },
-        "/project",
+        { cwd: "/project", home: "/remote" },
       );
       const result = await runTool(tool, {
         id: "call",

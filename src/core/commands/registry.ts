@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { dirname } from "node:path";
 import type { Skill } from "../types.js";
 import { formatPathForDisplay } from "../utils/format.js";
@@ -126,7 +127,8 @@ export class CommandRegistry<Ctx = unknown> {
   buildHelpText(options: HelpTextOptions = {}): string {
     const lines: string[] = [];
     const { contextFiles, skills, themes } = options;
-    const formatPath = options.formatPath ?? formatPathForDisplay;
+    const formatPath =
+      options.formatPath ?? ((path: string) => formatPathForDisplay(path, homedir()));
 
     if (contextFiles && contextFiles.length > 0) {
       lines.push("context:");

@@ -5,6 +5,7 @@ import {
   buildToolRunPresentation,
   formatToolDurationMs,
   parseToolRunPresentation,
+  resultMetadata,
   type ToolRunPresentation,
 } from "../core/tools/presentation.js";
 import {
@@ -15,7 +16,6 @@ import {
   type ToolExecutionOutcome,
 } from "../core/tools/registry.js";
 import { HOST_TOOL_NAMES } from "../core/tools/tool_names.js";
-import { formatTokenEstimate } from "../core/utils/token.js";
 import type {
   SessionProtocolClientToolCallMessage,
   SessionProtocolClientToolCancelMessage,
@@ -363,12 +363,7 @@ function createClientToolFinishedUiEvent(
     type: "tool_call_finished",
     toolCallId: toolCall.id,
     toolName: toolCall.name,
-    presentation: createClientToolPresentation(
-      toolCall.name,
-      presentation,
-      extractToolOutcomeText(outcome),
-      durationMs,
-    ),
+    presentation: createClientToolPresentation(toolCall.name, presentation, outcome, durationMs),
     status: isError ? "error" : "success",
   };
 }
@@ -376,12 +371,10 @@ function createClientToolFinishedUiEvent(
 function createClientToolPresentation(
   toolName: string,
   presentation: SessionProtocolClientToolPresentation | undefined,
-  content: string,
+  outcome: ToolExecutionOutcome,
   durationMs: number,
 ): ToolRunPresentation {
-  const trimmed = content.trimEnd();
-  const lineCount = trimmed ? trimmed.split("\n").length : 0;
-  const contentBytes = Buffer.byteLength(trimmed, "utf8");
+  const trimmed = extractToolOutcomeText(outcome).trimEnd();
   const details = trimmed
     ? trimmed
         .replace(/\r\n?/g, "\n")
@@ -392,11 +385,7 @@ function createClientToolPresentation(
     toolName,
     subject: toolName,
     details,
-    metadata: [
-      formatToolDurationMs(durationMs),
-      contentBytes > 0 ? formatTokenEstimate(contentBytes) : undefined,
-      formatLineCount(lineCount),
-    ].filter((part): part is string => part !== undefined),
+    metadata: [formatToolDurationMs(durationMs), ...resultMetadata(outcome.content)],
   });
   return resolveClientToolPresentation(toolName, defaultPresentation, presentation);
 }
@@ -435,13 +424,6 @@ function extractToolOutcomeText(outcome: ToolExecutionOutcome): string {
     )
     .map((part) => part.text)
     .join("\n");
-}
-
-function formatLineCount(lineCount: number): string | undefined {
-  if (lineCount <= 0) {
-    return undefined;
-  }
-  return `${lineCount} ${lineCount === 1 ? "line" : "lines"}`;
 }
 
 function createClientToolDefinition(

@@ -1,11 +1,9 @@
 import { Type } from "typebox";
 import { z } from "zod";
-import { formatCwd } from "../utils/format.js";
-import { formatTokenEstimate } from "../utils/token.js";
 import { TRUNCATION_MARKER } from "../utils/truncate.js";
 import { formatZodError } from "../utils/zod.js";
 import type { inspectJobs } from "./job_output.js";
-import { buildToolRunPresentation, formatToolDurationMs } from "./presentation.js";
+import { buildToolRunPresentation, formatToolDurationMs, resultMetadata } from "./presentation.js";
 import { type AgentTool, createTextToolOutcome, executeTool } from "./registry.js";
 import {
   MAX_WAIT_IDS,
@@ -44,24 +42,6 @@ export async function waitForJobs(
     clearTimeout(timer);
     signal.removeEventListener("abort", abort);
   }
-}
-
-export function buildJobMetadata(args: {
-  text: string;
-  durationMs: number;
-  truncated?: boolean;
-  timedOut?: boolean;
-  workingDirectory?: string;
-}): string[] {
-  const lines = args.text.split("\n").length;
-  return [
-    ...(args.truncated ? [TRUNCATION_MARKER] : []),
-    ...(args.workingDirectory ? [formatCwd(args.workingDirectory)] : []),
-    formatToolDurationMs(args.durationMs),
-    formatTokenEstimate(Buffer.byteLength(args.text, "utf8")),
-    `${lines} line${lines === 1 ? "" : "s"}`,
-    ...(args.timedOut ? ["timed out"] : []),
-  ];
 }
 
 function buildJobPresentation(
@@ -223,7 +203,6 @@ export function createJobToolDefinitions(
               : undefined;
             if (imageNote) notes.push(imageNote);
             const prefix = notes.length ? `${toolInfo(notes.join(" "))}\n` : "";
-            const text = prefix + result.text;
             const first = result.content[0];
             if (first?.type === "text") first.text = prefix + first.text;
             return {
@@ -234,18 +213,17 @@ export function createJobToolDefinitions(
                 toolCallId: call.id,
                 toolName: schema.name,
                 status: "success" as const,
-                presentation: buildJobPresentation(
-                  kind,
-                  schema.name,
-                  args,
-                  imageNote ? `${imageNote.toLowerCase()}\n${result.text}` : result.text,
-                  buildJobMetadata({
-                    text,
-                    truncated: result.truncated,
-                    timedOut,
-                    durationMs: Math.max(0, Date.now() - startedAt),
-                  }),
-                ),
+                presentation: buildJobPresentation(kind, schema.name, args, result.text, [
+                  ...(timedOut ? ["timed out"] : []),
+                  ...(result.truncated ? [TRUNCATION_MARKER] : []),
+                  ...(result.omittedImages
+                    ? [
+                        `${result.omittedImages} image${result.omittedImages === 1 ? "" : "s"} omitted`,
+                      ]
+                    : []),
+                  formatToolDurationMs(Math.max(0, Date.now() - startedAt)),
+                  ...resultMetadata(result.content),
+                ]),
               },
             };
           } catch (error) {
@@ -266,6 +244,7 @@ export function createJobToolDefinitions(
                   schema.name,
                   args,
                   context.signal.aborted ? undefined : reason,
+                  context.signal.aborted ? ["cancelled"] : undefined,
                 ),
               },
             };

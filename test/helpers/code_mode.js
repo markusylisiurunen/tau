@@ -11,6 +11,7 @@ export function createPackageTool(backend, pkg) {
   return createCodeTool({
     backend,
     cwd: process.cwd(),
+    home: "/remote",
     codeJobs: new CodeJobRegistry(),
     summaries: [pkg],
     packagesFor: () => [pkg],
@@ -20,6 +21,7 @@ export function createPackageTool(backend, pkg) {
 /** The `createCodeToolDefinition` options every test needs, for an agent without optional capabilities. */
 export function codeToolDefaults() {
   return {
+    home: "/remote",
     history: {},
     mcp: new McpManager(),
     notifications: new NotificationInbox(createMemoryInboxStore()),

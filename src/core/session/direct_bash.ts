@@ -1,7 +1,7 @@
 import {
   buildBashPresentation,
   formatBashUserMessageText,
-  getBashTerminationNotice,
+  getBashStatus,
   prepareBashOutput,
 } from "../tools/bash.js";
 import type { ToolExecutionBackend } from "../tools/execution_backend.js";
@@ -21,7 +21,7 @@ export type DirectBashExecutionOptions = {
   command: string;
   backend: ToolExecutionBackend;
   signal?: AbortSignal;
-  workingDirectory: string;
+  workingDirectoryLabel: string;
   actionLabel: string;
   addToContext: boolean;
   addUserText?: (text: string) => string | Promise<string>;
@@ -45,7 +45,8 @@ export async function runDirectBashCommand(
     timeoutMs: DIRECT_BASH_TIMEOUT_MS,
   });
   const durationMs = Math.max(0, now() - startedAt);
-  const terminationNotice = getBashTerminationNotice({
+  const { notice, label } = getBashStatus({
+    exitCode,
     aborted,
     timedOut,
     closeSignal,
@@ -60,18 +61,17 @@ export async function runDirectBashCommand(
   const userMessageText = formatBashUserMessageText({
     command: options.command,
     truncationInfo,
-    exitCode: terminationNotice ? null : exitCode,
-    terminationNotice,
+    exitCode,
+    terminationNotice: notice,
   });
   const presentation = buildBashPresentation({
     toolName: TOOL_NAME_BASH,
     subject: options.command,
     truncationInfo,
-    exitCode,
+    content: options.addToContext ? userMessageText : "",
+    status: label,
     durationMs,
-    workingDirectory: options.workingDirectory,
-    includeExitCode: !terminationNotice,
-    terminationNotice,
+    workingDirectoryLabel: options.workingDirectoryLabel,
     actionLabel: options.actionLabel,
     detailTruncation: {
       maxLines: 33,

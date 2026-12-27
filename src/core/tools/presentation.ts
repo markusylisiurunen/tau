@@ -1,4 +1,6 @@
+import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import { z } from "zod";
+import type { TauCodeModeExecutionStatus } from "../../code_mode/runtime.js";
 import {
   SESSION_PROTOCOL_MAX_CLIENT_TOOL_PRESENTATION_BYTES,
   SESSION_PROTOCOL_MAX_CLIENT_TOOL_PRESENTATION_DETAIL_BYTES,
@@ -8,6 +10,8 @@ import {
   SESSION_PROTOCOL_MAX_CLIENT_TOOL_PRESENTATION_METADATA_VALUE_BYTES,
   SESSION_PROTOCOL_MAX_CLIENT_TOOL_PRESENTATION_SUBJECT_BYTES,
 } from "../../protocol/session_protocol.js";
+import { formatTokenEstimate } from "../utils/token.js";
+import { TRUNCATION_MARKER } from "../utils/truncate.js";
 import {
   TOOL_NAME_BASH,
   TOOL_NAME_CODE,
@@ -307,6 +311,48 @@ export function formatToolDurationMs(durationMs: number): string {
   if (ms < 1000) return `${ms}ms`;
   if (ms < 10_000) return `${(ms / 1000).toFixed(1)}s`;
   return `${Math.round(ms / 1000)}s`;
+}
+
+export function codeStatusLabel(status: TauCodeModeExecutionStatus): string | undefined {
+  if (status === "succeeded") return undefined;
+  return status === "timed-out" ? "timed out" : status;
+}
+
+export type ModelContent = string | ToolResultMessage["content"];
+
+export function resultMetadata(content: ModelContent): string[] {
+  let images = 0;
+  let text = "";
+  if (typeof content === "string") {
+    text = content;
+  } else {
+    for (const part of content) {
+      if (part.type === "image") images++;
+      else text += part.text;
+    }
+  }
+  if (!text && !images) return [];
+  const parts = [formatTokenEstimate(Buffer.byteLength(text), images)];
+  if (text) {
+    const lines = text.split("\n").length;
+    parts.push(`${lines} ${lines === 1 ? "line" : "lines"}`);
+  }
+  return parts;
+}
+
+export function executionMetadata(args: {
+  content: ModelContent;
+  truncated: boolean;
+  status: string | undefined;
+  workingDirectoryLabel?: string;
+  durationMs: number;
+}): string[] {
+  const parts: string[] = [];
+  if (args.status) parts.push(args.status);
+  if (args.truncated) parts.push(TRUNCATION_MARKER);
+  if (args.workingDirectoryLabel) parts.push(args.workingDirectoryLabel);
+  parts.push(formatToolDurationMs(args.durationMs));
+  return [...parts, ...resultMetadata(args.content)];
 }
 
 function truncateLines(

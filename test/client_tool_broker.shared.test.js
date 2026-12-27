@@ -169,7 +169,7 @@ describe("ClientToolBroker", () => {
         operation: "local_picker",
         subject: "choice a",
         actionByStatus: { running: "running", succeeded: "completed" },
-        metadata: [expect.stringMatching(/^(?:\d+ms|\d+(?:\.\d+)?s)$/), "~40 tokens", "9 lines"],
+        metadata: [expect.stringMatching(/^(?:\d+ms|\d+(?:\.\d+)?s)$/), "~5040 tokens", "9 lines"],
       },
     });
     expect(result.uiEvent.presentation.details.map((line) => line.text)).toEqual([

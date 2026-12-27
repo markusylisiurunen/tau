@@ -998,11 +998,12 @@ if (cli.debug) {
 
   const virtualBundle = runtimeBootstrap?.virtualBundle;
   const debugDeps = createDefaultCoreDeps();
+  const debugHome = debugDeps.env.home() || process.env.HOME || homedir();
   const debugBackend = createLocalToolExecutionBackend();
   const debugPromptBootstrap = debugPersona
     ? await resolveRuntimePromptBootstrap({
         cwd,
-        home: debugDeps.env.home() || process.env.HOME || homedir(),
+        home: debugHome,
         includeAgentContext: !cli.noAgentContextFiles,
         backend: debugBackend,
       })
@@ -1012,6 +1013,7 @@ if (cli.debug) {
       ? ToolCatalog.createDebugRegistry({
           backend: debugBackend,
           cwd,
+          home: debugHome,
           config: { ...launchSessionConfig, apiKeys: hostConfig.apiKeys },
           persona: debugPersona,
           modelResolver: runtimeBootstrap.modelResolver,

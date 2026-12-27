@@ -93,7 +93,6 @@ describe("tool cards", () => {
 
   it("uses a head-only write preview and enforces single-line paths", async () => {
     const content = Array.from({ length: 17 }, (_, index) => `line ${index + 1}`).join("\n");
-    const bytes = Buffer.byteLength(content, "utf8");
     const tool = createWriteToolDefinition({
       async writeFile(path, writtenContent) {
         if (path === "failed.txt") throw new Error("disk is full");
@@ -139,8 +138,8 @@ describe("tool cards", () => {
       "word",
     ]);
     expect(succeeded.uiEvent.presentation.metadata).toEqual([
-      `~${Math.floor(bytes / 6)} tokens`,
-      "17 lines",
+      `~${Math.floor(Buffer.byteLength(succeeded.result.content[0].text) / 6)} tokens`,
+      "1 line",
     ]);
 
     const failed = await execute({

@@ -12,7 +12,7 @@ import { buildBashPresentation } from "./bash.js";
 import { type CodeProgram, readCodeModule } from "./code_modules.js";
 import type { ToolExecutionBackend } from "./execution_backend.js";
 import { writeOutputFile } from "./output_file.js";
-import { buildToolRunPresentation } from "./presentation.js";
+import { buildToolRunPresentation, codeStatusLabel } from "./presentation.js";
 import type { ToolImplementationOutcome } from "./registry.js";
 import { TOOL_NAME_CODE } from "./tool_names.js";
 import type { OutputSize } from "./tool_output.js";
@@ -76,10 +76,9 @@ export function presentCodeProgramResult(
       projection: runtime.projection,
       captureTruncated: execution.truncated,
     },
-    exitCode: execution.exitCode,
+    content: runtime.result.content,
+    status: codeStatusLabel(runtime.status),
     durationMs: runtime.durationMs,
-    includeExitCode: false,
-    terminationNotice: runtime.terminationNotice,
   });
   const uiEvent: ToolActivity = {
     type: "code_mode_finished",

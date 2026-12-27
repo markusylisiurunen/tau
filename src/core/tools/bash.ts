@@ -3,23 +3,19 @@ import type { Tool, ToolCall } from "@earendil-works/pi-ai";
 import stripAnsi from "strip-ansi";
 import { Type } from "typebox";
 import { z } from "zod";
-import { formatCwd } from "../utils/format.js";
-import { bytesToTokens, formatTokenEstimate } from "../utils/token.js";
-import {
-  formatBytes,
-  TRUNCATION_MARKER,
-  type TruncationResult,
-  truncateForTokens,
-} from "../utils/truncate.js";
+import { formatPathForDisplay } from "../utils/format.js";
+import { bytesToTokens } from "../utils/token.js";
+import { formatBytes, type TruncationResult, truncateForTokens } from "../utils/truncate.js";
 import { formatZodError } from "../utils/zod.js";
 import type { ToolActivity } from "./activity.js";
-import { buildJobMetadata } from "./background_jobs.js";
 import type { BashJobRegistry } from "./bash_jobs.js";
 import { MAX_COMMAND_CAPTURE_BYTES, type ToolExecutionBackend } from "./execution_backend.js";
 import { writeOutputFile } from "./output_file.js";
 import {
   buildToolRunPresentation,
-  formatToolDurationMs,
+  executionMetadata,
+  type ModelContent,
+  resultMetadata,
   type ToolCardDetailTruncation,
   type ToolCardLine,
   type ToolRunPresentation,
@@ -116,22 +112,26 @@ export async function prepareBashOutput(
   };
 }
 
-export function getBashTerminationNotice(args: {
+export function getBashStatus(args: {
+  exitCode: number | null;
   aborted: boolean;
   timedOut: boolean;
   closeSignal: string | null;
   timeoutMs: number;
-}): string | undefined {
+}): { notice?: string; label: string } {
   if (args.timedOut) {
-    return `Command timed out after ${args.timeoutMs}ms.`;
+    return { notice: `Command timed out after ${args.timeoutMs}ms.`, label: "timed out" };
   }
   if (args.aborted) {
-    return "Command was cancelled.";
+    return { notice: "Command was cancelled.", label: "cancelled" };
   }
   if (args.closeSignal) {
-    return `Command was terminated by signal ${args.closeSignal}.`;
+    return {
+      notice: `Command was terminated by signal ${args.closeSignal}.`,
+      label: args.closeSignal,
+    };
   }
-  return undefined;
+  return { label: `exit ${args.exitCode ?? "?"}` };
 }
 
 function appendBashNotice(output: string, notice: string): string {
@@ -166,59 +166,32 @@ export function buildBashPresentation(args: {
   operation?: string;
   subject: string;
   truncationInfo: BashTruncationInfo;
-  exitCode: number | null;
+  content: ModelContent;
+  status: string | undefined;
   durationMs: number;
-  workingDirectory?: string;
-  includeExitCode?: boolean;
-  terminationNotice?: string;
+  workingDirectoryLabel?: string;
   actionLabel?: string;
   detailTruncation?: Exclude<ToolCardDetailTruncation, false>;
 }): ToolRunPresentation {
-  const { truncationInfo, exitCode, durationMs } = args;
+  const { truncationInfo, durationMs } = args;
   const { projection, captureTruncated } = truncationInfo;
 
   const detailText = projection.content.replace(/\r\n?/g, "\n").trimEnd();
   const details: ToolCardLine[] = detailText
     ? detailText.split("\n").map((text) => ({ text, wrap: "character" }))
     : [];
-  if (args.terminationNotice) {
-    details.push({ text: `[${args.terminationNotice}]`, wrap: "word" });
-  }
-
-  const outputLines = projection.outputLines;
-  const outputBytes = projection.outputBytes;
-  const hasOutput = outputBytes > 0;
-
-  const exitSummary = exitCode === null ? "exit ?" : `exit ${exitCode}`;
-  const workingDirectoryLabel = args.workingDirectory
-    ? formatCwd(args.workingDirectory)
-    : undefined;
-  const durationLabel = formatToolDurationMs(durationMs);
-  const lineLabel = hasOutput ? `${outputLines} line${outputLines === 1 ? "" : "s"}` : undefined;
-  const tokenLabel = hasOutput ? formatTokenEstimate(outputBytes) : undefined;
-  const summaryParts: string[] = [];
-  if (projection.truncated || captureTruncated) {
-    summaryParts.push(TRUNCATION_MARKER);
-  }
-  if (args.includeExitCode !== false) {
-    summaryParts.push(exitSummary);
-  }
-  if (workingDirectoryLabel) {
-    summaryParts.push(workingDirectoryLabel);
-  }
-  summaryParts.push(durationLabel);
-  if (tokenLabel) {
-    summaryParts.push(tokenLabel);
-  }
-  if (lineLabel) {
-    summaryParts.push(lineLabel);
-  }
   return buildToolRunPresentation({
     toolName: args.toolName,
     operation: args.operation,
     subject: args.subject,
     details,
-    metadata: summaryParts,
+    metadata: executionMetadata({
+      content: args.content,
+      truncated: projection.truncated || captureTruncated,
+      durationMs,
+      status: args.status,
+      workingDirectoryLabel: args.workingDirectoryLabel,
+    }),
     ...(args.detailTruncation ? { detailTruncation: args.detailTruncation } : {}),
     actionOverrides: args.actionLabel
       ? { succeeded: args.actionLabel, failed: args.actionLabel }
@@ -326,8 +299,7 @@ function getBashSubject(raw: unknown): string {
 
 export function createBashToolDefinition(
   backend: ToolExecutionBackend,
-  cwd: string,
-  jobs: BashJobRegistry,
+  { cwd, home, bashJobs }: { cwd: string; home: string; bashJobs: BashJobRegistry },
 ): AgentTool {
   return {
     schema: BASH_TOOL,
@@ -341,7 +313,7 @@ export function createBashToolDefinition(
         presentation: buildToolRunPresentation({
           toolName: TOOL_NAME_BASH,
           subject: getBashSubject(toolCall.arguments),
-          metadata: [formatCwd(workingDirectory)],
+          metadata: [formatPathForDisplay(workingDirectory, home)],
         }),
       };
     },
@@ -349,7 +321,6 @@ export function createBashToolDefinition(
       toolCall: ToolCall,
       context: ToolExecutionContext,
     ): Promise<ToolExecutionOutcome> {
-      const callStartedAt = Date.now();
       const { signal } = context;
       const parsedArgs = parseBashArgs(toolCall.arguments);
       const commandForDisplay = parsedArgs.ok
@@ -361,6 +332,7 @@ export function createBashToolDefinition(
         workingDirectory: parsedArgs.ok ? parsedArgs.data.workingDirectory : undefined,
       });
 
+      const workingDirectoryLabel = formatPathForDisplay(effectiveWorkingDirectory, home);
       const blocked = (
         reason: string,
         semanticOutcome: ToolExecutionOutcome["outcome"] = "blocked",
@@ -374,7 +346,7 @@ export function createBashToolDefinition(
             toolName: TOOL_NAME_BASH,
             subject: commandForDisplay,
             details: [{ text: reason }],
-            metadata: [formatCwd(effectiveWorkingDirectory)],
+            metadata: [workingDirectoryLabel],
           }),
           reason,
         };
@@ -392,7 +364,7 @@ export function createBashToolDefinition(
         async () => {
           try {
             if (parsedArgs.data.background) {
-              const id = await jobs.start(backend, command, effectiveWorkingDirectory, signal);
+              const id = await bashJobs.start(backend, command, effectiveWorkingDirectory, signal);
               const text = `Started Bash job ${id} in ${JSON.stringify(effectiveWorkingDirectory)}.`;
               const outcome = createTextToolOutcome(text, "succeeded");
               const uiEvent: ToolActivity = {
@@ -402,14 +374,10 @@ export function createBashToolDefinition(
                 exitCode: null,
                 presentation: buildToolRunPresentation({
                   toolName: TOOL_NAME_BASH,
-                  subject: command,
+                  subject: `bash job ${id}`,
                   operation: "background",
-                  metadata: buildJobMetadata({
-                    text,
-                    durationMs: Math.max(0, Date.now() - callStartedAt),
-                    workingDirectory: effectiveWorkingDirectory,
-                  }),
-                  details: text.split("\n").map((text) => ({ text })),
+                  details: [{ text: `command: ${JSON.stringify(command)}`, wrap: "character" }],
+                  metadata: [workingDirectoryLabel, ...resultMetadata(text)],
                   actionOverrides: { succeeded: "started" },
                 }),
               };
@@ -431,7 +399,8 @@ export function createBashToolDefinition(
               cwd: effectiveWorkingDirectory,
             });
             const durationMs = Math.max(0, Date.now() - startedAt);
-            const terminationNotice = getBashTerminationNotice({
+            const { notice, label } = getBashStatus({
+              exitCode,
               aborted,
               timedOut,
               closeSignal,
@@ -447,7 +416,7 @@ export function createBashToolDefinition(
             const info = executionInfo({
               exitCode,
               durationMs,
-              terminationNotice,
+              terminationNotice: notice,
               projection: truncationInfo.projection,
               captureTruncated,
               log: truncationInfo.log,
@@ -455,16 +424,15 @@ export function createBashToolDefinition(
             const toolText = truncationInfo.projection.content
               ? `${info}\n${truncationInfo.projection.content}`
               : info;
-            const isError = terminationNotice !== undefined || exitCode === null || exitCode !== 0;
+            const isError = notice !== undefined || exitCode !== 0;
             const presentation = buildBashPresentation({
               toolName: TOOL_NAME_BASH,
               subject: command,
               truncationInfo,
-              exitCode,
+              content: toolText,
+              status: label,
               durationMs,
-              workingDirectory: effectiveWorkingDirectory,
-              includeExitCode: !terminationNotice,
-              terminationNotice,
+              workingDirectoryLabel,
             });
 
             const outcome = createTextToolOutcome(
@@ -497,7 +465,7 @@ export function createBashToolDefinition(
           presentation: buildToolRunPresentation({
             toolName: TOOL_NAME_BASH,
             subject: command,
-            metadata: [formatCwd(effectiveWorkingDirectory)],
+            metadata: [workingDirectoryLabel],
           }),
         },
       );

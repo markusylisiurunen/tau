@@ -1,7 +1,5 @@
-import { homedir } from "node:os";
-
-export function formatPathForDisplay(path: string): string {
-  const home = homedir();
+export function formatPathForDisplay(path: string, home: string): string {
+  if (!home) return path;
   if (path === home) return "~";
   if (path.startsWith(`${home}/`)) {
     return `~${path.slice(home.length)}`;
@@ -57,10 +55,6 @@ export function formatUsageSnapshot(usage: {
 
 export function formatUsdCost(costTotal: number): string {
   return `$${formatAdaptiveNumber(costTotal, 2, 5)}`;
-}
-
-export function formatCwd(cwd: string): string {
-  return formatPathForDisplay(cwd);
 }
 
 export function formatDurationMs(durationMs: number | null | undefined): string {

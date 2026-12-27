@@ -46,6 +46,7 @@ export type AgentsPackageOptions = {
   history: HistoryQuery;
   mcp: () => McpManager;
   cwd: string;
+  home: string;
   resolveSubagentPrompt?: ResolveSubagentPrompt;
 };
 const id = z.string().min(1).max(256);

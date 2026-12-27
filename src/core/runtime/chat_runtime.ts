@@ -436,6 +436,7 @@ export class ChatRuntime {
     return {
       backend: this.backend,
       cwd: this.promptContext.cwd,
+      home: this.promptContext.home,
       config: this.config,
       persona: this.currentPersona,
       autoCompactThresholdTokens: this.autoCompactOverrideTokens,

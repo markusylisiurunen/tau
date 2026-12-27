@@ -49,7 +49,10 @@ async function runTool(tool, toolCall, signal = new AbortController().signal) {
 describe("bash output policy", () => {
   it("rejects a foreground call without a timeout before launching it", async () => {
     const runBash = vi.fn();
-    const tool = createBashToolDefinition({ ...backend, runBash }, "/project");
+    const tool = createBashToolDefinition(
+      { ...backend, runBash },
+      { cwd: "/project", home: "/remote" },
+    );
     const result = await runTool(tool, {
       id: "missing-timeout",
       name: "bash",
@@ -60,13 +63,14 @@ describe("bash output policy", () => {
   });
 
   it.each([
-    ["cancellation", { aborted: true }, {}, "cancelled", "Command was cancelled."],
+    ["cancellation", { aborted: true }, {}, "cancelled", "Command was cancelled.", "cancelled"],
     [
       "timeout",
       { timedOut: true, closeSignal: "SIGTERM" },
       { timeout: 1500 },
       "cancelled",
       "Command timed out after 1500ms.",
+      "timed out",
     ],
     [
       "signal termination",
@@ -74,10 +78,11 @@ describe("bash output policy", () => {
       {},
       "failed",
       "Command was terminated by signal SIGKILL.",
+      "SIGKILL",
     ],
   ])(
     "reports %s from structured termination state",
-    async (_name, execution, args, outcome, notice) => {
+    async (_name, execution, args, outcome, notice, label) => {
       const tool = createBashToolDefinition(
         {
           ...backend,
@@ -95,7 +100,7 @@ describe("bash output policy", () => {
             };
           },
         },
-        "/project",
+        { cwd: "/project", home: "/remote" },
       );
       const result = await runTool(tool, {
         id: "bash-terminated",
@@ -109,9 +114,12 @@ describe("bash output policy", () => {
       );
       expect(result.uiEvent.presentation.details).toEqual([
         { text: "partial output", wrap: "character" },
-        { text: `[${notice}]`, wrap: "word" },
       ]);
-      expect(result.uiEvent.presentation.metadata).not.toContain("exit ?");
+      expect(result.uiEvent.presentation.metadata[0]).toBe(label);
+      expect(result.uiEvent.presentation.metadata.slice(-2)).toEqual([
+        `~${Math.floor(Buffer.byteLength(result.toolResult.content[0].text) / 6)} tokens`,
+        "3 lines",
+      ]);
     },
   );
 
@@ -125,7 +133,7 @@ describe("bash output policy", () => {
       const output = half + middle + half;
       const tool = createBashToolDefinition(
         { ...backend, writeFile, runBash: async () => ({ ...(await backend.runBash()), output }) },
-        "/project",
+        { cwd: "/project", home: "/remote" },
       );
       const result = await runTool(tool, {
         id: "call",

@@ -41,8 +41,8 @@ export function estimateMessageTokens(message: Message): number {
   return Math.max(1, bytesToTokens(bytes) + imageCount * IMAGE_TOKEN_ESTIMATE);
 }
 
-export function formatTokenEstimate(bytes: number): string {
-  const tokens = Math.max(0, bytesToTokens(bytes));
+export function formatTokenEstimate(bytes: number, images = 0): string {
+  const tokens = bytesToTokens(bytes) + images * IMAGE_TOKEN_ESTIMATE;
   const label = tokens === 1 ? "token" : "tokens";
   return `~${tokens} ${label}`;
 }

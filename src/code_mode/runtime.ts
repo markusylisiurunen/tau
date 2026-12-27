@@ -153,7 +153,6 @@ export type TauCodeModeRuntimeResult = {
   execution: CodeModeWorkerResult;
   durationMs: number;
   projection: TruncationResult;
-  terminationNotice?: string;
 };
 
 /** Lists the importable packages and tells the model how to read their references. */
@@ -419,7 +418,6 @@ export async function runTauCodeMode(
     execution,
     durationMs,
     projection,
-    terminationNotice,
   };
 }
 

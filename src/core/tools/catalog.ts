@@ -29,6 +29,7 @@ import { createWriteToolDefinition } from "./write.js";
 export type AgentToolsOptions = {
   backend: ToolExecutionBackend;
   cwd: string;
+  home: string;
   config: SessionRuntimeSettings;
   bashJobs: BashJobRegistry;
   codeJobs: CodeJobRegistry;
@@ -55,7 +56,7 @@ function delegationAccess({ capabilities, agents }: AgentToolsOptions) {
 function createAgentTools(options: AgentToolsOptions): AgentTool[] {
   const backend = scopeToolExecutionBackend(options.backend, options.cwd);
   return [
-    createBashToolDefinition(backend, options.cwd, options.bashJobs),
+    createBashToolDefinition(backend, options),
     createWriteToolDefinition(backend),
     createEditToolDefinition(backend),
     createViewImageToolDefinition(backend),
@@ -71,6 +72,7 @@ export const ToolCatalog = {
   createDebugRegistry(options: {
     backend: ToolExecutionBackend;
     cwd: string;
+    home: string;
     config: SessionConfig;
     persona: Persona;
     modelResolver: ModelResolver;

@@ -199,6 +199,7 @@ export class HostedEphemeralAgentSession {
         tools: ToolCatalog.createSubagentRegistry({
           backend: this.options.executionEnvironment.getToolExecutionBackend(),
           cwd: this.options.cwd,
+          home: this.options.executionEnvironment.snapshot().home,
           config: this.options.config,
           bashJobs: jobs.bashJobs,
           codeJobs: jobs.codeJobs,

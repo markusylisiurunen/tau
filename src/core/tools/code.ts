@@ -1,7 +1,7 @@
 import type { Tool } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { z } from "zod";
-import { describeTauCodeModePackages } from "../../code_mode/runtime.js";
+import { describeTauCodeModePackages, type TauCodeModeJsonValue } from "../../code_mode/runtime.js";
 import type { AgentCapabilities } from "../agent/capabilities.js";
 import type { NotificationInbox } from "../agent/notification_inbox.js";
 import type { Automations } from "../automations.js";
@@ -25,6 +25,7 @@ import { createWebPackage } from "../code_mode/web.js";
 import type { SessionRuntimeSettings } from "../config/index.js";
 import type { HistoryQuery } from "../history/types.js";
 import type { McpManager } from "../mcp/manager.js";
+import { formatPathForDisplay } from "../utils/format.js";
 import { formatZodError } from "../utils/zod.js";
 import type { BashJobRegistry } from "./bash_jobs.js";
 import type { CodeJobRegistry } from "./code_jobs.js";
@@ -36,7 +37,7 @@ import {
 } from "./code_mode.js";
 import { loadCodeProgram } from "./code_modules.js";
 import type { ToolExecutionBackend } from "./execution_backend.js";
-import { buildToolRunPresentation } from "./presentation.js";
+import { buildToolRunPresentation, resultMetadata } from "./presentation.js";
 import { type AgentTool, createTextToolOutcome, executeTool } from "./registry.js";
 import { TOOL_NAME_CODE } from "./tool_names.js";
 import { outputSizeParameter, outputSizeSchema } from "./tool_output.js";
@@ -80,6 +81,21 @@ const argsSchema = z
       context.addIssue({ code: "custom", message: "input exceeds the 16 KiB limit." });
   });
 
+function formatJobInput(value: TauCodeModeJsonValue, path = "input"): string[] {
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const entries = Object.entries(value);
+    if (entries.length) {
+      return entries.flatMap(([key, child]) => {
+        const field = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key)
+          ? `.${key}`
+          : `[${JSON.stringify(key)}]`;
+        return formatJobInput(child, path + field);
+      });
+    }
+  }
+  return [`${path}: ${JSON.stringify(value)}`];
+}
+
 function getCodeSubject(raw: unknown): string {
   if (typeof raw === "object" && raw !== null) {
     if ("file" in raw && typeof raw.file === "string") return raw.file;
@@ -92,6 +108,7 @@ type CodeOptions = {
   automations?: Automations;
   backend: ToolExecutionBackend;
   cwd: string;
+  home: string;
   config: SessionRuntimeSettings;
   bashJobs: BashJobRegistry;
   codeJobs: CodeJobRegistry;
@@ -125,6 +142,7 @@ export function codeEnvironment(options: CodeOptions) {
   return {
     backend: options.backend,
     cwd: options.cwd,
+    home: options.home,
     codeJobs: options.codeJobs,
     inbox,
     summaries: [
@@ -154,6 +172,7 @@ export function codeEnvironment(options: CodeOptions) {
 export function createCodeTool(options: {
   backend: ToolExecutionBackend;
   cwd: string;
+  home: string;
   codeJobs: CodeJobRegistry;
   summaries: ReadonlyArray<{ name: string; description: string }>;
   inbox?: NotificationInbox;
@@ -284,6 +303,8 @@ export function createCodeTool(options: {
           });
           const next = args.notifyOnCompletion ? " You will be notified when it finishes." : "";
           const text = `Started code job ${jobId} from ${JSON.stringify(source)} in ${JSON.stringify(options.cwd)}.${next}`;
+          const details = [`${"file" in args ? "file" : "code"}: ${JSON.stringify(subject)}`];
+          if (args.input !== undefined) details.push(...formatJobInput(args.input));
           return executeTool(context, () => ({
             ...createTextToolOutcome(text, "succeeded"),
             uiEvent: {
@@ -294,8 +315,13 @@ export function createCodeTool(options: {
               presentation: buildToolRunPresentation({
                 toolName: TOOL_NAME_CODE,
                 operation: "background",
-                subject,
-                details: [{ text }],
+                subject: `code job ${jobId}`,
+                details: details.map((text) => ({ text, wrap: "character" })),
+                metadata: [
+                  formatPathForDisplay(options.cwd, options.home),
+                  ...resultMetadata(text),
+                  ...(args.notifyOnCompletion ? ["notify"] : []),
+                ],
                 actionOverrides: { succeeded: "started" },
               }),
             },

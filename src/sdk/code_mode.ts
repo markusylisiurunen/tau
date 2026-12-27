@@ -6,7 +6,11 @@ import {
   type TauCodeModeDefinition,
   validateTauCodeModeDefinition,
 } from "../code_mode/runtime.js";
-import { TOOL_CARD_DEFAULT_DETAILS_MAX_LINES } from "../core/tools/presentation.js";
+import {
+  codeStatusLabel,
+  executionMetadata,
+  TOOL_CARD_DEFAULT_DETAILS_MAX_LINES,
+} from "../core/tools/presentation.js";
 import { outputSizeDescription, outputSizes } from "../core/tools/tool_output.js";
 import type { TauClientToolPresentation } from "./client_tool_presentation.js";
 import { truncateTauClientToolText } from "./client_tool_presentation.js";
@@ -82,12 +86,16 @@ export function createTauCodeModeHandlers(definition: TauCodeModeDefinition): {
         },
         executionEnvironment: context.executionEnvironment,
       });
-      const notice =
-        runtime.terminationNotice?.toLowerCase() ??
-        (runtime.status === "failed" ? "program failed" : undefined);
-      const text = [runtime.projection.content.trimEnd(), notice].filter(Boolean).join("\n");
+      const text = runtime.projection.content.trimEnd();
+      const error = runtime.status === "succeeded" ? undefined : codeModeErrorText(runtime.result);
       const presentation = {
         ...createCodeModePresentation(code),
+        metadata: executionMetadata({
+          content: error ?? runtime.result.content,
+          truncated: runtime.projection.truncated || runtime.execution.truncated,
+          durationMs: runtime.durationMs,
+          status: codeStatusLabel(runtime.status),
+        }),
         details: text
           ? truncateTauClientToolText(text, {
               maxLines: TOOL_CARD_DEFAULT_DETAILS_MAX_LINES,
@@ -97,9 +105,9 @@ export function createTauCodeModeHandlers(definition: TauCodeModeDefinition): {
               .map((text) => ({ text }))
           : [],
       };
-      return runtime.status === "succeeded"
+      return error === undefined
         ? { ...runtime.result, presentation }
-        : { ok: false, error: codeModeErrorText(runtime.result), presentation };
+        : { ok: false, error, presentation };
     },
   };
 }

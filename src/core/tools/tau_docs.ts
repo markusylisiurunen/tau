@@ -2,10 +2,9 @@ import { readFileSync } from "node:fs";
 import type { Tool, ToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { z } from "zod";
-import { formatTokenEstimate } from "../utils/token.js";
 import { formatZodError } from "../utils/zod.js";
 import type { ToolActivity } from "./activity.js";
-import { buildToolRunPresentation } from "./presentation.js";
+import { buildToolRunPresentation, resultMetadata } from "./presentation.js";
 import {
   type AgentTool,
   createTextToolOutcome,
@@ -131,10 +130,7 @@ export function createTauDocsToolDefinition(): AgentTool {
               toolName: TOOL_NAME_TAU_DOCS,
               subject: path,
               details,
-              metadata: [
-                formatTokenEstimate(Buffer.byteLength(content)),
-                `${details.length} ${details.length === 1 ? "line" : "lines"}`,
-              ],
+              metadata: resultMetadata(content),
             }),
             status: "success",
           };

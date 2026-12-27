@@ -339,7 +339,7 @@
     },
     ".tau/skills/tau-workflows/scripts/answer-from-history.js": {
       "type": "file",
-      "hash": "e7df70f81403db456a149d50f87155e6a73ed03d21a774d18347ebe260d12291"
+      "hash": "046be9d7169f022cf863c43ea6b36e9b85a40a0adcd4cf8f3e548db6c5822b4d"
     },
     ".tau/skills/tau-workflows/scripts/explain.js": {
       "type": "file",
@@ -347,7 +347,7 @@
     },
     ".tau/skills/tau-workflows/scripts/find-sessions.js": {
       "type": "file",
-      "hash": "c7356959b12dd1b90e0e66297c2bab231e7ece3e4d9784b86d923bda4683bc7f"
+      "hash": "5e0722864ac2613573074cccb7bb19606440bace4df2fa0a2beafdbd2f9e0cce"
     },
     ".tau/skills/tau-workflows/scripts/gather-context.js": {
       "type": "file",
@@ -359,15 +359,15 @@
     },
     ".tau/skills/tau-workflows/scripts/lib/context-helpers.js": {
       "type": "file",
-      "hash": "1ca017c3921e97d3b7176ef71dbf5d45a7087764dcb54ebfbbbd52dbb155a921"
+      "hash": "1596753b42d7e046179dad77052685ee02cb66b4c420aebdffe051fff8f0be02"
     },
     ".tau/skills/tau-workflows/scripts/lib/context.js": {
       "type": "file",
-      "hash": "80358c0297244bd51ad38f30d881c5ad879de02c85beeb50a7f9b24da90b9443"
+      "hash": "476936d954354531cf5bb7b3c7e1053869942058c90da68ed44d15983c852b98"
     },
     ".tau/skills/tau-workflows/scripts/lib/history.js": {
       "type": "file",
-      "hash": "855f7eafa2951c6cad31d285eeac4f4d96f8adcbad32cf2ddae4a42afc5131a5"
+      "hash": "f387599cdd3d335ea89b058def45eb670237df2c7f68f844702720bd31635cb5"
     },
     ".tau/skills/tau-workflows/scripts/lib/review.js": {
       "type": "file",
@@ -395,7 +395,7 @@
     },
     ".tau/skills/tau-workflows/SKILL.md": {
       "type": "file",
-      "hash": "2a97fa03e04c726fb16479762d3d2d6e3ebdf11bde05df37e71c4f6ee18087ca"
+      "hash": "87216da88d2dfab60954d6b6591795bb311c5ee8ee4390b3690a23ae6e71673b"
     },
     "AGENTS.md": {
       "type": "section",

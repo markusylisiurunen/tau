@@ -29,13 +29,13 @@ A Tau restart loses the job, its log and any pending notification. Restored work
 
 Both take the same selection, and search all of it:
 
-- `since` and `until`: ISO timestamps for the window, with the user's UTC offset, because a bare date means midnight UTC. The start is inclusive and the end exclusive, and the end defaults to now. The window selects sessions by when they were last updated, so a session that continued after `until` is left out.
+- `since` and `until`: ISO timestamps for the window, with the user's UTC offset, because a bare date means midnight UTC. The start is inclusive and the end exclusive, and the end defaults to now. A session overlaps the window if it started before `until` and was last updated at or after `since`. The search covers the whole session, including entries outside the window.
 - `scopes`: attribute filters. A session is selected when it matches any filter, and all attributes in one filter must match. A value is an exact string or `{ "contains": "…" }` for a case-sensitive substring. Omit `scopes` to search all sessions.
 - `sessionIds`: specific sessions to search, such as ones found earlier. The window and scopes still narrow them.
 
-Each workflow has Jev screen session summaries, together with the entries each summary does not yet cover, then classify the whole transcripts of the sessions that remain. It gives the sessions that pass to a read-only Terra agent, which reads them and writes the result. Unreadable sessions and failed model calls are logged as warnings. When no session passes, the workflow says so without starting the agent.
+Tau screens summaries together with the entries they do not yet cover. It then checks the full transcripts of sessions that passed or could not be screened. A read-only Terra agent checks the evidence in each matching session and writes the result. Unreadable sessions and failed model calls are logged as warnings. When no session passes, the workflow says so without starting the agent.
 
-Pass `since`, `sessionIds`, or both. Subagent sessions are included only by ID. Pass `"preview": true` to count the candidates by source without reading transcripts or calling models. Preview a broad selection first: the workflows refuse more than 512 candidates.
+Pass `since`, `sessionIds`, or both. Subagent sessions are included only by ID. Pass `"preview": true` to count the candidates by source without calling models. For explicit IDs, selection reads the first entry along with the session metadata. Preview a broad selection first: the workflows refuse more than 512 candidates.
 
 | Sessions                                      | Filter                                                                   |
 | --------------------------------------------- | ------------------------------------------------------------------------ |
@@ -104,7 +104,7 @@ For example, any of the three:
 
 ### Gather context
 
-`scripts/gather-context.js` collects the conversations behind a commit range, the same step Review, Improve, and Review and Improve run with `gatherContext`. The range can be a pull request, an unpublished branch, or a single local commit. A Sol agent starts from the commits, selects the pull request and the issues behind the change, and searches Tau history for sessions where the user shaped the change. It looks only at the user's Tau terminal, Claude Code, and Telegram assistant sessions in a short window around the commits. A helper screens them by summary and tail with Jev and classifies the remaining transcripts in chunks. Changes with no decisions behind them, such as dependency upgrades, skip the history search. The log shows each search with its window, its cost, and how many sessions matched the filters, passed screening, and passed classification.
+`scripts/gather-context.js` collects the conversations behind a commit range, the same step Review, Improve, and Review and Improve run with `gatherContext`. The range can be a pull request, an unpublished branch, or a single local commit. A Sol agent starts from the commits, selects the pull request and the issues behind the change, and searches Tau history for sessions where the user shaped the change. It looks only at the user's Tau terminal, Claude Code, Antigravity CLI, and Telegram assistant sessions in a short window around the commits. Tau screens summaries and uncovered entries, then checks the full transcripts of sessions that passed or could not be screened. Changes with no decisions behind them, such as dependency upgrades, skip the history search. The log shows each search with its window, its cost, and how many sessions matched the filters, passed screening, and passed classification.
 
 Start with `manifest.md` to see which sources the workflow selected, why it included them and what it missed. Each export numbers entries in chronological order. In session files, the first two columns are the entry number and Unix time in milliseconds. A tool call and its result share an entry number. If `…` hides a detail you need, read that entry in the original session.
 

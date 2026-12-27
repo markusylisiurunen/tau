@@ -1,7 +1,7 @@
 // Answer a question from past Tau sessions.
 //
 // 1. Select candidate sessions by time window, attribute scopes, or IDs.
-// 2. Jev screens session summaries, then classifies the remaining transcripts.
+// 2. Tau screens session summaries, then classifies the remaining transcripts.
 // 3. A read-only agent reads the selected sessions and answers the question.
 //
 // With preview, the workflow stops after selection.
@@ -22,9 +22,7 @@ import {
   describeSelection,
   describeCandidates,
   previewNote,
-  readSessions,
-  screen,
-  classify,
+  findMatches,
 } from "./lib/history.js";
 
 const MODELS = {
@@ -82,16 +80,12 @@ if (preview) {
   const run = await startRun({ prefix: "tau-answer-from-history" });
   await run.save("candidates.json", JSON.stringify(candidates, null, 2));
 
-  // 2. Screen summaries and tails before reading full transcripts for classification.
-  const screened = await screen(run, candidates, {
-    state: { question },
-    question: screenQuestion,
-  });
-  const sessions = await readSessions(run, screened);
-  const selected = await classify(run, sessions, {
-    state: { question },
-    question: classifyQuestion(),
-  });
+  // 2. Screen summaries and tails, then classify the remaining transcripts.
+  const selected = await findMatches(
+    run,
+    candidates,
+    `Find evidence that helps answer this question, including partial answers, contradictions and later changes:\n\n${question}`,
+  );
   await run.save("selected.json", JSON.stringify(selected, null, 2));
 
   // 3. Read the selected sessions and write the result.
@@ -108,33 +102,10 @@ if (preview) {
 
 // ── Prompts ─────────────────────────────────────────────────────────────
 
-function screenQuestion(id, title) {
-  return {
-    type: "noul",
-    instructions: `Could session ${id} (${JSON.stringify(title)}) contain information relevant to the question, even if its summary does not answer it? Keep the session when its summary or unsummarized tail suggests it might, or when you cannot tell.`,
-    criteria: {
-      true: "The summary or tail suggests relevant information may be present, or it is unclear.",
-      false:
-        "The summary and tail describe topics clearly unrelated to the question.",
-    },
-  };
-}
-
-function classifyQuestion() {
-  return {
-    type: "noul",
-    instructions:
-      "Does this transcript excerpt contain information that helps answer the question?",
-    criteria: {
-      true: "The excerpt gives a decision, proposal, fact, result, value, rationale, or evidence that bears on the answer. A partial answer, a contradiction, or a later change to an earlier answer counts.",
-      false:
-        "The excerpt only shares the topic, keywords, project, or people with the question, without bearing on the answer.",
-    },
-  };
-}
-
 function finalPrompt(selected) {
-  return `Answer the question below from past Tau sessions. An automated filter selected the sessions listed below from ${describeSelection(selection)}. Read each one with the history tool. Start from its flagged entry ranges, where the filter saw possible evidence, and read around them as needed. The filter is not precise, so some selected sessions may turn out to be irrelevant.
+  return `Answer the question below from past Tau sessions. An automated filter selected the sessions listed below from ${describeSelection(selection)}. Check each session yourself. Treat search results as leads. Follow the discussion far enough to see whether later messages confirm, qualify or overturn what you found. When a little more reading could change your conclusion, err on the side of checking.
+
+Use \`@tau/history\` to read a conversation with \`read(sessionId, options)\` or locate evidence with \`search(query, { sessionId })\`. Open truncated matches with \`get(entryId, { sessionId })\` and read surrounding entries as needed. For long conversations, you can use \`@tau/models\` to analyze the discussion in sections and bring only the relevant passages into your own context.
 
 Work read-only. Do not change files, Git, or GitHub, and do not launch other agents. Read only the sessions listed below.
 

@@ -164,15 +164,25 @@ async function logSearches(run, statsPath) {
       stats.candidates !== undefined &&
         `candidates=${stats.candidates} (${sources || "none"})`,
       stats.screened !== undefined &&
-        `screened=${stats.screened} passed=${stats.passedScreening} no-summary=${stats.noSummary} long-tail=${stats.longTail} screen-errors=${stats.screenErrors}`,
-      stats.classified !== undefined &&
-        `classified=${stats.classified} chunks=${stats.chunks}`,
+        `screened=${stats.screened} passed=${stats.passedScreening} screen-errors=${stats.screenErrors.length}`,
+      ...(stats.unevaluated ?? []),
+      stats.classified !== undefined && `classified=${stats.classified}`,
       stats.matched !== undefined &&
-        `matched=${stats.matched} unassessed=${stats.unassessed}`,
+        `matched=${stats.matched} unassessed=${stats.unassessed.length}`,
       stats.error && `error=${stats.error}`,
     ]
       .filter(Boolean)
       .join(" ");
+
+    for (const { sessionId, code, message } of stats.screenErrors ?? []) {
+      run.warn(
+        `Screening ${sessionId} failed (${code}): ${message}. Sent for full transcript classification.`,
+      );
+    }
+
+    for (const { sessionId, reason } of stats.unassessed ?? []) {
+      run.warn(`Could not assess transcript ${sessionId}: ${reason}.`);
+    }
 
     // `done` measures from its start time to now, so shift the start to
     // show the call's own duration.
@@ -283,7 +293,7 @@ function login(item) {
 // give, with its summary first.
 async function exportSession(folder, { sessionId, title }, number) {
   const { session, text } = await transcript(sessionId);
-  const { attributes, createdAt, updatedAt, webUrl, digest } = session;
+  const { attributes, createdAt, updatedAt, webUrl, summary } = session;
   const created = new Date(createdAt).toISOString();
   const file = `sessions/${number}.md`;
   const details = [
@@ -299,7 +309,7 @@ async function exportSession(folder, { sessionId, title }, number) {
     [
       `# Session: ${title}`,
       details.join("\n"),
-      digest?.summary && `Summary:\n\n${digest.summary}`,
+      summary?.text && `Summary:\n\n${summary.text}`,
       text,
     ]
       .filter(Boolean)
@@ -379,9 +389,9 @@ If the pull request or commits link issues, trust that those are the ones behind
 
 ## Tau history
 
-Find sessions with \`findSessions({ since, until, change, repository, pullRequest, issues, branch })\`, even when there is no GitHub discussion. It looks at the user's Tau terminal sessions, Claude Code sessions, and Telegram sessions with Alfred, Bob, Ada, Freya, Pip, Wren, and the markustherobot bots. It screens the sessions active in the window by their summaries, checks the transcripts of those that pass, and returns the sessions that match, highest score first. Each has its title, attributes, when it was created and last updated, and a \`score\` from 0.6 to 1 for how clearly the transcript shows the user shaping the change. A score near 1 is a strong lead, and one near 0.6 needs a closer read. It reads many sessions and can take a while, so it often helps to run it as a background code job and work on GitHub meanwhile.
+Find sessions with \`findSessions({ since, until, change, repository, pullRequest, issues, branch })\`, even when there is no GitHub discussion. It looks at the user's Tau terminal, Claude Code, Antigravity CLI, and Telegram sessions with Alfred, Bob, Ada, Freya, Pip, Wren, and the markustherobot bots. It screens summaries of sessions that overlap the window, checks the transcripts of those that pass or could not be screened, and returns the sessions that match, highest score first. Each has its title, attributes, when it was created and last updated, and a \`score\` for relevance. Check the evidence before including a session. It reads many sessions and can take a while, so it often helps to run it as a background code job and work on GitHub meanwhile.
 
-Find sessions only with \`findSessions\`, and do not list or search Tau history yourself. It covers exactly the sessions that can belong. Other sessions, such as Cowork runs, are left out on purpose, because their decisions are already in GitHub. Inspect the sessions it returns with the helpers' \`read\` and \`transcript\`, which pace history requests to protect the shared history service. Use \`@tau/history\` directly only for what they cannot do.
+Use only \`findSessions\` to select sessions. It covers exactly the sessions that can belong. Other sessions, such as Cowork runs, are left out on purpose, because their decisions are already in GitHub. Within a returned session, use \`search(query, { sessionId })\` from \`@tau/history\` to locate evidence and \`get(entryId, { sessionId })\` for full entries. For surrounding context, use the helpers' \`read\` and \`transcript\`.
 
 - \`since\` and \`until\` set the window. Start at three days before the first commit, or when the linked issue was opened if that is earlier, and end at the last commit. Call it again with an earlier window only when a source you selected points to a specific earlier conversation.
 - \`change\` describes the change as the user would have before any code existed: the problem it solves, what it should achieve, and the names the user might have used for it. Sessions are judged against it.
@@ -391,7 +401,9 @@ This example shows the kind of \`change\` description, not its content or length
 
 > Telegram bot conversations lose their place when a bot restarts mid-conversation, for example during a deploy. The change lets a conversation resume where it stopped, including a tool call that was still running. The user may have called it resuming sessions, surviving restarts, crash recovery, or not losing work on deploy.
 
-Read the returned sessions, or ask GPT-6 Luna (\`${QUESTION_MODEL}\`) through \`@tau/models\` what the user decided and why. Then select the sessions that led to this change. Put the sessions \`findSessions\` could not assess in \`gaps\`.
+Treat search results as leads. Follow the discussion in the returned sessions far enough to understand how the user shaped this change. When a little more reading could change which sources you include, err on the side of checking.
+
+For long conversations, you can ask GPT-6 Luna (\`${QUESTION_MODEL}\`) through \`@tau/models\` to analyze the discussion in sections for what the user decided and why. Bring the relevant passages into your own context to check them. Then select the sessions that led to this change. Put the sessions \`findSessions\` could not assess in \`gaps\`.
 
 ${responseFormat(SELECTION)}`;
 }

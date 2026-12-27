@@ -79,7 +79,7 @@ tau models refresh
 
 A session keeps its catalog until `/reload`. A catalog record can change a model's endpoint and headers, so treat this refresh like a software update channel. Set `TAU_OFFLINE` to skip automatic checks.
 
-A persona or launch allowlist can name a model ID missing from the catalog if the provider is known and is not `google-ai-ultra`. Tau then uses the provider's default template, so its limits and prices may be wrong.
+Personas and native subagent launch models must name a model in the catalog. Tau skips a persona with an unknown model, and one unknown entry makes it ignore that file's whole `launchModels` list. Both show a warning. If a newly released model is missing, run `tau models refresh`. If it is still missing, update Tau, because a release can add models before `pi.dev` lists them.
 
 ## Verifying
 

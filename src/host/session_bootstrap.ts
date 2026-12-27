@@ -79,7 +79,7 @@ export function resolveSessionBootstrap(options: {
     discoveredSkills: runtime.skills,
     personas: runtime.personas.map((persona) => structuredClone(persona)),
     prompts: promptReferences(runtime.prompts),
-    modelResolver: runtime.bootstrap.modelResolver.resolveModel,
+    modelResolver: runtime.bootstrap.modelResolver,
     config: {
       ...runtime.config,
       apiKeys: options.hostProviders.apiKeys,

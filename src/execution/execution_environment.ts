@@ -1,5 +1,5 @@
 import type { SessionRuntimeConfigResult } from "../core/config/index.js";
-import type { LoadedModelResolver } from "../core/models/catalog.js";
+import type { ModelResolver } from "../core/models/catalog.js";
 import type { RuntimePromptBootstrap } from "../core/runtime/runtime_bootstrap.js";
 import type { ToolExecutionBackend } from "../core/tools/execution_backend.js";
 import type {
@@ -19,7 +19,7 @@ export type ExecutionRuntimeContext = {
 export interface ExecutionEnvironment {
   inspectSession(options: {
     includeAgentContext: boolean;
-    modelResolver: LoadedModelResolver;
+    modelResolver: ModelResolver;
   }): Promise<ExecutionRuntimeContext & { machine: string; runtime: SessionRuntimeConfigResult }>;
   resolveRuntimeContext(
     options: ResolveExecutionRuntimeContextOptions,

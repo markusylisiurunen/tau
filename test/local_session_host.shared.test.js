@@ -1077,7 +1077,7 @@ describe("LocalSessionHost", () => {
       environment.runtimeConfig = async () => {
         const config = await load();
         config.personas = catalog;
-        config.bootstrap.modelResolver.resolveConfiguredModel = () =>
+        config.bootstrap.modelResolver = () =>
           scenario === "missing-model" ? undefined : original.model;
         return config;
       };
@@ -1131,7 +1131,7 @@ describe("LocalSessionHost", () => {
     let current;
     environment.runtimeConfig = async () => {
       const runtime = await load();
-      runtime.bootstrap.modelResolver.resolveConfiguredModel = () => current;
+      runtime.bootstrap.modelResolver = () => current;
       return runtime;
     };
     environment.getToolExecutionBackend().listDir = async () => {

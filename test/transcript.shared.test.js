@@ -531,20 +531,38 @@ it("keeps history evidence and chapter references stable across pages as a sessi
   expect(chapters).toMatchObject([{ firstId: "u0", lastId: "u3", total: 4 }]);
 });
 
-it("includes ten entries from each side of a transcript discovery boundary within budget", async () => {
-  const entries = Array.from({ length: 40 }, (_, i) => ({
+it.each([
+  {
+    count: 60,
+    bytes: 8_000,
+    ranges: [
+      [1, 49],
+      [30, 60],
+    ],
+  },
+  {
+    count: 40,
+    bytes: 19_000,
+    ranges: [
+      [1, 20],
+      [11, 30],
+      [21, 40],
+    ],
+  },
+])("bounds discovery overlap for $bytes-byte messages", async ({ count, bytes, ranges }) => {
+  const entries = Array.from({ length: count }, (_, i) => ({
     id: String(i + 1),
     sourceIds: [],
     timestamp: i,
     type: "user",
-    content: "x".repeat(12_000),
+    content: "x".repeat(bytes),
   }));
   const chunks = [];
   const { api } = createHistoryPackage(
     {
       async read() {
         return {
-          session: { lastEntryId: entries.at(-1).id, createdAt: 0, updatedAt: 40 },
+          session: { lastEntryId: entries.at(-1).id, createdAt: 0, updatedAt: count },
           entries,
         };
       },
@@ -558,12 +576,11 @@ it("includes ten entries from each side of a transcript discovery boundary withi
     },
   );
   await api.find(["test", { sessionIds: ["recorded"], mode: "transcript" }], context);
-  expect(chunks).toHaveLength(2);
-  for (const chunk of chunks) expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(65_536 * 6);
-  const [first, second] = chunks.map((chunk) =>
-    Array.from(chunk.matchAll(/^(\d+)\t/gm), (match) => match[1]),
-  );
-  expect(first.slice(-20)).toEqual(second.slice(0, 20));
+  const indices = chunks.map((chunk) => {
+    expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(65_536 * 6);
+    return Array.from(chunk.matchAll(/^(\d+)\t/gm), (match) => Number(match[1]));
+  });
+  expect(indices.map((ids) => [ids[0], ids.at(-1)])).toEqual(ranges);
 });
 
 it("discards a partial transcript score when a later chunk fails, without losing other sessions", async () => {
@@ -598,4 +615,54 @@ it("discards a partial transcript score when a later chunk fails, without losing
   expect(result.matches).toEqual([{ sessionId: "ok", relevance: 0.92 }]);
   expect(result.failed).toMatchObject([{ sessionId: "broken", message: "chunk failed" }]);
   expect(result.usage.inputTokens).toBeGreaterThan(1);
+});
+
+it("isolates moderated inputs but stops discovery on an account-level 403", async () => {
+  const history = {
+    async read({ sessionId }) {
+      return {
+        session: { lastEntryId: "u", createdAt: 0, updatedAt: 1 },
+        entries: [{ id: "u", type: "user", timestamp: 1, sourceIds: [], content: sessionId }],
+      };
+    },
+  };
+  const fetchImpl = async (_, { body }) => {
+    const { state, model } = JSON.parse(body);
+    const { transcript } = JSON.parse(state).sessions[0];
+    if (transcript.includes("denied")) {
+      return Response.json(
+        { error: { code: 403, metadata: { limit_source: "key" } } },
+        { status: 403 },
+      );
+    }
+    if (transcript.includes("blocked")) {
+      return Response.json(
+        {
+          error: { code: 403, metadata: { reasons: ["policy"], flagged_input: "sensitive text" } },
+        },
+        { status: transcript.includes("embedded") ? 200 : 403 },
+      );
+    }
+    return Response.json({
+      model,
+      answers: { s0: { type: "noul", noul: 0.9 } },
+      usage: { input_tokens: 10, output_tokens: 1 },
+    });
+  };
+  const { inference } = createModelsPackage(
+    {},
+    { apiKeys: { openrouter: "fake" } },
+    AVAILABLE,
+    fetchImpl,
+  );
+  const { api } = createHistoryPackage(history, inference);
+  const find = (sessionIds) => api.find(["test", { sessionIds, mode: "transcript" }], context);
+  const result = await find(["ok", "blocked", "embedded-blocked"]);
+  expect(result.matches).toEqual([{ sessionId: "ok", relevance: 0.9 }]);
+  expect(result.failed.map(({ sessionId, code }) => [sessionId, code]).sort()).toEqual([
+    ["blocked", "moderation"],
+    ["embedded-blocked", "moderation"],
+  ]);
+  expect(JSON.stringify(result)).not.toContain("sensitive text");
+  await expect(find(["ok", "denied"])).rejects.toMatchObject({ status: 403 });
 });

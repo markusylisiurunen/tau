@@ -160,33 +160,59 @@ export function datedText(rows: readonly Row[]) {
   return lines.join("\n");
 }
 
+const chunkTokens = 65_536;
+// Leave at least half the search budget for primary entries, even with long messages.
+export const searchChunks = { overlap: 10, maxTokensPerSide: chunkTokens / 4 };
+
 export function* split(
   items: readonly Row[],
-  { maxTokens = 65_536, overlap = 0 }: Options,
+  {
+    maxTokens = chunkTokens,
+    overlap = 0,
+    maxTokensPerSide = maxTokens,
+  }: Options & {
+    maxTokensPerSide?: number;
+  },
   maxEntries = Infinity,
 ) {
   const budget = tokensToBytes(maxTokens);
+  const sideBudget = tokensToBytes(maxTokensPerSide);
   const sizes = items.map((item) => Buffer.byteLength(item.text) + 1);
   let start = 0;
   while (start < items.length) {
-    let end = start + 1;
     let left = start;
-    let right = end;
-    let bytes = sizes[start]! - 1;
-    // Reserve context on both sides first. Only the primary entry may exceed the budget.
-    for (let i = 0; i < overlap; i++) {
-      const before = left;
-      const after = right;
-      if (left > 0 && bytes + sizes[left - 1]! <= budget) bytes += sizes[--left]!;
-      if (right < items.length && bytes + sizes[right]! <= budget) bytes += sizes[right++]!;
-      if (before === left && after === right) break;
-    }
-    while (end < items.length && end - start < maxEntries) {
-      if (right < items.length) {
-        if (bytes + sizes[right]! > budget) break;
-        bytes += sizes[right++]!;
+    let end = start + 1;
+    // Only the first primary entry may exceed the budget.
+    let remaining = budget - (sizes[start]! - 1);
+    // Alternate sides so a large requested overlap cannot crowd out all following entries.
+    let before = sideBudget;
+    while (left > 0 && start - left < overlap) {
+      const size = sizes[left - 1]!;
+      if (size > before || size > remaining) break;
+      left--;
+      before -= size;
+      remaining -= size;
+      if (end < items.length && end - start < maxEntries && sizes[end]! <= remaining) {
+        remaining -= sizes[end++]!;
       }
-      end++;
+    }
+    while (end < items.length && end - start < maxEntries && sizes[end]! <= remaining) {
+      remaining -= sizes[end++]!;
+    }
+
+    let right = end;
+    if (end - start === maxEntries) {
+      // The question limit was reached. Add context from the remaining space.
+      let after = Math.min(remaining, sideBudget);
+      while (right < items.length && right - end < overlap && sizes[right]! <= after) {
+        after -= sizes[right++]!;
+      }
+    } else if (end < items.length) {
+      // The token limit was reached. Keep a suffix as context and score it next time.
+      let after = sideBudget;
+      while (end > start + 1 && right - end < overlap && sizes[end - 1]! <= after) {
+        after -= sizes[--end]!;
+      }
     }
     yield {
       rows: items.slice(left, right),

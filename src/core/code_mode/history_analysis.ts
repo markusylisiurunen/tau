@@ -10,11 +10,10 @@ import {
   decisionModel,
   legend,
   mapInference,
-  searchOverlap,
   totalUsage,
   type Usage,
 } from "./transcript_analysis.js";
-import { datedText, split } from "./transcript_format.js";
+import { datedText, searchChunks, split } from "./transcript_format.js";
 
 const tailBudget = tokensToBytes(16_384);
 
@@ -95,7 +94,8 @@ export async function find(
   function fail(batch: string[], error: unknown) {
     if (
       error instanceof OpenRouterMissingKeyError ||
-      ((error instanceof OpenRouterRequestError || error instanceof RemoteHistoryError) &&
+      ((error instanceof RemoteHistoryError ||
+        (error instanceof OpenRouterRequestError && error.code !== "moderation")) &&
         [401, 402, 403].includes(error.status))
     )
       throw error;
@@ -136,7 +136,10 @@ export async function find(
       try {
         const { session, rows } = await readRows(history, sessionId, active);
         let relevance = 0;
-        for (const chunk of split(rows, { overlap: searchOverlap })) {
+        let coveredThrough = 0;
+        for (const chunk of split(rows, searchChunks)) {
+          if (chunk.contextLastIndex <= coveredThrough) continue;
+          coveredThrough = chunk.contextLastIndex;
           const scores = await score(
             [{ ...dates(session), transcript: datedText(chunk.rows) }],
             active,

@@ -31,14 +31,14 @@ function setupFixture() {
 
 async function loadAllContentWithModelResolver(config, options) {
   const levels = resolveConfigLevels(options.deps, { cwd: options.cwd });
-  const modelResolverResult = loadModelResolver({
+  const modelResolver = loadModelResolver({
     remoteCatalog: options.remoteCatalog,
   });
   return await loadAllContent(config, {
     deps: options.deps,
     levels,
-    modelResolver: modelResolverResult.resolveModel,
-    virtualBundle: buildVirtualBundle(modelResolverResult.resolveConfiguredModel),
+    modelResolver,
+    virtualBundle: buildVirtualBundle(modelResolver),
   });
 }
 
@@ -61,7 +61,7 @@ describe("custom personas", () => {
 
   it.each([
     [
-      "autoCompactThresholdTokens: 80000\nsubagentAutoCompactThresholdTokens: {OpenAI/gpt-5.4: 60000, amazon-bedrock/amazon.nova-2-lite-v1:0: 80000, ant-ling/Ling-2.6-1T: 90000}",
+      "autoCompactThresholdTokens: 80000\nsubagentAutoCompactThresholdTokens: {OpenAI/gpt-5.4: 60000, amazon-bedrock/amazon.nova-2-lite-v1:0: 80000, ant-ling/Ling-3.0-flash-VL: 90000}",
       true,
     ],
     ["autoCompactThresholdTokens: 49999", false],
@@ -88,7 +88,7 @@ describe("custom personas", () => {
           subagentAutoCompactThresholdTokens: {
             "openai/gpt-5.4": 60000,
             "amazon-bedrock/amazon.nova-2-lite-v1:0": 80000,
-            "ant-ling/Ling-2.6-1T": 90000,
+            "ant-ling/Ling-3.0-flash-VL": 90000,
           },
         });
     } finally {

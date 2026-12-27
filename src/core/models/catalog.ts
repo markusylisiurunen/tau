@@ -9,10 +9,8 @@ type CatalogState = {
 
 export type ModelResolver = (provider: string, modelId: string) => Model<Api> | undefined;
 
-export type LoadedModelResolver = {
-  resolveModel: ModelResolver;
-  resolveConfiguredModel: ModelResolver;
-};
+// Define launch models here until Pi lists them. Name the exact predecessor when reusing its settings.
+const supplementalModels: readonly Model<Api>[] = [];
 
 let catalogState: CatalogState | undefined;
 
@@ -47,7 +45,10 @@ function registerModel(args: {
   providerModels.set(args.model.id, args.model);
 }
 
-function createCatalogState(remoteCatalog?: RemoteModelCatalogSnapshot): CatalogState {
+function createCatalogState(
+  remoteCatalog?: RemoteModelCatalogSnapshot,
+  supplements = supplementalModels,
+): CatalogState {
   const providers = new Map<string, Map<string, Model<Api>>>();
 
   for (const provider of getBuiltinProviders()) {
@@ -68,6 +69,14 @@ function createCatalogState(remoteCatalog?: RemoteModelCatalogSnapshot): Catalog
     for (const model of models) {
       providerModels.set(model.id, model);
     }
+  }
+
+  for (const model of supplements) {
+    const models = providers.get(model.provider);
+    if (!models || model.provider === GOOGLE_AI_ULTRA_PROVIDER_ID) {
+      throw new Error(`unsupported supplemental model provider '${model.provider}'`);
+    }
+    if (!models.has(model.id)) models.set(model.id, model);
   }
 
   return { providers };
@@ -109,26 +118,18 @@ function cloneModel(model: Model<Api>): Model<Api> {
 }
 
 export function loadModelResolver(
-  options: { remoteCatalog?: RemoteModelCatalogSnapshot } = {},
-): LoadedModelResolver {
-  const state = options.remoteCatalog
-    ? createCatalogState(options.remoteCatalog)
-    : getCatalogState();
-  function lookup(providerRaw: string, modelIdRaw: string, allowSynthetic: boolean) {
-    const provider = providerRaw.trim().toLowerCase();
-    const modelId = modelIdRaw.trim();
-    const models = state.providers.get(provider);
-    if (!models || !modelId) return undefined;
-    const existing = models.get(modelId);
-    if (existing) return cloneModel(existing);
-    if (!allowSynthetic || provider === GOOGLE_AI_ULTRA_PROVIDER_ID) return undefined;
-    const template = models.values().next().value;
-    return template ? { ...cloneModel(template), id: modelId, name: modelId } : undefined;
-  }
-
-  return {
-    resolveModel: (provider, id) => lookup(provider, id, true),
-    resolveConfiguredModel: (provider, id) => lookup(provider, id, false),
+  options: {
+    remoteCatalog?: RemoteModelCatalogSnapshot;
+    supplementalModels?: readonly Model<Api>[];
+  } = {},
+): ModelResolver {
+  const state =
+    options.remoteCatalog || options.supplementalModels
+      ? createCatalogState(options.remoteCatalog, options.supplementalModels)
+      : getCatalogState();
+  return (provider, id) => {
+    const model = state.providers.get(provider.trim().toLowerCase())?.get(id.trim());
+    return model && cloneModel(model);
   };
 }
 

@@ -1014,7 +1014,7 @@ if (cli.debug) {
           cwd,
           config: { ...launchSessionConfig, apiKeys: hostConfig.apiKeys },
           persona: debugPersona,
-          modelResolver: runtimeBootstrap.modelResolver.resolveModel,
+          modelResolver: runtimeBootstrap.modelResolver,
           history: HistoryManager.open(getDefaultHistoryDatabasePath()).query(),
         })
       : new ToolRegistry([]);

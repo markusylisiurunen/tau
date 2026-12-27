@@ -1,11 +1,6 @@
 import { z } from "zod";
 import { MIN_AUTO_COMPACT_THRESHOLD_TOKENS } from "../../protocol/session_protocol.js";
-import {
-  type LoadedModelResolver,
-  listProviders,
-  loadModelResolver,
-  type ModelResolver,
-} from "../models/catalog.js";
+import { listProviders, loadModelResolver, type ModelResolver } from "../models/catalog.js";
 import { parseModelId } from "../models/model_id.js";
 import { formatPersonaReference, parsePersonaReference } from "../persona_reference.js";
 import { parseSubagentLaunchModelList } from "../subagents/launch_model.js";
@@ -314,7 +309,6 @@ function validateConfigData(
   options: {
     scope: ConfigLevel["scope"];
     resolveModel: ModelResolver;
-    resolveConfiguredModel: ModelResolver;
   },
 ): ConfigDiagnostics {
   if (typeof raw !== "object" || raw === null) {
@@ -434,7 +428,7 @@ function validateConfigData(
   const modelSystemNoticesResult = parseModelSystemNotices(
     data.modelSystemNotices,
     sourceLabel,
-    options.resolveConfiguredModel,
+    options.resolveModel,
   );
   assignParsedConfigValue(
     config,
@@ -652,7 +646,6 @@ function loadConfigFile(
   sourceLabel: string,
   options: {
     resolveModel: ModelResolver;
-    resolveConfiguredModel: ModelResolver;
   },
 ): ConfigDiagnostics {
   try {
@@ -806,15 +799,12 @@ export function loadConfigWithDiagnostics(
   deps: ConfigDeps,
   options: {
     levels: ConfigLevel[];
-    modelResolver: LoadedModelResolver;
+    modelResolver: ModelResolver;
   },
 ): { config: Config; personalSpeechVocabulary: string[]; errors: string[] } {
-  const modelResolverResult = options.modelResolver;
-
   const results = options.levels.map((level) =>
     loadConfigFile(level, deps, level.configPath, {
-      resolveModel: modelResolverResult.resolveModel,
-      resolveConfiguredModel: modelResolverResult.resolveConfiguredModel,
+      resolveModel: options.modelResolver,
     }),
   );
 

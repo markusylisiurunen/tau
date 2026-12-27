@@ -12,7 +12,7 @@ import type { HistoryManager } from "../core/history/history_manager.js";
 import { HistoryRecorder } from "../core/history/recorder.js";
 import type { HistoryRemoteTarget } from "../core/history/types.js";
 import { McpManager } from "../core/mcp/manager.js";
-import type { LoadedModelResolver, ModelResolver } from "../core/models/catalog.js";
+import type { ModelResolver } from "../core/models/catalog.js";
 import { PersonaSelectionError, resolvePersonaSelection } from "../core/persona_selection.js";
 import { captureSettings } from "../core/runtime/agent_config.js";
 import {
@@ -24,7 +24,6 @@ import type { CoreDeps } from "../core/runtime/deps.js";
 import { createRuntimePromptContext } from "../core/runtime/runtime_bootstrap.js";
 import type { AutoCompactDefaults } from "../core/session/auto_compaction_threshold.js";
 import { AgentRequestError } from "../core/subagents/errors.js";
-import { parseSubagentLaunchModel } from "../core/subagents/launch_model.js";
 import type { ResolveSubagentPrompt, SubagentEvent } from "../core/subagents/types.js";
 import type { ToolActivity } from "../core/tools/activity.js";
 import { MAX_COMMAND_CAPTURE_BYTES } from "../core/tools/execution_backend.js";
@@ -133,7 +132,6 @@ const PATH_AUTOCOMPLETE_CACHE_TTL_MS = 5_000;
 
 export type LocalSessionResolvedBootstrap = SessionBootstrap & {
   selectionError?: string;
-  resolveSavedModel: ModelResolver;
 };
 
 export type LocalSessionBootstrapResolver = (args: {
@@ -147,7 +145,7 @@ export type LocalSessionHostSessionOptions = {
   executionEnvironmentResolver: ExecutionEnvironmentResolver;
   includeAgentContext: boolean;
   environment: ChatRuntimeEnvironment;
-  getModelResolver: () => LoadedModelResolver;
+  getModelResolver: () => ModelResolver;
   recordUsage?: UsageRecorder;
   deps?: CoreDeps;
 } & (
@@ -326,15 +324,10 @@ export class LocalSessionHost implements TauSessionHost {
     const createdAt = snapshot?.createdAt ?? this.sessionOptions.environment.now();
     const { defaultBootstrap, resolveSessionBootstrap } = this.sessionOptions;
     const restored = snapshot && mainAgent(snapshot);
-    const resolveSavedModel = savedModelResolver(
-      config.bootstrap.modelResolver,
-      defaultBootstrap ?? config,
-    );
-    const selection = restored && restoreSelection(restored, resolveSavedModel);
+    const selection = restored && restoreSelection(restored, config.bootstrap.modelResolver);
     const bootstrap = cloneResolvedBootstrap(
       defaultBootstrap ??
         resolveSessionBootstrap({ cwd, runtime: config, recoveredPersona: selection?.persona }),
-      resolveSavedModel,
     );
     if (selection) Object.assign(bootstrap, selection);
     if (input) this.applyCreateParamsToBootstrap(bootstrap, input);
@@ -880,7 +873,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   constructor(
     readonly runtime: ChatRuntime,
     private bootstrap: LocalSessionResolvedBootstrap,
-    private readonly getModelResolver: () => LoadedModelResolver,
+    private readonly getModelResolver: () => ModelResolver,
     private readonly includeAgentContext: boolean,
     private readonly executionEnvironment: ExecutionEnvironment,
     private readonly store: SessionStore,
@@ -1425,14 +1418,13 @@ class LocalHostedSessionHandle implements LocalHostedSession {
           const committed = await this.admit(() =>
             this.enqueueConfigurationMutation(async () => {
               this.assertReloadIdle();
-              const resolveSavedModel = savedModelResolver(modelResolver, runtime);
               const persona = reloadSelection(
                 mainAgent(this.committedSnapshot),
                 personas,
-                resolveSavedModel,
+                modelResolver,
               );
               const previous = this.runtime.mcp;
-              this.runtime.setRuntimeConfig(config, modelResolver.resolveModel);
+              this.runtime.setRuntimeConfig(config, modelResolver);
               this.runtime.updatePromptContext(
                 createRuntimePromptContext(promptBootstrap, skills),
                 candidate,
@@ -1443,12 +1435,11 @@ class LocalHostedSessionHandle implements LocalHostedSession {
                 discoveredSkills: structuredClone(skills),
                 personas: personas.map(clonePersona),
                 prompts: promptReferences(prompts),
-                modelResolver: modelResolver.resolveModel,
-                resolveSavedModel,
+                modelResolver,
                 config,
               };
               const catalog = createContentCatalogSnapshot(this.bootstrap, kind, candidate);
-              const models = this.runtime.supervisor.prepareModelRefresh(resolveSavedModel);
+              const models = this.runtime.supervisor.prepareModelRefresh(modelResolver);
               const { revision } = await this.commitConfiguration({
                 catalog,
                 operationId,
@@ -1743,7 +1734,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     const workers = Object.values(this.committedSnapshot.agents).filter(
       (agent) => agent.parentId !== null,
     );
-    const restored = await this.runtime.restoreSubagents(workers, this.bootstrap.resolveSavedModel);
+    const restored = await this.runtime.restoreSubagents(workers, this.bootstrap.modelResolver);
     const catalog = createContentCatalogSnapshot(
       this.bootstrap,
       this.executionEnvironment.snapshot().kind,
@@ -2418,12 +2409,8 @@ class LocalHostedSessionHandle implements LocalHostedSession {
   }
 }
 
-function cloneResolvedBootstrap(
-  bootstrap: SessionBootstrap,
-  resolveSavedModel: ModelResolver,
-): LocalSessionResolvedBootstrap {
+function cloneResolvedBootstrap(bootstrap: SessionBootstrap): LocalSessionResolvedBootstrap {
   return {
-    resolveSavedModel,
     initialAutoCompactThresholdTokens: bootstrap.initialAutoCompactThresholdTokens,
     persona: clonePersona(bootstrap.persona),
     discoveredSkills: structuredClone(bootstrap.discoveredSkills),
@@ -2462,28 +2449,6 @@ function createContentCatalogSnapshot(
         : { status: "unavailable", reason: "remoteExecution" },
     speechVocabulary: [...bootstrap.config.speechVocabulary],
   };
-}
-
-// A saved ID alone cannot authorize a synthetic model. Current personas and launch lists can.
-function savedModelResolver(
-  resolver: LoadedModelResolver,
-  { personas, config }: Pick<SessionBootstrap, "personas" | "config">,
-): ModelResolver {
-  const explicit = new Map(personas.map(({ model }) => [`${model.provider}/${model.id}`, model]));
-  const launches = new Set([
-    ...(config.subagents?.launchModels ?? []),
-    ...personas.flatMap((p) => p.subagentLaunchModels),
-  ]);
-  for (const raw of launches) {
-    const { launchModel } = parseSubagentLaunchModel(raw, resolver);
-    if (launchModel?.kind === "native") {
-      const { model } = launchModel;
-      const key = `${model.provider}/${model.id}`;
-      if (!explicit.has(key)) explicit.set(key, model);
-    }
-  }
-  return (provider, id) =>
-    explicit.get(`${provider}/${id}`) ?? resolver.resolveConfiguredModel(provider, id);
 }
 
 function restoreSelection(

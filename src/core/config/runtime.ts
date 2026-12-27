@@ -1,4 +1,4 @@
-import type { LoadedModelResolver } from "../models/catalog.js";
+import type { ModelResolver } from "../models/catalog.js";
 import { parsePersonaReference } from "../persona_reference.js";
 import type { PromptTemplate } from "../prompts.js";
 import type { Persona, Skill } from "../types.js";
@@ -23,7 +23,7 @@ export interface RuntimeBootstrap {
   client: ClientConfig;
   session: SessionConfig;
   levels: ConfigLevel[];
-  modelResolver: LoadedModelResolver;
+  modelResolver: ModelResolver;
   virtualBundle: VirtualBundle;
   warnings: string[];
 }
@@ -46,14 +46,14 @@ export type SessionRuntimeConfigResult = Omit<RuntimeConfigResult, "bootstrap" |
 export function loadRuntimeBootstrap(
   cwd: string,
   deps: ConfigDeps,
-  modelResolver: LoadedModelResolver,
+  modelResolver: ModelResolver,
 ): RuntimeBootstrap {
   const levels = resolveConfigLevels(deps, { cwd });
   const configResult = loadConfigWithDiagnostics(deps, {
     levels,
     modelResolver,
   });
-  const virtualBundle = buildVirtualBundle(modelResolver.resolveConfiguredModel);
+  const virtualBundle = buildVirtualBundle(modelResolver);
 
   return {
     host: toHostConfig(configResult.config),
@@ -80,13 +80,13 @@ export function toSessionRuntimeConfig(result: RuntimeConfigResult): SessionRunt
 export async function loadRuntimeConfig(
   cwd: string,
   deps: ConfigDeps,
-  modelResolver: LoadedModelResolver,
+  modelResolver: ModelResolver,
 ): Promise<RuntimeConfigResult> {
   const bootstrap = loadRuntimeBootstrap(cwd, deps, modelResolver);
   const content = await loadAllContent(bootstrap.session, {
     deps,
     levels: bootstrap.levels,
-    modelResolver: bootstrap.modelResolver.resolveModel,
+    modelResolver: bootstrap.modelResolver,
     virtualBundle: bootstrap.virtualBundle,
   });
   const warnings = [...bootstrap.warnings, ...content.errors];

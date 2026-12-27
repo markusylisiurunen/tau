@@ -528,3 +528,56 @@ it("includes imported module evaluation in the deadline and cancels its package 
     vi.useRealTimers();
   }
 });
+
+it("makes module paths available during cyclic imports without embedding paths in source", async () => {
+  const entryPath = "/remote/import(test)/main.js";
+  const result = await runTauCodeMode({
+    packages: [],
+    timeoutMs: 10000,
+    code: `#!/usr/bin/env node
+      import "./helper.js";
+      export function here() { return import.meta.filename; }`,
+    sources: {
+      entryPath,
+      cwd: "/remote",
+      read: async () => `
+        import { here } from "./main.js";
+        import { printText } from "@tau/core";
+        printText(here());`,
+    },
+  });
+  expect(result.projection.content.trim()).toBe(entryPath);
+});
+
+it("rejects a missing export from a script before the program can act", async () => {
+  const act = vi.fn(() => null);
+  const result = await runTauCodeMode({
+    packages: [{ name: "test", documentation: "# test", api: { act } }],
+    timeoutMs: 10000,
+    code: `import { helper } from "./helper.js";
+      import { act } from "test";
+      await act();
+      helper();`,
+    sources: { cwd: "/remote", read: async () => "const helper = 1;" },
+  });
+  expect(result.status).toBe("failed");
+  expect(act).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["const = 1;", "/remote/main.js:1:6"],
+  ['import "./helper.js";', "/remote/helper.js:2:6"],
+])("reports original source coordinates for %s", async (code, location) => {
+  const result = await runTauCodeMode({
+    packages: [],
+    timeoutMs: 10000,
+    code,
+    sources: {
+      entryPath: "/remote/main.js",
+      cwd: "/remote",
+      read: async () => "// helper\nconst = 1;",
+    },
+  });
+  expect(result.status).toBe("failed");
+  expect(result.projection.content).toContain(location);
+});

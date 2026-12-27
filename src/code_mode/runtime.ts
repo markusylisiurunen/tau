@@ -311,12 +311,12 @@ export async function executeCodeModeProgram(
   let compiling = true;
   try {
     const inputJson = options.input === undefined ? null : JSON.stringify(options.input);
-    const program = await compileProgram(options.code, options.sources, packageExports, runSignal);
+    const compiled = await compileProgram(options.code, options.sources, packageExports, runSignal);
     runSignal.throwIfAborted();
     compiling = false;
     const worker = await executeCodeModeWorker({
       sandboxRunnerUrl,
-      workerData: { program, inputJson, apis },
+      workerData: { ...compiled, inputJson, apis },
       signal: runSignal,
       onOutput: (text, truncated) => {
         orderedOutput.appendText(text);

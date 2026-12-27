@@ -139,10 +139,19 @@ it.each([false, true])(
   async (background) => {
     const backend = createLocalToolExecutionBackend();
     const files = {
-      "/remote/workflow.js":
-        'import { input, printText } from "@tau/core"; import { format } from "/remote/lib/helpers.js"; printText(format(input));',
-      "/remote/lib/helpers.js":
-        'import { suffix } from "./shared.js"; await Promise.resolve(); export const format = value => value + suffix;',
+      "/remote/scripts/workflow.js": `
+        import { input, printText } from "@tau/core";
+        import { format } from "/remote/lib/helpers.js";
+        printText(format(input));
+        printText(JSON.stringify([import.meta.filename, import.meta.dirname]));
+      `,
+      "/remote/lib/helpers.js": `
+        import { suffix } from "./shared.js";
+        import { printText } from "@tau/core";
+        await Promise.resolve();
+        printText(JSON.stringify([import.meta.filename, import.meta.dirname]));
+        export const format = value => value + suffix;
+      `,
       "/remote/lib/shared.js":
         'import * as bash from "@tau/bash"; export const suffix = ":" + typeof process + ":" + typeof require + ":" + typeof fetch + ":" + typeof bash.run;',
     };
@@ -160,18 +169,21 @@ it.each([false, true])(
     });
     try {
       const source = background
-        ? { code: files["/remote/workflow.js"] }
-        : { file: "/remote/workflow.js" };
+        ? { code: files["/remote/scripts/workflow.js"] }
+        : { file: "/remote/scripts/workflow.js" };
       const mode = background ? { background: true } : { timeout: 10_000 };
       const success = await call(tool, { ...source, ...mode, input: "result" });
       expect(success.outcome).toBe("succeeded");
       if (background) await jobs.waitForIdle();
-      expect(background ? (await jobs.inspect()).text : text(success)).toContain(
-        "result:undefined:undefined:undefined:function",
+      const printed = background ? (await jobs.inspect()).text : text(success);
+      expect(printed).toContain("result:undefined:undefined:undefined:function");
+      expect(printed).toContain('["/remote/lib/helpers.js","/remote/lib"]');
+      expect(printed).toContain(
+        background ? "[null,null]" : '["/remote/scripts/workflow.js","/remote/scripts"]',
       );
       files["/remote/lib/helpers.js"] =
         'export const format = null; throw new Error("module failure");';
-      const result = await call(tool, { file: "workflow.js", ...mode });
+      const result = await call(tool, { file: "scripts/workflow.js", ...mode });
       if (background) await jobs.waitForIdle();
       else expect(result.outcome).toBe("failed");
       const output = background ? (await jobs.inspect()).text : text(result);

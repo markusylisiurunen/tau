@@ -38,8 +38,20 @@ export class ThreadedHistoryStore implements HistoryStore {
     return this.request("append", args);
   }
 
-  search(...args: Parameters<LocalHistoryStore["search"]>) {
-    return this.request("search", args);
+  sessions(...args: Parameters<LocalHistoryStore["sessions"]>) {
+    return this.request("sessions", args);
+  }
+
+  get(...args: Parameters<LocalHistoryStore["get"]>) {
+    return this.request("get", args);
+  }
+
+  tree(...args: Parameters<LocalHistoryStore["tree"]>) {
+    return this.request("tree", args);
+  }
+
+  list(...args: Parameters<LocalHistoryStore["list"]>) {
+    return this.request("list", args);
   }
 
   read(...args: Parameters<LocalHistoryStore["read"]>) {

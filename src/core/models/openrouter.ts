@@ -187,6 +187,15 @@ export class OpenRouterMissingKeyError extends Error {
   }
 }
 
+export class OpenRouterRequestError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 function requestFailure(status: number): Error {
   const kind =
     status === 401
@@ -200,7 +209,10 @@ function requestFailure(status: number): Error {
             : status >= 500
               ? "provider or OpenRouter service failure"
               : "request rejected";
-  return new Error(`OpenRouter ${kind} (status ${status}); no automatic retry`);
+  return new OpenRouterRequestError(
+    status,
+    `OpenRouter ${kind} (status ${status}); no automatic retry`,
+  );
 }
 
 async function requestOpenRouter(

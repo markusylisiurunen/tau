@@ -41,7 +41,7 @@ function chatReply() {
 
 describe("code composition", () => {
   it("rejects an excessive program timeout before execution", async () => {
-    const history = { search: vi.fn() };
+    const history = { list: vi.fn() };
     const tool = createCodeToolDefinition({
       backend: createLocalToolExecutionBackend(),
       cwd: process.cwd(),
@@ -56,14 +56,14 @@ describe("code composition", () => {
         id: "invalid",
         name: "code",
         arguments: {
-          code: "import * as history from '@tau/history'; await history.search()",
+          code: "import * as history from '@tau/history'; await history.list()",
           timeout: 3_600_001,
         },
       },
       context(),
     );
     expect(result.outcome).toBe("blocked");
-    expect(history.search).not.toHaveBeenCalled();
+    expect(history.list).not.toHaveBeenCalled();
   });
 
   it("enforces the overall program deadline including worker startup", async () => {

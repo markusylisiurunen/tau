@@ -1,6 +1,5 @@
 import { z } from "zod";
 import { requireCapability } from "../agent/capabilities.js";
-import { resolveOpenRouterModel } from "../models/openrouter.js";
 import { Transcript } from "../session/transcript.js";
 import {
   answerTranscriptRequest,
@@ -12,15 +11,13 @@ import type { ScopedAgentSupervisor } from "../subagents/agent_supervisor.js";
 import { AgentRequestError } from "../subagents/errors.js";
 import type { ModelInference } from "./models.js";
 import { definePackage, method } from "./package.js";
-import { chapters, search } from "./transcript_analysis.js";
+import { analysisRows, chapters, search } from "./transcript_analysis.js";
 import { formattingMethods } from "./transcript_format.js";
 
 const idSchema = z.string().min(1);
 const target = z.strictObject({ agentId: z.string().min(1).max(256).optional() });
 const entryArgs = z.tuple([idSchema, target.optional()]);
 const selection = target.extend({ epoch: z.int().positive().optional() });
-const analysis = selection.extend({ model: z.string().min(1) });
-const chapterOptions = analysis.extend({ reasoning: z.string().min(1).optional() });
 const pageSchema = selection
   .extend({
     from: z.int().positive().optional(),
@@ -61,9 +58,17 @@ export function createTranscriptPackage(source: TranscriptSource, models: ModelI
     return source.readTranscript(agentId ?? source.callerId, request, signal);
   }
 
-  function entries({ agentId, epoch }: z.output<typeof selection>, signal: AbortSignal) {
+  async function windows(options: z.output<typeof selection> | undefined, signal: AbortSignal) {
+    const { agentId, epoch } = options ?? {};
     requireCapability(models.availability, "Model inference");
-    return query(agentId, { type: "scan", epoch }, signal);
+    const entries = await query(agentId, { type: "scan", epoch }, signal);
+    return Array.from(
+      Map.groupBy(entries, (entry) => entry.epoch),
+      ([epoch, entries]) => ({
+        epoch,
+        rows: analysisRows(entries),
+      }),
+    );
   }
 
   return definePackage(
@@ -77,16 +82,13 @@ export function createTranscriptPackage(source: TranscriptSource, models: ModelI
         return source.transcriptTree();
       }),
       search: method(
-        z.tuple([z.string().trim().min(1), analysis]),
-        async ([question, options], { signal }) => {
-          const model = resolveOpenRouterModel("decisions", options.model);
-          return search(await entries(options, signal), question, model, models, signal);
-        },
+        z.tuple([z.string().trim().min(1), selection.optional()]),
+        async ([question, options], { signal }) =>
+          search(await windows(options, signal), question, models, signal),
       ),
-      chapters: method(z.tuple([chapterOptions]), async ([options], { signal }) => {
-        resolveOpenRouterModel("chat", options.model, options.reasoning);
-        return chapters(await entries(options, signal), options, models, signal);
-      }),
+      chapters: method(z.tuple([selection.optional()]), async ([options], { signal }) =>
+        chapters(await windows(options, signal), models, signal),
+      ),
       read: method(z.tuple([pageSchema.optional()]), ([input], { signal }) => {
         const { agentId, ...options } = input ?? {};
         return query(agentId, { type: "read", options }, signal);

@@ -65,16 +65,16 @@ function* messageBlocks(blocks: MessageBlock[], limit: number) {
   }
 }
 
-function formatWindow(entries: readonly Entry[], options: Options) {
+export function formatWindow(entries: readonly Entry[], options: Options, offset = 0) {
   const entryIds: Record<number, string> = {};
   const calls = new Map<string, string>();
   function callId(id: string) {
-    if (!calls.has(id)) calls.set(id, `c${calls.size + 1}`);
+    if (!calls.has(id)) calls.set(id, `c${offset + calls.size + 1}`);
     return calls.get(id)!;
   }
   let previous = 0;
   const items = entries.map((entry, i) => {
-    const index = "index" in entry ? entry.index : i + 1;
+    const index = "index" in entry ? entry.index : offset + i + 1;
     if (index <= previous)
       throw codeModeError(
         "invalid_arguments",
@@ -127,7 +127,7 @@ function formatWindow(entries: readonly Entry[], options: Options) {
         entry.content.map((block) => (block.type === "toolCall" ? block : blockText(block))),
       );
     }
-    return { index, text: rows.join("\n") };
+    return { index, timestamp: entry.timestamp, text: rows.join("\n") };
   });
   const callIds = Object.fromEntries(Array.from(calls, ([id, ref]) => [ref, id]));
   return { items, entryIds, callIds };
@@ -138,10 +138,32 @@ function join(items: { text: string }[]) {
   return { text, estimatedTokens: Math.ceil(Buffer.byteLength(text) / BYTES_PER_TOKEN) };
 }
 
-function* split(
-  items: ReturnType<typeof formatWindow>["items"],
+type Row = ReturnType<typeof formatWindow>["items"][number];
+
+// Model input needs a new time anchor even when a chunk starts mid-conversation.
+export function datedText(rows: readonly Row[]) {
+  const lines: string[] = [];
+  let last: number | undefined;
+  for (const { timestamp, text } of rows) {
+    if (timestamp !== undefined) {
+      if (
+        last === undefined ||
+        Math.floor(timestamp / 86_400_000) !== Math.floor(last / 86_400_000) ||
+        timestamp - last >= 30 * 60_000
+      ) {
+        lines.push(new Date(timestamp).toISOString());
+      }
+      last = timestamp;
+    }
+    lines.push(text);
+  }
+  return lines.join("\n");
+}
+
+export function* split(
+  items: readonly Row[],
   { maxTokens = 128_000, overlap = 0 }: Options,
-  maxEntries: number,
+  maxEntries = Infinity,
 ) {
   const budget = tokensToBytes(maxTokens);
   const sizes = items.map((item) => Buffer.byteLength(item.text) + 1);
@@ -167,7 +189,7 @@ function* split(
       end++;
     }
     yield {
-      ...join(items.slice(left, right)),
+      rows: items.slice(left, right),
       firstIndex: items[start]!.index,
       lastIndex: items[end - 1]!.index,
       contextFirstIndex: items[left]!.index,
@@ -175,15 +197,6 @@ function* split(
     };
     start = end;
   }
-}
-
-export function transcriptChunks(
-  window: readonly Entry[],
-  options: Options = {},
-  maxEntries = Infinity,
-) {
-  const { items, ...refs } = formatWindow(window, options);
-  return { ...refs, chunks: split(items, options, maxEntries) };
 }
 
 export function formattingMethods(schema: z.ZodType<Entry>) {
@@ -201,8 +214,9 @@ export function formattingMethods(schema: z.ZodType<Entry>) {
       // Overlap can multiply a small input far beyond what the bridge can return.
       let remaining = CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES;
       return Array.from(windows(input), ([epoch, window]) => {
-        const { chunks, ...refs } = transcriptChunks(window, options);
-        const parts = Array.from(chunks, (part) => {
+        const { items, ...refs } = formatWindow(window, options ?? {});
+        const parts = Array.from(split(items, options ?? {}), ({ rows, ...bounds }) => {
+          const part = { ...join(rows), ...bounds };
           remaining -= Buffer.byteLength(part.text);
           if (remaining < 0)
             throw codeModeError(

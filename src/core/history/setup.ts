@@ -254,9 +254,12 @@ function writeWorkerProject(
   if (!existsSync(workerPath)) {
     throw new Error(`bundled history Worker is missing at ${workerPath}; rebuild or reinstall Tau`);
   }
-  const destination = join(directory, "worker", "index.js");
+  const destination = join(directory, "history", "worker", "index.js");
   mkdirSync(dirname(destination), { recursive: true });
   copyFileSync(workerPath, destination);
+  const retrieval = join(directory, "core", "history", "retrieval.js");
+  mkdirSync(dirname(retrieval), { recursive: true });
+  copyFileSync(fileURLToPath(new URL("./retrieval.js", import.meta.url)), retrieval);
   for (const name of ["viewer.css", "viewer.js"]) {
     copyFileSync(join(dirname(workerPath), name), join(dirname(destination), name));
   }
@@ -265,7 +268,7 @@ function writeWorkerProject(
     JSON.stringify(
       {
         name: WORKER_NAME,
-        main: "worker/index.js",
+        main: "history/worker/index.js",
         rules: [{ type: "Text", globs: ["**/viewer.css", "**/viewer.js"], fallthrough: false }],
         compatibility_date: "2026-08-01",
         workers_dev: false,

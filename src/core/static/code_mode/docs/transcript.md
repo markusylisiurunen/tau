@@ -42,9 +42,7 @@ Ask where something came up, why a decision was made, or whether something happe
 import { printText } from "@tau/core";
 import { search } from "@tau/transcript";
 
-const { matches } = await search("Did the user approve pushing the branch?", {
-  model: "typesafe/jev-1.16",
-});
+const { matches } = await search("Did the user approve pushing the branch?");
 for (const { entry, relevance } of matches.slice(0, 8)) {
   const { id, epoch, index, total, role } = entry;
   const excerpt = entry.truncated ? entry.preview : entry.content.map(b => b.text ?? b.name).join(" ");
@@ -60,7 +58,7 @@ Matches are ranked by relevance (0.5–1), not by how likely the answer is “ye
 import { printText } from "@tau/core";
 import { chapters } from "@tau/transcript";
 
-const { chapters: index } = await chapters({ model: "google/gemini-helium", reasoning: "low" });
+const { chapters: index } = await chapters();
 for (const chapter of index) {
   const { epoch, firstIndex, lastIndex, total, title, points } = chapter;
   printText(`${epoch}:${firstIndex}–${lastIndex}/${total} ${title}`);
@@ -70,11 +68,9 @@ for (const chapter of index) {
 
 The model chooses topic boundaries within each window. Chapters cover it in order without gaps or overlaps. Use the index to locate the original exchange. For example, to read the user's messages from chapter `2:39–96/312`, call `read({ epoch: 2, from: 39, to: 96, roles: ["user"] })`.
 
-## Choosing a model
+## What the model sees
 
-Use any model that `list()` from `@tau/models` returns for the corresponding operation. For `search`, start with Jev (`typesafe/jev-1.16`) from `decisions`. For `chapters`, start with Gemini Helium (`google/gemini-helium`) from `chat` with `reasoning: "low"`. If you switch chat models, check the supported reasoning settings in `list()`.
-
-Both functions cover all windows unless you pass one `epoch`. Each call to the model covers one window or part of one. Batches target 128,000 estimated tokens. `usage` sums the calls when all report usage.
+`search` and `chapters` cover all windows unless you pass one `epoch`. Each call to the model covers one window or part of one. Batches target 128,000 estimated tokens. UTC timestamps mark chunk starts, date changes and pauses of at least 30 minutes when available. `usage` sums the calls when all report usage.
 
 The models see image placeholders and may miss details in long entries. The middle is cut from messages over 16,384 estimated tokens, tool arguments over 128 and tool results over 256. Use `get` to check the original, especially when you need an exact command or error.
 
@@ -141,11 +137,11 @@ type AgentNode = {
 
 type Target = { agentId?: string };
 type Selection = Target & { epoch?: number };
-function search(query: string, options: Selection & { model: string }): Promise<{
+function search(query: string, options?: Selection): Promise<{
   matches: Array<{ entry: Entry | Preview; relevance: number }>;
   usage?: Usage;
 }>;
-function chapters(options: Selection & { model: string; reasoning?: string }): Promise<{
+function chapters(options?: Selection): Promise<{
   chapters: Chapter[];
   usage?: Usage;
 }>;

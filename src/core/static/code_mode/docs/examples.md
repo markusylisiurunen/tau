@@ -69,28 +69,21 @@ printText(`${answer.cause}: ${answer.summary}\n${answer.files.join("\n")}`);
 
 ## Find a past decision
 
-`@tau/history` and `@tau/models`. Each matching transcript goes to a model, so only the decisions reach your context. Use history only when the user asks for past conversations.
+Use history only when asked about earlier conversations. For a known shortlist, check the transcripts directly, then locate the evidence in the best match.
 
 ```js
 import { input, printText } from "@tau/core";
-import { read, search } from "@tau/history";
-import { chat } from "@tau/models";
+import { find, search } from "@tau/history";
 
-const { sessions } = await search({ query: input.topic, limit: 5 });
-const decisions = await Promise.all(sessions.map(async ({ sessionId, webUrl }) => {
-  const { entries } = await read(sessionId, { limit: 100 });
-  const transcript = entries
-    .filter((entry) => entry.type === "user" || entry.type === "assistant")
-    .map((entry) => `${entry.type}: ${typeof entry.content === "string" ? entry.content : "[media]"}`)
-    .join("\n")
-    .slice(0, 60_000);
-  const { answer } = await chat(
-    `What did this conversation decide about ${input.topic}? Reply "none" if nothing.\n\n${transcript}`,
-    { model: "MODEL_ID" }, // from list().chat
-  );
-  return `${webUrl ?? sessionId}: ${answer ?? "no answer"}`;
-}));
-printText(decisions.join("\n"));
+const { matches, failed } = await find(input.topic, {
+  sessionIds: input.sessionIds, mode: "transcript",
+});
+if (failed.length) printText(JSON.stringify(failed));
+if (matches.length) {
+  const { sessionId } = matches[0];
+  const evidence = await search(`What did the user decide about ${input.topic}?`, { sessionId });
+  printText(JSON.stringify({ sessionId, entries: evidence.matches.slice(0, 3) }));
+}
 ```
 
 ## Write an MCP query to a report

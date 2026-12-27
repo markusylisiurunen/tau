@@ -117,7 +117,7 @@ export function codeEnvironment(options: CodeOptions) {
     createPdfPackage(options.backend, options.config),
     createWebPackage(options.backend, options.config, capabilities.web),
     models,
-    createHistoryPackage(options.history),
+    createHistoryPackage(options.history, models.inference),
     createTranscriptPackage(options.transcript, models.inference),
     createMcpPackage(options.mcp),
   ];

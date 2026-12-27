@@ -1129,9 +1129,9 @@ describe("nested supervision", () => {
       await expect(api.read([{ agentId }], leafContext)).rejects.toMatchObject({
         code: "unknown_agent",
       });
-      await expect(
-        api.search(["task", { agentId, model: "openai/gpt-6-luna-decisions" }], leafContext),
-      ).rejects.toMatchObject({ code: "unknown_agent" });
+      await expect(api.search(["task", { agentId }], leafContext)).rejects.toMatchObject({
+        code: "unknown_agent",
+      });
       for (const method of [api.get, api.readContent, api.readText]) {
         await expect(method([answer.id, { agentId }], leafContext)).rejects.toMatchObject({
           code: "unknown_agent",

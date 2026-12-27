@@ -263,8 +263,8 @@ describe("history export child pagination", () => {
         const data = await readHistoryExport(
           {
             read: (input) => history.read(input),
-            search: async (input) => {
-              const page = await history.search(input);
+            list: async (input) => {
+              const page = await history.list(input);
               if (!updated) {
                 updated = true;
                 const entries = [
@@ -291,9 +291,9 @@ describe("history export child pagination", () => {
   );
 });
 
-describe("history search time ranges", () => {
+describe("history list time ranges", () => {
   it.each(["local", "remote"])(
-    "filters %s session timestamps before pagination without changing ordering",
+    "filters %s sessions by lifetime overlap before pagination without changing ordering",
     async (source) => {
       const store = source === "local" ? new LocalHistoryStore(":memory:") : undefined;
       const now = store ? vi.spyOn(Date, "now").mockReturnValue(0) : undefined;
@@ -306,9 +306,9 @@ describe("history search time ranges", () => {
           async (url, init) =>
             callHistoryWorker(new URL(url).pathname, JSON.parse(init.body), harness),
         );
-      const capability = createHistoryPackage(history);
+      const capability = createHistoryPackage(history, {});
       const context = { signal: new AbortController().signal };
-      const search = (input) => capability.api.search([input], context);
+      const list = (input) => capability.api.list([input], context);
       const ids = (page) => page.sessions.map((session) => session.sessionId);
       try {
         for (const [sessionId, createdAt, updatedAt, sourceAttribute, parentSessionId] of [
@@ -337,46 +337,19 @@ describe("history search time ranges", () => {
             ]);
           }
         }
-        for (const query of [undefined, "needle"]) {
-          const filters = { query, attributes: { source: "test" }, limit: 1 };
-          for (const [field, since, until, expected] of [
-            ["createdAt", 20, 40, ["middle", "start"]],
-            ["updatedAt", 40, 60, ["start", "early"]],
-          ]) {
-            const input = { ...filters, timeRange: { field, since, until } };
-            const first = await search(input);
-            expect(ids(first)).toEqual(expected.slice(0, 1));
-            expect(first.nextCursor).toBeDefined();
-            const second = await search({ ...input, cursor: first.nextCursor });
-            expect(ids(second)).toEqual(expected.slice(1));
-            expect(second.nextCursor).toBeUndefined();
-          }
-          for (const [timeRange, expected] of [
-            [{ field: "createdAt", since: 40 }, ["late", "upper"]],
-            [{ field: "createdAt", until: 20 }, ["early"]],
-            [{ field: "updatedAt", since: 90 }, ["late", "middle"]],
-            [{ field: "updatedAt", until: 40 }, []],
-            [{ field: "createdAt", since: 0, until: 1 }, []],
-          ]) {
-            expect(ids(await search({ ...filters, timeRange, limit: 10 }))).toEqual(expected);
-          }
-          expect(ids(await search({ ...filters, limit: 10 }))).toEqual([
-            "late",
-            "middle",
-            "upper",
-            "start",
-            "early",
-          ]);
-          expect(
-            ids(
-              await search({
-                ...filters,
-                parent: { sessionId: "start" },
-                timeRange: { field: "createdAt", since: 20, until: 40 },
-              }),
-            ),
-          ).toEqual(["child"]);
-        }
+        const filters = { attributes: { source: "test" }, since: 40, until: 50, limit: 2 };
+        const first = await list(filters);
+        expect(ids(first)).toEqual(["middle", "upper"]);
+        expect(first.nextCursor).toBeDefined();
+        const second = await list({ ...filters, cursor: first.nextCursor });
+        expect(ids(second)).toEqual(["start", "early"]);
+        expect(second.nextCursor).toBeUndefined();
+        expect(ids(await list({ attributes: filters.attributes, since: 90 }))).toEqual([
+          "late",
+          "middle",
+        ]);
+        expect(ids(await list({ until: 20, limit: 256 }))).toEqual(["early"]);
+        expect(ids(await list({ ...filters, parent: { sessionId: "start" } }))).toEqual(["child"]);
       } finally {
         now?.mockRestore();
         store?.close();
@@ -386,32 +359,24 @@ describe("history search time ranges", () => {
   );
 
   it("rejects malformed ranges before querying local or remote history", async () => {
-    const history = { search: vi.fn() };
-    const capability = createHistoryPackage(history);
+    const history = { list: vi.fn() };
+    const capability = createHistoryPackage(history, {});
     const context = { signal: new AbortController().signal };
     const harness = createD1Harness();
-    for (const timeRange of [
-      { since: 0 },
-      { field: "timestamp", since: 0 },
-      { field: "createdAt" },
-      { field: "createdAt", since: 2, until: 2 },
-      { field: "createdAt", since: "0" },
-    ]) {
-      await expect(capability.api.search([{ timeRange }], context)).rejects.toThrow();
-      const response = await callHistoryWorker("/v1/search", { timeRange }, harness);
+    for (const input of [{ since: 2, until: 2 }, { since: "0" }, { until: null }, { limit: 257 }]) {
+      await expect(capability.api.list([input], context)).rejects.toThrow();
+      const response = await callHistoryWorker("/v1/list", input, harness);
       expect(response.status).toBe(400);
       await expect(response.json()).resolves.toMatchObject({ error: { code: "invalid_request" } });
     }
-    await expect(
-      capability.api.search([{ timeRange: { field: "createdAt", since: Infinity } }], context),
-    ).rejects.toThrow();
-    expect(history.search).not.toHaveBeenCalled();
+    await expect(capability.api.list([{ since: Infinity }], context)).rejects.toThrow();
+    expect(history.list).not.toHaveBeenCalled();
     expect(harness.prepared).toEqual([]);
   });
 });
 
 describe("session history", () => {
-  it("stores, searches, and reads active transcripts", async () => {
+  it("stores, lists, and reads active transcripts", async () => {
     const store = new LocalHistoryStore(":memory:");
     const assistantId = "a".repeat(2_049);
     try {
@@ -442,8 +407,7 @@ describe("session history", () => {
       store.append("session-2", [createTextEntry("user-2", "user", "unrelated", 210)]);
 
       await expect(
-        store.search({
-          query: "sqlite",
+        store.list({
           attributes: { repository: "github.com/example/repo" },
           limit: 10,
         }),
@@ -457,7 +421,7 @@ describe("session history", () => {
         ],
       });
       await expect(
-        store.search({
+        store.list({
           attributes: { repository: { contains: "example/repo" } },
           limit: 10,
         }),
@@ -529,7 +493,7 @@ describe("session history", () => {
     }
   });
 
-  it("uses the configured remote for Code Mode history reads and searches", async () => {
+  it("uses the configured remote for Code Mode history reads and lists", async () => {
     const store = new LocalHistoryStore(":memory:");
     const history = new HistoryManager(store);
     const remoteRead = vi.spyOn(RemoteHistoryClient.prototype, "read").mockResolvedValue({
@@ -544,12 +508,12 @@ describe("session history", () => {
       },
       entries: [],
     });
-    const remoteSearch = vi
-      .spyOn(RemoteHistoryClient.prototype, "search")
+    const remoteList = vi
+      .spyOn(RemoteHistoryClient.prototype, "list")
       .mockResolvedValue({ sessions: [] });
     try {
       const query = history.query({ endpoint: "https://history.example.com", apiKey: "secret" });
-      const capability = createHistoryPackage(query);
+      const capability = createHistoryPackage(query, {});
       const context = { signal: new AbortController().signal };
       await expect(
         capability.api.read(["parent", { source: "local" }], context),
@@ -560,12 +524,12 @@ describe("session history", () => {
       expect(remoteRead).not.toHaveBeenCalled();
       await capability.api.read(["parent", { limit: 25 }], context);
       expect(remoteRead).toHaveBeenCalledWith({ sessionId: "parent", limit: 25 }, context.signal);
-      await capability.api.search([], context);
-      expect(remoteSearch).toHaveBeenCalledWith({ limit: 10 }, context.signal);
+      await capability.api.list([], context);
+      expect(remoteList).toHaveBeenCalledWith({ limit: 50 }, context.signal);
     } finally {
       history.close();
       remoteRead.mockRestore();
-      remoteSearch.mockRestore();
+      remoteList.mockRestore();
     }
   });
 
@@ -614,6 +578,36 @@ describe("session history", () => {
     },
   );
 
+  it("paces reads across clients for one endpoint and removes cancelled requests", async () => {
+    vi.useFakeTimers();
+    try {
+      const gate = Promise.withResolvers();
+      const fetchMock = vi.fn(async () => {
+        await gate.promise;
+        return Response.json({ sessions: [] });
+      });
+      const target = { endpoint: "https://shared.example.com", apiKey: "secret" };
+      const first = new RemoteHistoryClient(target, fetchMock);
+      const second = new RemoteHistoryClient(target, fetchMock);
+      const pending = [first.list({ limit: 1 })];
+      const controller = new AbortController();
+      const cancelled = second.list({ limit: 1 }, controller.signal);
+      controller.abort();
+      await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+      for (let index = 0; index < 4; index++) pending.push(second.list({ limit: 1 }));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      gate.resolve();
+      await vi.runAllTimersAsync();
+      await Promise.all(pending);
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([false, true])("bounds retries of a Worker overload (cancel: %s)", async (cancel) => {
     const harness = createD1Harness({
       throwOnQuery: "FROM sessions",
@@ -633,7 +627,7 @@ describe("session history", () => {
       return cancel ? delay.getMockImplementation()(ms, value, options) : Promise.resolve();
     });
     if (!cancel) delay.mockResolvedValueOnce();
-    const result = client.search({ limit: 1 }, controller.signal);
+    const result = client.list({ limit: 1 }, controller.signal);
     const rejected = expect(result).rejects.toMatchObject(
       cancel ? { name: "AbortError" } : { status: 503, code: "overloaded" },
     );
@@ -1156,8 +1150,9 @@ describe("session history", () => {
         '  if (config.d1_databases?.[0]?.migrations_dir !== "migrations") process.exit(32);',
         '  if (JSON.stringify(config.rules) !== JSON.stringify([{ type: "Text", globs: ["**/viewer.css", "**/viewer.js"], fallthrough: false }])) process.exit(36);',
         '  for (const name of ["viewer.css", "viewer.js"]) {',
-        '    if (!readFileSync(join(process.cwd(), "worker", name), "utf8").trim()) process.exit(37);',
+        '    if (!readFileSync(join(process.cwd(), "history", "worker", name), "utf8").trim()) process.exit(37);',
         "  }",
+        '  if (!existsSync(join(process.cwd(), "core", "history", "retrieval.js"))) process.exit(45);',
         '  const migration = join(process.cwd(), "migrations", "0001_initial.sql");',
         "  if (!existsSync(migration)) process.exit(33);",
         '  if (!existsSync(join(process.cwd(), "migrations", "0002_parent_session.sql"))) process.exit(38);',
@@ -1745,7 +1740,12 @@ describe("session history", () => {
         client.read({ sessionId: "session-1", afterEntryId: "missing", limit: 1 }),
       ).rejects.toMatchObject({ code: "anchor_not_found" });
 
-      await expect(client.search({ query: "ProjectAlpha", limit: 10 })).resolves.toMatchObject({
+      const matches = await callHistoryWorker(
+        "/v1/search",
+        { query: "ProjectAlpha", limit: 10 },
+        harness,
+      );
+      await expect(matches.json()).resolves.toMatchObject({
         sessions: [{ sessionId: "session-1" }],
       });
       expect(formatDigestEntry(valid[5])).toBe("[system]\nProjectAlpha instruction");
@@ -1839,7 +1839,11 @@ describe("session history", () => {
   });
 
   it("enforces remote search and entry byte limits", async () => {
-    const excessiveSearch = await callHistoryWorker("/v1/search", { limit: 76 }, createD1Harness());
+    const excessiveSearch = await callHistoryWorker(
+      "/v1/search",
+      { query: "session", limit: 76 },
+      createD1Harness(),
+    );
     expect(excessiveSearch.status).toBe(400);
     await expect(excessiveSearch.json()).resolves.toEqual({
       error: { code: "invalid_request", message: "limit must be an integer from 1 to 75" },
@@ -1926,7 +1930,7 @@ describe("session history", () => {
 
     const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
     const internal = await callHistoryWorker(
-      "/v1/search",
+      "/v1/list",
       {},
       createD1Harness({
         throwOnQuery: "FROM sessions s",
@@ -1940,7 +1944,7 @@ describe("session history", () => {
     expect(errorLog).toHaveBeenCalledOnce();
     expect(JSON.parse(errorLog.mock.calls[0][0])).toMatchObject({
       event: "history_request_failed",
-      pathname: "/v1/search",
+      pathname: "/v1/list",
       error: { name: "Error", message: "sensitive D1 detail" },
     });
     errorLog.mockRestore();
@@ -1996,7 +2000,7 @@ describe("session history", () => {
       });
 
       const attributeResponse = await callHistoryWorker(
-        "/v1/search",
+        "/v1/list",
         { attributes: { repository: { contains: "example/beta" } }, limit: 10 },
         harness,
       );
@@ -2426,7 +2430,7 @@ describe("session history", () => {
       { endpoint: "https://history.example.com", apiKey: "remote-key" },
       fetchImpl,
     );
-    await expect(client.search({ limit: 10 })).resolves.toMatchObject({
+    await expect(client.list({ limit: 10 })).resolves.toMatchObject({
       sessions: [
         {
           sessionId: "remote-session",
@@ -2459,7 +2463,59 @@ describe("history parent links", () => {
     entries: [createTextEntry(`${sessionId}-entry`, "user", text, timestamp)],
   });
 
-  it("scopes local search by parent and pages direct children", async () => {
+  it.each(["local", "remote"])(
+    "retrieves %s sessions, entries and the full recorded family by ID",
+    async (source) => {
+      const manager = source === "local" ? HistoryManager.open(":memory:") : undefined;
+      const harness = source === "remote" ? createSqliteD1Harness() : undefined;
+      if (harness) initializeHistoryD1(harness);
+      const history =
+        manager?.query() ??
+        new RemoteHistoryClient({ endpoint: remoteOrigin, apiKey: "secret" }, async (url, init) =>
+          callHistoryWorker(new URL(url).pathname, JSON.parse(init.body), harness),
+        );
+      try {
+        for (const creation of [
+          createOperation("root", "missing"),
+          createOperation("worker", "root", 2),
+          createOperation("sibling", "root", 3),
+          createOperation("leaf", "worker", 4),
+        ]) {
+          const append = appendOperation(creation.sessionId, "message", 5);
+          if (manager) manager.openSession(creation.session).append(append.entries);
+          else await history.applyOperations([creation, append]);
+        }
+        await expect(history.get("worker", "worker-entry")).resolves.toEqual(
+          createTextEntry("worker-entry", "user", "message", 5),
+        );
+        await expect(history.get("leaf", "worker-entry")).rejects.toThrow();
+        const selected = await history.sessions(["leaf", "missing", "worker"]);
+        expect(selected.map((session) => session.sessionId).sort()).toEqual(["leaf", "worker"]);
+        expect(selected.find((session) => session.sessionId === "worker")).toMatchObject({
+          childCount: 1,
+          lastEntryId: "worker-entry",
+        });
+        await expect(history.tree("worker")).resolves.toEqual({
+          sessionId: "root",
+          isTarget: false,
+          children: [
+            {
+              sessionId: "worker",
+              isTarget: true,
+              children: [{ sessionId: "leaf", isTarget: false, children: [] }],
+            },
+            { sessionId: "sibling", isTarget: false, children: [] },
+          ],
+        });
+        await expect(history.tree("missing")).rejects.toThrow();
+      } finally {
+        manager?.close();
+        harness?.sqlite.close();
+      }
+    },
+  );
+
+  it("scopes local lists by parent and pages direct children", async () => {
     const store = new LocalHistoryStore(":memory:");
     try {
       store.createSession({ sessionId: "root", attributes: {}, createdAt: 1 });
@@ -2485,29 +2541,25 @@ describe("history parent links", () => {
         store.append(sessionId, [createTextEntry(`${sessionId}-e`, "user", "needle", 10)]);
       }
 
-      await expect(store.search({ limit: 10 }).then(ids)).resolves.toEqual(["root"]);
-      await expect(store.search({ limit: 10, parent: "none" }).then(ids)).resolves.toEqual([
+      await expect(store.list({ limit: 10 }).then(ids)).resolves.toEqual(["root"]);
+      await expect(store.list({ limit: 10, parent: "none" }).then(ids)).resolves.toEqual(["root"]);
+      expect(ids(await store.list({ limit: 10, parent: "any" })).sort()).toEqual([
+        "child-1",
+        "child-2",
+        "grandchild",
         "root",
       ]);
-      await expect(store.search({ query: "needle", limit: 10 }).then(ids)).resolves.toEqual([
-        "root",
-      ]);
-      expect(ids(await store.search({ query: "needle", limit: 10, parent: "any" })).sort()).toEqual(
-        ["child-1", "child-2", "grandchild", "root"],
-      );
       expect(
-        ids(
-          await store.search({ limit: 10, parent: "any", attributes: { kind: "worker" } }),
-        ).sort(),
+        ids(await store.list({ limit: 10, parent: "any", attributes: { kind: "worker" } })).sort(),
       ).toEqual(["child-1", "child-2"]);
 
       const parent = { sessionId: "root" };
-      const firstPage = await store.search({ limit: 1, parent });
-      const secondPage = await store.search({ limit: 1, parent, cursor: firstPage.nextCursor });
+      const firstPage = await store.list({ limit: 1, parent });
+      const secondPage = await store.list({ limit: 1, parent, cursor: firstPage.nextCursor });
       expect([...ids(firstPage), ...ids(secondPage)].sort()).toEqual(["child-1", "child-2"]);
       expect(secondPage.nextCursor).toBeUndefined();
       await expect(
-        store.search({ query: "needle", limit: 10, parent: { sessionId: "child-1" } }).then(ids),
+        store.list({ limit: 10, parent: { sessionId: "child-1" } }).then(ids),
       ).resolves.toEqual(["grandchild"]);
 
       const root = await store.read({ sessionId: "root", limit: 1 });
@@ -2515,7 +2567,7 @@ describe("history parent links", () => {
       expect(root.session).not.toHaveProperty("parentSessionId");
       const child = await store.read({ sessionId: "child-1", limit: 1 });
       expect(child.session).toMatchObject({ parentSessionId: "root", childCount: 1 });
-      const [listed] = (await store.search({ limit: 1 })).sessions;
+      const [listed] = (await store.list({ limit: 1 })).sessions;
       expect(listed.childCount).toBe(2);
     } finally {
       store.close();
@@ -2577,7 +2629,7 @@ describe("history parent links", () => {
         createdAt: 3,
         parentSessionId: "existing",
       });
-      const page = await reopened.search({ limit: 10 });
+      const page = await reopened.list({ limit: 10 });
       expect(page.sessions).toMatchObject([{ sessionId: "existing", childCount: 1 }]);
     } finally {
       store.close();
@@ -2601,7 +2653,11 @@ describe("history parent links", () => {
       expect(applied.status).toBe(200);
 
       const search = async (body) => {
-        const response = await callHistoryWorker("/v1/search", { limit: 10, ...body }, harness);
+        const response = await callHistoryWorker(
+          body.query ? "/v1/search" : "/v1/list",
+          { limit: 10, ...body },
+          harness,
+        );
         expect(response.status).toBe(200);
         return await response.json();
       };
@@ -2630,7 +2686,7 @@ describe("history parent links", () => {
       expect(root.session).not.toHaveProperty("parentSessionId");
       const child = await client.read({ sessionId: "child-1", limit: 1 });
       expect(child.session).toMatchObject({ parentSessionId: "root", childCount: 0 });
-      const children = await client.search({ limit: 10, parent });
+      const children = await client.list({ limit: 10, parent });
       expect(children.sessions).toMatchObject([
         { parentSessionId: "root", childCount: 0 },
         { parentSessionId: "root", childCount: 0 },
@@ -2674,7 +2730,7 @@ describe("history parent links", () => {
       ).toBe("root");
 
       for (const parent of ["all", null, 1, [], {}, { sessionId: "" }, { sessionId: "a", x: 1 }]) {
-        const response = await callHistoryWorker("/v1/search", { parent }, harness);
+        const response = await callHistoryWorker("/v1/list", { parent }, harness);
         expect(response.status).toBe(400);
       }
     } finally {
@@ -2744,6 +2800,12 @@ describe("history parent links", () => {
       const wide = await tree("wide");
       expect(wide.descendants).toHaveLength(200);
       expect(wide.truncated).toBe(true);
+      const family = await callHistoryWorker("/v1/tree", { sessionId: "wide-200" }, harness);
+      const { children } = await family.json();
+      expect(children).toHaveLength(201);
+      expect(children.filter((node) => node.isTarget).map((node) => node.sessionId)).toEqual([
+        "wide-200",
+      ]);
 
       const sessionPage = await (await callHistoryViewer("/sessions/wide", harness)).text();
       expect(sessionPage).toContain('href="/?parent=wide"');

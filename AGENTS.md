@@ -155,7 +155,7 @@ The main agent and each native worker have an `AgentScheduler`. It serializes in
 **Subagents.** `AgentSupervisor` holds one flat pool of agents per session. Parent IDs and depth decide policy, such as who may manage whom, and never select a different execution path.
 
 - Workers are general-purpose, without named types or definitions. Only the launch-model allowlist is configurable.
-- Agents manage descendants through `@tau/agents` and wait with `wait_for_agents`. Bind the caller's identity in Tau. In `@tau/transcript`, omitting `agentId` reads the caller's own conversation even without delegation. Check every supplied ID against the caller's descendants.
+- Bind the caller's identity in Tau. Restrict management through `@tau/agents` and `wait_for_agents` to the caller's descendants. `@tau/transcript` can read any agent in the same session, even without delegation. Omitting `agentId` reads the caller's own conversation.
 - Native children inherit their immediate parent's saved instructions, policy, model and settings. Resolve directory-dependent context afresh only for a different directory. Each child gets its own identity and capabilities.
 - For external workers, the supervisor delivers queued input and the runtime handles steering during a turn. Runtime adapters implement `src/core/subagents/runtime.ts` and answer transcript requests from their own conversation. Record only input the worker consumed and results it produced, because history must show only what the worker did.
 - Only input from an ancestor wakes an idle worker. Its jobs, notifications, and finishing children do not.

@@ -4,26 +4,33 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { batchHistoryEntriesForRemote } from "./replication.js";
+import {
+  buildTree,
+  descriptorFromRow,
+  MAX_SESSION_BATCH,
+  MAX_SESSION_PAGE,
+  sessionFilter,
+  sessionMetadata,
+  sessionPage,
+  treeQuery,
+} from "./retrieval.js";
 import type {
   HistoryEntry,
+  HistoryListInput,
+  HistoryListResult,
   HistoryReadInput,
   HistoryReadResult,
   HistoryRemoteTarget,
   HistoryReplicationOperation,
-  HistorySearchInput,
-  HistorySearchParent,
-  HistorySearchResult,
   HistorySessionDescriptor,
   HistorySessionRecord,
+  HistoryTree,
 } from "./types.js";
 
 const PRIVATE_DIRECTORY_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const HISTORY_READ_PAGE_MAX_BYTES = 12 * 1024 * 1024;
-const MAX_SEARCH_SNIPPETS = 3;
-const SESSION_METADATA_COLUMNS = `(SELECT COUNT(*) FROM history_sessions c WHERE c.parent_session_id = s.session_id) AS child_count,
-   (SELECT e.entry_id FROM history_entries e WHERE e.session_id = s.session_id
-    ORDER BY e.position DESC LIMIT 1) AS last_entry_id`;
+const SESSION_METADATA_COLUMNS = sessionMetadata("history_");
 
 type SqlValue = string | number | null;
 type SqlRow = Record<string, SqlValue>;
@@ -162,25 +169,20 @@ export class LocalHistoryStore {
         )
         .get(sessionId) as SqlRow;
       let position = Number(lastPosition.position);
+      // Existing databases require a non-null search_text even without a local index.
       const insertEntry = this.database.prepare(
-        "INSERT INTO history_entries (session_id, position, entry_id, type, timestamp, payload_json, search_text) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      );
-      const insertSearch = this.database.prepare(
-        "INSERT INTO history_entries_fts (rowid, session_id, text) VALUES (?, ?, ?)",
+        "INSERT INTO history_entries (session_id, position, entry_id, type, timestamp, payload_json, search_text) VALUES (?, ?, ?, ?, ?, ?, '')",
       );
       for (const entry of inserted) {
         position += 1;
-        const searchText = historyEntrySearchText(entry);
-        const result = insertEntry.run(
+        insertEntry.run(
           sessionId,
           position,
           entry.id,
           entry.type,
           entry.timestamp,
           JSON.stringify(entry),
-          searchText,
         );
-        insertSearch.run(Number(result.lastInsertRowid), sessionId, searchText);
       }
       const updatedAt = Math.max(
         ...inserted.map((entry) => entry.timestamp),
@@ -203,77 +205,47 @@ export class LocalHistoryStore {
     });
   }
 
-  async search(input: HistorySearchInput): Promise<HistorySearchResult> {
+  async list(input: HistoryListInput): Promise<HistoryListResult> {
+    if (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > MAX_SESSION_PAGE)
+      throw new Error("invalid history list limit");
     const offset = decodeOffsetCursor(input.cursor);
-    const order =
-      input.order === "sessionId" ? "s.session_id ASC" : "s.updated_at DESC, s.session_id ASC";
-    const values: SqlValue[] = [];
-    const parentFilter = searchParentFilter(input.parent);
-    values.push(...parentFilter.values);
-    const attributeClauses = Object.entries(input.attributes ?? {}).map(([key, filter]) => {
-      if (typeof filter === "string") {
-        values.push(key, filter);
-        return "EXISTS (SELECT 1 FROM history_attributes a WHERE a.session_id = s.session_id AND a.key = ? AND a.value = ?)";
-      }
-      values.push(key, filter.contains);
-      return "EXISTS (SELECT 1 FROM history_attributes a WHERE a.session_id = s.session_id AND a.key = ? AND INSTR(a.value, ?) > 0)";
-    });
-    const clauses = [...parentFilter.clauses, ...attributeClauses];
-    if (input.timeRange) {
-      const column = input.timeRange.field === "createdAt" ? "s.created_at" : "s.updated_at";
-      if (input.timeRange.since !== undefined) {
-        clauses.push(`${column} >= ?`);
-        values.push(input.timeRange.since);
-      }
-      if (input.timeRange.until !== undefined) {
-        clauses.push(`${column} < ?`);
-        values.push(input.timeRange.until);
-      }
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const query = input.query?.trim();
-    let sql: string;
-    if (query) {
-      const matchQuery = buildFtsQuery(query);
-      values.unshift(matchQuery);
-      sql = `
-        WITH matches AS (
-          SELECT e.session_id,
-                 GROUP_CONCAT(SUBSTR(e.search_text, 1, 360), '\n') AS snippets
-          FROM history_entries_fts
-          JOIN history_entries e ON e.rowid = history_entries_fts.rowid
-          WHERE history_entries_fts MATCH ?
-          GROUP BY e.session_id
-        )
-        SELECT s.*, m.snippets, ${SESSION_METADATA_COLUMNS}
-        FROM history_sessions s
-        JOIN matches m ON m.session_id = s.session_id
-        ${where}
-        ORDER BY ${order}
-        LIMIT ? OFFSET ?`;
-    } else {
-      sql = `
-        SELECT s.*, NULL AS snippets, ${SESSION_METADATA_COLUMNS}
-        FROM history_sessions s
-        ${where}
-        ORDER BY ${order}
-        LIMIT ? OFFSET ?`;
-    }
-    values.push(input.limit + 1, offset);
-    const rows = this.database.prepare(sql).all(...values) as SqlRow[];
-    const hasMore = rows.length > input.limit;
-    const selected = rows.slice(0, input.limit);
-    return {
-      sessions: selected.map(descriptorFromRow),
-      ...(hasMore ? { nextCursor: encodeOffsetCursor(offset + input.limit) } : {}),
-    };
+    const { where, order, values } = sessionFilter("history_", input);
+    const rows = this.database
+      .prepare(`SELECT s.*, ${SESSION_METADATA_COLUMNS}
+        FROM history_sessions s ${where} ORDER BY ${order} LIMIT ? OFFSET ?`)
+      .iterate(...values, input.limit + 1, offset);
+    return sessionPage(rows, input.limit, descriptorFromRow, (count) =>
+      encodeOffsetCursor(offset + count),
+    );
+  }
+
+  async sessions(sessionIds: string[]): Promise<HistorySessionDescriptor[]> {
+    if (sessionIds.length > MAX_SESSION_BATCH) throw new Error("too many history session IDs");
+    if (!sessionIds.length) return [];
+    return this.database
+      .prepare(`SELECT s.*, ${SESSION_METADATA_COLUMNS} FROM history_sessions s
+      WHERE s.session_id IN (${sessionIds.map(() => "?").join(", ")})`)
+      .all(...sessionIds)
+      .map(descriptorFromRow);
+  }
+
+  async get(sessionId: string, entryId: string): Promise<HistoryEntry> {
+    const row = this.database
+      .prepare("SELECT payload_json FROM history_entries WHERE session_id = ? AND entry_id = ?")
+      .get(sessionId, entryId);
+    if (!row) throw new Error(`history entry '${entryId}' was not found in session '${sessionId}'`);
+    return JSON.parse(String(row.payload_json)) as HistoryEntry;
+  }
+
+  async tree(sessionId: string): Promise<HistoryTree> {
+    return buildTree(this.database.prepare(treeQuery("history_")).all(sessionId), sessionId);
   }
 
   async read(input: HistoryReadInput): Promise<HistoryReadResult> {
     return this.transaction(() => {
       const sessionRow = this.database
         .prepare(
-          `SELECT s.*, NULL AS snippets, ${SESSION_METADATA_COLUMNS} FROM history_sessions s WHERE s.session_id = ?`,
+          `SELECT s.*, ${SESSION_METADATA_COLUMNS} FROM history_sessions s WHERE s.session_id = ?`,
         )
         .get(input.sessionId) as SqlRow | undefined;
       if (!sessionRow) {
@@ -452,7 +424,6 @@ export class LocalHistoryStore {
       );
       CREATE INDEX IF NOT EXISTS history_entries_order
         ON history_entries(session_id, position);
-      CREATE VIRTUAL TABLE IF NOT EXISTS history_entries_fts USING fts5(session_id UNINDEXED, text);
       CREATE TABLE IF NOT EXISTS history_replication_targets (
         session_id TEXT NOT NULL REFERENCES history_sessions(session_id) ON DELETE CASCADE,
         endpoint TEXT NOT NULL,
@@ -555,60 +526,6 @@ function stableJson(value: Record<string, string>): string {
   );
 }
 
-function searchParentFilter(parent: HistorySearchParent = "none"): {
-  clauses: string[];
-  values: SqlValue[];
-} {
-  if (parent === "any") return { clauses: [], values: [] };
-  if (parent === "none") return { clauses: ["s.parent_session_id IS NULL"], values: [] };
-  return { clauses: ["s.parent_session_id = ?"], values: [parent.sessionId] };
-}
-
-function descriptorFromRow(row: SqlRow): HistorySessionDescriptor {
-  const title = typeof row.digest_title === "string" ? row.digest_title : undefined;
-  const summary = typeof row.digest_summary === "string" ? row.digest_summary : undefined;
-  const updatedThroughEntryId =
-    typeof row.digest_through_entry_id === "string" ? row.digest_through_entry_id : undefined;
-  const rawSnippets = typeof row.snippets === "string" ? row.snippets.split("\n") : [];
-  return {
-    sessionId: String(row.session_id),
-    attributes: JSON.parse(String(row.attributes_json)) as Record<string, string>,
-    createdAt: Number(row.created_at),
-    updatedAt: Number(row.updated_at),
-    ...(typeof row.parent_session_id === "string"
-      ? { parentSessionId: row.parent_session_id }
-      : {}),
-    childCount: Number(row.child_count),
-    lastEntryId: row.last_entry_id === null ? null : String(row.last_entry_id),
-    ...(title && summary && updatedThroughEntryId
-      ? { digest: { title, summary, updatedThroughEntryId } }
-      : {}),
-    snippets: rawSnippets.filter(Boolean).slice(0, MAX_SEARCH_SNIPPETS),
-  };
-}
-
-function historyEntrySearchText(entry: HistoryEntry): string {
-  if (entry.type === "tool") {
-    return [entry.name, stringifySearchValue(entry.arguments), stringifySearchValue(entry.result)]
-      .filter(Boolean)
-      .join("\n");
-  }
-  return stringifySearchValue(entry.content);
-}
-
-function stringifySearchValue(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(stringifySearchValue).filter(Boolean).join("\n");
-  if (typeof value !== "object" || value === null) return "";
-  return Object.values(value).map(stringifySearchValue).filter(Boolean).join("\n");
-}
-
-function buildFtsQuery(query: string): string {
-  const terms = query.match(/[\p{L}\p{N}_-]+/gu) ?? [];
-  if (terms.length === 0) return `"${query.replaceAll('"', '""')}"`;
-  return terms.map((term) => `"${term.replaceAll('"', '""')}"`).join(" AND ");
-}
-
 function selectHistoryReadPage(candidates: SqlRow[], limit: number): number {
   let count = 0;
   let bytes = 0;
@@ -635,7 +552,7 @@ function decodeOffsetCursor(cursor: string | undefined): number {
       return Number(parsed.offset);
     }
   } catch {}
-  throw new Error("invalid history search cursor");
+  throw new Error("invalid history list cursor");
 }
 
 function hashEntryId(entryId: string): string {

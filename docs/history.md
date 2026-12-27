@@ -18,7 +18,11 @@ The agent has the read-only `@tau/history` API in [`code`](code-mode.md). It can
 Search history for the session where we chose the retry policy, and summarize the decision.
 ```
 
-Search covers main sessions by default. It can filter on creation attributes such as `repository`, `source`, `machine`, and `cwd`, and it can include child sessions with the `parent` option.
+`list` selects sessions by attributes and time without calling a model. It includes a session if its lifetime overlaps the window, even if it had no activity in that window. It returns main sessions by default. Use `parent: "any"` to include workers or `tree` to see one agent family.
+
+`find` ranks selected sessions by meaning. Summary mode needs a recorded summary and includes any later entries. Sessions without summaries or with too much unsummarized text come back unevaluated. Use transcript mode for those, for local history or when a summary might omit the detail you need.
+
+`search` locates evidence in one session and `chapters` indexes it by topic. Like `find`, both send formatted conversation content, including tool arguments and results, to models through OpenRouter. `read` and `get` retrieve recorded entries without model calls.
 
 ## Export a transcript
 
@@ -58,7 +62,7 @@ Tau uses `TAU_HISTORY_API_KEY`, then the variable named by `apiKeyEnv`, then an 
 
 The service stores transcripts and sends their content to Workers AI for summaries, so decide which projects and people should share it. Sessions recorded before you added the configuration may not appear.
 
-To browse, open the service's address and sign in with username `tau` and the viewer password. The password gives read access to everything in the collection. Remote search and read results include a `webUrl` for each session, which still needs the password. Service errors appear in the Worker logs.
+To browse, open the service's address and sign in with username `tau` and the viewer password. The password gives read access to everything in the collection. Remote `list` and `read` results include a `webUrl` for each session, which still needs the password. Service errors appear in the Worker logs.
 
 ## How replication behaves
 
@@ -75,7 +79,7 @@ tau history retry --session <session-id>
 
 ## Upgrading
 
-The service and every host must run the same Tau release. Upgrade the service first by running `tau history setup` from the new release with the existing API key and viewer password, then upgrade and restart each host. A host on another release fails remote searches and reads with an invalid response, and an older service loses parent links of child sessions.
+The service and every host must run the same Tau release. Upgrade the service first by running `tau history setup` from the new release with the existing API key and viewer password, then upgrade and restart each host. A version mismatch can cause remote calls to fail or omit information such as parent links.
 
 ## Removing the service
 

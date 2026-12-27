@@ -1490,11 +1490,6 @@ describe("LocalSessionHost", () => {
           },
         ],
       });
-      await expect(
-        historyStore.search({ query: "ProjectAlpha", limit: 10 }),
-      ).resolves.toMatchObject({
-        sessions: [{ sessionId: session.sessionId }],
-      });
 
       await originalHost.shutdown();
       const environment = createTestExecutionEnvironment();
@@ -4692,11 +4687,11 @@ describe("LocalSessionHost", () => {
           .map((entry) => entry.content),
       ).toEqual(["first answer", "steered answer", "follow-up answer"]);
       expect(
-        (await history.query().search({ limit: 10 })).sessions.map((item) => item.sessionId),
+        (await history.query().list({ limit: 10 })).sessions.map((item) => item.sessionId),
       ).toEqual([parent.sessionId]);
       expect(
         (
-          await history.query().search({ parent: { sessionId: parent.sessionId }, limit: 10 })
+          await history.query().list({ parent: { sessionId: parent.sessionId }, limit: 10 })
         ).sessions.map((item) => item.sessionId),
       ).toEqual([child.id]);
     } finally {

@@ -6,14 +6,24 @@ import type {
   ResponsesInput,
   ResponsesOutput,
 } from "@cloudflare/workers-types";
+import {
+  buildTree,
+  descriptorFromRow,
+  MAX_SESSION_BATCH,
+  MAX_SESSION_PAGE,
+  sessionFilter,
+  sessionMetadata,
+  sessionPage,
+  treeQuery,
+} from "../../core/history/retrieval.js";
 import type {
   HistoryEntry,
+  HistoryListParent,
+  HistoryListResult,
   HistoryReadResult,
   HistoryReplicationOperation,
-  HistorySearchParent,
-  HistorySearchResult,
   HistorySessionDescriptor,
-  HistoryTimeRange,
+  HistoryTree,
   HistoryUserContent,
 } from "../../core/history/types.js";
 import VIEWER_CSS from "./viewer.css";
@@ -48,7 +58,7 @@ type DigestEntryRow = {
 };
 
 type RemoteHistorySessionDescriptor = HistorySessionDescriptor & { webUrl: string };
-type RemoteHistorySearchResult = Omit<HistorySearchResult, "sessions"> & {
+type RemoteHistorySearchResult = Omit<HistoryListResult, "sessions"> & {
   sessions: RemoteHistorySessionDescriptor[];
 };
 type RemoteHistoryReadResult = Omit<HistoryReadResult, "session"> & {
@@ -90,9 +100,7 @@ const MAX_READ_LIMIT = 100;
 const MAX_READ_PAGE_PAYLOAD_BYTES = 12 * 1024 * 1024;
 const MAX_TREE_DEPTH = 8;
 const MAX_TREE_DESCENDANTS = 200;
-const SESSION_METADATA_COLUMNS = `(SELECT COUNT(*) FROM sessions c WHERE c.parent_session_id = s.session_id) AS child_count,
-   (SELECT e.entry_id FROM entries e WHERE e.session_id = s.session_id
-    ORDER BY e.position DESC LIMIT 1) AS last_entry_id`;
+const SESSION_METADATA_COLUMNS = sessionMetadata("");
 const VIEWER_USERNAME = "tau";
 const VIEWER_SEARCH_PAGE_SIZE = 20;
 const VIEWER_READ_PAGE_PAYLOAD_BYTES = 512 * 1024;
@@ -160,8 +168,25 @@ export default {
           return json({ applied });
         }
 
-        if (url.pathname === "/v1/search") {
-          return json(await search(env.DB, await readJson(request), origin));
+        if (url.pathname === "/v1/list" || url.pathname === "/v1/search") {
+          const input = asRecord(await readJson(request), "search input");
+          const query = optionalString(input.query, "query", 1_000)?.trim();
+          if (url.pathname === "/v1/list" && input.query !== undefined)
+            throw invalidRequest("list does not accept a query");
+          if (url.pathname === "/v1/search" && !query) throw invalidRequest("query is required");
+          return json(await search(env.DB, input, origin, query));
+        }
+
+        if (url.pathname === "/v1/sessions") {
+          return json(await sessions(env.DB, await readJson(request), origin));
+        }
+
+        if (url.pathname === "/v1/get") {
+          return json(await getEntry(env.DB, await readJson(request)));
+        }
+
+        if (url.pathname === "/v1/tree") {
+          return json(await tree(env.DB, await readJson(request)));
         }
 
         if (url.pathname === "/v1/read") {
@@ -596,68 +621,40 @@ async function operationExists(database: D1Database, operationId: string): Promi
 
 async function search(
   database: D1Database,
-  raw: unknown,
+  input: Record<string, unknown>,
   origin: string,
+  query?: string,
 ): Promise<RemoteHistorySearchResult> {
-  const input = asRecord(raw, "search input");
   if (input.order !== undefined && input.order !== "sessionId")
     throw invalidRequest("invalid search order");
-  const order =
-    input.order === "sessionId" ? "s.session_id ASC" : "s.updated_at DESC, s.session_id ASC";
-  const query = optionalString(input.query, "query", 1_000)?.trim();
-  const attributes = parseAttributeFilters(input.attributes);
-  const parent = parseSearchParent(input.parent);
-  const parentClause =
-    parent === "any"
-      ? ""
-      : parent === "none"
-        ? "AND s.parent_session_id IS NULL"
-        : "AND s.parent_session_id = ?";
-  const parentValues = typeof parent === "object" ? [parent.sessionId] : [];
-  const limit = boundedInteger(input.limit ?? 10, "limit", 1, MAX_SEARCH_LIMIT);
+  const limit = boundedInteger(
+    input.limit ?? (query ? 10 : 50),
+    "limit",
+    1,
+    query ? MAX_SEARCH_LIMIT : MAX_SESSION_PAGE,
+  );
   const offset = decodeCursor(optionalString(input.cursor, "cursor", 2_048), "offset");
-  const attributeValues: unknown[] = [];
-  const attributeFilters = Object.entries(attributes).map(([key, filter]) => {
-    if (typeof filter === "string") {
-      attributeValues.push(key, filter);
-      return "EXISTS (SELECT 1 FROM attributes a WHERE a.session_id = s.session_id AND a.key = ? AND a.value = ?)";
-    }
-    attributeValues.push(key, filter.contains);
-    return "EXISTS (SELECT 1 FROM attributes a WHERE a.session_id = s.session_id AND a.key = ? AND INSTR(a.value, ?) > 0)";
+  const { where, order, values } = sessionFilter("", {
+    order: input.order,
+    attributes: parseAttributeFilters(input.attributes),
+    parent: parseSearchParent(input.parent),
+    ...parseTimeBounds(input),
   });
-  const attributeClause =
-    attributeFilters.length > 0 ? `AND ${attributeFilters.join(" AND ")}` : "";
-  const timeRange = parseTimeRange(input.timeRange);
-  const timeFilters: string[] = [];
-  const timeValues: number[] = [];
-  if (timeRange) {
-    const column = timeRange.field === "createdAt" ? "s.created_at" : "s.updated_at";
-    if (timeRange.since !== undefined) {
-      timeFilters.push(`${column} >= ?`);
-      timeValues.push(timeRange.since);
-    }
-    if (timeRange.until !== undefined) {
-      timeFilters.push(`${column} < ?`);
-      timeValues.push(timeRange.until);
-    }
-  }
-  const timeClause = timeFilters.length > 0 ? `AND ${timeFilters.join(" AND ")}` : "";
 
   if (!query) {
     const rows = await database
       .prepare(
         `SELECT s.*, ${SESSION_METADATA_COLUMNS} FROM sessions s
-         WHERE 1 = 1 ${parentClause} ${attributeClause} ${timeClause}
-         ORDER BY ${order} LIMIT ? OFFSET ?`,
+         ${where} ORDER BY ${order} LIMIT ? OFFSET ?`,
       )
-      .bind(...parentValues, ...attributeValues, ...timeValues, limit + 1, offset)
+      .bind(...values, limit + 1, offset)
       .all<Record<string, unknown>>();
-    return {
-      sessions: rows.results.slice(0, limit).map((row) => descriptor(row, origin)),
-      ...(rows.results.length > limit
-        ? { nextCursor: encodeCursor({ offset: offset + limit }) }
-        : {}),
-    };
+    return sessionPage(
+      rows.results,
+      limit,
+      (row) => descriptor(row, origin),
+      (count) => encodeCursor({ offset: offset + count }),
+    );
   }
 
   const ftsQuery = buildFtsQuery(query);
@@ -679,11 +676,11 @@ async function search(
        SELECT s.*, ${SESSION_METADATA_COLUMNS}
        FROM ranked_sessions r
        JOIN sessions s ON s.session_id = r.session_id
-       WHERE 1 = 1 ${parentClause} ${attributeClause} ${timeClause}
+       ${where}
        ORDER BY ${input.order === "sessionId" ? order : `r.source_rank, ${order}`}
        LIMIT ? OFFSET ?`,
     )
-    .bind(ftsQuery, ftsQuery, ...parentValues, ...attributeValues, ...timeValues, limit + 1, offset)
+    .bind(ftsQuery, ftsQuery, ...values, limit + 1, offset)
     .all<Record<string, unknown>>();
   const selectedRows = candidates.results.slice(0, limit);
   const sessions = selectedRows.map((row) => descriptor(row, origin));
@@ -743,6 +740,49 @@ async function search(
       ? { nextCursor: encodeCursor({ offset: offset + limit }) }
       : {}),
   };
+}
+
+async function sessions(
+  database: D1Database,
+  raw: unknown,
+  origin: string,
+): Promise<RemoteHistorySessionDescriptor[]> {
+  const { sessionIds } = asRecord(raw, "sessions input");
+  if (!Array.isArray(sessionIds) || sessionIds.length > MAX_SESSION_BATCH)
+    throw invalidRequest(`sessionIds must be an array of at most ${MAX_SESSION_BATCH} IDs`);
+  if (!sessionIds.length) return [];
+  const ids = sessionIds.map((id) => requiredString(id, "sessionId", 256));
+  const rows = await database
+    .prepare(`SELECT s.*, ${SESSION_METADATA_COLUMNS} FROM sessions s
+    WHERE s.session_id IN (${ids.map(() => "?").join(", ")})`)
+    .bind(...ids)
+    .all<Record<string, unknown>>();
+  return rows.results.map((row) => descriptor(row, origin));
+}
+
+async function getEntry(database: D1Database, raw: unknown): Promise<HistoryEntry> {
+  const input = asRecord(raw, "get input");
+  const sessionId = requiredString(input.sessionId, "sessionId", 256);
+  const entryId = requiredString(input.entryId, "entryId", 512);
+  const row = await database
+    .prepare("SELECT payload_json FROM entries WHERE session_id = ? AND entry_id = ?")
+    .bind(sessionId, entryId)
+    .first<{ payload_json: string }>();
+  if (!row)
+    throw new HistoryApiError(
+      "not_found",
+      `history entry '${entryId}' was not found in session '${sessionId}'`,
+      404,
+    );
+  return JSON.parse(row.payload_json) as HistoryEntry;
+}
+
+async function tree(database: D1Database, raw: unknown): Promise<HistoryTree> {
+  const sessionId = requiredString(asRecord(raw, "tree input").sessionId, "sessionId", 256);
+  const rows = await database.prepare(treeQuery("")).bind(sessionId).all<Record<string, unknown>>();
+  if (!rows.results.length)
+    throw new HistoryApiError("not_found", `history session '${sessionId}' was not found`, 404);
+  return buildTree(rows.results, sessionId);
 }
 
 async function read(
@@ -873,25 +913,9 @@ export async function readSessionTree(
 }
 
 function descriptor(row: Record<string, unknown>, origin: string): RemoteHistorySessionDescriptor {
-  const title = typeof row.digest_title === "string" ? row.digest_title : undefined;
-  const summary = typeof row.digest_summary === "string" ? row.digest_summary : undefined;
-  const through =
-    typeof row.digest_through_entry_id === "string" ? row.digest_through_entry_id : undefined;
   return {
-    sessionId: String(row.session_id),
-    attributes: JSON.parse(String(row.attributes_json)),
-    createdAt: Number(row.created_at),
-    updatedAt: Number(row.updated_at),
-    ...(typeof row.parent_session_id === "string"
-      ? { parentSessionId: row.parent_session_id }
-      : {}),
-    childCount: Number(row.child_count),
-    lastEntryId: row.last_entry_id === null ? null : String(row.last_entry_id),
+    ...descriptorFromRow(row),
     webUrl: `${origin}/sessions/${encodeURIComponent(String(row.session_id))}`,
-    ...(title && summary && through
-      ? { digest: { title, summary, updatedThroughEntryId: through } }
-      : {}),
-    snippets: [],
   };
 }
 
@@ -912,7 +936,6 @@ async function renderViewerIndex(database: D1Database, url: URL): Promise<Respon
   const result = await search(
     database,
     {
-      query,
       attributes: Object.fromEntries(
         Object.entries(attributes).map(([key, value]) => [key, { contains: value }]),
       ),
@@ -921,6 +944,7 @@ async function renderViewerIndex(database: D1Database, url: URL): Promise<Respon
       cursor,
     },
     url.origin,
+    query,
   );
   const filters = ["repository", "source"].map(
     (key) =>
@@ -1676,34 +1700,23 @@ function parseAttributeFilters(raw: unknown): Record<string, string | { contains
   );
 }
 
-function parseTimeRange(raw: unknown): HistoryTimeRange | undefined {
-  if (raw === undefined) return undefined;
-  const range = asRecord(raw, "timeRange");
-  if (Object.keys(range).some((key) => !["field", "since", "until"].includes(key))) {
-    throw invalidRequest("timeRange may contain only field, since, and until");
-  }
-  if (range.field !== "createdAt" && range.field !== "updatedAt") {
-    throw invalidRequest('timeRange.field must be "createdAt" or "updatedAt"');
-  }
-  if (range.since === undefined && range.until === undefined) {
-    throw invalidRequest("timeRange requires since or until");
-  }
+function parseTimeBounds(input: Record<string, unknown>) {
   const bounds: { since?: number; until?: number } = {};
   for (const bound of ["since", "until"] as const) {
-    const value = range[bound];
+    const value = input[bound];
     if (value === undefined) continue;
     if (typeof value !== "number" || !Number.isFinite(value)) {
-      throw invalidRequest(`timeRange.${bound} must be a finite number`);
+      throw invalidRequest(`${bound} must be a finite number`);
     }
     bounds[bound] = value;
   }
   if (bounds.since !== undefined && bounds.until !== undefined && bounds.since >= bounds.until) {
-    throw invalidRequest("timeRange.since must be before timeRange.until");
+    throw invalidRequest("since must be before until");
   }
-  return { field: range.field, ...bounds };
+  return bounds;
 }
 
-function parseSearchParent(raw: unknown): HistorySearchParent {
+function parseSearchParent(raw: unknown): HistoryListParent {
   if (raw === undefined) return "none";
   if (raw === "none" || raw === "any") return raw;
   const parent = asRecord(raw, "parent");

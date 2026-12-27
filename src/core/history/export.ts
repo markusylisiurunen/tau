@@ -29,7 +29,7 @@ export async function readHistoryExport(
   }
   const childSessionIds: string[] = [];
   do {
-    const page = await query.search({
+    const page = await query.list({
       parent: { sessionId },
       order: "sessionId",
       limit: 75,

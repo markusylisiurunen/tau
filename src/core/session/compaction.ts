@@ -5,7 +5,7 @@ import { isModelMessage } from "./transcript.js";
 
 export const COMPACTION_CONTINUATION_GUIDANCE = `You are continuing the same session. The note below is your own handoff, not a new request or permission to act. Follow any newer user instructions and pick up unfinished work where you left off.
 
-Use @tau/transcript in Code Mode to recover your earlier conversation. Use get(id) for a cited entry, search() to find discussions by meaning, and chapters() to see what happened across earlier context windows. Read the package reference for examples and recommended models.
+Use @tau/transcript in Code Mode to recover your earlier conversation. Use get(id) for a cited entry, search() to find discussions by meaning, and chapters() to see what happened across earlier context windows. Read the package reference for examples.
 
 Check the user's exact words when scope or approval matters. Check live jobs and workers for outstanding results. If an action may already have taken effect, verify its outcome before retrying.`;
 

@@ -2,7 +2,9 @@ import type { HistoryListInput, HistorySessionDescriptor, HistoryTree } from "./
 
 export const MAX_SESSION_PAGE = 256;
 export const MAX_SESSION_BATCH = 64;
-const MAX_PAGE_BYTES = 12 * 1024 * 1024;
+export const DEFAULT_READ_LIMIT = 128;
+export const MAX_READ_LIMIT = 512;
+export const MAX_PAGE_BYTES = 12 * 1024 * 1024;
 
 type Prefix = "" | "history_";
 type Row = Record<string, unknown>;

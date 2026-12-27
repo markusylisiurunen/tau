@@ -1,5 +1,5 @@
 import { RemoteHistoryError } from "../history/remote_history_client.js";
-import { MAX_SESSION_BATCH } from "../history/retrieval.js";
+import { MAX_READ_LIMIT, MAX_SESSION_BATCH } from "../history/retrieval.js";
 import type { HistoryQuery, HistorySessionDescriptor } from "../history/types.js";
 import { OpenRouterMissingKeyError, OpenRouterRequestError } from "../models/openrouter.js";
 import { tokensToBytes } from "../utils/token.js";
@@ -25,7 +25,7 @@ export async function readRows(
   signal: AbortSignal,
   afterEntryId?: string,
 ) {
-  let page = await history.read({ sessionId, afterEntryId, limit: 100 }, signal);
+  let page = await history.read({ sessionId, afterEntryId, limit: MAX_READ_LIMIT }, signal);
   const { session } = page;
   const rows: AnalysisRow[] = [];
   let bytes = 0;
@@ -40,7 +40,10 @@ export async function readRows(
       if (bytes - 1 > tailBudget) return { session, rows, tooLarge: true };
     }
     if (end >= 0 || !page.nextCursor) break;
-    page = await history.read({ sessionId, cursor: page.nextCursor, limit: 100 }, signal);
+    page = await history.read(
+      { sessionId, cursor: page.nextCursor, limit: MAX_READ_LIMIT },
+      signal,
+    );
   }
   if (session.lastEntryId !== (rows.at(-1)?.entry.id ?? afterEntryId ?? null)) {
     throw new Error("History changed during the read. Try again.");
@@ -70,7 +73,7 @@ type Candidate = {
 // A tail always gets a call of its own, regardless of its length.
 function* summaryBatches(candidates: Candidate[]) {
   const complete = candidates.filter((item) => !item.after);
-  for (let i = 0; i < complete.length; i += 16) yield complete.slice(i, i + 16);
+  if (complete.length) yield complete;
   for (const item of candidates) {
     if (item.after) yield [item];
   }
@@ -133,7 +136,7 @@ export async function find(
       try {
         const { session, rows } = await readRows(history, sessionId, active);
         let relevance = 0;
-        for (const chunk of split(rows, { maxTokens: 65_536, overlap: searchOverlap })) {
+        for (const chunk of split(rows, { overlap: searchOverlap })) {
           const scores = await score(
             [{ ...dates(session), transcript: datedText(chunk.rows) }],
             active,

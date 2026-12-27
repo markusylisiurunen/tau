@@ -1,6 +1,7 @@
 import { stringify as stringifyYaml } from "yaml";
 import { z } from "zod";
 import { truncateMiddle } from "../utils/truncate.js";
+import { MAX_READ_LIMIT } from "./retrieval.js";
 import { historyEntrySchema, historySessionDescriptorSchema } from "./schema.js";
 import type { HistoryQuery } from "./types.js";
 
@@ -19,11 +20,11 @@ export async function readHistoryExport(
   query: HistoryQuery,
   sessionId: string,
 ): Promise<HistoryExport> {
-  const first = await query.read({ sessionId, limit: 100 });
+  const first = await query.read({ sessionId, limit: MAX_READ_LIMIT });
   const entries = [...first.entries];
   let cursor = first.nextCursor;
   while (cursor) {
-    const page = await query.read({ sessionId, limit: 100, cursor });
+    const page = await query.read({ sessionId, limit: MAX_READ_LIMIT, cursor });
     entries.push(...page.entries);
     cursor = page.nextCursor;
   }

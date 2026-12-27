@@ -110,7 +110,7 @@ type Chapter = {
 };
 function get(entryId: string, target: Target): Promise<Entry>;
 function read(sessionId: string, options?: {
-  limit?: number; // 1–100, default 50
+  limit?: number; // 1–512, default 128
   cursor?: string; afterEntryId?: string; // mutually exclusive
 }): Promise<{ session: Session; entries: Entry[]; nextCursor?: string }>;
 
@@ -132,7 +132,7 @@ type Entry = { id: string; sourceIds: string[]; timestamp: number } & (
 
 `tree` starts at the highest recorded ancestor. `isTarget` marks the requested session. Use `webUrl` from `list` or `read` for links when available.
 
-`search` ranks entries by relevance, not by whether they support the premise. `get` opens a preview's full stored entry. `chapters` covers the session in order, with indices starting at 1. Both analyses can miss details because models see shortened text and image placeholders. Even the stored copy may be shortened.
+`search` ranks entries by relevance, not by whether they support the premise. For entries over 16 KiB of JSON, it returns previews. Open the full stored entry with `get`. `chapters` covers the session in order, with indices starting at 1. Both analyses can miss details because models see shortened text and image placeholders. Even the stored copy may be shortened.
 
 For both `list` and `read`, pass `nextCursor` as `cursor` until absent, even on short pages. `read` starts at the beginning unless you pass `afterEntryId` (exclusive). To catch up after an incomplete summary, start after `summary.throughEntryId`. Replace the anchor with the cursor on later pages.
 

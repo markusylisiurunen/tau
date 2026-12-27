@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { requireCapability } from "../agent/capabilities.js";
-import { MAX_SESSION_PAGE } from "../history/retrieval.js";
+import { DEFAULT_READ_LIMIT, MAX_READ_LIMIT, MAX_SESSION_PAGE } from "../history/retrieval.js";
 import { historyEntrySchema } from "../history/schema.js";
 import type { HistoryQuery, HistorySessionDescriptor } from "../history/types.js";
 import { find, readRows } from "./history_analysis.js";
@@ -43,7 +43,7 @@ const listOptions = z
 const readOptions = z
   .strictObject({
     afterEntryId: entryId.optional(),
-    limit: z.int().min(1).max(100).default(50),
+    limit: z.int().min(1).max(MAX_READ_LIMIT).default(DEFAULT_READ_LIMIT),
     cursor,
   })
   .refine(

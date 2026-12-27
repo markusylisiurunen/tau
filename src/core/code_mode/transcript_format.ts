@@ -162,7 +162,7 @@ export function datedText(rows: readonly Row[]) {
 
 export function* split(
   items: readonly Row[],
-  { maxTokens = 128_000, overlap = 0 }: Options,
+  { maxTokens = 65_536, overlap = 0 }: Options,
   maxEntries = Infinity,
 ) {
   const budget = tokensToBytes(maxTokens);

@@ -216,7 +216,7 @@ it("inlines small nontext blocks and measures the entire entry in UTF-8 bytes", 
   expect(answerTranscriptRequest([entry], { type: "readText", id: "u" })).toBe("");
   const text = { type: "text", text: "界".repeat(1000) };
   entry.content.push(text);
-  text.text += "x".repeat(4096 - Buffer.byteLength(JSON.stringify(entry)));
+  text.text += "x".repeat(16 * 1024 - Buffer.byteLength(JSON.stringify(entry)));
   expect(read()).toEqual(entry);
   text.text += "x";
   expect(read()).toMatchObject({ id: "u", truncated: true });
@@ -224,7 +224,7 @@ it("inlines small nontext blocks and measures the entire entry in UTF-8 bytes", 
 
 it("locates evidence across windows and opens the corresponding chapter by position", async () => {
   const user = (id, text) => ({ id, message: { role: "user", timestamp: 1, content: text } });
-  const long = "x".repeat(100000);
+  const long = "x".repeat(52_000);
   const transcript = Transcript.fromWindows(
     [
       [
@@ -247,7 +247,7 @@ it("locates evidence across windows and opens the corresponding chapter by posit
       const [header, ...lines] = request.state.split("\n");
       expect(JSON.parse(header).question).toBe("Did the user approve pushing?");
       expect(lines.shift()).toBe(new Date(1).toISOString());
-      expect(Buffer.byteLength(lines.join("\n"))).toBeLessThanOrEqual(128_000 * 6);
+      expect(Buffer.byteLength(lines.join("\n"))).toBeLessThanOrEqual(65_536 * 6);
       const messages = lines.map((line) => {
         const [index, role, text] = line.split("\t");
         expect(role).toBe("user");
@@ -349,7 +349,7 @@ it("gives search ten neighboring entries on each side but scores each entry once
 });
 
 it("limits concurrent search batches and cancels outstanding calls on failure", async () => {
-  const entries = Array.from({ length: 801 }, (_, i) => ({
+  const entries = Array.from({ length: 1601 }, (_, i) => ({
     id: String(i),
     message: { role: "user", timestamp: i, content: "test" },
   }));
@@ -367,8 +367,8 @@ it("limits concurrent search batches and cancels outstanding calls on failure", 
     },
   });
   await expect(api.search(["test"], context)).rejects.toBe(error);
-  expect(started).toBe(4);
-  expect(cancelled).toBe(3);
+  expect(started).toBe(8);
+  expect(cancelled).toBe(7);
 });
 
 it("keeps history calls and results together and resolves the same references in overlapping chunks", async () => {
@@ -494,7 +494,7 @@ it("keeps history evidence and chapter references stable across pages as a sessi
     timestamp: Date.parse(time),
     type: "user",
     sourceIds: [],
-    content: i === 3 ? "long".repeat(2000) : "short",
+    content: i === 3 ? "long".repeat(5_000) : "short",
   }));
   const { api } = createHistoryPackage(
     {

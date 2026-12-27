@@ -8,7 +8,10 @@ import type {
 } from "@cloudflare/workers-types";
 import {
   buildTree,
+  DEFAULT_READ_LIMIT,
   descriptorFromRow,
+  MAX_PAGE_BYTES,
+  MAX_READ_LIMIT,
   MAX_SESSION_BATCH,
   MAX_SESSION_PAGE,
   sessionFilter,
@@ -96,13 +99,12 @@ const MAX_ENTRY_SEARCH_TEXT_BYTES = 512 * 1024;
 const MAX_OPERATIONS = 10;
 const MAX_ENTRIES_PER_OPERATION = 25;
 const MAX_SEARCH_LIMIT = 75;
-const MAX_READ_LIMIT = 100;
-const MAX_READ_PAGE_PAYLOAD_BYTES = 12 * 1024 * 1024;
 const MAX_TREE_DEPTH = 8;
 const MAX_TREE_DESCENDANTS = 200;
 const SESSION_METADATA_COLUMNS = sessionMetadata("");
 const VIEWER_USERNAME = "tau";
 const VIEWER_SEARCH_PAGE_SIZE = 20;
+const VIEWER_READ_PAGE_SIZE = 100;
 const VIEWER_READ_PAGE_PAYLOAD_BYTES = 512 * 1024;
 const VIEWER_SECURITY_HEADERS = {
   "cache-control": "no-store",
@@ -789,11 +791,11 @@ async function read(
   database: D1Database,
   raw: unknown,
   origin: string,
-  maxPayloadBytes = MAX_READ_PAGE_PAYLOAD_BYTES,
+  maxPayloadBytes = MAX_PAGE_BYTES,
 ): Promise<RemoteHistoryReadResult> {
   const input = asRecord(raw, "read input");
   const sessionId = requiredString(input.sessionId, "sessionId", 256);
-  const limit = boundedInteger(input.limit ?? 50, "limit", 1, MAX_READ_LIMIT);
+  const limit = boundedInteger(input.limit ?? DEFAULT_READ_LIMIT, "limit", 1, MAX_READ_LIMIT);
   const cursor = optionalString(input.cursor, "cursor", 2_048);
   const afterEntryId = optionalString(input.afterEntryId, "afterEntryId", 512);
   if (afterEntryId && cursor) throw invalidRequest("pass afterEntryId or cursor, not both");
@@ -1016,7 +1018,7 @@ async function readViewerEntries(database: D1Database, url: URL): Promise<Respon
     database,
     {
       sessionId: viewerSessionId(url),
-      limit: MAX_READ_LIMIT,
+      limit: VIEWER_READ_PAGE_SIZE,
       cursor: url.searchParams.get("cursor") ?? undefined,
     },
     url.origin,

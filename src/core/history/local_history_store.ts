@@ -7,6 +7,7 @@ import { batchHistoryEntriesForRemote } from "./replication.js";
 import {
   buildTree,
   descriptorFromRow,
+  MAX_PAGE_BYTES,
   MAX_SESSION_BATCH,
   MAX_SESSION_PAGE,
   sessionFilter,
@@ -29,7 +30,6 @@ import type {
 
 const PRIVATE_DIRECTORY_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
-const HISTORY_READ_PAGE_MAX_BYTES = 12 * 1024 * 1024;
 const SESSION_METADATA_COLUMNS = sessionMetadata("history_");
 
 type SqlValue = string | number | null;
@@ -531,7 +531,7 @@ function selectHistoryReadPage(candidates: SqlRow[], limit: number): number {
   let bytes = 0;
   for (const candidate of candidates.slice(0, limit)) {
     const nextBytes = bytes + Number(candidate.payload_bytes) + 1;
-    if (count > 0 && nextBytes > HISTORY_READ_PAGE_MAX_BYTES) break;
+    if (count > 0 && nextBytes > MAX_PAGE_BYTES) break;
     count += 1;
     bytes = nextBytes;
   }

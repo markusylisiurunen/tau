@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { HistoryEntry } from "../history/types.js";
-import { type LocatedEntry, pageEntry } from "../session/transcript_query.js";
+import { type LocatedEntry, needsPreview, pageEntry } from "../session/transcript_query.js";
 import type { ModelInference } from "./models.js";
 import { datedText, formatWindow, split } from "./transcript_format.js";
 
@@ -22,7 +22,7 @@ export function totalUsage(calls: (Usage | undefined)[]) {
   return { usage: { inputTokens, outputTokens, ...(cost !== undefined ? { cost } : {}) } };
 }
 
-const inferenceConcurrency = 4;
+const inferenceConcurrency = 8;
 
 // Preserve input order for chapters and tied scores. On failure, cancel and drain sibling calls.
 export async function mapInference<T, R>(
@@ -63,7 +63,7 @@ Judge what the entry itself contributes. A short reply can settle a question in 
 ${legend}`;
 
 function historyPreview(entry: HistoryEntry, text: string) {
-  if (Buffer.byteLength(JSON.stringify(entry)) <= 4096) return entry;
+  if (!needsPreview(entry)) return entry;
   const { id, type, timestamp } = entry;
   return { id, type, timestamp, truncated: true, preview: text.slice(0, 1024).toWellFormed() };
 }

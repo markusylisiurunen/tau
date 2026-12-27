@@ -522,8 +522,10 @@ describe("session history", () => {
         capability.api.read(["parent", { afterEntryId: "entry", cursor: "cursor" }], context),
       ).rejects.toThrow();
       expect(remoteRead).not.toHaveBeenCalled();
-      await capability.api.read(["parent", { limit: 25 }], context);
-      expect(remoteRead).toHaveBeenCalledWith({ sessionId: "parent", limit: 25 }, context.signal);
+      await capability.api.read(["parent"], context);
+      expect(remoteRead).toHaveBeenCalledWith({ sessionId: "parent", limit: 128 }, context.signal);
+      await capability.api.read(["parent", { limit: 512 }], context);
+      expect(remoteRead).toHaveBeenCalledWith({ sessionId: "parent", limit: 512 }, context.signal);
       await capability.api.list([], context);
       expect(remoteList).toHaveBeenCalledWith({ limit: 50 }, context.signal);
     } finally {
@@ -595,8 +597,10 @@ describe("session history", () => {
       controller.abort();
       await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
       for (let index = 0; index < 4; index++) pending.push(second.list({ limit: 1 }));
-      await vi.advanceTimersByTimeAsync(100);
+      await vi.advanceTimersByTimeAsync(199);
       expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
       await vi.advanceTimersByTimeAsync(1000);
       expect(fetchMock).toHaveBeenCalledTimes(4);
       gate.resolve();
@@ -1711,7 +1715,7 @@ describe("session history", () => {
         },
         { id: "append", sessionId: "session-1", type: "append", entries: valid },
       ]);
-      await expect(client.read({ sessionId: "session-1", limit: 10 })).resolves.toMatchObject({
+      await expect(client.read({ sessionId: "session-1", limit: 512 })).resolves.toMatchObject({
         entries: valid,
       });
 

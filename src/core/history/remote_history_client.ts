@@ -15,12 +15,12 @@ import type {
   HistoryTree,
 } from "./types.js";
 
-const OVERLOAD_RETRY_DELAYS_MS = [10_000, 20_000];
+const OVERLOAD_RETRY_DELAYS_MS = [5_000, 10_000];
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_ERROR_CODE_BYTES = 128;
 const MAX_ERROR_MESSAGE_BYTES = 4096;
 
-const QUERY_INTERVAL_MS = 150;
+const QUERY_INTERVAL_MS = 200;
 const MAX_ACTIVE_QUERIES = 4;
 
 // Sessions and workers may use separate clients for the same D1 database.

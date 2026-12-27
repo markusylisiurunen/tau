@@ -29,7 +29,7 @@ const pageSchema = selection
       .max(4)
       .optional(),
     toolName: z.string().min(1).max(256).optional(),
-    limit: z.int().min(1).max(50).optional(),
+    limit: z.int().min(1).max(512).optional(),
   })
   .refine((value) => !value.before || !value.after, "pass before or after, not both")
   .refine(

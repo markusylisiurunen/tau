@@ -98,8 +98,12 @@ function transcriptText(entry: TranscriptEntry): string {
   return entry.content.map(blockText).join("\n");
 }
 
+export function needsPreview(entry: object): boolean {
+  return Buffer.byteLength(JSON.stringify(entry)) > 16 * 1024;
+}
+
 export function pageEntry(entry: LocatedEntry): PageEntry {
-  if (Buffer.byteLength(JSON.stringify(entry)) <= 4096) return entry;
+  if (!needsPreview(entry)) return entry;
   const { content, ...metadata } = entry;
   return {
     ...metadata,
@@ -120,7 +124,7 @@ function readPage(
   entries: readonly LocatedEntry[],
   options: TranscriptOptions,
 ): TranscriptAnswers["read"] {
-  const { before, after, roles, toolName, limit = 20 } = options;
+  const { before, after, roles, toolName, limit = 128 } = options;
   const anchor = before ?? after;
   const boundary =
     anchor === undefined ? entries.length : position(entries, anchor) + (after ? 1 : 0);

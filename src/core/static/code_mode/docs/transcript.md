@@ -96,7 +96,7 @@ type Chunk = Formatted & {
 };
 function format(entries: Entry[], options?: FormatOptions): Promise<Array<References & Formatted>>;
 function chunk(entries: Entry[], options?: FormatOptions & {
-  maxTokens?: number; // 128,000
+  maxTokens?: number; // 65,536
   overlap?: number; // 0
 }): Promise<Array<References & { chunks: Chunk[] }>>;
 ```
@@ -141,7 +141,7 @@ function read(options?: Selection & {
   after?: string;
   roles?: Array<"user" | "system" | "assistant" | "toolResult">;
   toolName?: string;
-  limit?: number; // 1–50, default 20
+  limit?: number; // 1–512, default 128
 }): Promise<{ entries: Array<Entry | Preview>; hasEarlier: boolean; hasLater: boolean }>;
 function get(id: string, target?: Target): Promise<Entry>;
 function readContent(id: string, target?: Target): Promise<Block[]>;
@@ -174,7 +174,7 @@ type Block =
 
 `read()` returns the latest matches in chronological order. With `from`, it starts at the lower bound. Page back with `before` and the first entry's ID, or forward with `after` and the last ID. Pass only one anchor. It is excluded and need not match your filters. `hasEarlier` and `hasLater` refer to matches within your selection.
 
-`read` and `search` show a preview for entries over 4,096 JSON bytes. `get` returns the full entry and `readContent` just its blocks. `readText` joins only text blocks without separators, returning `""` if there are none.
+`read` and `search` show a preview for entries over 16 KiB of JSON. `get` returns the full entry and `readContent` just its blocks. `readText` joins only text blocks without separators, returning `""` if there are none.
 
 `toolName` matches assistant messages that call the tool and the corresponding results. Pair a `toolCall` block's `id` with the result's `toolCallId`. Check `outcome` and `stopReason` before relying on a result. If `cancellation` is `mayHaveRun`, check for side effects before retrying.
 

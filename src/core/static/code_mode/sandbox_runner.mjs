@@ -12,6 +12,7 @@ if (
   workerData === null ||
   typeof workerData.program !== "string" ||
   (workerData.inputJson !== null && typeof workerData.inputJson !== "string") ||
+  !Array.isArray(workerData.moduleMeta) ||
   !Array.isArray(workerData.apis) ||
   workerData.apis.some(
     (api) =>
@@ -202,9 +203,9 @@ const packages = compartment.evaluate(String.raw`
 
 let phase = "evaluate";
 try {
-  const execute = compartment.evaluate("(async (__tauPackages) => {\n\"use strict\";\n" + workerData.program + "\n})");
+  const execute = compartment.evaluate("(async (__tauPackages, __tauModuleMeta) => {\n\"use strict\";\n" + workerData.program + "\n})");
   phase = "run";
-  await execute(packages);
+  await execute(packages, harden(workerData.moduleMeta));
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
   if (phase === "run") {

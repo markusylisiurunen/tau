@@ -527,3 +527,23 @@ it("includes imported module evaluation in the deadline and cancels its package 
     vi.useRealTimers();
   }
 });
+
+it("makes module paths available during cyclic imports without embedding paths in source", async () => {
+  const entryPath = "/remote/import(test)/main.js";
+  const result = await runTauCodeMode({
+    packages: [],
+    timeoutMs: 10000,
+    code: `#!/usr/bin/env node
+      import "./helper.js";
+      export function here() { return import.meta.filename; }`,
+    sources: {
+      entryPath,
+      cwd: "/remote",
+      read: async () => `
+        import { here } from "./main.js";
+        import { printText } from "@tau/core";
+        printText(here());`,
+    },
+  });
+  expect(result.projection.content.trim()).toBe(entryPath);
+});

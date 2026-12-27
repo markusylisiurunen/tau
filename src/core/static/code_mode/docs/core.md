@@ -45,6 +45,8 @@ const output = await bash.text("npm audit --json || true", { workingDirectory: i
 printText(formatFindings(JSON.parse(output), input.limit));
 ```
 
+In a saved program or imported file, `import.meta.filename` is the file's absolute path and `import.meta.dirname` is its directory. For example, pass `` file: `${import.meta.dirname}/watch.js` `` to `@tau/automations` to run a sibling script. Inline code has neither property.
+
 ## @tau/core
 
 ```ts

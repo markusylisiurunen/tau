@@ -1,10 +1,9 @@
 import { Type } from "typebox";
 import { z } from "zod";
-import { formatTokenEstimate } from "../utils/token.js";
 import { TRUNCATION_MARKER } from "../utils/truncate.js";
 import { formatZodError } from "../utils/zod.js";
 import type { inspectJobs } from "./job_output.js";
-import { buildToolRunPresentation, formatToolDurationMs } from "./presentation.js";
+import { buildToolRunPresentation, formatToolDurationMs, resultMetadata } from "./presentation.js";
 import { type AgentTool, createTextToolOutcome, executeTool } from "./registry.js";
 import {
   MAX_WAIT_IDS,
@@ -43,26 +42,6 @@ export async function waitForJobs(
     clearTimeout(timer);
     signal.removeEventListener("abort", abort);
   }
-}
-
-function buildJobMetadata(args: {
-  text: string;
-  durationMs: number;
-  truncated?: boolean;
-  timedOut?: boolean;
-  omittedImages: number;
-}): string[] {
-  const lines = args.text.split("\n").length;
-  return [
-    ...(args.truncated ? [TRUNCATION_MARKER] : []),
-    ...(args.omittedImages
-      ? [`${args.omittedImages} image${args.omittedImages === 1 ? "" : "s"} omitted`]
-      : []),
-    formatToolDurationMs(args.durationMs),
-    formatTokenEstimate(Buffer.byteLength(args.text, "utf8")),
-    `${lines} line${lines === 1 ? "" : "s"}`,
-    ...(args.timedOut ? ["timed out"] : []),
-  ];
 }
 
 function buildJobPresentation(
@@ -234,19 +213,17 @@ export function createJobToolDefinitions(
                 toolCallId: call.id,
                 toolName: schema.name,
                 status: "success" as const,
-                presentation: buildJobPresentation(
-                  kind,
-                  schema.name,
-                  args,
-                  result.text,
-                  buildJobMetadata({
-                    text: result.text,
-                    omittedImages: result.omittedImages,
-                    truncated: result.truncated,
-                    timedOut,
-                    durationMs: Math.max(0, Date.now() - startedAt),
-                  }),
-                ),
+                presentation: buildJobPresentation(kind, schema.name, args, result.text, [
+                  ...(timedOut ? ["timed out"] : []),
+                  ...(result.truncated ? [TRUNCATION_MARKER] : []),
+                  ...(result.omittedImages
+                    ? [
+                        `${result.omittedImages} image${result.omittedImages === 1 ? "" : "s"} omitted`,
+                      ]
+                    : []),
+                  formatToolDurationMs(Math.max(0, Date.now() - startedAt)),
+                  ...resultMetadata(result.content),
+                ]),
               },
             };
           } catch (error) {

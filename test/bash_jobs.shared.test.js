@@ -59,14 +59,16 @@ it("rejects timeout options on background jobs before launch", async () => {
     expect(runBash).not.toHaveBeenCalled();
     expect((await jobs.inspect()).text).toBe("No Bash jobs.");
     const events = [];
+    const command = 'echo "ready"\nserver';
     await bash.execute(
-      { id: "launch", name: "bash", arguments: { command: "server", background: true } },
+      { id: "launch", name: "bash", arguments: { command, background: true } },
       { ...context(), emitActivity: async (event) => events.push(event) },
     );
     expect(runBash.mock.calls[0][1].timeoutMs).toBeUndefined();
     expect(events.at(-1).presentation).toMatchObject({
       operation: "background",
-      subject: "server",
+      subject: expect.stringContaining("bash job "),
+      details: [{ text: `command: ${JSON.stringify(command)}` }],
       actionByStatus: { succeeded: "started" },
     });
   } finally {
@@ -186,9 +188,9 @@ it("requires a wait timeout, validates the cap, and retains a running job on exp
     expect(events.at(-1).presentation.details[0].text).toBe(`id: ${id}`);
     expect(result.content[0].text).not.toContain("\nready");
     expect(events.at(-1).presentation.metadata).toEqual([
-      "60s",
-      ...outputMetadata((await jobs.inspect([id], false)).text),
       "timed out",
+      "60s",
+      ...outputMetadata(result.content[0].text),
     ]);
     expect((await jobs.inspect([id])).text).toContain("running");
   } finally {

@@ -3,6 +3,7 @@ import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { createCommandClientTools } from "../dist/core/client_tools/command_client_tools.js";
+import { formatTokenEstimate } from "../dist/core/utils/token.js";
 import {
   TAU_CLIENT_TOOL_COMMAND_MAX_PROTOCOL_FRAME_BYTES,
   TAU_CLIENT_TOOL_COMMAND_MAX_PROTOCOL_FRAMES,
@@ -149,6 +150,11 @@ describe("command client tools", () => {
         subject: code,
         subjectWrap: "character",
         details: [{ text: "1" }, { text: "2" }],
+        metadata: [
+          expect.any(String),
+          formatTokenEstimate(Buffer.byteLength(`${result.content[0].text}2\n`), 16),
+          "4 lines",
+        ],
       },
     });
   });

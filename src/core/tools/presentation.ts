@@ -1,3 +1,4 @@
+import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import { z } from "zod";
 import type { TauCodeModeExecutionStatus } from "../../code_mode/runtime.js";
 import {
@@ -11,7 +12,7 @@ import {
 } from "../../protocol/session_protocol.js";
 import { formatCwd } from "../utils/format.js";
 import { formatTokenEstimate } from "../utils/token.js";
-import { TRUNCATION_MARKER, type TruncationResult } from "../utils/truncate.js";
+import { TRUNCATION_MARKER } from "../utils/truncate.js";
 import {
   TOOL_NAME_BASH,
   TOOL_NAME_CODE,
@@ -318,25 +319,41 @@ export function codeStatusLabel(status: TauCodeModeExecutionStatus): string | un
   return status === "timed-out" ? "timed out" : status;
 }
 
+export type ModelContent = string | ToolResultMessage["content"];
+
+export function resultMetadata(content: ModelContent): string[] {
+  let images = 0;
+  let text = "";
+  if (typeof content === "string") {
+    text = content;
+  } else {
+    for (const part of content) {
+      if (part.type === "image") images++;
+      else text += part.text;
+    }
+  }
+  if (!text && !images) return [];
+  const parts = [formatTokenEstimate(Buffer.byteLength(text), images)];
+  if (text) {
+    const lines = text.split("\n").length;
+    parts.push(`${lines} ${lines === 1 ? "line" : "lines"}`);
+  }
+  return parts;
+}
+
 export function executionMetadata(args: {
-  projection: TruncationResult;
-  captureTruncated: boolean;
+  content: ModelContent;
+  truncated: boolean;
   status: string | undefined;
   workingDirectory?: string;
   durationMs: number;
 }): string[] {
-  const { outputLines, outputBytes, truncated } = args.projection;
   const parts: string[] = [];
-  if (truncated || args.captureTruncated) parts.push(TRUNCATION_MARKER);
   if (args.status) parts.push(args.status);
+  if (args.truncated) parts.push(TRUNCATION_MARKER);
   if (args.workingDirectory) parts.push(formatCwd(args.workingDirectory));
   parts.push(formatToolDurationMs(args.durationMs));
-  if (outputBytes)
-    parts.push(
-      formatTokenEstimate(outputBytes),
-      `${outputLines} line${outputLines === 1 ? "" : "s"}`,
-    );
-  return parts;
+  return [...parts, ...resultMetadata(args.content)];
 }
 
 function truncateLines(

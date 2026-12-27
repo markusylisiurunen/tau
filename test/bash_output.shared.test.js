@@ -112,7 +112,11 @@ describe("bash output policy", () => {
       expect(result.uiEvent.presentation.details).toEqual([
         { text: "partial output", wrap: "character" },
       ]);
-      expect(result.uiEvent.presentation.metadata).toContain(label);
+      expect(result.uiEvent.presentation.metadata[0]).toBe(label);
+      expect(result.uiEvent.presentation.metadata.slice(-2)).toEqual([
+        `~${Math.floor(Buffer.byteLength(result.toolResult.content[0].text) / 6)} tokens`,
+        "3 lines",
+      ]);
     },
   );
 

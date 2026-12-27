@@ -76,6 +76,7 @@ export function presentCodeProgramResult(
       projection: runtime.projection,
       captureTruncated: execution.truncated,
     },
+    content: runtime.result.content,
     status: codeStatusLabel(runtime.status),
     durationMs: runtime.durationMs,
   });

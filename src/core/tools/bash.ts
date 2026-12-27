@@ -14,6 +14,8 @@ import { writeOutputFile } from "./output_file.js";
 import {
   buildToolRunPresentation,
   executionMetadata,
+  type ModelContent,
+  resultMetadata,
   type ToolCardDetailTruncation,
   type ToolCardLine,
   type ToolRunPresentation,
@@ -164,6 +166,7 @@ export function buildBashPresentation(args: {
   operation?: string;
   subject: string;
   truncationInfo: BashTruncationInfo;
+  content: ModelContent;
   status: string | undefined;
   durationMs: number;
   workingDirectory?: string;
@@ -183,8 +186,8 @@ export function buildBashPresentation(args: {
     subject: args.subject,
     details,
     metadata: executionMetadata({
-      projection,
-      captureTruncated,
+      content: args.content,
+      truncated: projection.truncated || captureTruncated,
       durationMs,
       status: args.status,
       workingDirectory: args.workingDirectory,
@@ -371,9 +374,10 @@ export function createBashToolDefinition(
                 exitCode: null,
                 presentation: buildToolRunPresentation({
                   toolName: TOOL_NAME_BASH,
-                  subject: command,
+                  subject: `bash job ${id}`,
                   operation: "background",
-                  metadata: [id, formatCwd(effectiveWorkingDirectory)],
+                  details: [{ text: `command: ${JSON.stringify(command)}`, wrap: "character" }],
+                  metadata: [formatCwd(effectiveWorkingDirectory), ...resultMetadata(text)],
                   actionOverrides: { succeeded: "started" },
                 }),
               };
@@ -425,6 +429,7 @@ export function createBashToolDefinition(
               toolName: TOOL_NAME_BASH,
               subject: command,
               truncationInfo,
+              content: toolText,
               status: label,
               durationMs,
               workingDirectory: effectiveWorkingDirectory,

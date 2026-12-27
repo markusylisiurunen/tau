@@ -68,6 +68,7 @@ export async function runDirectBashCommand(
     toolName: TOOL_NAME_BASH,
     subject: options.command,
     truncationInfo,
+    content: options.addToContext ? userMessageText : "",
     status: label,
     durationMs,
     workingDirectory: options.workingDirectory,

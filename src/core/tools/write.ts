@@ -1,12 +1,12 @@
 import type { Tool, ToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { z } from "zod";
-import { formatTokenEstimate } from "../utils/token.js";
 import { formatZodError } from "../utils/zod.js";
 import type { ToolActivity } from "./activity.js";
 import type { ToolExecutionBackend } from "./execution_backend.js";
 import {
   buildToolRunPresentation,
+  resultMetadata,
   TOOL_CARD_MAX_LINE_CHARS,
   type ToolRunPresentation,
 } from "./presentation.js";
@@ -74,11 +74,10 @@ function getWriteSubject(raw: unknown): string {
 
 function buildWritePresentation(args: {
   subject: string;
-  bytes: number;
-  lines: number;
+  resultText: string;
   content: string;
 }): ToolRunPresentation {
-  const { subject, bytes, lines, content } = args;
+  const { subject, resultText, content } = args;
   const detailText = content.replace(/\r\n?/g, "\n").trimEnd();
   return buildToolRunPresentation({
     toolName: TOOL_NAME_WRITE,
@@ -91,7 +90,7 @@ function buildWritePresentation(args: {
       maxLineChars: TOOL_CARD_MAX_LINE_CHARS,
       strategy: "head",
     },
-    metadata: [formatTokenEstimate(bytes), `${lines} ${lines === 1 ? "line" : "lines"}`],
+    metadata: resultMetadata(resultText),
   });
 }
 
@@ -139,7 +138,7 @@ export function createWriteToolDefinition(backend: ToolExecutionBackend): AgentT
         const { content } = parsedArgs.data;
 
         try {
-          const { bytes, lines } = await backend.writeFile(path, content);
+          await backend.writeFile(path, content);
           const resultText = `Wrote ${path}.`;
 
           const outcome = createTextToolOutcome(resultText, "succeeded");
@@ -148,9 +147,8 @@ export function createWriteToolDefinition(backend: ToolExecutionBackend): AgentT
             toolCallId: toolCall.id,
             path,
             presentation: buildWritePresentation({
-              subject: subject,
-              bytes,
-              lines,
+              subject,
+              resultText,
               content,
             }),
           };

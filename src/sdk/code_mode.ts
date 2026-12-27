@@ -87,11 +87,12 @@ export function createTauCodeModeHandlers(definition: TauCodeModeDefinition): {
         executionEnvironment: context.executionEnvironment,
       });
       const text = runtime.projection.content.trimEnd();
+      const error = runtime.status === "succeeded" ? undefined : codeModeErrorText(runtime.result);
       const presentation = {
         ...createCodeModePresentation(code),
         metadata: executionMetadata({
-          projection: runtime.projection,
-          captureTruncated: runtime.execution.truncated,
+          content: error ?? runtime.result.content,
+          truncated: runtime.projection.truncated || runtime.execution.truncated,
           durationMs: runtime.durationMs,
           status: codeStatusLabel(runtime.status),
         }),
@@ -104,9 +105,9 @@ export function createTauCodeModeHandlers(definition: TauCodeModeDefinition): {
               .map((text) => ({ text }))
           : [],
       };
-      return runtime.status === "succeeded"
+      return error === undefined
         ? { ...runtime.result, presentation }
-        : { ok: false, error: codeModeErrorText(runtime.result), presentation };
+        : { ok: false, error, presentation };
     },
   };
 }

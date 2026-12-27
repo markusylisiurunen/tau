@@ -7,6 +7,7 @@ import type { CodeModeSources } from "./runtime.js";
 export const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
 const MAX_FILES = 64;
 const WRAPPER = "<program>";
+const SOURCE_NAMESPACE = "tau-source";
 
 type ModuleMeta = { filename: string; dirname: string };
 type CompiledProgram = { program: string; moduleMeta: ModuleMeta[] };
@@ -125,7 +126,7 @@ function modules(
         if (kind !== "import-statement" || Object.keys(attributes).length > 0) {
           return invalidImport("Code Mode supports static JavaScript imports without attributes");
         }
-        if (importer === WRAPPER) return { path: entry, namespace: "tau-source" };
+        if (importer === WRAPPER) return { path: entry, namespace: SOURCE_NAMESPACE };
         if (path === meta) return { path: importer, namespace: "tau-meta" };
         if (packageExports.has(path)) return { path, namespace: "tau-package" };
         if (
@@ -138,7 +139,7 @@ function modules(
               importer === "<inline>" ? (sources?.cwd ?? "/") : dirname(importer),
               path,
             ),
-            namespace: "tau-source",
+            namespace: SOURCE_NAMESPACE,
           };
         }
         return invalidImport(`Unavailable Code Mode module: ${path}`);
@@ -165,17 +166,25 @@ function modules(
         moduleMeta.push({ filename: path, dirname: dirname(path) });
         return { contents: `export default __tauModuleMeta[${index}];` };
       });
-      builder.onLoad({ filter: /.*/, namespace: "tau-source" }, async ({ path }) => {
+      builder.onLoad({ filter: /.*/, namespace: SOURCE_NAMESPACE }, async ({ path }) => {
         if (++files > MAX_FILES) throw new Error(`Program exceeds ${MAX_FILES} source files`);
         const contents = path === entry ? code : await loadSource(path);
         bytes += Buffer.byteLength(contents);
         if (bytes > MAX_SOURCE_BYTES) throw new Error("Program source exceeds 8 MiB");
-        // Import metadata first: a cyclic dependency can call back into this file
-        // before its body runs. A hashbang is only valid on the first line.
-        return {
-          contents: `import ${meta} from "${meta}";\n${contents.replace(/^#!/, "//")}`,
-          loader: "js",
-        };
+        // Import metadata before cyclic dependencies can call back into this file.
+        // The empty export forces ESM linking even when the file exports nothing.
+        const prelude = `import ${meta} from "${meta}"; export {};`;
+        return { contents: `${prelude}\n${contents.replace(/^#!/, "//")}`, loader: "js" };
+      });
+      builder.onEnd(({ errors, warnings }) => {
+        // esbuild prefixes the file with its namespace. Undo the single prelude
+        // line only for user sources, before esbuild formats the diagnostics.
+        for (const message of [...errors, ...warnings]) {
+          for (const { location } of [message, ...message.notes]) {
+            if (location?.file.startsWith(`${SOURCE_NAMESPACE}:`) && location.line > 1)
+              location.line--;
+          }
+        }
       });
     },
   };

@@ -187,7 +187,7 @@ it("requires a wait timeout, validates the cap, and retains a running job on exp
     expect(result.content[0].text).not.toContain("\nready");
     expect(events.at(-1).presentation.metadata).toEqual([
       "60s",
-      ...outputMetadata(result.content[0].text),
+      ...outputMetadata((await jobs.inspect([id], false)).text),
       "timed out",
     ]);
     expect((await jobs.inspect([id])).text).toContain("running");

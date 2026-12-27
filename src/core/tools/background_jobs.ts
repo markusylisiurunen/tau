@@ -1,6 +1,5 @@
 import { Type } from "typebox";
 import { z } from "zod";
-import { formatCwd } from "../utils/format.js";
 import { formatTokenEstimate } from "../utils/token.js";
 import { TRUNCATION_MARKER } from "../utils/truncate.js";
 import { formatZodError } from "../utils/zod.js";
@@ -46,17 +45,19 @@ export async function waitForJobs(
   }
 }
 
-export function buildJobMetadata(args: {
+function buildJobMetadata(args: {
   text: string;
   durationMs: number;
   truncated?: boolean;
   timedOut?: boolean;
-  workingDirectory?: string;
+  omittedImages: number;
 }): string[] {
   const lines = args.text.split("\n").length;
   return [
     ...(args.truncated ? [TRUNCATION_MARKER] : []),
-    ...(args.workingDirectory ? [formatCwd(args.workingDirectory)] : []),
+    ...(args.omittedImages
+      ? [`${args.omittedImages} image${args.omittedImages === 1 ? "" : "s"} omitted`]
+      : []),
     formatToolDurationMs(args.durationMs),
     formatTokenEstimate(Buffer.byteLength(args.text, "utf8")),
     `${lines} line${lines === 1 ? "" : "s"}`,
@@ -223,7 +224,6 @@ export function createJobToolDefinitions(
               : undefined;
             if (imageNote) notes.push(imageNote);
             const prefix = notes.length ? `${toolInfo(notes.join(" "))}\n` : "";
-            const text = prefix + result.text;
             const first = result.content[0];
             if (first?.type === "text") first.text = prefix + first.text;
             return {
@@ -238,9 +238,10 @@ export function createJobToolDefinitions(
                   kind,
                   schema.name,
                   args,
-                  imageNote ? `${imageNote.toLowerCase()}\n${result.text}` : result.text,
+                  result.text,
                   buildJobMetadata({
-                    text,
+                    text: result.text,
+                    omittedImages: result.omittedImages,
                     truncated: result.truncated,
                     timedOut,
                     durationMs: Math.max(0, Date.now() - startedAt),
@@ -266,6 +267,7 @@ export function createJobToolDefinitions(
                   schema.name,
                   args,
                   context.signal.aborted ? undefined : reason,
+                  context.signal.aborted ? ["cancelled"] : undefined,
                 ),
               },
             };

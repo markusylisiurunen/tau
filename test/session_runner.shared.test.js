@@ -809,10 +809,9 @@ describe("session execution backend plumbing", () => {
     expect(addUserText).toHaveBeenLastCalledWith(
       "Bash command output:\n$ sleep 60\npartial output\n\n[Command timed out after 60000ms.]",
     );
-    expect(terminated.presentation.details.at(-1)).toEqual({
-      text: "[Command timed out after 60000ms.]",
-      wrap: "word",
-    });
-    expect(terminated.presentation.metadata).not.toContain("exit ?");
+    expect(terminated.presentation.details).toEqual([
+      { text: "partial output", wrap: "character" },
+    ]);
+    expect(terminated.presentation.metadata).toContain("timed out");
   });
 });

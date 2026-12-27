@@ -60,13 +60,14 @@ describe("bash output policy", () => {
   });
 
   it.each([
-    ["cancellation", { aborted: true }, {}, "cancelled", "Command was cancelled."],
+    ["cancellation", { aborted: true }, {}, "cancelled", "Command was cancelled.", "cancelled"],
     [
       "timeout",
       { timedOut: true, closeSignal: "SIGTERM" },
       { timeout: 1500 },
       "cancelled",
       "Command timed out after 1500ms.",
+      "timed out",
     ],
     [
       "signal termination",
@@ -74,10 +75,11 @@ describe("bash output policy", () => {
       {},
       "failed",
       "Command was terminated by signal SIGKILL.",
+      "SIGKILL",
     ],
   ])(
     "reports %s from structured termination state",
-    async (_name, execution, args, outcome, notice) => {
+    async (_name, execution, args, outcome, notice, label) => {
       const tool = createBashToolDefinition(
         {
           ...backend,
@@ -109,9 +111,8 @@ describe("bash output policy", () => {
       );
       expect(result.uiEvent.presentation.details).toEqual([
         { text: "partial output", wrap: "character" },
-        { text: `[${notice}]`, wrap: "word" },
       ]);
-      expect(result.uiEvent.presentation.metadata).not.toContain("exit ?");
+      expect(result.uiEvent.presentation.metadata).toContain(label);
     },
   );
 

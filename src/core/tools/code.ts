@@ -25,6 +25,7 @@ import { createWebPackage } from "../code_mode/web.js";
 import type { SessionRuntimeSettings } from "../config/index.js";
 import type { HistoryQuery } from "../history/types.js";
 import type { McpManager } from "../mcp/manager.js";
+import { formatCwd } from "../utils/format.js";
 import { formatZodError } from "../utils/zod.js";
 import type { BashJobRegistry } from "./bash_jobs.js";
 import type { CodeJobRegistry } from "./code_jobs.js";
@@ -295,7 +296,11 @@ export function createCodeTool(options: {
                 toolName: TOOL_NAME_CODE,
                 operation: "background",
                 subject,
-                details: [{ text }],
+                metadata: [
+                  jobId,
+                  formatCwd(options.cwd),
+                  ...(args.notifyOnCompletion ? ["notify on completion"] : []),
+                ],
                 actionOverrides: { succeeded: "started" },
               }),
             },

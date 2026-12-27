@@ -326,6 +326,7 @@ describe("public code-mode runtime", () => {
           'import { printText } from "@tau/core"; import { workspace } from "linear"; printText(await workspace.status())',
         subjectWrap: "character",
         details: [{ text: "clean" }],
+        metadata: expect.any(Array),
       },
     });
     expect(executionEnvironment.exec).toHaveBeenCalledWith("git status --short");

@@ -17,7 +17,9 @@ The workflows need subagents and model calls. Check the script for its steps, pr
 
 Rerunning a script starts it from the beginning. Before retrying, check the working tree for partial edits and the run folder printed at startup for saved prompts and results.
 
-A Tau restart loses the job, its log and any pending notification. Restored workers keep their IDs. If you lost the ID, use `list()` from `@tau/agents` and match the working directory and title. Workers keep their original step titles: look for `write` during Rewrite's `revise` step and `study` during Prune's `prune` step.
+A Tau restart stops running jobs without a completion notification, and `read_code_job` can no longer read any earlier job. If a job finished before the restart, its pending notification still arrives with your next turn.
+
+Restored workers keep their IDs. If you lost the ID, use `list()` from `@tau/agents` and match the working directory and title. Workers keep their original step titles: look for `write` during Rewrite's `revise` step and `study` during Prune's `prune` step.
 
 - For a completed turn, use `readResponse(id)` from `@tau/agents` to get the reply.
 - If the turn failed or was interrupted, use `read({ agentId })` from `@tau/transcript` to see how far it got. You can also use the transcript to distinguish workers with the same title before sending a follow-up.

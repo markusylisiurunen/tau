@@ -15,7 +15,7 @@ Tau loads this file into every session in the repository, so each line costs con
 
 ## Design choices
 
-- Use the same rules across callers, including foreground and background programs. Restrict a capability only when permissions or lifecycle require it.
+- Use the same names, defaults and rules for the same behavior across callers, including foreground and background programs. Restrict a capability only when permissions or lifecycle require it.
 - Prefer generous, explicit limits to special cases for rare workloads. Check what each limit means in practice: how many hours of history survive at the expected run rate? Bound bytes separately so small records can stay useful longer. Reject excess work before accepting it.
 - Keep active work separate from its history. Finishing a task should release its resources without erasing the evidence needed to diagnose it.
 
@@ -219,6 +219,7 @@ Each surface has its own reader, and a true implementation detail is not automat
 
 - **Agent prompts, tool descriptions, and Code Mode references.** The agent sees Tau from the inside and knows only its prompt and tools. To it, Bash is a tool that runs commands, and hosts, clients, or execution environments mean nothing. It needs none of them while instructions and behavior agree. Write "send a local file to the current Telegram chat", and not "send a file from the execution environment".
   - Give the agent what it needs to use a capability well: the API, choices that change the result, limits that change its approach, and errors it can handle. Leave out how Tau provides the capability, such as the provider or model behind it, credentials, uploads, and helper binaries, because the agent cannot act on them and they change with the implementation.
+  - Agents copy examples literally. Use the API defaults unless the task calls for an override. If only the output needs to be brief, filter what the program prints, not what it processes.
   - When something the agent cannot provide is missing, such as a key or a dependency, the call fails with `unavailable` and a message naming what is missing. The error tells the agent at the moment it matters, so the reference does not explain prerequisites.
 - **The manual in `docs/`** is for operating and configuring Tau, so it names the providers, keys, and dependencies each feature needs.
 - **CLI help and diagnostics.** Usage, prerequisites, actionable errors, and public doc links. The person running a command may not be inside Tau, so do not depend on `tau_docs`.

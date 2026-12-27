@@ -96,12 +96,12 @@ export function createHistoryPackage(
     search: method(z.tuple([question, target]), async ([query, { sessionId }], { signal }) => {
       requireCapability(models.availability, "Model inference");
       const { rows } = await readRows(history, sessionId, signal);
-      return search([{ epoch: 1, rows }], query, models, signal);
+      return search([{ rows }], query, models, signal);
     }),
     chapters: method(z.tuple([target]), async ([{ sessionId }], { signal }) => {
       requireCapability(models.availability, "Model inference");
       const { rows } = await readRows(history, sessionId, signal);
-      return chapters([{ epoch: 1, rows }], models, signal);
+      return chapters([{ rows }], models, signal);
     }),
   });
 }

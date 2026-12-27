@@ -384,16 +384,15 @@ it("keeps history calls and results together and resolves the same references in
     result: [{ type: "text", text: "a\nb" }],
   }));
   const [full] = await api.format([entries], context);
+  expect(full).not.toHaveProperty("epoch");
   expect(full.text.split("\n").slice(0, 2)).toEqual([
     '1\ttool_call\tc1\tbash\t{"command":"ls"}',
     '1\ttool_result\tc1\tsucceeded\t"a\\nb"',
   ]);
   const maxTokens = Math.ceil(Buffer.byteLength(full.text.split("\n").slice(0, 6).join("\n")) / 6);
-  const [{ epoch, chunks, entryIds, callIds }] = await api.chunk(
-    [entries, { maxTokens, overlap: 1 }],
-    context,
-  );
-  expect(epoch).toBe(1);
+  const [group] = await api.chunk([entries, { maxTokens, overlap: 1 }], context);
+  expect(group).not.toHaveProperty("epoch");
+  const { chunks, entryIds, callIds } = group;
   expect(entryIds[3]).toBe(callIds.c3);
   expect(chunks[1]).toMatchObject({
     firstIndex: 3,
@@ -528,6 +527,7 @@ it("keeps history evidence and chapter references stable across pages as a sessi
   const { matches } = await api.search(["what happened?", { sessionId }], context);
   expect(matches).toMatchObject([{ entry: { id: "u3", truncated: true }, relevance: 0.9 }]);
   const { chapters } = await api.chapters([{ sessionId }], context);
+  expect(chapters[0]).not.toHaveProperty("epoch");
   expect(chapters).toMatchObject([{ firstId: "u0", lastId: "u3", total: 4 }]);
 });
 

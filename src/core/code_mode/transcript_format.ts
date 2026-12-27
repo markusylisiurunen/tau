@@ -225,22 +225,27 @@ export function* split(
   }
 }
 
+function* formattedGroups(input: Entry[], options: Options = {}) {
+  const groups = Map.groupBy(input, (entry) => ("epoch" in entry ? entry.epoch : undefined));
+  for (const [epoch, entries] of groups) {
+    const formatted = formatWindow(entries, options);
+    yield epoch === undefined ? formatted : { epoch, ...formatted };
+  }
+}
+
 export function formattingMethods(schema: z.ZodType<Entry>) {
   const entries = z.array(schema);
-  const windows = (input: Entry[]) =>
-    Map.groupBy(input, (entry) => ("epoch" in entry ? entry.epoch : 1));
   return {
     format: method(z.tuple([entries, formatOptions.optional()]), ([input, options]) =>
-      Array.from(windows(input), ([epoch, window]) => {
-        const { items, ...refs } = formatWindow(window, options ?? {});
-        return { epoch, ...refs, ...join(items) };
-      }),
+      Array.from(formattedGroups(input, options), ({ items, ...refs }) => ({
+        ...refs,
+        ...join(items),
+      })),
     ),
     chunk: method(z.tuple([entries, chunkOptions.optional()]), ([input, options]) => {
       // Overlap can multiply a small input far beyond what the bridge can return.
       let remaining = CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES;
-      return Array.from(windows(input), ([epoch, window]) => {
-        const { items, ...refs } = formatWindow(window, options ?? {});
+      return Array.from(formattedGroups(input, options), ({ items, ...refs }) => {
         const parts = Array.from(split(items, options ?? {}), ({ rows, ...bounds }) => {
           const part = { ...join(rows), ...bounds };
           remaining -= Buffer.byteLength(part.text);
@@ -251,7 +256,7 @@ export function formattingMethods(schema: z.ZodType<Entry>) {
             );
           return part;
         });
-        return { epoch, ...refs, chunks: parts };
+        return { ...refs, chunks: parts };
       });
     }),
   };

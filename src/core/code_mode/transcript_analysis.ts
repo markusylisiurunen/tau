@@ -81,7 +81,7 @@ export function analysisRows(entries: readonly (LocatedEntry | HistoryEntry)[], 
 
 export type AnalysisRow = ReturnType<typeof analysisRows>[number];
 
-type AnalysisWindow = { epoch: number; rows: AnalysisRow[] };
+type AnalysisWindow = { epoch?: number; rows: AnalysisRow[] };
 
 function* searchBatches(windows: AnalysisWindow[]) {
   for (const { rows: window } of windows) {
@@ -157,7 +157,7 @@ export async function chapters(
   const results = await mapInference(
     windows,
     signal,
-    async ({ epoch, rows: window }, callSignal) => {
+    async ({ rows: window, ...position }, callSignal) => {
       const calls: (Usage | undefined)[] = [];
       const starts: z.infer<typeof chapterIndex>["chapters"] = [];
       for (const { firstIndex, lastIndex, rows } of split(window, {})) {
@@ -193,7 +193,7 @@ export async function chapters(
         const lastIndex = (starts[i + 1]?.firstIndex ?? window.length + 1) - 1;
         return {
           ...chapter,
-          epoch,
+          ...position,
           lastIndex,
           total: window.length,
           firstId: window[firstIndex - 1]!.entry.id,

@@ -247,6 +247,7 @@ it("locates evidence across windows and opens the corresponding chapter by posit
       const [header, ...lines] = request.state.split("\n");
       expect(JSON.parse(header).question).toBe("Did the user approve pushing?");
       expect(lines.shift()).toBe(new Date(1).toISOString());
+      expect(Buffer.byteLength(lines.join("\n"))).toBeLessThanOrEqual(128_000 * 6);
       const messages = lines.map((line) => {
         const [index, role, text] = line.split("\t");
         expect(role).toBe("user");
@@ -317,6 +318,34 @@ it("locates evidence across windows and opens the corresponding chapter by posit
   );
   starts = [1, 2, 2];
   await expect(api.chapters([{ epoch }], context)).rejects.toThrow();
+});
+
+it("gives search ten neighboring entries on each side but scores each entry once", async () => {
+  const entries = Array.from({ length: 450 }, (_, i) => ({
+    id: String(i + 1),
+    message: { role: "user", timestamp: i, content: "test" },
+  }));
+  const ranges = [];
+  const scored = [];
+  const { api } = createTranscriptPackage(Transcript.fromWindows([entries], {}), {
+    availability: AVAILABLE,
+    async decisions(state, { questions }) {
+      const indices = Array.from(state.matchAll(/^(\d+)\t/gm), (match) => Number(match[1]));
+      const ids = Object.keys(questions);
+      ranges.push([indices[0], indices.at(-1), ids.length]);
+      scored.push(...ids);
+      return {
+        answers: Object.fromEntries(ids.map((id) => [id, { type: "noul", noul: 0 }])),
+      };
+    },
+  });
+  await api.search(["test"], context);
+  expect(ranges).toEqual([
+    [1, 210, 200],
+    [191, 410, 200],
+    [391, 450, 50],
+  ]);
+  expect(scored).toEqual(entries.map(({ id }) => `m${id}`));
 });
 
 it("limits concurrent search batches and cancels outstanding calls on failure", async () => {
@@ -500,6 +529,41 @@ it("keeps history evidence and chapter references stable across pages as a sessi
   expect(matches).toMatchObject([{ entry: { id: "u3", truncated: true }, relevance: 0.9 }]);
   const { chapters } = await api.chapters([{ sessionId }], context);
   expect(chapters).toMatchObject([{ firstId: "u0", lastId: "u3", total: 4 }]);
+});
+
+it("includes ten entries from each side of a transcript discovery boundary within budget", async () => {
+  const entries = Array.from({ length: 40 }, (_, i) => ({
+    id: String(i + 1),
+    sourceIds: [],
+    timestamp: i,
+    type: "user",
+    content: "x".repeat(12_000),
+  }));
+  const chunks = [];
+  const { api } = createHistoryPackage(
+    {
+      async read() {
+        return {
+          session: { lastEntryId: entries.at(-1).id, createdAt: 0, updatedAt: 40 },
+          entries,
+        };
+      },
+    },
+    {
+      availability: AVAILABLE,
+      async decisions({ sessions: [{ transcript }] }) {
+        chunks.push(transcript);
+        return { answers: { s0: { type: "noul", noul: 0.9 } } };
+      },
+    },
+  );
+  await api.find(["test", { sessionIds: ["recorded"], mode: "transcript" }], context);
+  expect(chunks).toHaveLength(2);
+  for (const chunk of chunks) expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(65_536 * 6);
+  const [first, second] = chunks.map((chunk) =>
+    Array.from(chunk.matchAll(/^(\d+)\t/gm), (match) => match[1]),
+  );
+  expect(first.slice(-20)).toEqual(second.slice(0, 20));
 });
 
 it("discards a partial transcript score when a later chunk fails, without losing other sessions", async () => {

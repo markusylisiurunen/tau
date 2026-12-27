@@ -10,6 +10,7 @@ import {
   decisionModel,
   legend,
   mapInference,
+  searchOverlap,
   totalUsage,
   type Usage,
 } from "./transcript_analysis.js";
@@ -132,7 +133,7 @@ export async function find(
       try {
         const { session, rows } = await readRows(history, sessionId, active);
         let relevance = 0;
-        for (const chunk of split(rows, { maxTokens: 65_536, overlap: 1 })) {
+        for (const chunk of split(rows, { maxTokens: 65_536, overlap: searchOverlap })) {
           const scores = await score(
             [{ ...dates(session), transcript: datedText(chunk.rows) }],
             active,

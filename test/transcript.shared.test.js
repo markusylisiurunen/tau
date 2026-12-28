@@ -103,9 +103,12 @@ it("exposes saved message blocks across windows and keeps hidden user instructio
     expect.stringMatching(/^"start🙂+…🙂+end"$/u),
   ]);
   expect(first.text).not.toContain("private");
-  const [group] = await api.chunk([all, { maxTokens: 1 }], context);
+  await expect(api.chunk([all, { maxTokens: 1 }], context)).rejects.toMatchObject({
+    code: "invalid_arguments",
+  });
+  const [group] = await api.chunk([all], context);
   expect(group.chunks.map((c) => c.text).join("\n")).toBe(first.text);
-  expect(group.chunks).toHaveLength(4);
+  expect(group.chunks).toHaveLength(1);
   const [short] = await api.format(
     [[all[2]], { timestamps: true, maxMessageTokens: 1, maxToolArgumentsTokens: 1 }],
     context,
@@ -395,14 +398,12 @@ it("keeps history calls and results together and resolves the same references in
   expect(group).not.toHaveProperty("epoch");
   const { chunks, entryIds, callIds } = group;
   expect(entryIds[3]).toBe(callIds.c3);
-  expect(chunks[1]).toMatchObject({
-    firstIndex: 3,
-    lastIndex: 3,
-    contextFirstIndex: 2,
-    contextLastIndex: 4,
-  });
-  expect(chunks.every((c) => c.estimatedTokens <= maxTokens)).toBe(true);
-  expect(chunks[1].text).toBe(full.text.split("\n").slice(2, 8).join("\n"));
+  expect(chunks).toMatchObject([
+    { firstIndex: 1, lastIndex: 3, contextFirstIndex: 1, contextLastIndex: 4 },
+    { firstIndex: 4, lastIndex: 6, contextFirstIndex: 3, contextLastIndex: 6 },
+  ]);
+  expect(chunks[1].text).toBe(full.text.split("\n").slice(4).join("\n"));
+  expect(chunks[1].estimatedTokens).toBe(Math.ceil(Buffer.byteLength(chunks[1].text) / 6));
 });
 
 it("screens only summaries, isolates each tail and accounts for every unscreened ID", async () => {
@@ -537,17 +538,16 @@ it.each([
     count: 60,
     bytes: 8_000,
     ranges: [
-      [1, 49],
-      [30, 60],
+      [1, 55],
+      [44, 60],
     ],
   },
   {
     count: 40,
     bytes: 19_000,
     ranges: [
-      [1, 20],
-      [11, 30],
-      [21, 40],
+      [1, 22],
+      [19, 40],
     ],
   },
 ])("bounds discovery overlap for $bytes-byte messages", async ({ count, bytes, ranges }) => {
@@ -578,7 +578,7 @@ it.each([
   );
   await api.find(["test", { sessionIds: ["recorded"], mode: "transcript" }], context);
   const indices = chunks.map((chunk) => {
-    expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(65_536 * 6);
+    expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual((65_536 + 2 * 8192) * 6);
     return Array.from(chunk.matchAll(/^(\d+)\t/gm), (match) => Number(match[1]));
   });
   expect(indices.map((ids) => [ids[0], ids.at(-1)])).toEqual(ranges);

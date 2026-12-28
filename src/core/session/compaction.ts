@@ -3,13 +3,13 @@ import type { HistoryEntry } from "../agent/agent_runtime.js";
 import { extractAssistantText, extractUserText } from "../utils/messages.js";
 import { isModelMessage } from "./transcript.js";
 
-export const COMPACTION_CONTINUATION_GUIDANCE = `You are continuing the same session in a fresh context window. The note below is your starting point, not a new request or permission to act. Follow any newer user instructions.
+export const COMPACTION_CONTINUATION_GUIDANCE = `You are continuing the same session in a fresh context window. The handoff note below is your starting point, not a new request or permission to act. Follow any newer user instructions.
 
-Recover enough context to pick up where you left off. Revisit the original discussion when the user's intent, corrections or reasons for a decision matter. Check their exact words for scope and approval. Reread relevant files and results as needed.
+Take the time to rebuild a good understanding of the work before continuing. The handoff is deliberately brief. Much of the reasoning, context and nuance behind it lives in the original conversation, especially the user's intent, preferences, corrections and the decisions you reached together.
 
-In Code Mode, use @tau/transcript to get a cited entry with get(id), find a discussion by meaning with search(), or explore earlier context windows with chapters().
+Make good use of @tau/transcript in Code Mode. Use get(id) for cited entries, search() to find discussions by meaning, and chapters() to explore earlier context windows. Follow the relevant discussions back as far as needed, across multiple windows if necessary. Read the original exchanges in context rather than relying on summaries or isolated excerpts.
 
-Check live jobs and workers for outstanding results. If an action may already have taken effect, verify its outcome before retrying.`;
+Check the user's exact words when scope or approval matters. Reread relevant files and results as needed. Check live jobs and workers for outstanding results. If an action may already have taken effect, verify its outcome before retrying.`;
 
 const prompt = `Your context window is nearly full. You'll continue as the same agent in the same session with a fresh window. You'll have your instructions and tools, this note, and access to your earlier conversation through @tau/transcript. No recent exchange will carry over automatically.
 

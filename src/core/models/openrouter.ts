@@ -1,4 +1,3 @@
-import { getGlobalDispatcher } from "undici";
 import { z } from "zod";
 import type { ApiKeysConfig } from "../config/index.js";
 import { getOpenRouterApiKey } from "../config/schema.js";
@@ -288,6 +287,7 @@ async function requestOpenRouter(
       "OpenRouter API key must contain only printable ASCII without whitespace",
       "model_access",
     );
+  const { getGlobalDispatcher } = (await import("undici")).default;
   const init = {
     method: "POST",
     redirect: "error",

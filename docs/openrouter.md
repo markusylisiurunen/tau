@@ -25,8 +25,14 @@ tau tool openrouter chat --list-models
 | `chat` | `openai/gpt-6.1-terra` | Visual reasoning, writing, everyday coding |
 | `chat` | `openai/gpt-6.2-sol` | Coding and technical reasoning |
 | `chat` | `openai/gpt-6.3-astra` | Difficult coding and engineering problems |
+| `chat` | `anthropic/claude-haiku-5.5` | Cheap summaries, routine work, second opinions |
 | `chat` | `anthropic/claude-sonnet-5.6` | Writing, coding, general reasoning |
 | `chat` | `anthropic/claude-opus-5.6` | Difficult reasoning and second opinions |
+| `chat` | `deepseek/deepseek-v4.1-flash-1214` | Bulk extraction when cost matters most |
+| `chat` | `mistralai/mistral-5-nano` | Cheap, high-volume work when latency matters |
+| `chat` | `mistralai/mistral-5-flash` | Low-cost reasoning and coding |
+
+Some providers for DeepSeek V4.1 Flash and both Mistral 5 models may use prompts for training. Before sending private data, disable providers that train on prompts in your OpenRouter account settings.
 
 ## Input and examples
 
@@ -83,6 +89,8 @@ tau tool openrouter chat \
 ```
 
 Use `--prompt` or `--prompt-file`, and `--system` or `--system-file`. All chat models accept `--image` (PNG, JPEG, WebP). Gemini and Astra accept `--audio` (WAV, MP3). Only Gemini accepts `--video` (H.264 MP4). Each flag can repeat.
+
+For work that can wait, `--service-tier flex` asks for cheaper, lower-priority processing, usually at about half price. The Gemini models, Luna, and Terra support it. Tau waits up to 20 minutes for a Flex request and 10 minutes for other requests. Flex can fail when capacity is short. Flex is a preference, not a spending cap: if no Flex endpoint is available, the request can run at standard rates. When the provider reports it, `service_tier` in the output names the tier that served the request.
 
 Stdout has `answer` and `finish_reason`. `stop` means a complete answer, `length` means the answer was cut off, and `content_filter` or a `refusal` field means the model refused. Check these, because all of them exit successfully.
 

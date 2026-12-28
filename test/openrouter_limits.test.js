@@ -102,6 +102,7 @@ it("executes new decision catalog entries and enforces their optional limits", a
     id: "test/decisions",
     inputs: ["state", "questions"],
     reasoning: [],
+    serviceTiers: [],
     role: "Test decisions",
   };
   const opts = options();

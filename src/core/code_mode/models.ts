@@ -43,6 +43,7 @@ const chatOptions = z.strictObject({
   model: z.string().min(1),
   system: z.string().min(1).optional(),
   reasoning: z.string().optional(),
+  serviceTier: z.string().optional(),
   schema: z.record(z.string(), z.json()).optional(),
 });
 const decisionOptions = z.strictObject({
@@ -84,12 +85,8 @@ export function createModelsPackage(
       list: method(z.tuple([]), () => ({
         image: imageModels.map((id) => ({ id })),
         speech: speechModels.map((id) => ({ id })),
-        ...Object.fromEntries(
-          Object.entries(openRouterModels).map(([operation, models]) => [
-            operation,
-            models.map(({ id, inputs, reasoning, role }) => ({ id, inputs, reasoning, role })),
-          ]),
-        ),
+        chat: openRouterModels.chat,
+        decisions: openRouterModels.decisions.map(({ decisionLimits, ...model }) => model),
       })),
       chat: method(z.tuple([chatInput, chatOptions]), ([input, options], { signal }) =>
         inference.chat(input, options, signal),
@@ -202,6 +199,7 @@ function createModelInference(
       const usage = result.usage;
       return {
         status,
+        ...(result.service_tier != null ? { serviceTier: result.service_tier } : {}),
         answer: status === "complete" ? result.answer : null,
         ...(usage
           ? {

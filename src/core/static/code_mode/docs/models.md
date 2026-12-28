@@ -32,6 +32,7 @@ type ModelInfo = {
   id: string;
   inputs: string[]; // such as "text", "image", "audio", "video"
   reasoning: string[]; // accepted reasoning settings, empty when there are none
+  serviceTiers: string[]; // accepted serviceTier settings, such as "flex", empty when there are none
   role: string; // what the model is good for
 };
 
@@ -44,11 +45,13 @@ type ChatOptions = {
   model: string; // an ID from list().chat
   system?: string;
   reasoning?: string;
+  serviceTier?: string; // from the model's serviceTiers
   schema?: Record<string, JsonValue>; // JSON Schema for a structured answer
 };
 type ChatResult = {
   status: "complete" | "incomplete" | "refused";
   answer: string | JsonValue | null; // null unless complete; parsed JSON with a schema
+  serviceTier?: string; // the tier that served the call, when reported
   usage?: Usage;
 };
 
@@ -74,6 +77,8 @@ type Usage = { inputTokens: number; outputTokens: number; cost?: number };
 ## Models and media
 
 Every call needs a model ID from the matching list. Print the list in one program, then choose by each model's `role` and `inputs` in the next. Listing runs no model.
+
+For work that can wait, pass `serviceTier: "flex"` to a chat model that lists it. Flex usually costs about half as much, but the call can take longer or fail when capacity is short. It is a preference, so the call may still run at standard rates. Check the result's `serviceTier` to see which tier served it. Flex requests time out after 20 minutes. Set a longer program timeout or run in the background.
 
 Media paths resolve from the working directory. Prefer paths for large media, because bytes pass through the program. Each file's format is detected automatically, and media the model cannot take is rejected.
 

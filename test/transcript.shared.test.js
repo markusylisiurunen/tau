@@ -230,7 +230,7 @@ it("locates evidence across windows and opens the corresponding chapter by posit
       [
         user("a", long),
         user("b", `${long}push`),
-        ...Array.from({ length: 5 }, (_, i) => user(`context-${i}`, long)),
+        ...Array.from({ length: 13 }, (_, i) => user(`context-${i}`, long)),
         user("more", long),
         user("yes", "yes"),
       ],
@@ -269,7 +269,8 @@ it("locates evidence across windows and opens the corresponding chapter by posit
         usage: { input_tokens: 10, output_tokens: 1 },
       });
     }
-    expect(request.reasoning.effort).toBe("low");
+    expect(request.model).toBe("openai/gpt-6-luna");
+    expect(request.reasoning.effort).toBe("medium");
     const lines = request.messages.at(-1).content[0].text.split("\n");
     const previous = lines[0].startsWith("{")
       ? JSON.parse(lines.shift()).previousChapter
@@ -278,10 +279,10 @@ it("locates evidence across windows and opens the corresponding chapter by posit
     const indices = lines.map((line) => Number(line.split("\t")[0]));
     if (previous) {
       expect(previous.firstIndex).toBe(2);
-      expect(indices).toEqual([8, 9]);
-    } else expect(indices).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      expect(indices).toEqual([16, 17]);
+    } else expect(indices).toEqual(Array.from({ length: 15 }, (_, i) => i + 1));
     const content = JSON.stringify({
-      chapters: (previous ? [2, 9] : starts).map((firstIndex) => ({
+      chapters: (previous ? [2, 17] : starts).map((firstIndex) => ({
         firstIndex,
         title: "Review",
         points: ["Check approval"],
@@ -302,19 +303,19 @@ it("locates evidence across windows and opens the corresponding chapter by posit
   const result = await api.search(["Did the user approve pushing?"], context);
   expect(result.matches).toMatchObject([
     { entry: { id: "d", epoch: 2, index: 1, total: 1 }, relevance: 0.99 },
-    { entry: { id: "b", epoch: 1, index: 2, total: 9, truncated: true }, relevance: 0.8 },
+    { entry: { id: "b", epoch: 1, index: 2, total: 17, truncated: true }, relevance: 0.8 },
   ]);
   expect(result.usage).toEqual({ inputTokens: 10 * batches, outputTokens: batches });
   const { chapters } = await api.chapters([{ epoch: result.matches[1].entry.epoch }], context);
   expect(chapters).toMatchObject([
     { firstId: "a", lastId: "a", firstIndex: 1, lastIndex: 1 },
-    { firstId: "b", lastId: "more", firstIndex: 2, lastIndex: 8, epoch: 1, total: 9 },
-    { firstId: "yes", lastId: "yes", firstIndex: 9, lastIndex: 9 },
+    { firstId: "b", lastId: "more", firstIndex: 2, lastIndex: 16, epoch: 1, total: 17 },
+    { firstId: "yes", lastId: "yes", firstIndex: 17, lastIndex: 17 },
   ]);
   const { epoch, firstIndex, lastIndex } = chapters[1];
   const page = await api.read([{ epoch, from: firstIndex, to: lastIndex }], context);
   expect(page.entries.map((entry) => entry.id)).toEqual(
-    transcript.items.slice(1, 8).map((item) => item.id),
+    transcript.items.slice(1, 16).map((item) => item.id),
   );
   starts = [1, 2, 2];
   await expect(api.chapters([{ epoch }], context)).rejects.toThrow();

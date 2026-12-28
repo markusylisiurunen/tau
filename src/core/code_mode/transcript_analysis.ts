@@ -160,7 +160,7 @@ export async function chapters(
     async ({ rows: window, ...position }, callSignal) => {
       const calls: (Usage | undefined)[] = [];
       const starts: z.infer<typeof chapterIndex>["chapters"] = [];
-      for (const { firstIndex, lastIndex, rows } of split(window, {})) {
+      for (const { firstIndex, lastIndex, rows } of split(window, { maxTokens: 131_072 })) {
         const text = datedText(rows);
         callSignal.throwIfAborted();
         const previous = starts.at(-1);
@@ -170,7 +170,7 @@ export async function chapters(
         const system = `${chapterInstructions} ${previous ? continuation : "Start at the first entry."}`;
         const result = await models.chat(
           prompt,
-          { model: "google/gemini-helium", reasoning: "low", system, schema: chapterSchema },
+          { model: "openai/gpt-6-luna", reasoning: "medium", system, schema: chapterSchema },
           callSignal,
         );
         calls.push(result.usage);

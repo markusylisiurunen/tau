@@ -1,7 +1,7 @@
 import { RemoteHistoryError } from "../history/remote_history_client.js";
 import { MAX_READ_LIMIT, MAX_SESSION_BATCH } from "../history/retrieval.js";
 import type { HistoryQuery, HistorySessionDescriptor } from "../history/types.js";
-import { OpenRouterMissingKeyError, OpenRouterRequestError } from "../models/openrouter.js";
+import { OpenRouterMissingKeyError } from "../models/openrouter.js";
 import { tokensToBytes } from "../utils/token.js";
 import type { ModelInference } from "./models.js";
 import {
@@ -92,17 +92,16 @@ export async function find(
   const calls: Usage[] = [];
 
   function fail(batch: string[], error: unknown) {
-    if (
-      error instanceof OpenRouterMissingKeyError ||
-      ((error instanceof RemoteHistoryError ||
-        (error instanceof OpenRouterRequestError && error.code !== "moderation")) &&
-        [401, 402, 403].includes(error.status))
-    )
-      throw error;
     const code =
       error instanceof Error && "code" in error && typeof error.code === "string"
         ? error.code
         : "evaluation_failed";
+    if (
+      code === "model_access" ||
+      error instanceof OpenRouterMissingKeyError ||
+      (error instanceof RemoteHistoryError && [401, 402, 403].includes(error.status))
+    )
+      throw error;
     const message = error instanceof Error ? error.message : String(error);
     for (const sessionId of batch) failed.push({ sessionId, code, message });
   }

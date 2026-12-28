@@ -89,14 +89,22 @@ type Usage = { inputTokens: number; outputTokens: number; cost?: number };
 
 `chapters` maps each window into consecutive ranges. To read a chapter, pass `read({ epoch, from: firstIndex, to: lastIndex })`.
 
+`search` and `chapters` throw `model_access` for invalid credentials, insufficient credits or denied access, and `moderation` for blocked input.
+
 ### Formatting and chunking
 
 ```ts
 function format(entries: Entry[], options?: FormatOptions): Promise<Array<References & Formatted>>;
-function chunk(entries: Entry[], options?: FormatOptions & {
+function chunk(entries: Entry[], options?: ChunkOptions): Promise<Array<References & { chunks: Chunk[] }>>;
+function prepare(entries: Entry[], options?: ChunkOptions): Promise<Array<References & {
+  records: Array<{ index: number; text: string }>;
+  chunks: Bounds[];
+}>>;
+type ChunkOptions = FormatOptions & {
   maxTokens?: number; // 65,536
   overlap?: number; // 0
-}): Promise<Array<References & { chunks: Chunk[] }>>;
+  maxEntries?: number; // maximum primary entries per chunk
+};
 type FormatOptions = {
   timestamps?: boolean; // false
   maxMessageTokens?: number; // 16,384
@@ -105,15 +113,16 @@ type FormatOptions = {
 };
 type References = { epoch: number; entryIds: Record<number, string>; callIds: Record<string, string> };
 type Formatted = { text: string; estimatedTokens: number };
-type Chunk = Formatted & {
+type Chunk = Formatted & Bounds;
+type Bounds = {
   firstIndex: number; lastIndex: number;
   contextFirstIndex: number; contextLastIndex: number;
 };
 ```
 
-Pass entries from one conversation in chronological order. `format` prepares compact text for a model. `chunk` splits it at entry boundaries. Neither calls a model.
+Pass entries from one conversation in chronological order. `format` prepares compact text for a model. `chunk` splits it at entry boundaries. `prepare` returns the same chunk boundaries plus one record per entry, without repeating overlapping text. Use it to address individual entries or separate context from primary records without parsing rows. None calls a model.
 
-Replace previews with `get` first. Both functions return one result per nonempty window, preserving original indices. Each tab-separated row represents a block. Here `entryIds[2]` gives the assistant entry ID and `callIds.c1` the original tool call ID:
+Replace previews with `get` first. All three return one result per nonempty window, preserving original indices. Each tab-separated row represents a block. Here `entryIds[2]` gives the assistant entry ID and `callIds.c1` the original tool call ID:
 
 ```text
 1	user	"Run the tests."
@@ -122,9 +131,9 @@ Replace previews with `get` first. Both functions return one result per nonempty
 3	tool_result	c1	succeeded	"All tests passed."
 ```
 
-`timestamps` adds Unix milliseconds or `-` after the index. Images become placeholders. `…` marks a cut, so shortened arguments may be invalid JSON.
+`timestamps` adds Unix milliseconds or `-` after the index. Images become placeholders. `… (truncated) …` marks a cut inside tool arguments or results. Messages and very small tool budgets use `…`. Shortened arguments may be invalid JSON.
 
-Process `firstIndex` through `lastIndex` once. `maxTokens` covers those entries only. Each side can add up to `overlap` whole entries and at most 8,192 estimated tokens. `estimatedTokens` includes this context (six UTF-8 bytes per token). If one entry exceeds `maxTokens`, `chunk` fails with `invalid_arguments`. On `output_limit`, reduce overlap or pass fewer entries.
+Process `firstIndex` through `lastIndex` once. `maxTokens` covers those entries only. Each side can add up to `overlap` whole entries and at most 8,192 estimated tokens. `estimatedTokens` includes this context (six UTF-8 bytes per token). If one entry exceeds `maxTokens`, `chunk` and `prepare` fail with `invalid_arguments`. On `output_limit`, reduce overlap or pass fewer entries.
 
 ## Examples
 

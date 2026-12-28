@@ -19,7 +19,7 @@ export interface TruncateMiddleOptions {
   marker?: string;
 }
 
-const DEFAULT_MIDDLE_MARKER = "… (truncated) …";
+export const DEFAULT_MIDDLE_MARKER = "… (truncated) …";
 
 export const TRUNCATION_MARKER = "◆";
 

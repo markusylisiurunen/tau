@@ -9,6 +9,14 @@ import { type CodeModePackage, definePackage, method } from "./package.js";
 import { chapters, search } from "./transcript_analysis.js";
 import { formattingMethods } from "./transcript_format.js";
 
+// Position belongs to a formatted selection, not the stored history record.
+const [first, ...rest] = historyEntrySchema.options;
+const position = { index: z.int().positive().optional() };
+const indexedEntry = z.discriminatedUnion("type", [
+  first.extend(position),
+  ...rest.map((entry) => entry.extend(position)),
+]);
+
 const description =
   "List past sessions, find relevant conversations, and search or read one transcript at a time.";
 const sessionId = z.string().trim().min(1).max(256);
@@ -70,7 +78,7 @@ export function createHistoryPackage(
   models: ModelInference,
 ): CodeModePackage {
   return definePackage("history", description, {
-    ...formattingMethods(historyEntrySchema),
+    ...formattingMethods(indexedEntry),
     list: method(z.tuple([listOptions.optional()]), async ([options], { signal }) => {
       const page = await history.list(options ?? listOptions.parse({}), signal);
       return { ...page, sessions: page.sessions.map(describe) };

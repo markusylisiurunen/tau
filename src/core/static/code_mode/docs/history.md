@@ -59,7 +59,7 @@ function find(query: string, options: {
 
 Use summaries for discovery. `complete` means the summary reached the last entry, not that it captured every detail.
 
-Check `failed` and `unevaluated` for gaps. An ID absent from all three lists was evaluated and rejected.
+On `model_access`, `find` throws without returning matches. It reports `moderation` in `failed` for the affected batch. Check `failed` and `unevaluated` for gaps. An ID absent from all three lists was evaluated and rejected.
 
 ### Reading entries
 
@@ -110,14 +110,23 @@ type Usage = { inputTokens: number; outputTokens: number; cost?: number };
 
 `chapters` maps the session into consecutive ranges starting at 1. To read one, start after the previous chapter's `lastId` (or at the beginning) and stop at this chapter's `lastId`.
 
+`search` and `chapters` throw `model_access` for invalid credentials, insufficient credits or denied access, and `moderation` for blocked input.
+
 ### Formatting and chunking
 
 ```ts
-function format(entries: Entry[], options?: FormatOptions): Promise<Array<References & Formatted>>;
-function chunk(entries: Entry[], options?: FormatOptions & {
+type IndexedEntry = Entry & { index?: number };
+function format(entries: IndexedEntry[], options?: FormatOptions): Promise<Array<References & Formatted>>;
+function chunk(entries: IndexedEntry[], options?: ChunkOptions): Promise<Array<References & { chunks: Chunk[] }>>;
+function prepare(entries: IndexedEntry[], options?: ChunkOptions): Promise<Array<References & {
+  records: Array<{ index: number; text: string }>;
+  chunks: Bounds[];
+}>>;
+type ChunkOptions = FormatOptions & {
   maxTokens?: number; // 65,536
   overlap?: number; // 0
-}): Promise<Array<References & { chunks: Chunk[] }>>;
+  maxEntries?: number; // maximum primary entries per chunk
+};
 type FormatOptions = {
   timestamps?: boolean; // false
   maxMessageTokens?: number; // 16,384
@@ -126,24 +135,25 @@ type FormatOptions = {
 };
 type References = { entryIds: Record<number, string>; callIds: Record<string, string> };
 type Formatted = { text: string; estimatedTokens: number };
-type Chunk = Formatted & {
+type Chunk = Formatted & Bounds;
+type Bounds = {
   firstIndex: number; lastIndex: number;
   contextFirstIndex: number; contextLastIndex: number;
 };
 ```
 
-Pass entries from one conversation in chronological order. `format` prepares compact text for a model. `chunk` splits it at entry boundaries. Neither calls a model.
+Pass entries from one conversation in chronological order. `format` prepares compact text for a model. `chunk` splits it at entry boundaries. `prepare` returns the same chunk boundaries plus one record per entry, without repeating overlapping text. Use it to address individual entries or separate context from primary records without parsing rows. None calls a model.
 
-Both return a single result in an array, or `[]` for empty input. Indices count from 1 in the supplied entries. Each tool entry produces two tab-separated rows. Here `entryIds[3]` and `callIds.c1` both give the stored entry ID:
+All three return a single result in an array, or `[]` for empty input. Indices count from 1 in the supplied entries. To preserve original positions in a selection, pass entries with a positive `index` in increasing order. Each tool entry produces two tab-separated rows. Here `entryIds[3]` and `callIds.c1` both give the stored entry ID:
 
 ```text
 3	tool_call	c1	bash	{"command":"npm test"}
 3	tool_result	c1	succeeded	"All tests passed."
 ```
 
-`timestamps` adds Unix milliseconds after the index. Images become placeholders. `…` marks a cut, so shortened arguments may be invalid JSON.
+`timestamps` adds Unix milliseconds after the index. Images become placeholders. `… (truncated) …` marks a cut inside tool arguments or results. Messages and very small tool budgets use `…`. Shortened arguments may be invalid JSON.
 
-Process `firstIndex` through `lastIndex` once. `maxTokens` covers those entries only. Each side can add up to `overlap` whole entries and at most 8,192 estimated tokens. `estimatedTokens` includes this context (six UTF-8 bytes per token). If one entry exceeds `maxTokens`, `chunk` fails with `invalid_arguments`. On `output_limit`, reduce overlap or pass fewer entries.
+Process `firstIndex` through `lastIndex` once. `maxTokens` covers those entries only. Each side can add up to `overlap` whole entries and at most 8,192 estimated tokens. `estimatedTokens` includes this context (six UTF-8 bytes per token). If one entry exceeds `maxTokens`, `chunk` and `prepare` fail with `invalid_arguments`. On `output_limit`, reduce overlap or pass fewer entries.
 
 ## Examples
 

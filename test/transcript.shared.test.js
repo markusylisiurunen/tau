@@ -93,14 +93,14 @@ it("exposes saved message blocks across windows and keeps hidden user instructio
     "tool_call",
     "c1",
     "inspect",
-    expect.stringMatching(/startx+…x+end/),
+    expect.stringMatching(/startx+… \(truncated\) …x+end/),
   ]);
   expect(rows[5]).toEqual([
     "4",
     "tool_result",
     "c1",
     "succeeded",
-    expect.stringMatching(/^"start🙂+…🙂+end"$/u),
+    expect.stringMatching(/^"start🙂+… \(truncated\) …🙂+end"$/u),
   ]);
   expect(first.text).not.toContain("private");
   await expect(api.chunk([all, { maxTokens: 1 }], context)).rejects.toMatchObject({
@@ -109,6 +109,9 @@ it("exposes saved message blocks across windows and keeps hidden user instructio
   const [group] = await api.chunk([all], context);
   expect(group.chunks.map((c) => c.text).join("\n")).toBe(first.text);
   expect(group.chunks).toHaveLength(1);
+  const [prepared] = await api.prepare([all, { maxEntries: 2 }], context);
+  expect(prepared.records.map((r) => r.text).join("\n")).toBe(first.text);
+  expect(prepared.chunks).toHaveLength(2);
   const [short] = await api.format(
     [[all[2]], { timestamps: true, maxMessageTokens: 1, maxToolArgumentsTokens: 1 }],
     context,
@@ -398,6 +401,18 @@ it("keeps history calls and results together and resolves the same references in
   expect(group).not.toHaveProperty("epoch");
   const { chunks, entryIds, callIds } = group;
   expect(entryIds[3]).toBe(callIds.c3);
+  const slice = entries.slice(2).map((entry, i) => ({ ...entry, index: 3 + i }));
+  const [prepared] = await api.prepare([slice, { maxEntries: 2, overlap: 1 }], context);
+  expect(prepared.entryIds[3]).toBe(entries[2].id);
+  expect(prepared.records.map((r) => r.index)).toEqual([3, 4, 5, 6]);
+  expect(prepared.records[0].text.split("\n")).toHaveLength(2);
+  expect(prepared.chunks).toEqual([
+    { firstIndex: 3, lastIndex: 4, contextFirstIndex: 3, contextLastIndex: 5 },
+    { firstIndex: 5, lastIndex: 6, contextFirstIndex: 4, contextLastIndex: 6 },
+  ]);
+  await expect(api.format([slice.reverse()], context)).rejects.toMatchObject({
+    code: "invalid_arguments",
+  });
   expect(chunks).toMatchObject([
     { firstIndex: 1, lastIndex: 3, contextFirstIndex: 1, contextLastIndex: 4 },
     { firstIndex: 4, lastIndex: 6, contextFirstIndex: 3, contextLastIndex: 6 },
@@ -665,5 +680,5 @@ it("isolates moderated inputs but stops discovery on an account-level 403", asyn
     ["embedded-blocked", "moderation"],
   ]);
   expect(JSON.stringify(result)).not.toContain("sensitive text");
-  await expect(find(["ok", "denied"])).rejects.toMatchObject({ status: 403 });
+  await expect(find(["ok", "denied"])).rejects.toMatchObject({ status: 403, code: "model_access" });
 });

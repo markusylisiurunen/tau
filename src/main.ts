@@ -340,7 +340,7 @@ function printAttachHelp(): void {
       "  --execution-kind <kind>        local or fly-sprite. default: local.",
       "  --fly-sprite <name>            already-provisioned Fly Sprite name.",
       "  --auth-token <token>           token for websocket servers started with --auth-token.",
-      "  --no-client-tools              disable built-in and configured TUI client tools.",
+      "  --no-client-tools              disable TUI client tools.",
       "  --help, -h                     show this help and exit.",
       "",
       "examples:",
@@ -698,7 +698,6 @@ if (argv[0] === "telegram") {
         await createLocalTelegramSessionClient({
           client: options,
           hostConfig: telegramHostConfig,
-          configDeps,
           remoteModelCatalog,
           reportDiagnostic: reportHostDiagnostic,
         }),

@@ -178,7 +178,7 @@ The agent can send files back with these tools, which take `{ path, caption? }`:
 | `send_audio_to_telegram`    | Audio player    | MP3, M4A  | 50 MB        |
 | `send_document_to_telegram` | File attachment | Any       | 50 MB        |
 
-Calls are not retried, because an interrupted upload may already have arrived. Tau does not convert files, so send unsupported media as a document. The workspace's `enabledClientTools` selects any configured [command tools](client-tools.md), and these run on the runner machine.
+Calls are not retried, because an interrupted upload may already have arrived. Tau does not convert files, so send unsupported media as a document.
 
 ## Bot environments
 

@@ -25,7 +25,7 @@ Each session has one execution environment, fixed when the session is created. P
 | --- | --- | --- |
 | Project config, personas, prompts, skills, `AGENTS.md` | Execution environment | [`/reload`](sessions.md#reload) with all agents idle |
 | MCP servers | Local execution environment only | `/reload` with all agents idle |
-| Theme, voice, recording shortcut, client tools | Client | Restart the client |
+| Theme, voice, recording shortcut | Client | Restart the client |
 | API keys and service credentials used by the agent | Host | Restart the host |
 | `tau auth` accounts | Host | Nothing, later requests use them |
 | Fly Sprite connection, remote history | Host | Restart the host |

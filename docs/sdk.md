@@ -151,7 +151,7 @@ const client = await createTauSdkClient({
 
 The handler runs in your process, and `executionEnvironment.exec` runs on the session's machine. Return a string or `{ content, presentation? }`, or `{ ok: false, error }` for a handled failure. An optional `describe` function customizes the running tool card. See [client tools](client-tools.md).
 
-`createTauCodeModeClientTool` gives the model a [code mode](code-mode.md) sandbox for an API you define. Programs import it from a module named after the tool:
+`createTauCodeModeClientTool` gives the model a [code mode](code-mode.md) sandbox for an API you define. Programs import a module named after the tool and can read its `documentation` with `docs(name)`. They have 60 seconds to finish unless you set `timeoutMs`:
 
 ```ts
 const tickets = createTauCodeModeClientTool({

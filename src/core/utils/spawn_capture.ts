@@ -35,7 +35,6 @@ export async function spawnWithCapture(
     killProcessGroup?: boolean;
     stdio?: ["ignore" | "pipe", "ignore" | "pipe", "ignore" | "pipe"];
     input?: string | Buffer;
-    keepStdinOpen?: boolean;
     onStarted?: () => void;
     onOutput?: (chunk: Buffer) => void;
     onSpawn?: (child: ChildProcess) => void;
@@ -57,7 +56,6 @@ export async function spawnWithCapture(
     killProcessGroup = false,
     stdio: stdioOption,
     input,
-    keepStdinOpen = false,
     onSpawn,
   } = options;
   const stdio =
@@ -268,11 +266,7 @@ export async function spawnWithCapture(
       onSpawn?.(child);
       if (input !== undefined && child.stdin) {
         child.stdin.on("error", () => {});
-        if (keepStdinOpen) {
-          child.stdin.write(input);
-        } else {
-          child.stdin.end(input);
-        }
+        child.stdin.end(input);
       }
     } catch (error) {
       settled = true;

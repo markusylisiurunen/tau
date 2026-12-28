@@ -19,8 +19,6 @@ type Config = {
   subagents?: { launchModels?: string[] }; // "<provider>/<model>:<effort>"
   modelSystemNotices?: Record<string, string>; // keyed by "<provider>/<model>"
   mcpServers?: Record<string, McpServer>; // see mcp.md
-  clientTools?: CommandClientTool[]; // global only, see client-tools.md
-  enabledClientTools?: string[]; // selects from clientTools, [] selects none
   speech?: {
     voiceId?: string; // ElevenLabs voice for /speak and Telegram /tts_on
     recordingShortcut?: {
@@ -77,7 +75,7 @@ The nearest level replaces the whole field, with these exceptions:
 | `modelSystemNotices` | Merges by key. |
 | `mcpServers` | Merges by server name. A nearer entry replaces the whole server, including its credentials. |
 
-`apiKeys`, `clientTools`, `flySprites`, `history`, and `markdownExport` are read from global configuration only. Tau rejects them in project files, so a cloned repository cannot set them.
+`apiKeys`, `flySprites`, `history`, and `markdownExport` are read from global configuration only. Tau rejects them in project files, so a cloned repository cannot set them.
 
 ## Invalid and unknown fields
 
@@ -95,7 +93,7 @@ An invalid value produces a warning and is skipped, so a broader value may stay 
 | --- | --- |
 | `subagents`, `modelSystemNotices`, `mcpServers`, project `speech.vocabulary` | [`/reload`](sessions.md#reload) with all agents idle |
 | `defaultPersona` | Applies to new sessions |
-| `defaultTheme`, `voiceId`, `recordingShortcut`, `cleanupStyle`, `markdownExport`, client tools | Restart the client |
+| `defaultTheme`, `voiceId`, `recordingShortcut`, `cleanupStyle`, `markdownExport` | Restart the client |
 | `apiKeys`, `history`, `flySprites`, host environment variables | Restart the host |
 | Telegram configuration | Restart the runner |
 

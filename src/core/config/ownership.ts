@@ -16,8 +16,6 @@ const CONFIG_FIELD_OWNERS = {
   flySprites: "host",
   defaultTheme: "client",
   markdownExport: "client",
-  clientTools: "client",
-  enabledClientTools: "client",
   defaultPersona: "session",
   subagents: "session",
   modelSystemNotices: "session",

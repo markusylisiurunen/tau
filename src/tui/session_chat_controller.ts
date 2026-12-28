@@ -130,7 +130,6 @@ export type SessionChatControllerOptions = {
   session: TauSdkSession;
   createSession?: (input: SessionProtocolCreateParams) => Promise<TauSdkSession>;
   targetLabel: string;
-  configuredClientToolNames?: string[];
   config: ClientConfig;
   diffToolLauncher?: DiffReviewToolLauncher;
   deps?: CoreDeps;
@@ -164,7 +163,6 @@ export class SessionChatController {
   private session: TauSdkSession;
   private readonly createSession?: (input: SessionProtocolCreateParams) => Promise<TauSdkSession>;
   private readonly targetLabel: string;
-  private readonly configuredClientToolNames: string[];
   private readonly config: ClientConfig;
   private markdownExportAbortController?: AbortController;
   private readonly diffToolLauncher?: DiffReviewToolLauncher;
@@ -228,7 +226,6 @@ export class SessionChatController {
     this.createSession = options.createSession;
     this.snapshot = this.session.state;
     this.targetLabel = options.targetLabel;
-    this.configuredClientToolNames = options.configuredClientToolNames ?? [];
     this.config = options.config;
     this.diffToolLauncher = options.diffToolLauncher;
     this.deps = options.deps ?? createDefaultCoreDeps();
@@ -598,10 +595,6 @@ export class SessionChatController {
     if (this.snapshot.catalog.skills.length > 0) {
       parts.push(`${this.snapshot.catalog.skills.length} skills`);
     }
-    if (this.configuredClientToolNames.length > 0) {
-      const count = this.configuredClientToolNames.length;
-      parts.push(`${count} client tool${count === 1 ? "" : "s"}`);
-    }
     const { mcp } = this.snapshot.catalog;
     if (mcp.status === "unavailable") {
       parts.push("MCP unavailable");
@@ -635,11 +628,6 @@ export class SessionChatController {
         .map((skill) => skill.name)
         .sort((a, b) => a.localeCompare(b));
       lines.push("", "skills:", { names });
-    }
-
-    if (this.configuredClientToolNames.length > 0) {
-      const names = [...this.configuredClientToolNames].sort((a, b) => a.localeCompare(b));
-      lines.push("", "client tools:", { names });
     }
 
     const { mcp } = this.snapshot.catalog;

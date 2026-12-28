@@ -78,7 +78,7 @@ type Usage = { inputTokens: number; outputTokens: number; cost?: number };
 
 Every call needs a model ID from the matching list. Print the list in one program, then choose by each model's `role` and `inputs` in the next. Listing runs no model.
 
-For work that can wait, pass `serviceTier: "flex"` to a chat model that lists it. Flex usually costs about half as much, but the call can take longer or fail when capacity is short. It is a preference, so the call may still run at standard rates. Check the result's `serviceTier` to see which tier served it. Flex requests time out after 20 minutes. Set a longer program timeout or run in the background.
+Leave `serviceTier` unset by default. Pass `serviceTier: "flex"` only when you are explicitly asked to use flex, and only to a chat model that lists it. Flex usually costs about half as much, but the call can take longer or fail when capacity is short. It is a preference, so the call may still run at standard rates. Check the result's `serviceTier` to see which tier served it. Flex requests time out after 20 minutes. Set a longer program timeout or run in the background.
 
 Media paths resolve from the working directory. Prefer paths for large media, because bytes pass through the program. Each file's format is detected automatically, and media the model cannot take is rejected.
 

@@ -139,9 +139,9 @@ const chapterIndex = z.strictObject({
     .min(1),
 });
 const chapterSchema = z.toJSONSchema(chapterIndex, { target: "draft-7" });
-const chapterInstructions = `An agent can retrieve its earlier conversation but cannot keep all of it in context. Write a chronological index it can scan to decide which passages to revisit.
+const chapterInstructions = `Write a chronological index for an agent deciding which passages of this conversation to reopen. Start a chapter when a reader would want to revisit the next question, investigation or decision independently. Keep routine execution, verification and formatting follow-ups with the work they support.
 
-Each chapter should cover something the agent might want to revisit independently. A single task may involve several distinct investigations, decisions or stages of work. Give each chapter a recognizable title and concise bullet points. Include the names, reasons, outcomes and open questions that help locate the exchange. Distinguish proposals from approvals and attempts from confirmed results.
+Give each chapter a short, distinctive title and enough concise points to explain what was at stake, why a choice was made and where the work stood. Preserve useful names and identifiers, significant corrections and unresolved questions. Distinguish proposals from approvals and attempts from confirmed results. Let the substance of the exchange determine how much detail it needs.
 
 ${legend}
 

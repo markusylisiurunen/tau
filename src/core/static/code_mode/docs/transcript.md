@@ -124,7 +124,7 @@ Replace previews with `get` first. Both functions return one result per nonempty
 
 `timestamps` adds Unix milliseconds or `-` after the index. Images become placeholders. `…` marks a cut, so shortened arguments may be invalid JSON.
 
-Process `firstIndex` through `lastIndex` once. The context range includes up to `overlap` extra entries on each side within the budget. Estimates assume six UTF-8 bytes per token. A single oversized entry gets its own chunk. On `output_limit`, reduce overlap or pass fewer entries.
+Process `firstIndex` through `lastIndex` once. `maxTokens` covers those entries only. Each side can add up to `overlap` whole entries and at most 8,192 estimated tokens. `estimatedTokens` includes this context (six UTF-8 bytes per token). If one entry exceeds `maxTokens`, `chunk` fails with `invalid_arguments`. On `output_limit`, reduce overlap or pass fewer entries.
 
 ## Examples
 

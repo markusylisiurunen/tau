@@ -89,6 +89,8 @@ type Usage = { inputTokens: number; outputTokens: number; cost?: number };
 
 `chapters` maps each window into consecutive ranges. To read a chapter, pass `read({ epoch, from: firstIndex, to: lastIndex })`.
 
+`search` and `chapters` throw `model_access` for invalid credentials, insufficient credits or denied access, and `moderation` for blocked input.
+
 ### Formatting and chunking
 
 ```ts

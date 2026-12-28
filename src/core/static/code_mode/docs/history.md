@@ -59,7 +59,7 @@ function find(query: string, options: {
 
 Use summaries for discovery. `complete` means the summary reached the last entry, not that it captured every detail.
 
-Check `failed` and `unevaluated` for gaps. An ID absent from all three lists was evaluated and rejected.
+On `model_access`, `find` throws without returning matches. It reports `moderation` in `failed` for the affected batch. Check `failed` and `unevaluated` for gaps. An ID absent from all three lists was evaluated and rejected.
 
 ### Reading entries
 
@@ -109,6 +109,8 @@ type Usage = { inputTokens: number; outputTokens: number; cost?: number };
 `search` ranks entries by relevance, highest first. For example, a refusal can rank highly for “Did we agree to ship?” Entries over 16 KiB of JSON appear as previews. Open a match with `get(entry.id, { sessionId })`.
 
 `chapters` maps the session into consecutive ranges starting at 1. To read one, start after the previous chapter's `lastId` (or at the beginning) and stop at this chapter's `lastId`.
+
+`search` and `chapters` throw `model_access` for invalid credentials, insufficient credits or denied access, and `moderation` for blocked input.
 
 ### Formatting and chunking
 

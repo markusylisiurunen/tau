@@ -181,7 +181,7 @@ const chatResponse = z.object({
 
 /** Thrown when no OpenRouter key is configured, which callers can report as unavailable. */
 export class OpenRouterMissingKeyError extends Error {
-  readonly code = "model_access";
+  readonly code = "unavailable";
   constructor() {
     super("configure OPENROUTER_API_KEY or global apiKeys.openrouter on this machine");
     this.name = "OpenRouterMissingKeyError";
@@ -190,7 +190,7 @@ export class OpenRouterMissingKeyError extends Error {
 
 export class OpenRouterRequestError extends Error {
   constructor(
-    readonly status: number,
+    readonly status: number | undefined,
     message: string,
     readonly code?: "moderation" | "model_access",
   ) {
@@ -238,7 +238,11 @@ async function requestOpenRouter(
   const key = getOpenRouterApiKey(options.config, options.env);
   if (!key) throw new OpenRouterMissingKeyError();
   if (!/^[\x21-\x7e]+$/.test(key))
-    throw new Error("OpenRouter API key must contain only printable ASCII without whitespace");
+    throw new OpenRouterRequestError(
+      undefined,
+      "OpenRouter API key must contain only printable ASCII without whitespace",
+      "model_access",
+    );
   const response = await (options.fetchImpl ?? fetch)(
     `https://openrouter.ai/api/v1/${operation === "decisions" ? "decisions" : "chat/completions"}`,
     {

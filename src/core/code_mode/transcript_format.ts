@@ -167,46 +167,53 @@ export function datedText(rows: readonly Row[]) {
 export const searchChunks = { overlap: 10 };
 const contextBytes = tokensToBytes(8192);
 
-export function* split(
+function* ranges(
   items: readonly Row[],
   { maxTokens = 65_536, overlap = 0, maxEntries = Infinity }: Options,
 ) {
-  const budget = tokensToBytes(maxTokens);
-  const sizes = items.map((item) => Buffer.byteLength(item.text) + 1);
+  // Count a newline per row. The primary range has one fewer, but each neighbor adds one.
+  const budget = tokensToBytes(maxTokens) + 1;
+  const offsets = [0];
+  for (const item of items) offsets.push(offsets.at(-1)! + Buffer.byteLength(item.text) + 1);
+  const bytes = (from: number, to: number) => offsets[to]! - offsets[from]!;
+
   let start = 0;
+  let left = 0;
+  let right = 0;
   while (start < items.length) {
-    // The primary range has one fewer newline than entries. Each neighbor adds one.
-    let remaining = budget + 1;
     let end = start;
-    while (end < items.length && end - start < maxEntries && sizes[end]! <= remaining) {
-      remaining -= sizes[end++]!;
-    }
+    while (end < items.length && end - start < maxEntries && bytes(start, end + 1) <= budget) end++;
     if (end === start) {
-      const tokens = Math.ceil((sizes[start]! - 1) / BYTES_PER_TOKEN);
+      const tokens = Math.ceil((bytes(start, start + 1) - 1) / BYTES_PER_TOKEN);
       throw codeModeError(
         "invalid_arguments",
         `entry ${items[start]!.index} needs ${tokens} estimated tokens, exceeding the chunk budget of ${maxTokens}`,
       );
     }
 
-    let left = start;
-    let before = contextBytes;
-    while (left > 0 && start - left < overlap && sizes[left - 1]! <= before) {
-      before -= sizes[--left]!;
-    }
-    let right = end;
-    let after = contextBytes;
-    while (right < items.length && right - end < overlap && sizes[right]! <= after) {
-      after -= sizes[right++]!;
-    }
+    // Both context boundaries only move forward, even when adjacent chunks share most rows.
+    left = Math.max(left, start - overlap);
+    while (bytes(left, start) > contextBytes) left++;
+    right = Math.max(right, end);
+    while (right < items.length && right - end < overlap && bytes(end, right + 1) <= contextBytes)
+      right++;
     yield {
-      rows: items.slice(left, right),
-      firstIndex: items[start]!.index,
-      lastIndex: items[end - 1]!.index,
-      contextFirstIndex: items[left]!.index,
-      contextLastIndex: items[right - 1]!.index,
+      left,
+      right,
+      bounds: {
+        firstIndex: items[start]!.index,
+        lastIndex: items[end - 1]!.index,
+        contextFirstIndex: items[left]!.index,
+        contextLastIndex: items[right - 1]!.index,
+      },
     };
     start = end;
+  }
+}
+
+export function* split(items: readonly Row[], options: Options) {
+  for (const { left, right, bounds } of ranges(items, options)) {
+    yield { rows: items.slice(left, right), ...bounds };
   }
 }
 
@@ -231,7 +238,7 @@ export function formattingMethods(schema: z.ZodType<Entry>) {
       Array.from(formattedGroups(input, options), ({ items, ...refs }) => ({
         ...refs,
         records: items.map(({ index, text }) => ({ index, text })),
-        chunks: Array.from(split(items, options ?? {}), ({ rows: _, ...bounds }) => bounds),
+        chunks: Array.from(ranges(items, options ?? {}), ({ bounds }) => bounds),
       })),
     ),
     chunk: method(z.tuple([entries, chunkOptions.optional()]), ([input, options]) => {

@@ -536,6 +536,7 @@ describe("OpenRouter standalone commands", () => {
       };
       const error = await runOpenRouterCommand(chat, options).catch((error) => error);
       expect(error).toBeInstanceOf(Error);
+      expect(error.code).toBe(key === undefined ? "unavailable" : "model_access");
       expect(error.message).not.toContain("secret");
       expect(options.fetchImpl).not.toHaveBeenCalled();
       expect(options.stdout).not.toHaveBeenCalled();

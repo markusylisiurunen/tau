@@ -61,7 +61,7 @@ describe("custom personas", () => {
 
   it.each([
     [
-      "autoCompactThresholdTokens: 80000\nsubagentAutoCompactThresholdTokens: {OpenAI/gpt-5.4: 60000, amazon-bedrock/amazon.nova-2-lite-v1:0: 80000, ant-ling/Ling-3.0-flash-VL: 90000}",
+      "autoCompactThresholdTokens: 80000\nsubagentAutoCompactThresholdTokens: {OpenAI/gpt-5.4: 60000, amazon-bedrock/global.amazon.nova-2-lite-v1:0: 80000, ant-ling/Ling-3.0-flash-VL: 90000}",
       true,
     ],
     ["autoCompactThresholdTokens: 49999", false],
@@ -87,7 +87,7 @@ describe("custom personas", () => {
           autoCompactThresholdTokens: 80000,
           subagentAutoCompactThresholdTokens: {
             "openai/gpt-5.4": 60000,
-            "amazon-bedrock/amazon.nova-2-lite-v1:0": 80000,
+            "amazon-bedrock/global.amazon.nova-2-lite-v1:0": 80000,
             "ant-ling/Ling-3.0-flash-VL": 90000,
           },
         });

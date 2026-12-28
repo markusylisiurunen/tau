@@ -1911,12 +1911,6 @@ const sessionProtocolClientToolContentSchema = z
       SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES,
   );
 
-export function isSessionProtocolClientToolContent(
-  value: unknown,
-): value is Array<TextContent | ImageContent> {
-  return sessionProtocolClientToolContentSchema.safeParse(value).success;
-}
-
 const sessionProtocolClientToolResultParamsSchema = z.discriminatedUnion("ok", [
   z
     .object({

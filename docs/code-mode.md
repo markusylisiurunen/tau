@@ -72,4 +72,4 @@ Up to 64 active automations keep a session open on a running host. Their inline 
 
 ## Your own APIs
 
-An SDK program or client tool command can give the model its own API in the same sandbox. See [client tools](client-tools.md#code-mode-tools).
+Use [`createTauCodeModeClientTool`](sdk.md#provide-client-tools) to give the model access to your own API in the same sandbox.

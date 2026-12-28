@@ -1,43 +1,22 @@
 import { createTauSdkClientWithHostConfig } from "../../sdk/local_client.js";
 import type { TauSdkHostDiagnostic } from "../../sdk/types.js";
-import { createCommandClientTools } from "../client_tools/command_client_tools.js";
-import type { ConfigDeps } from "../config/deps.js";
-import { type HostConfig, loadClientConfig } from "../config/ownership.js";
+import type { HostConfig } from "../config/ownership.js";
 import type { RemoteModelCatalog } from "../models/remote_catalog.js";
 import type { TelegramSessionClient, TelegramSessionClientOptions } from "./session_manager.js";
-
-type LocalTelegramSessionClientDependencies = {
-  loadConfig: typeof loadClientConfig;
-  createCommandClientTools: typeof createCommandClientTools;
-  createSdkClient: typeof createTauSdkClientWithHostConfig;
-};
-
-const defaultDependencies: LocalTelegramSessionClientDependencies = {
-  loadConfig: loadClientConfig,
-  createCommandClientTools,
-  createSdkClient: createTauSdkClientWithHostConfig,
-};
 
 export async function createLocalTelegramSessionClient(options: {
   client: TelegramSessionClientOptions;
   hostConfig: HostConfig;
-  configDeps: ConfigDeps;
   remoteModelCatalog: RemoteModelCatalog;
   reportDiagnostic?: (diagnostic: TauSdkHostDiagnostic) => void;
-  deps?: Partial<LocalTelegramSessionClientDependencies>;
+  deps?: { createSdkClient: typeof createTauSdkClientWithHostConfig };
 }): Promise<TelegramSessionClient> {
-  const deps = { ...defaultDependencies, ...options.deps };
-  const workspaceConfig = deps.loadConfig(options.client.cwd, options.configDeps);
-  const clientTools = [
-    ...(options.client.clientTools ?? []),
-    ...deps.createCommandClientTools(workspaceConfig.clientTools ?? []),
-  ];
-
-  return await deps.createSdkClient(
+  const createSdkClient = options.deps?.createSdkClient ?? createTauSdkClientWithHostConfig;
+  return await createSdkClient(
     {
       cwd: options.client.cwd,
       initialize: { client: { name: "tau-telegram", version: "1" } },
-      clientTools,
+      clientTools: options.client.clientTools,
       ...(options.reportDiagnostic ? { onDiagnostic: options.reportDiagnostic } : {}),
     },
     options.hostConfig,

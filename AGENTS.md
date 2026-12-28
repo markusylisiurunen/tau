@@ -127,7 +127,7 @@ Remote sessions shape the architecture: client, host, and execution environment 
 
 | Owner | Owns |
 | --- | --- |
-| Client | TUI, drafts, theme, local speech, diff tool process, command client tools |
+| Client | TUI, drafts, theme, local speech, diff tool process, client tools |
 | Host | Orchestration, persistence, recovery, model calls, credentials, model catalogs, history, tool binding, execution-environment lifecycle |
 | Execution environment | Everything the agent can see: paths, `cwd`, home, repository, project config, `AGENTS.md`, skills, `PATH`, files, commands |
 | Telegram runner | Polling, routing, attachments, prepared workspaces, and runner state, as a client of in-process sessions |
@@ -179,7 +179,7 @@ The main agent and each native worker have an `AgentScheduler`. It serializes in
 ## Tools
 
 - **MCP.** Stdio servers run on the host with host authority, so remote execution environments bind no servers, and remote config must never become host commands. Share one manager across the session. Keep calls bounded and cancellable, await cleanup on replacement and disposal, and never retry a mutation.
-- **Client tools** belong to attached clients and run on the client machine, so they are not host registry entries. Validate arguments against the schema, honor cancellation, and kill active process groups on detach or transport failure.
+- **Client tools** belong to attached clients and run on the client machine, so they are not host registry entries. Validate arguments against the schema and honor cancellation, including on detach or transport failure.
 - **Code mode.** Generated code receives only the declared API. Credentials stay in the trusted parent, and target access goes through the execution backend. Model usage is an awaited `tool_usage` event, persisted even if the program fails.
 - **Bash.** Capture, timeouts, environment sanitization, and termination stay in `src/core/tools/execution_backend.ts`. Each agent owns its Bash and code job registries and shares them with no other agent. Jobs are never recovered.
 - **Process safety.** Keep process-group termination with `SIGKILL` escalation, so aborted commands leave no orphans. Do not weaken the sanitization of secret-like variable names.

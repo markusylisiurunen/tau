@@ -63,7 +63,6 @@ async function openChat(
   const clientTools = createTuiClientTools({
     enabled: !cli.noClientTools,
     getController: () => sessionChatApp?.getController(),
-    commandTools: clientConfig.clientTools,
   });
   const terminalColors = detectTerminalColors();
   const sessionClient = await createTauSdkClientWithHostConfig(
@@ -81,9 +80,6 @@ async function openChat(
   );
   const app = await SessionChatApp.open({
     client: sessionClient,
-    configuredClientToolNames: cli.noClientTools
-      ? []
-      : (clientConfig.clientTools ?? []).map((tool) => tool.name),
     targetLabel: "in-process",
     sessionSelection: {
       mode: "create",

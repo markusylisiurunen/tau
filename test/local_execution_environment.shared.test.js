@@ -159,11 +159,11 @@ describe("LocalExecutionEnvironment", () => {
   it("returns the session inspection before the parent closes stdin", async () => {
     const home = await mkdtemp(join(tmpdir(), "tau-local-inspection-"));
     const backend = createLocalToolExecutionBackend({
-      spawn: (command, args, options) =>
+      spawn: (command, args, { input, ...options }) =>
         spawnWithCapture(command, args, {
           ...options,
-          keepStdinOpen: true,
           onSpawn(child) {
+            child.stdin.write(input);
             child.stdout.once("data", () => child.stdin.end());
           },
         }),

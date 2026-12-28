@@ -12,7 +12,6 @@ import {
   TOOL_CARD_DEFAULT_DETAILS_MAX_LINES,
 } from "../core/tools/presentation.js";
 import { outputSizeDescription, outputSizes } from "../core/tools/tool_output.js";
-import type { TauClientToolPresentation } from "./client_tool_presentation.js";
 import { truncateTauClientToolText } from "./client_tool_presentation.js";
 import type { TauSdkClientTool } from "./types.js";
 
@@ -30,7 +29,7 @@ export function createTauCodeModeClientTool(
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
     ...(options.persistOutput === undefined ? {} : { persistOutput: options.persistOutput }),
   };
-  const handlers = createTauCodeModeHandlers(definition);
+  validateTauCodeModeDefinition(definition);
   const description = buildTauCodeModeToolDescription({
     name: options.name,
     description: options.description,
@@ -60,17 +59,6 @@ export function createTauCodeModeClientTool(
       },
       ...(options.timeoutMs === undefined ? {} : { executionTimeoutMs: options.timeoutMs }),
     },
-    ...handlers,
-  };
-}
-
-/** Runs programs for a code-mode client tool, whether the SDK or a command hosts it. */
-export function createTauCodeModeHandlers(definition: TauCodeModeDefinition): {
-  describe(args: unknown): TauClientToolPresentation;
-  execute: TauSdkClientTool["execute"];
-} {
-  validateTauCodeModeDefinition(definition);
-  return {
     describe: (args) => createCodeModePresentation(parseCodeModeArguments(args).code),
     execute: async (args, context) => {
       const { code, outputSize } = parseCodeModeArguments(args);

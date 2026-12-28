@@ -35,6 +35,7 @@ export type OpenRouterChatInput = {
   model: string;
   system?: string;
   reasoning?: string;
+  serviceTier?: string;
   schema?: Record<string, unknown>;
   messages: ChatMessage[];
 };
@@ -50,6 +51,7 @@ export type OpenRouterModel = {
   id: string;
   inputs: string[];
   reasoning: string[];
+  serviceTiers: string[];
   role: string;
   decisionLimits?: DecisionLimits;
 };
@@ -60,6 +62,7 @@ export const openRouterModels: Record<Operation, OpenRouterModel[]> = {
       decisionLimits: { questions: 200, choices: 255, scoreLevels: [2, 10] },
       inputs: ["state", "questions", "image"],
       reasoning: [],
+      serviceTiers: [],
       role: "Recommended first choice for classification, scoring, and verification with text or images.",
     },
     {
@@ -67,12 +70,14 @@ export const openRouterModels: Record<Operation, OpenRouterModel[]> = {
       decisionLimits: { choices: 255 },
       inputs: ["state", "questions", "image", "audio", "video"],
       reasoning: [],
+      serviceTiers: [],
       role: "Classification and scoring with text, images, audio, or video.",
     },
     {
       id: "typesafe/jev-1.16",
       inputs: ["state", "questions", "image"],
       reasoning: [],
+      serviceTiers: [],
       role: "High-volume text, JSON, or PNG/JPEG image decisions when cost is the priority.",
     },
   ],
@@ -81,55 +86,92 @@ export const openRouterModels: Record<Operation, OpenRouterModel[]> = {
       id: "google/gemini-4-carbon",
       inputs: ["text", "image", "audio", "video"],
       reasoning: ["low", "medium", "high"],
+      serviceTiers: ["flex"],
       role: "Multimodal analysis of text, images, audio, and video.",
     },
     {
       id: "google/gemini-4-neon",
       inputs: ["text", "image", "audio", "video"],
       reasoning: ["low", "medium", "high", "xhigh"],
+      serviceTiers: ["flex"],
       role: "Fast coding and debugging with screenshots or recordings.",
     },
     {
       id: "google/gemini-helium",
       inputs: ["text", "image", "audio", "video"],
       reasoning: ["minimal", "low", "medium", "high", "xhigh"],
+      serviceTiers: ["flex"],
       role: "Complex reasoning across documents, images, audio, and video.",
     },
     {
       id: "openai/gpt-6-luna",
       inputs: ["text", "image"],
       reasoning: ["none", "low", "medium", "high", "xhigh", "max"],
+      serviceTiers: ["flex"],
       role: "Cheap everyday extraction, summarization, and routine image understanding.",
     },
     {
       id: "openai/gpt-6.1-terra",
       inputs: ["text", "image"],
       reasoning: ["low", "medium", "high", "xhigh", "max"],
+      serviceTiers: ["flex"],
       role: "Efficient visual reasoning, writing, and everyday coding.",
     },
     {
       id: "openai/gpt-6.2-sol",
       inputs: ["text", "image"],
       reasoning: ["low", "medium", "high", "xhigh", "max"],
+      serviceTiers: [],
       role: "Coding, debugging, and technical reasoning.",
     },
     {
       id: "openai/gpt-6.3-astra",
       inputs: ["text", "image", "audio"],
       reasoning: ["low", "medium", "high", "xhigh", "max"],
+      serviceTiers: [],
       role: "Difficult coding, engineering, and technical analysis.",
+    },
+    {
+      id: "anthropic/claude-haiku-5.5",
+      inputs: ["text", "image"],
+      reasoning: ["none", "low", "medium", "high", "xhigh", "max"],
+      serviceTiers: [],
+      role: "Fast, cheap summarization, routine text and image work, and low-cost second opinions.",
     },
     {
       id: "anthropic/claude-sonnet-5.6",
       inputs: ["text", "image"],
       reasoning: ["low", "medium", "high", "xhigh", "max"],
+      serviceTiers: [],
       role: "Writing, coding, and general-purpose reasoning.",
     },
     {
       id: "anthropic/claude-opus-5.6",
       inputs: ["text", "image"],
       reasoning: ["low", "medium", "high", "xhigh", "max"],
+      serviceTiers: [],
       role: "Premium generalist for writing, synthesis, and difficult second opinions.",
+    },
+    {
+      id: "deepseek/deepseek-v4.1-flash-1214",
+      inputs: ["text", "image"],
+      reasoning: ["none", "low", "high", "max"],
+      serviceTiers: [],
+      role: "Bulk extraction from text and images when cost is the priority. Some providers may use prompts for training.",
+    },
+    {
+      id: "mistralai/mistral-5-nano",
+      inputs: ["text", "image"],
+      reasoning: ["low", "high", "max"],
+      serviceTiers: [],
+      role: "Cheap, high-volume text and image work when latency matters. Some providers may use prompts for training.",
+    },
+    {
+      id: "mistralai/mistral-5-flash",
+      inputs: ["text", "image"],
+      reasoning: ["low", "high", "max"],
+      serviceTiers: [],
+      role: "Low-cost reasoning and coding with text or images. Some providers may use prompts for training.",
     },
   ],
 };
@@ -150,6 +192,7 @@ const chatResponse = z.object({
   model: z.string().min(1),
   id: z.string().optional(),
   provider: z.string().optional(),
+  service_tier: z.string().nullish(),
   usage: z
     .looseObject({
       prompt_tokens: z.number().int().nonnegative(),
@@ -231,6 +274,7 @@ async function requestOpenRouter(
   operation: Operation,
   body: unknown,
   options: OpenRouterRequestOptions,
+  timeoutMs = 10 * 60 * 1000,
 ): Promise<unknown> {
   const payload = JSON.stringify(body);
   if (Buffer.byteLength(payload) > OPENROUTER_REQUEST_BYTES)
@@ -243,15 +287,22 @@ async function requestOpenRouter(
       "OpenRouter API key must contain only printable ASCII without whitespace",
       "model_access",
     );
+  const { getGlobalDispatcher } = (await import("undici")).default;
+  const init = {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)]),
+    // Node's five-minute header and body timeouts can expire before the request deadline.
+    dispatcher: getGlobalDispatcher().compose(
+      (dispatch) => (request, handler) =>
+        dispatch({ ...request, headersTimeout: timeoutMs, bodyTimeout: timeoutMs }, handler),
+    ),
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: payload,
+  } as const;
   const response = await (options.fetchImpl ?? fetch)(
     `https://openrouter.ai/api/v1/${operation === "decisions" ? "decisions" : "chat/completions"}`,
-    {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.any([options.signal, AbortSignal.timeout(10 * 60 * 1000)]),
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: payload,
-    },
+    init,
   );
   if (!response.ok) {
     if (response.status === 403) {
@@ -315,6 +366,8 @@ export async function requestOpenRouterChat(
 ) {
   options.signal.throwIfAborted();
   const spec = resolveOpenRouterModel("chat", input.model, input.reasoning);
+  if (input.serviceTier !== undefined && !spec.serviceTiers.includes(input.serviceTier))
+    throw new Error("unsupported service tier for the selected model");
   const turns = input.messages;
   const attachments = turns.flatMap((turn) =>
     turn.role === "user"
@@ -361,6 +414,7 @@ export async function requestOpenRouterChat(
           model: input.model,
           messages,
           stream: false,
+          service_tier: input.serviceTier,
           ...(input.schema === undefined
             ? {}
             : {
@@ -373,6 +427,7 @@ export async function requestOpenRouterChat(
           provider: { require_parameters: true },
         },
         options,
+        input.serviceTier === "flex" ? 20 * 60 * 1000 : undefined,
       ),
     );
     if (!result.success)

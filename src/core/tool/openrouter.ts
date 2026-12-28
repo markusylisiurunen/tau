@@ -34,7 +34,7 @@ function requiredArg(value: unknown, name: string): string {
 function modelHelp(operation: Operation): string[] {
   return openRouterModels[operation].map(
     (model) =>
-      `${model.id}\n  inputs: ${model.inputs.join(", ")}; reasoning: ${model.reasoning.join(", ") || "not supported"}\n  ${model.role}`,
+      `${model.id}\n  inputs: ${model.inputs.join(", ")}; reasoning: ${model.reasoning.join(", ") || "not supported"}; service tiers: ${model.serviceTiers.join(", ") || "not supported"}\n  ${model.role}`,
   );
 }
 
@@ -64,6 +64,7 @@ async function printHelp(
               "  --image <path>          repeatable PNG/JPEG/WebP attachment.",
               "  --audio <path>          repeatable WAV/MP3 attachment (Gemini and Astra).",
               "  --video <path>          repeatable MP4 attachment (Gemini only).",
+              "  --service-tier flex     prefer cheaper, lower-priority processing on supported models; standard rates may apply.",
               "  --reasoning <effort>    model-supported effort; omitted uses provider default.",
             ]
           : [
@@ -102,6 +103,7 @@ function parseOptions(argv: string[], operation: Operation) {
           "prompt-file": { type: "string" },
           system: { type: "string" },
           "system-file": { type: "string" },
+          "service-tier": { type: "string" },
           reasoning: { type: "string" },
           image: { type: "string", multiple: true },
           audio: { type: "string", multiple: true },
@@ -227,6 +229,7 @@ export async function runOpenRouterCommand(
     {
       model: requestedModel,
       system,
+      serviceTier: values["service-tier"] as string | undefined,
       reasoning: values.reasoning as string | undefined,
       messages: [
         {

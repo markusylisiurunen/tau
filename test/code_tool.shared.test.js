@@ -209,6 +209,7 @@ describe("code composition", () => {
       additionalProperties: false,
     };
     const reply = chatReply();
+    reply.service_tier = "default";
     reply.choices[0].message.content = '{"person":"Ada"}';
     const fetchImpl = vi.fn(async () => Response.json(reply));
     const result = await runTauCodeMode({
@@ -216,17 +217,19 @@ describe("code composition", () => {
         createModelsPackage({}, { apiKeys: { openrouter: "secret" } }, AVAILABLE, fetchImpl),
       ],
       timeoutMs: 60_000,
-      code: `import * as models from "@tau/models"; import { printText } from "@tau/core"; const result = await models.chat("Extract Ada", { model: "openai/gpt-6-luna", schema: ${JSON.stringify(schema)} }); printText(result.answer.person); printText(JSON.stringify(result.usage));`,
+      code: `import * as models from "@tau/models"; import { printText } from "@tau/core"; const result = await models.chat("Extract Ada", { model: "openai/gpt-6-luna", serviceTier: "flex", schema: ${JSON.stringify(schema)} }); printText(result.answer.person); printText(result.serviceTier); printText(JSON.stringify(result.usage));`,
     });
     expect(result.status).toBe("succeeded");
     expect(text(result.result).split("\n")[0]).toBe("Ada");
-    expect(JSON.parse(text(result.result).split("\n")[1])).toEqual({
+    expect(text(result.result).split("\n")[1]).toBe("default");
+    expect(JSON.parse(text(result.result).split("\n")[2])).toEqual({
       inputTokens: 5,
       outputTokens: 7,
       cost: 0.02,
     });
     expect(fetchImpl).toHaveBeenCalledOnce();
     expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toMatchObject({
+      service_tier: "flex",
       response_format: {
         type: "json_schema",
         json_schema: { name: "result", strict: true, schema },

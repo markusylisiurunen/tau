@@ -154,6 +154,25 @@ describe("OpenRouter standalone commands", () => {
     expect(options.fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it("requests Flex only for eligible chat models and reports the served tier", async () => {
+    const options = harness(chatReply({ service_tier: "default" }));
+    await runOpenRouterCommand([...chat, "--service-tier", "flex"], options);
+    expect(JSON.parse(options.fetchImpl.mock.calls[0][1].body).service_tier).toBe("flex");
+    expect(JSON.parse(options.stdout.mock.calls[0][0]).service_tier).toBe("default");
+    for (const [model, tier] of [
+      ["deepseek/deepseek-v4.1-flash-1214", "flex"],
+      [chat[2], "priority"],
+    ]) {
+      await expect(
+        runOpenRouterCommand(
+          ["chat", "--model", model, "--prompt", "Test", "--service-tier", tier],
+          options,
+        ),
+      ).rejects.toThrow();
+    }
+    expect(options.fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it("reads prompt and system files relative to cwd and prefers the ambient credential", async () => {
     const cwd = await fixture();
     await writeFile(join(cwd, "prompt"), "Question\n");

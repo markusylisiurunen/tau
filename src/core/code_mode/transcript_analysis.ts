@@ -170,7 +170,7 @@ export async function chapters(
         const system = `${chapterInstructions} ${previous ? continuation : "Start at the first entry."}`;
         const result = await models.chat(
           prompt,
-          { model: "google/gemini-helium", reasoning: "low", system, schema: chapterSchema },
+          { model: "openai/gpt-6-luna", reasoning: "medium", system, schema: chapterSchema },
           callSignal,
         );
         calls.push(result.usage);

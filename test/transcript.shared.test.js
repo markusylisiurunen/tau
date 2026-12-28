@@ -269,7 +269,8 @@ it("locates evidence across windows and opens the corresponding chapter by posit
         usage: { input_tokens: 10, output_tokens: 1 },
       });
     }
-    expect(request.reasoning.effort).toBe("low");
+    expect(request.model).toBe("openai/gpt-6-luna");
+    expect(request.reasoning.effort).toBe("medium");
     const lines = request.messages.at(-1).content[0].text.split("\n");
     const previous = lines[0].startsWith("{")
       ? JSON.parse(lines.shift()).previousChapter

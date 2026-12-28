@@ -160,7 +160,7 @@ export async function chapters(
     async ({ rows: window, ...position }, callSignal) => {
       const calls: (Usage | undefined)[] = [];
       const starts: z.infer<typeof chapterIndex>["chapters"] = [];
-      for (const { firstIndex, lastIndex, rows } of split(window, {})) {
+      for (const { firstIndex, lastIndex, rows } of split(window, { maxTokens: 131_072 })) {
         const text = datedText(rows);
         callSignal.throwIfAborted();
         const previous = starts.at(-1);

@@ -206,5 +206,7 @@ When generation fails, the error names the `.parts` directory and what it holds.
 | `code` | Meaning |
 | --- | --- |
 | `unavailable` | The operation cannot be used in this session. The message says why. |
+| `model_access` | Chat or decisions cannot run with the current credentials, credits or permissions. Resolve the cause before retrying. |
+| `moderation` | The provider blocked this input. |
 
 Settings that the chosen model does not support fail with `invalid_arguments` before any request is sent, such as `resolution` for `gpt-image-2.6-flare`. Other failures throw without a `code`, such as an unusable response, or an answer that is missing or not valid JSON. Requests are never retried automatically. A failed request may already have been charged, so calling again can be charged again.

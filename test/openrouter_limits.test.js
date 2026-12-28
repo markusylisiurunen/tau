@@ -380,8 +380,12 @@ it("bounds the complete serialized request including media and envelope overhead
 
 it.each([
   { label: "a missing key", config: {}, status: undefined, code: "unavailable" },
-  // A rejected key is an ordinary request failure, never a missing key.
-  { label: "a rejected key", config: { apiKeys: { openrouter: "bad-key" } }, status: 401 },
+  ...[401, 402, 403, 429, 500].map((status) => ({
+    label: `HTTP ${status}`,
+    config: { apiKeys: { openrouter: "test-key" } },
+    status,
+    code: status < 429 ? "model_access" : undefined,
+  })),
 ])("reports $label from @tau/models", async ({ config, status, code }) => {
   vi.stubEnv("OPENROUTER_API_KEY", "");
   try {

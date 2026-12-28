@@ -181,6 +181,7 @@ const chatResponse = z.object({
 
 /** Thrown when no OpenRouter key is configured, which callers can report as unavailable. */
 export class OpenRouterMissingKeyError extends Error {
+  readonly code = "model_access";
   constructor() {
     super("configure OPENROUTER_API_KEY or global apiKeys.openrouter on this machine");
     this.name = "OpenRouterMissingKeyError";
@@ -191,7 +192,7 @@ export class OpenRouterRequestError extends Error {
   constructor(
     readonly status: number,
     message: string,
-    readonly code?: "moderation",
+    readonly code?: "moderation" | "model_access",
   ) {
     super(message);
   }
@@ -222,6 +223,7 @@ function requestFailure(status: number, error?: unknown): Error {
   return new OpenRouterRequestError(
     status,
     `OpenRouter ${kind} (status ${status}); no automatic retry`,
+    [401, 402, 403].includes(status) ? "model_access" : undefined,
   );
 }
 

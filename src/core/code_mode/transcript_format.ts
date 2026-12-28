@@ -6,6 +6,7 @@ import { blockText, type LocatedEntry, type TranscriptBlock } from "../session/t
 import { CODE_MODE_MAX_BRIDGE_PAYLOAD_BYTES } from "../tools/code_mode_worker.js";
 import { BYTES_PER_TOKEN, tokensToBytes } from "../utils/token.js";
 import {
+  DEFAULT_MIDDLE_MARKER,
   truncateMiddle,
   truncateToBytesFromEnd,
   truncateToBytesFromStart,
@@ -21,6 +22,7 @@ const formatOptions = z.strictObject({
 });
 const chunkOptions = formatOptions.extend({
   maxTokens: positive.optional(),
+  maxEntries: positive.optional(),
   overlap: z.int().nonnegative().optional(),
 });
 type Options = z.infer<typeof chunkOptions>;
@@ -28,7 +30,9 @@ type Entry = LocatedEntry | HistoryEntry;
 
 function cut(text: string, maxBytes: number) {
   if (Buffer.byteLength(text) <= maxBytes) return text;
-  return truncateMiddle(text, { maxBytes, maxLines: Infinity, marker: "…" }).content;
+  // The head and tail of structured output can belong to different items.
+  const marker = maxBytes > Buffer.byteLength(DEFAULT_MIDDLE_MARKER) ? DEFAULT_MIDDLE_MARKER : "…";
+  return truncateMiddle(text, { maxBytes, maxLines: Infinity, marker }).content;
 }
 
 function historyResult(result: unknown) {
@@ -165,8 +169,7 @@ const contextBytes = tokensToBytes(8192);
 
 export function* split(
   items: readonly Row[],
-  { maxTokens = 65_536, overlap = 0 }: Options,
-  maxEntries = Infinity,
+  { maxTokens = 65_536, overlap = 0, maxEntries = Infinity }: Options,
 ) {
   const budget = tokensToBytes(maxTokens);
   const sizes = items.map((item) => Buffer.byteLength(item.text) + 1);
@@ -222,6 +225,13 @@ export function formattingMethods(schema: z.ZodType<Entry>) {
       Array.from(formattedGroups(input, options), ({ items, ...refs }) => ({
         ...refs,
         ...join(items),
+      })),
+    ),
+    prepare: method(z.tuple([entries, chunkOptions.optional()]), ([input, options]) =>
+      Array.from(formattedGroups(input, options), ({ items, ...refs }) => ({
+        ...refs,
+        records: items.map(({ index, text }) => ({ index, text })),
+        chunks: Array.from(split(items, options ?? {}), ({ rows: _, ...bounds }) => bounds),
       })),
     ),
     chunk: method(z.tuple([entries, chunkOptions.optional()]), ([input, options]) => {

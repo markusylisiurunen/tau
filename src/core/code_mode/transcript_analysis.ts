@@ -85,7 +85,10 @@ type AnalysisWindow = { epoch?: number; rows: AnalysisRow[] };
 
 function* searchBatches(windows: AnalysisWindow[]) {
   for (const { rows: window } of windows) {
-    for (const { firstIndex, lastIndex, rows } of split(window, searchChunks, 200)) {
+    for (const { firstIndex, lastIndex, rows } of split(window, {
+      ...searchChunks,
+      maxEntries: 200,
+    })) {
       yield { batch: window.slice(firstIndex - 1, lastIndex), text: datedText(rows) };
     }
   }

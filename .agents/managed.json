@@ -337,6 +337,34 @@
       "type": "file",
       "hash": "f1aaf5d724bbc28fc4cb10d3142afca8809dbd18d83145f7d28f9acc9a0a1f22"
     },
+    ".tau/skills/tau-automations/scripts/github-watch-issue.js": {
+      "type": "file",
+      "hash": "ca350a4913c3156683288e846ae01961576d9a8f0f08a6d91418edf54c1abf97"
+    },
+    ".tau/skills/tau-automations/scripts/github-watch-pr.js": {
+      "type": "file",
+      "hash": "e227402e0f2e293c16fb4ceb07f0150cf9c29cd28e0b2bbb742e188e4395b796"
+    },
+    ".tau/skills/tau-automations/scripts/github-watch-repo.js": {
+      "type": "file",
+      "hash": "e374f54af3aab1fb94f5e717468876ab14a4c9d082ff16b3248b1113eb745c6c"
+    },
+    ".tau/skills/tau-automations/scripts/github-watch-workflow.js": {
+      "type": "file",
+      "hash": "86787a382b481d28f43e8104940679f53215b921cc0c07d621321d42bb1efd3a"
+    },
+    ".tau/skills/tau-automations/scripts/lib/discussion.js": {
+      "type": "file",
+      "hash": "403e6ddf1d40e4e0a691b864ecfd8657f7291aa7102b654aaec292d58a1a3e61"
+    },
+    ".tau/skills/tau-automations/scripts/lib/github.js": {
+      "type": "file",
+      "hash": "5921f2bb4bd73fdd35cfe97794fa1a78558f0214483da9fb2b2b74a049287385"
+    },
+    ".tau/skills/tau-automations/SKILL.md": {
+      "type": "file",
+      "hash": "03bebdcd22f696e031d30fbe38f820d1af5663c715b7ed4fd8174815ab6c73b1"
+    },
     ".tau/skills/tau-workflows/scripts/answer-from-history.js": {
       "type": "file",
       "hash": "046be9d7169f022cf863c43ea6b36e9b85a40a0adcd4cf8f3e548db6c5822b4d"

@@ -59,13 +59,11 @@ describe("MCP search", () => {
   function searchApi(client, score) {
     const fetchImpl = async (_, { body }) => {
       const { state, model, questions } = JSON.parse(body);
-      const catalog = JSON.parse(state);
+      const { server } = JSON.parse(state);
       const answers = {};
-      for (const server of catalog.servers) {
-        for (const tool of server.tools) {
-          expect(questions[tool.id].type).toBe("noul");
-          answers[tool.id] = { type: "noul", noul: score(tool, server, catalog) };
-        }
+      for (const tool of server.tools) {
+        expect(questions[tool.id].type).toBe("noul");
+        answers[tool.id] = { type: "noul", noul: score(tool, server) };
       }
       return Response.json({ model, answers, usage: { input_tokens: 100, output_tokens: 0 } });
     };
@@ -106,8 +104,8 @@ describe("MCP search", () => {
     }
   });
 
-  it("packs whole servers before splitting large ones and ranks across requests", async () => {
-    const sizes = { first: [60, 60], second: [40], medium: [150, 150], large: [220, 220] };
+  it("balances requests within each server and ranks across requests", async () => {
+    const sizes = { first: [60, 60], second: [40], large: [100, 30, 30, 45] };
     const client = {
       listServers: () =>
         Object.keys(sizes).map((name) => ({ name, description: `${name} service` })),
@@ -123,30 +121,31 @@ describe("MCP search", () => {
         })),
       }),
     };
-    const batches = new Map();
-    const api = searchApi(client, (tool, server, catalog) => {
+    const batches = new Set();
+    const api = searchApi(client, (tool, server) => {
       expect(server.description).toBe(`${server.name} service`);
       expect(server.instructions.startsWith("start")).toBe(true);
       expect(server.instructions).not.toContain("end");
       expect(tool.input).toEqual({ "filters?": ["1|2"] });
-      if (!batches.has(catalog)) batches.set(catalog, []);
-      batches.get(catalog).push(`${server.name}/${tool.name}`);
-      return server.name === "large" ? 0.9 : 0.8;
+      batches.add(server);
+      return server.name === "large" && tool.name === "read3" ? 0.9 : 0.8;
     });
     const result = await api.searchTools(["read", { limit: 3 }], { signal: signal() });
-    expect([...batches.values()]).toEqual(
+    expect(
+      [...batches].map((server) => server.tools.map((tool) => `${server.name}/${tool.name}`)),
+    ).toEqual(
       expect.arrayContaining([
-        ["first/read0", "first/read1", "second/read0"],
-        ["medium/read0", "medium/read1"],
+        ["first/read0", "first/read1"],
+        ["second/read0"],
         ["large/read0"],
-        ["large/read1"],
+        ["large/read1", "large/read2", "large/read3"],
       ]),
     );
     expect(result.usage.inputTokens).toBe(400);
     expect(result.tools.map((t) => `${t.server}/${t.name}`)).toEqual([
-      "large/read0",
-      "large/read1",
+      "large/read3",
       "first/read0",
+      "first/read1",
     ]);
   });
 

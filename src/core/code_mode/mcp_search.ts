@@ -107,14 +107,38 @@ function bytes(value: unknown) {
   return Buffer.byteLength(JSON.stringify(value));
 }
 
+// Greedy packing gives the fewest requests for a given limit. Find the smallest
+// limit that keeps that count, so the largest parallel request is as small as possible.
+function balancedLimit(costs: number[], budget: number) {
+  function count(limit: number) {
+    let batches = 1;
+    let used = 0;
+    for (const cost of costs) {
+      if (used + cost > limit) {
+        batches++;
+        used = 0;
+      }
+      used += cost;
+    }
+    return batches;
+  }
+
+  const minimum = count(budget);
+  if (minimum === 1) return budget;
+  let low = costs.reduce((largest, cost) => Math.max(largest, cost), 0);
+  let high = budget;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (count(mid) > minimum) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
 function batches(catalogs: Catalog[], query: string) {
-  const budget =
-    tokensToBytes(65_536) - bytes({ state: { guidance, query, servers: [] }, questions: {} });
-  const groups: Server[][] = [];
-  let batch: Server[] = [];
-  let remaining = budget;
-  let next = 0;
+  const groups: Server[] = [];
   for (const { name, description, instructions, tools } of catalogs) {
+    if (!tools.length) continue;
     const context = {
       name,
       description,
@@ -122,39 +146,37 @@ function batches(catalogs: Catalog[], query: string) {
         instructions &&
         truncateForTokens(instructions, { maxTokens: 512, strategy: "head" }).content,
     };
-    const overhead = bytes({ ...context, tools: [] }) + 1;
-    // Form the largest pieces of one server first. Only whole pieces can share a request.
-    let part: SearchTool[] = [];
-    let size = overhead;
-    function append() {
-      if (size > remaining) {
-        groups.push(batch);
-        batch = [];
-        remaining = budget;
+    const overhead = bytes({
+      state: { guidance, query, server: { ...context, tools: [] } },
+      questions: {},
+    });
+    // Each question's braces cover two comma separators, except for the first tool.
+    const budget = tokensToBytes(32_768) - overhead + 2;
+    const entries = tools.map((tool, index) => ({
+      id: `t${index}`,
+      name: tool.name,
+      description: tool.description,
+      input: compactInput(tool.inputSchema),
+    }));
+    const costs = entries.map((entry) => {
+      const cost = bytes(entry) + bytes({ [entry.id]: question(entry.id) });
+      if (cost > budget)
+        throw new Error(`MCP tool ${name}/${entry.name} exceeds the search input budget`);
+      return cost;
+    });
+    const limit = balancedLimit(costs, budget);
+    let start = 0;
+    let size = 0;
+    for (const [index, cost] of costs.entries()) {
+      if (size + cost > limit) {
+        groups.push({ ...context, tools: entries.slice(start, index) });
+        start = index;
+        size = 0;
       }
-      batch.push({ ...context, tools: part });
-      remaining -= size;
-      part = [];
-      size = overhead;
-    }
-    for (const tool of tools) {
-      const id = `t${next++}`;
-      const entry = {
-        id,
-        name: tool.name,
-        description: tool.description,
-        input: compactInput(tool.inputSchema),
-      };
-      const cost = bytes(entry) + 1 + bytes({ [id]: question(id) });
-      if (overhead + cost > budget)
-        throw new Error(`MCP tool ${name}/${tool.name} exceeds the search input budget`);
-      if (size + cost > budget) append();
-      part.push(entry);
       size += cost;
     }
-    if (part.length) append();
+    groups.push({ ...context, tools: entries.slice(start) });
   }
-  if (batch.length) groups.push(batch);
   return groups;
 }
 
@@ -167,26 +189,19 @@ export async function searchMcpTools(
 ) {
   requireCapability(models.availability, "Model inference");
   const { catalogs, errors } = await discover(manager, options.server, signal);
-  const results = await mapInference(batches(catalogs, query), signal, async (servers, active) => {
-    const tools = servers.flatMap((server) =>
-      server.tools.map(({ id, name, description }) => ({
-        id,
-        server: server.name,
-        name,
-        description,
-      })),
-    );
-    const questions = Object.fromEntries(tools.map(({ id }) => [id, question(id)]));
+  const results = await mapInference(batches(catalogs, query), signal, async (server, active) => {
+    const questions = Object.fromEntries(server.tools.map(({ id }) => [id, question(id)]));
     const { answers, usage } = await models.decisions(
-      { guidance, query, servers },
+      { guidance, query, server },
       { model: decisionModel, questions, attachments: [] },
       active,
     );
     const matches = [];
-    for (const { id, ...tool } of tools) {
+    for (const { id, name, description } of server.tools) {
       const answer = answers[id];
       if (answer?.type !== "noul") throw new Error("missing tool relevance score");
-      if (answer.noul >= 0.7) matches.push({ ...tool, score: answer.noul });
+      if (answer.noul >= 0.7)
+        matches.push({ server: server.name, name, description, score: answer.noul });
     }
     return { matches, usage };
   });

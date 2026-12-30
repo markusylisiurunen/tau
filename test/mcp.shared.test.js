@@ -4,12 +4,15 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { McpClient, McpConnectionClosedError, McpTimeoutError } from "@earendil-works/pi-mcp";
 import { describe, expect, it, vi } from "vitest";
+import { AVAILABLE, unavailable } from "../dist/core/agent/capabilities.js";
 import { createMcpPackage } from "../dist/core/code_mode/mcp.js";
+import { createModelsPackage } from "../dist/core/code_mode/models.js";
 import { McpManager } from "../dist/core/mcp/manager.js";
 import { createPackageTool } from "./helpers/code_mode.js";
 import { createProtocolImage } from "./helpers/session_protocol_fixtures.js";
 
 const fixture = fileURLToPath(new URL("./fixtures/mcp_server.js", import.meta.url));
+const noModels = { availability: unavailable("test") };
 const signal = () => new AbortController().signal;
 const stdioConfig = (overrides = {}) => ({
   type: "stdio",
@@ -53,13 +56,41 @@ function assertExited(pid) {
 }
 
 describe("MCP search", () => {
+  function searchApi(client, score) {
+    const fetchImpl = async (_, { body }) => {
+      const { state, model, questions } = JSON.parse(body);
+      const { server } = JSON.parse(state);
+      const answers = {};
+      for (const tool of server.tools) {
+        expect(questions[tool.id].type).toBe("noul");
+        answers[tool.id] = { type: "noul", noul: score(tool, server) };
+      }
+      return Response.json({ model, answers, usage: { input_tokens: 100, output_tokens: 0 } });
+    };
+    const { inference } = createModelsPackage(
+      backend(),
+      { apiKeys: { openrouter: "test" } },
+      AVAILABLE,
+      fetchImpl,
+    );
+    return createMcpPackage(() => client, inference).api;
+  }
+
   it("searches through the capability API and observes catalog invalidation", async () => {
     const client = manager();
-    const api = createMcpPackage(() => client).api;
+    const api = searchApi(client, (tool) => {
+      if (tool.name === "echo") {
+        expect(tool.input).toEqual({ message: "string" });
+        expect(tool).not.toHaveProperty("outputSchema");
+        expect(tool).not.toHaveProperty("annotations");
+        return 0.7;
+      }
+      return tool.name === "added" ? 0.95 : 0.69;
+    });
     const context = { signal: signal() };
     try {
-      expect(await api.searchTools(["messages"], context)).toMatchObject({
-        tools: [{ server: "test", name: "echo", score: expect.any(Number) }],
+      expect(await api.searchTools(["Repeat what I say"], context)).toMatchObject({
+        tools: [{ server: "test", name: "echo", score: 0.7 }],
         errors: [],
       });
       await client.callTool("test", "refresh", {}, signal());
@@ -73,8 +104,56 @@ describe("MCP search", () => {
     }
   });
 
+  it("balances requests within each server and ranks across requests", async () => {
+    const sizes = { first: [60, 60], second: [500, 40], large: [100, 30, 30, 45], skipped: [500] };
+    const client = {
+      listServers: () =>
+        Object.keys(sizes).map((name) => ({ name, description: `${name} service` })),
+      listTools: async (name) => ({
+        instructions: `start${"x".repeat(5000)}end`,
+        tools: sizes[name].map((size, index) => ({
+          name: `read${index}`,
+          description: "x".repeat(size * 1000),
+          inputSchema: {
+            type: "object",
+            properties: { filters: { type: "array", items: { enum: [1, 2] } } },
+          },
+        })),
+      }),
+    };
+    const batches = new Set();
+    const api = searchApi(client, (tool, server) => {
+      expect(server.description).toBe(`${server.name} service`);
+      expect(server.instructions.startsWith("start")).toBe(true);
+      expect(server.instructions).not.toContain("end");
+      expect(tool.input).toEqual({ "filters?": ["1|2"] });
+      batches.add(server);
+      return server.name === "large" && tool.name === "read3" ? 0.9 : 0.8;
+    });
+    const result = await api.searchTools(["read", { limit: 3 }], { signal: signal() });
+    expect(
+      [...batches].map((server) => server.tools.map((tool) => `${server.name}/${tool.name}`)),
+    ).toEqual(
+      expect.arrayContaining([
+        ["first/read0", "first/read1"],
+        ["second/read1"],
+        ["large/read0"],
+        ["large/read1", "large/read2", "large/read3"],
+      ]),
+    );
+    expect(result.errors).toEqual([
+      { server: "second", error: expect.stringContaining("read0") },
+      { server: "skipped", error: expect.stringContaining("read0") },
+    ]);
+    expect(result.usage.inputTokens).toBe(400);
+    expect(result.tools.map((t) => `${t.server}/${t.name}`)).toEqual([
+      "large/read3",
+      "first/read0",
+      "first/read1",
+    ]);
+  });
+
   it("bounds discovery concurrency and rejects cancellation", async () => {
-    const { searchMcpTools } = await import("../dist/core/mcp/search.js");
     const controller = new AbortController();
     let active = 0;
     let peak = 0;
@@ -88,15 +167,15 @@ describe("MCP search", () => {
         return { tools: [] };
       }),
     };
-    await searchMcpTools(client, "issue", { limit: 8 }, controller.signal);
+    const api = searchApi(client, () => 0);
+    const search = () => api.searchTools(["issue"], { signal: controller.signal });
+    await search();
     expect(peak).toBe(4);
     client.listTools.mockImplementation(async () => {
       controller.abort(new Error("cancelled"));
       controller.signal.throwIfAborted();
     });
-    await expect(searchMcpTools(client, "issue", { limit: 8 }, controller.signal)).rejects.toBe(
-      controller.signal.reason,
-    );
+    await expect(search()).rejects.toBe(controller.signal.reason);
   });
 });
 
@@ -440,7 +519,7 @@ describe("MCP code-mode tool", () => {
     const executionBackend = backend();
     const tool = createPackageTool(
       executionBackend,
-      createMcpPackage(() => client),
+      createMcpPackage(() => client, noModels),
     );
     try {
       const result = await runTool(
@@ -463,7 +542,7 @@ describe("MCP code-mode tool", () => {
 
   it("discovers paginated resources and templates and reads explicit text and image context", async () => {
     const client = manager();
-    const api = createMcpPackage(() => client).api;
+    const api = createMcpPackage(() => client, noModels).api;
     const context = { signal: signal() };
     try {
       expect(await api.listResources(["test", { limit: 1 }], context)).toMatchObject({
@@ -521,7 +600,7 @@ describe("MCP code-mode tool", () => {
         client.readResource("test", "docs://oversized", signal()),
       ).rejects.toBeInstanceOf(McpConnectionClosedError);
       expect((await pending).error).toBeInstanceOf(McpConnectionClosedError);
-      const api = createMcpPackage(() => client).api;
+      const api = createMcpPackage(() => client, noModels).api;
       const result = await api.readResource(["test", "docs://schema"], { signal: signal() });
       expect(result.contents[0].text).toBe("resource context");
       const second = await echo(client);
@@ -538,7 +617,7 @@ describe("MCP code-mode tool", () => {
     try {
       const tool = createPackageTool(
         backend(),
-        createMcpPackage(() => client),
+        createMcpPackage(() => client, noModels),
       );
       const run = runTool(
         tool,
@@ -562,7 +641,7 @@ describe("MCP code-mode tool", () => {
 
   it("returns service errors as data and rejects invalid capability calls before dispatch", async () => {
     const client = manager();
-    const api = createMcpPackage(() => client).api;
+    const api = createMcpPackage(() => client, noModels).api;
     const context = { signal: signal() };
     try {
       expect(await api.callTool(["test", "fail", {}], context)).toMatchObject({
@@ -572,6 +651,9 @@ describe("MCP code-mode tool", () => {
       await expect(api.callTool(["test", "echo", { message: 1 }], context)).rejects.toThrow();
       const result = await api.callTool(["test", "echo", { message: "ok" }], context);
       expect(result.structuredContent.calls).toBe(2);
+      await expect(api.searchTools(["echo"], context)).rejects.toMatchObject({
+        code: "unavailable",
+      });
       await expect(api.listTools(["test", { limit: 0 }], context)).rejects.toThrow();
       expect((await api.listTools(["test"], context)).tools.length).toBeGreaterThan(0);
     } finally {

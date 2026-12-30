@@ -15,7 +15,7 @@ export type AgentCapabilities = {
   completionNotifications: Availability;
   /** Web search and fetch through `@tau/web`. */
   web: Availability;
-  /** Chat, decisions and transcript analysis. */
+  /** Model calls, including semantic search. */
   models: Availability;
 };
 
@@ -93,7 +93,7 @@ export function formatCapabilitiesForPrompt(capabilities: AgentCapabilities): st
   }
   if (!models.available) {
     lines.push(
-      `- Chat and decisions in \`@tau/models\`, find in \`@tau/history\`, and search and chapters in both \`@tau/history\` and \`@tau/transcript\`: ${models.reason}. You can still list models.`,
+      `- Chat and decisions in \`@tau/models\`, searchTools in \`@tau/mcp\`, find in \`@tau/history\`, and search and chapters in both \`@tau/history\` and \`@tau/transcript\`: ${models.reason}. You can still list models and browse MCP tools with \`listTools\`.`,
     );
   }
   if (!lines.length) return undefined;

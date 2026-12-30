@@ -3,16 +3,9 @@ import { MAX_READ_LIMIT, MAX_SESSION_BATCH } from "../history/retrieval.js";
 import type { HistoryQuery, HistorySessionDescriptor } from "../history/types.js";
 import { OpenRouterMissingKeyError } from "../models/openrouter.js";
 import { tokensToBytes } from "../utils/token.js";
+import { decisionModel, mapInference, totalUsage, type Usage } from "./inference.js";
 import type { ModelInference } from "./models.js";
-import {
-  type AnalysisRow,
-  analysisRows,
-  decisionModel,
-  legend,
-  mapInference,
-  totalUsage,
-  type Usage,
-} from "./transcript_analysis.js";
+import { type AnalysisRow, analysisRows, legend } from "./transcript_analysis.js";
 import { datedText, searchChunks, split } from "./transcript_format.js";
 
 const tailBudget = tokensToBytes(16_384);

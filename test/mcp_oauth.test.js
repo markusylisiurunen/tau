@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { AVAILABLE } from "../dist/core/agent/capabilities.js";
 import { createMcpPackage } from "../dist/core/code_mode/mcp.js";
 import { parseMcpCliArgs, runMcpCommand } from "../dist/core/mcp/cli.js";
 import { McpManager } from "../dist/core/mcp/manager.js";
@@ -14,9 +15,9 @@ import {
   McpOAuthStorage,
   mcpOAuthFetch,
 } from "../dist/core/mcp/oauth.js";
-import { searchMcpTools } from "../dist/core/mcp/search.js";
 import { createPackageTool } from "./helpers/code_mode.js";
 
+const mcpPackage = (client) => createMcpPackage(() => client, { availability: AVAILABLE });
 const signal = () => new AbortController().signal;
 
 async function fixture({
@@ -239,7 +240,7 @@ describe("MCP OAuth", () => {
     const fx = await fixture();
     try {
       const client = fx.manager();
-      const discovery = await searchMcpTools(client, "dns", { limit: 8 }, signal());
+      const discovery = await mcpPackage(client).api.searchTools(["dns"], { signal: signal() });
       expect(JSON.parse(discovery.errors[0].error)).toMatchObject({
         code: "mcp_authorization_required",
         server: "cloudflare",
@@ -253,10 +254,7 @@ describe("MCP OAuth", () => {
         reason: { kind: "insufficient_scope" },
         scopes: ["dns.write"],
       });
-      const tool = createPackageTool(
-        {},
-        createMcpPackage(() => client),
-      );
+      const tool = createPackageTool({}, mcpPackage(client));
       const failure = await tool.execute(
         {
           id: "oauth",
@@ -352,7 +350,8 @@ describe("MCP OAuth", () => {
         tokens: { ...grant.tokens, refresh_token: "unknown" },
       });
       const discover = async () =>
-        (await searchMcpTools(fx.manager(), "dns", { limit: 1 }, signal())).errors[0].error;
+        (await mcpPackage(fx.manager()).api.searchTools(["dns"], { signal: signal() })).errors[0]
+          .error;
       expect(JSON.parse(await discover())).toMatchObject({
         reason: { kind: "refresh_rejected", oauthCode: "invalid_grant" },
         command: "tau mcp login cloudflare",

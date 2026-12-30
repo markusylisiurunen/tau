@@ -6,7 +6,7 @@ Discover and call tools, and read resources, from the MCP servers listed in your
 import { printText } from "@tau/core";
 import { searchTools } from "@tau/mcp";
 
-const { tools, errors } = await searchTools("issues assigned to me", { limit: 5 });
+const { tools, errors } = await searchTools("Read the text on the Mac clipboard without changing it");
 for (const tool of tools) printText(`${tool.server}/${tool.name}: ${tool.description ?? ""}`);
 for (const { server, error } of errors) printText(`${server}: ${error}`);
 ```
@@ -18,6 +18,7 @@ function listServers(): Promise<Array<{ name: string; description?: string }>>;
 function searchTools(query: string, options?: { server?: string; limit?: number }): Promise<{
   tools: Array<{ server: string; name: string; description?: string; score: number }>;
   errors: Array<{ server: string; error: string }>;
+  usage?: { inputTokens: number; outputTokens: number; cost?: number };
 }>;
 function listTools(server: string, options?: ListOptions): Promise<Page & {
   instructions?: string;
@@ -68,7 +69,12 @@ type ResourceContent = { uri: string; mimeType?: string } & ({ text: string } | 
 
 ## Discovery
 
-`searchTools` ranks tools across servers, or within one, by lexical match on names, descriptions, schema fields, and server guidance. Scores only order results. A server whose discovery failed appears in `errors`, so an empty result with errors does not prove that no tool exists.
+`searchTools` finds tools by meaning. Start with a verb and name the target. Add known inputs or constraints when they affect which tools you need. Describe the input (for example, “given its ID”) without including the actual value.
+
+- If you know the server, narrow the search: `searchTools("List open comments on a document given its ID", { server: "artifacts" })`.
+- If a task takes several steps, name them together: `searchTools("Find a document by title, then add a comment to a passage")`.
+
+Search returns up to `limit` relevant tools (default 8), highest score first. Check `errors` for servers or individual tools that couldn't be searched. To see the complete catalog of one server, use `listTools`. It also works when `searchTools` itself throws with `unavailable`, `model_access`, or `moderation`.
 
 `listTools`, `listResources`, and `listResourceTemplates` page through one server. Every term of `query` must occur in the name or description, or for resources also the URI and title, ignoring case. Continue with `nextOffset` and the same query. `instructions` is the server's usage guidance.
 
@@ -92,7 +98,7 @@ Read a resource by a listed URI, by a template expanded with known values, or by
 
 ## Authorization
 
-When a call throws with `error.code === "mcp_authorization_required"`, parse `error.message` as JSON to read `server`, `reason`, `scopes`, and the login `command`. `searchTools` returns the same JSON in `errors[i].error` for a server that needs authorization. Other discovery errors are plain text.
+When a call throws with `error.code === "mcp_authorization_required"`, parse `error.message` as JSON to read `server`, `reason`, `scopes`, and the login `command`. `searchTools` returns the same JSON in `errors[i].error` for a server that needs authorization. Other entries in `errors` are plain text.
 
 ```ts
 type Reason =

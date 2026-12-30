@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { McpManager } from "../mcp/manager.js";
-import { searchMcpTools } from "../mcp/search.js";
+import { searchMcpTools } from "./mcp_search.js";
+import type { ModelInference } from "./models.js";
 import { type CodeModePackage, definePackage, method } from "./package.js";
 
 const nameSchema = z.string().trim().min(1).max(256);
@@ -34,7 +35,10 @@ function paginate<T>(
   };
 }
 
-export function createMcpPackage(manager: () => McpManager): CodeModePackage {
+export function createMcpPackage(
+  manager: () => McpManager,
+  models: ModelInference,
+): CodeModePackage {
   return definePackage(
     "mcp",
     "Call tools and read resources from the MCP servers listed in your instructions.",
@@ -51,7 +55,7 @@ export function createMcpPackage(manager: () => McpManager): CodeModePackage {
             .optional(),
         ]),
         ([query, options], { signal }) =>
-          searchMcpTools(manager(), query, options ?? { limit: 8 }, signal),
+          searchMcpTools(manager(), models, query, options ?? { limit: 8 }, signal),
       ),
       listTools: method(listArgs, async ([server, options], { signal }) => {
         const catalog = await manager().listTools(server, signal);

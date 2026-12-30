@@ -136,7 +136,7 @@ export function codeEnvironment(options: CodeOptions) {
     models,
     createHistoryPackage(options.history, models.inference),
     createTranscriptPackage(options.transcript, models.inference),
-    createMcpPackage(options.mcp),
+    createMcpPackage(options.mcp, models.inference),
   ];
   const inbox = capabilities.completionNotifications.available ? options.notifications : undefined;
   return {

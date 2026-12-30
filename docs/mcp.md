@@ -2,6 +2,8 @@
 
 Tau connects to MCP servers defined in `config.json`. The agent reaches them through [`@tau/mcp`](code-mode.md).
 
+To find tools by meaning, `searchTools` sends the query, server descriptions and instructions, tool names, descriptions and compact input schemas to OpenRouter. The agent can browse tools with `listTools` without an OpenRouter key.
+
 ## Configure a server
 
 ```json

@@ -105,7 +105,7 @@ describe("MCP search", () => {
   });
 
   it("balances requests within each server and ranks across requests", async () => {
-    const sizes = { first: [60, 60], second: [40], large: [100, 30, 30, 45] };
+    const sizes = { first: [60, 60], second: [500, 40], large: [100, 30, 30, 45], skipped: [500] };
     const client = {
       listServers: () =>
         Object.keys(sizes).map((name) => ({ name, description: `${name} service` })),
@@ -136,11 +136,15 @@ describe("MCP search", () => {
     ).toEqual(
       expect.arrayContaining([
         ["first/read0", "first/read1"],
-        ["second/read0"],
+        ["second/read1"],
         ["large/read0"],
         ["large/read1", "large/read2", "large/read3"],
       ]),
     );
+    expect(result.errors).toEqual([
+      { server: "second", error: expect.stringContaining("read0") },
+      { server: "skipped", error: expect.stringContaining("read0") },
+    ]);
     expect(result.usage.inputTokens).toBe(400);
     expect(result.tools.map((t) => `${t.server}/${t.name}`)).toEqual([
       "large/read3",

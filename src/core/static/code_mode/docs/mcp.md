@@ -74,7 +74,7 @@ type ResourceContent = { uri: string; mimeType?: string } & ({ text: string } | 
 - If you know the server, narrow the search: `searchTools("List open comments on a document given its ID", { server: "artifacts" })`.
 - If a task takes several steps, name them together: `searchTools("Find a document by title, then add a comment to a passage")`.
 
-Search returns up to `limit` relevant tools (default 8), highest score first. Check `errors` for servers that couldn't be searched. To see the complete catalog of one server, use `listTools`.
+Search returns up to `limit` relevant tools (default 8), highest score first. Check `errors` for servers or individual tools that couldn't be searched. To see the complete catalog of one server, use `listTools`. It also works when `searchTools` itself throws with `unavailable`, `model_access`, or `moderation`.
 
 `listTools`, `listResources`, and `listResourceTemplates` page through one server. Every term of `query` must occur in the name or description, or for resources also the URI and title, ignoring case. Continue with `nextOffset` and the same query. `instructions` is the server's usage guidance.
 
@@ -98,7 +98,7 @@ Read a resource by a listed URI, by a template expanded with known values, or by
 
 ## Authorization
 
-When a call throws with `error.code === "mcp_authorization_required"`, parse `error.message` as JSON to read `server`, `reason`, `scopes`, and the login `command`. `searchTools` returns the same JSON in `errors[i].error` for a server that needs authorization. Other discovery errors are plain text.
+When a call throws with `error.code === "mcp_authorization_required"`, parse `error.message` as JSON to read `server`, `reason`, `scopes`, and the login `command`. `searchTools` returns the same JSON in `errors[i].error` for a server that needs authorization. Other entries in `errors` are plain text.
 
 ```ts
 type Reason =

@@ -137,6 +137,7 @@ function balancedLimit(costs: number[], budget: number) {
 
 function batches(catalogs: Catalog[], query: string) {
   const groups: Server[] = [];
+  const errors: { server: string; error: string }[] = [];
   for (const { name, description, instructions, tools } of catalogs) {
     if (!tools.length) continue;
     const context = {
@@ -152,18 +153,25 @@ function batches(catalogs: Catalog[], query: string) {
     });
     // Each question's braces cover two comma separators, except for the first tool.
     const budget = tokensToBytes(32_768) - overhead + 2;
-    const entries = tools.map((tool, index) => ({
-      id: `t${index}`,
-      name: tool.name,
-      description: tool.description,
-      input: compactInput(tool.inputSchema),
-    }));
-    const costs = entries.map((entry) => {
-      const cost = bytes(entry) + bytes({ [entry.id]: question(entry.id) });
-      if (cost > budget)
-        throw new Error(`MCP tool ${name}/${entry.name} exceeds the search input budget`);
-      return cost;
-    });
+    const entries: SearchTool[] = [];
+    const costs: number[] = [];
+    for (const tool of tools) {
+      const id = `t${entries.length}`;
+      const entry = {
+        id,
+        name: tool.name,
+        description: tool.description,
+        input: compactInput(tool.inputSchema),
+      };
+      const cost = bytes(entry) + bytes({ [id]: question(id) });
+      if (cost > budget) {
+        errors.push({ server: name, error: `tool ${tool.name} exceeds the search input budget` });
+        continue;
+      }
+      entries.push(entry);
+      costs.push(cost);
+    }
+    if (!entries.length) continue;
     const limit = balancedLimit(costs, budget);
     let start = 0;
     let size = 0;
@@ -177,7 +185,7 @@ function batches(catalogs: Catalog[], query: string) {
     }
     groups.push({ ...context, tools: entries.slice(start) });
   }
-  return groups;
+  return { groups, errors };
 }
 
 export async function searchMcpTools(
@@ -188,8 +196,9 @@ export async function searchMcpTools(
   signal: AbortSignal,
 ) {
   requireCapability(models.availability, "Model inference");
-  const { catalogs, errors } = await discover(manager, options.server, signal);
-  const results = await mapInference(batches(catalogs, query), signal, async (server, active) => {
+  const { catalogs, errors: discoveryErrors } = await discover(manager, options.server, signal);
+  const { groups, errors } = batches(catalogs, query);
+  const results = await mapInference(groups, signal, async (server, active) => {
     const questions = Object.fromEntries(server.tools.map(({ id }) => [id, question(id)]));
     const { answers, usage } = await models.decisions(
       { guidance, query, server },
@@ -209,7 +218,7 @@ export async function searchMcpTools(
   tools.sort((a, b) => b.score - a.score);
   return {
     tools: tools.slice(0, options.limit),
-    errors,
+    errors: [...discoveryErrors, ...errors],
     ...totalUsage(results.map((result) => result.usage)),
   };
 }

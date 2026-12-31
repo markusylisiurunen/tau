@@ -14,12 +14,12 @@
   "dependencies": {
     "@base-ui/react": "^1.10.0",
     "@pierre/diffs": "1.7.3",
-    "lucide-react": "^1.96.0",
+    "lucide-react": "^1.97.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
-    "shiki": "^4.8.2"
+    "shiki": "^4.8.3"
   },
   "devDependencies": {
     "@types/react": "^19.3.4",

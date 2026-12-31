@@ -6,10 +6,13 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { AVAILABLE } from "../dist/core/agent/capabilities.js";
 import { createMcpPackage } from "../dist/core/code_mode/mcp.js";
+import { parseMcpServersConfig } from "../dist/core/config/mcp.js";
 import { parseMcpCliArgs, runMcpCommand } from "../dist/core/mcp/cli.js";
 import { McpManager } from "../dist/core/mcp/manager.js";
 import {
+  createClientCredentialsProvider,
   createMcpAuthProvider,
+  McpAuthError,
   McpAuthorizationError,
   McpOAuthRefreshError,
   McpOAuthStorage,
@@ -32,6 +35,7 @@ async function fixture({
   const registrations = [];
   const grants = new Map();
   const authorizations = [];
+  let exchanges = 0;
   let refreshes = 0;
   let calls = 0;
   let advertise = true;
@@ -77,6 +81,14 @@ async function fixture({
     }
     if (request.url === `${challengeOnly ? "/issuer" : ""}/token`) {
       const params = new URLSearchParams(text);
+      if (params.get("grant_type") === "client_credentials") {
+        exchanges++;
+        if (params.get("client_id") !== "app" || params.get("client_secret") !== "secret")
+          return json({ error: "invalid_client" }, 401);
+        const token = `app-${exchanges}`;
+        grants.set(token, params.get("scope"));
+        return json({ access_token: token, token_type: "Bearer", expires_in: 3600 });
+      }
       const refresh = params.get("grant_type") === "refresh_token";
       if (refresh) refreshes++;
       const auth = authorizations.at(-1);
@@ -168,6 +180,12 @@ async function fixture({
     storage,
     registrations,
     authorizations,
+    get exchanges() {
+      return exchanges;
+    },
+    revokeTokens() {
+      grants.clear();
+    },
     get refreshes() {
       return refreshes;
     },
@@ -177,8 +195,8 @@ async function fixture({
     noAdvertisedScopes() {
       advertise = false;
     },
-    manager() {
-      const client = new McpManager(servers, {}, authPath);
+    manager(config = servers) {
+      const client = new McpManager(config, {}, authPath);
       clients.push(client);
       return client;
     },
@@ -218,10 +236,10 @@ async function fixture({
         await authorization;
       }
     },
-    async logout() {
+    async logout(config = servers) {
       await runMcpCommand({
         command: parseMcpCliArgs(["logout", "cloudflare"]),
-        servers,
+        servers: config,
         authPath,
         signal: signal(),
         log: () => {},
@@ -236,6 +254,91 @@ async function fixture({
 }
 
 describe("MCP OAuth", () => {
+  it("cancels oversized app token responses before parsing them", async () => {
+    const cancel = vi.fn();
+    const response = new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(16 * 1024 * 1024));
+          controller.enqueue(new Uint8Array(1));
+        },
+        cancel,
+      }),
+    );
+    const spy = vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+    try {
+      const provider = createClientCredentialsProvider(
+        "app",
+        {
+          tokenUrl: "https://example.com/token",
+          clientId: "app",
+          clientSecret: "secret",
+        },
+        signal(),
+      );
+      await expect(provider.token()).rejects.toBeInstanceOf(McpAuthError);
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("reuses client credentials tokens and renews on expiry or rejection without browser login", async () => {
+    const fx = await fixture();
+    try {
+      const app = {
+        type: "http",
+        url: fx.url,
+        clientCredentials: {
+          tokenUrl: new URL("/token", fx.url).href,
+          clientId: "app",
+          clientSecret: "secret",
+          scope: "dns.write",
+        },
+      };
+      const { config, errors } = parseMcpServersConfig({ app }, "test");
+      expect(errors).toEqual([]);
+      await fx.login();
+      const grant = fx.storage.read(fx.url);
+      expect(grant).toBeDefined();
+      const client = fx.manager(config);
+      const call = () => client.callTool("app", "dns", {}, signal());
+      await call();
+      expect(fx.exchanges).toBe(1);
+      expect(fx.storage.read(fx.url)).toEqual(grant);
+      await fx.logout({ cloudflare: app });
+      expect(fx.storage.read(fx.url)).toBeUndefined();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3_590_000);
+      try {
+        await Promise.all([call(), call()]);
+        expect(fx.exchanges).toBe(2);
+      } finally {
+        clock.mockRestore();
+      }
+      fx.revokeTokens();
+      await call();
+      expect(fx.exchanges).toBe(3);
+      expect(fx.calls).toBe(4);
+      expect(fx.storage.read(fx.url)).toBeUndefined();
+      expect(
+        parseMcpServersConfig({ app: { ...app, headers: { authorization: "other" } } }, "test")
+          .errors,
+      ).toHaveLength(1);
+      await expect(fx.login([], { servers: { cloudflare: app } })).rejects.toThrow();
+      const denied = fx.manager({
+        app: { ...app, clientCredentials: { ...app.clientCredentials, scope: "account.read" } },
+      });
+      const denial = denied.callTool("app", "dns", {}, signal());
+      await expect(denial).rejects.toBeInstanceOf(McpAuthError);
+      await expect(denial).rejects.not.toHaveProperty("code", "mcp_authorization_required");
+      await expect(denial).rejects.not.toHaveProperty("command");
+      expect(fx.exchanges).toBe(4);
+      expect(fx.calls).toBe(4);
+    } finally {
+      await fx.close();
+    }
+  });
+
   it("reports required scopes, accepts explicit authorization, and reloads credentials without restarting", async () => {
     const fx = await fixture();
     try {

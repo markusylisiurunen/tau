@@ -3,6 +3,20 @@ import { z } from "zod";
 import type { ConfigLevel } from "./paths.js";
 
 const stringMap = z.record(z.string().min(1), z.string());
+const httpUrl = z.string().refine((value) => {
+  const url = URL.parse(value);
+  return (
+    url && (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password
+  );
+});
+const clientCredentials = z.strictObject({
+  tokenUrl: httpUrl,
+  clientId: z.string().min(1),
+  clientSecret: z.string().min(1),
+  scope: z.string().min(1).optional(),
+});
+export type McpClientCredentials = z.infer<typeof clientCredentials>;
+
 const common = {
   description: z.string().trim().min(1).max(512).optional(),
   enabled: z.boolean().optional(),
@@ -25,15 +39,17 @@ const serverSchema = z.discriminatedUnion("type", [
     .object({
       ...common,
       type: z.literal("http"),
-      url: z.url().refine((value) => {
-        const url = new URL(value);
-        return (
-          (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password
-        );
-      }, "must be an HTTP(S) URL without embedded credentials"),
+      url: httpUrl,
       headers: stringMap.optional(),
+      clientCredentials: clientCredentials.optional(),
     })
-    .strict(),
+    .strict()
+    .refine(
+      (server) =>
+        !server.clientCredentials ||
+        !Object.keys(server.headers ?? {}).some((key) => key.toLowerCase() === "authorization"),
+      { path: ["clientCredentials"] },
+    ),
 ]);
 
 export type McpServerConfig = z.infer<typeof serverSchema>;

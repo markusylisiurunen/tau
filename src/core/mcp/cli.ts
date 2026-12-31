@@ -81,6 +81,8 @@ export async function runMcpCommand(options: {
     log(`removed local MCP authorization for '${command.server}'`);
     return;
   }
+  if (server.clientCredentials)
+    throw new Error(`'${command.server}' uses configured client credentials, not browser sign-in`);
   if (Object.keys(server.headers ?? {}).some((key) => key.toLowerCase() === "authorization")) {
     throw new Error("remove the configured Authorization header before using MCP OAuth login");
   }

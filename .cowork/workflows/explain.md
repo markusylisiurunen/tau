@@ -41,5 +41,3 @@ Spare the reviewer from simulating behavior in their head. Show the change itsel
 Keep each example small, make sure it accurately reflects the behavior at head, mark omitted parts clearly, and add a brief sentence on what to notice. Use prose for what an example cannot show, such as reasons, trade-offs, and limits. Do not paste large generated files or repeat material that does not help explain the change.
 
 When you update an existing explanation, compare it against the full current `base...head` diff. The goal is to avoid unnecessary churn while keeping the explanation aligned with the current change: keep structure and wording that are still accurate, change only what the new head makes wrong, incomplete, or obsolete, and restructure only if the change has shifted so much that the old structure no longer fits. Do not add a changelog, a section about what changed since last time, or notes about the revision.
-
-Use skill `github-workflow` for all communication with the user.

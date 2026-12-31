@@ -3,11 +3,11 @@
   "files": {
     ".cowork/conversations/issue.md": {
       "type": "file",
-      "hash": "f6c79e94ced7cc8247e9df499f9fdbec07e43aeac5db000e53c8ae9189e49623"
+      "hash": "5e0abe7e9643c11da50ebe20cfe46f39dc5e76391676c11b496e9b98a9b038ab"
     },
     ".cowork/conversations/pull-request.md": {
       "type": "file",
-      "hash": "dee91187d1d60c0ff6e587792349faaf2060b8066246b21883f0a09dea5f1b13"
+      "hash": "46c1223948143df04d6c2d0a006684fe7427253220528dd6e2c813ddfc4c6e9b"
     },
     ".cowork/diff.md": {
       "type": "file",
@@ -15,31 +15,31 @@
     },
     ".cowork/workflows/explain.md": {
       "type": "file",
-      "hash": "15e5ec15b73ee711291ee9c05b94ad8ad8c566f4a0994062cd6f0576a5d3e98b"
+      "hash": "2b16a6e206f5f428a5c3f6c1e2f2dde4c69de89eeaec8999994c89d0f76338e3"
     },
     ".cowork/workflows/implement.md": {
       "type": "file",
-      "hash": "f66969ac385f758e1307d7df5b1b7d62640fb471387ca6f31376551f51c84316"
+      "hash": "3ee1d76e895bd8b41592edf0181f3eb74dba042d148130ec837f9e76d87af089"
     },
     ".cowork/workflows/improve.md": {
       "type": "file",
-      "hash": "b8baa8a89e9bee0fcbd4d931b7d429ca0f54916b4cdd69a8bfcf81260ddaf18c"
+      "hash": "d922f7a12c189c0b6eb9b5f529850443e567e05a778838ab73a4a2eda6695b14"
     },
     ".cowork/workflows/prune.md": {
       "type": "file",
-      "hash": "de5a61ad2dcb626fc0dcac83d62cbccaf6f70f3a56e90bef1c1bca3312f0fba7"
+      "hash": "6de6f275c2cf9a2c83b494dd84993bf3a3388548fbf7d1bcdeb8ffc0a133a6a7"
     },
     ".cowork/workflows/review-and-improve.md": {
       "type": "file",
-      "hash": "8fb00c7b93bbcb42615a91bf19f78a9f2e1b3f2d919a179557a15f5a8e01055e"
+      "hash": "29b47c6cb19cb3d9581c073a11471dbc9d14d8739ab341562b82f582e9658781"
     },
     ".cowork/workflows/review.md": {
       "type": "file",
-      "hash": "b18b95714941eaa0f82f53e7ec86a559ecbe50ea9ab9add5253303b6b89a06c3"
+      "hash": "fba45a491fd7f8526609eab32b758391a0a1675839f2caea784a3dc3ef34e2c6"
     },
     ".cowork/workflows/rewrite.md": {
       "type": "file",
-      "hash": "b5c501d907d9bbb92fcd9a1a30303f9d30ffaa462b7627190be40afed4d53e14"
+      "hash": "8dd86e51aa1f6012fc9e4d070b6403b6b1c84da61322ac204eb98c02b0f7db69"
     }
   }
 }

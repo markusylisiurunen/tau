@@ -16,6 +16,6 @@ Pass these inputs:
 - `head`: the pull request's head commit, as a full commit ID. It must match the checked-out `HEAD`.
 - `context`: written as the skill describes, usually just `Read issue #120 for context.` with the actual issue number. Add any guidance on the writing from the triggering comment.
 
-Keep the workflow's changes. Do not review them, fix them, or ask for more changes. When there are changes, commit them and push to the existing branch without force-pushing. Then post one short pull request comment with `gh` that says briefly what changed and points out where the text now says or asks for something different, or that the text needed no changes. Use skill `github-workflow` for the commit and the comment.
+Keep the workflow's changes. Do not review them, fix them, or ask for more changes. When there are changes, commit them and push to the existing branch without force-pushing. Then post one short pull request comment with `gh` that says briefly what changed and points out where the text now says or asks for something different, or that the text needed no changes.
 
 If the workflow fails or cannot run, push nothing, and post a comment that says the rewrite did not complete and why.

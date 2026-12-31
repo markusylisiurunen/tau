@@ -13,4 +13,4 @@ When a decision is open, give the user a concrete proposal to react to. Explain 
 
 Once the direction is clear, summarize what you've agreed and any uncertainty that still matters so someone picking up the issue knows what to build. Write a detailed implementation plan only on request.
 
-Use skill `github-workflow` and post exactly one substantive issue comment with `gh` unless the user asks for more.
+Post exactly one substantive issue comment with `gh` unless the user asks for more.

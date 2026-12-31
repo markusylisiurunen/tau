@@ -42,8 +42,6 @@ Start the top-level review body with a short overview in natural sentences: how 
 
 If the result lists warnings, mention them, including which reviewer failed and that its coverage is missing. If the workflow fails or cannot run, say in a top-level pull request comment that the review did not complete and why, and what it cost so far, which is the last total in the log. Do not describe the pull request as reviewed or free of findings in that case.
 
-Use skill `github-workflow` for the top-level review body and all other communication with the user.
-
 Post each qualifying finding as its own inline comment in this format, filled with the finding's priority, title, explanation, and suggested fix as the workflow wrote them:
 
 ```markdown

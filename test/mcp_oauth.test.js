@@ -10,6 +10,7 @@ import { parseMcpServersConfig } from "../dist/core/config/mcp.js";
 import { parseMcpCliArgs, runMcpCommand } from "../dist/core/mcp/cli.js";
 import { McpManager } from "../dist/core/mcp/manager.js";
 import {
+  createClientCredentialsProvider,
   createMcpAuthProvider,
   McpAuthError,
   McpAuthorizationError,
@@ -235,10 +236,10 @@ async function fixture({
         await authorization;
       }
     },
-    async logout() {
+    async logout(config = servers) {
       await runMcpCommand({
         command: parseMcpCliArgs(["logout", "cloudflare"]),
-        servers,
+        servers: config,
         authPath,
         signal: signal(),
         log: () => {},
@@ -253,6 +254,35 @@ async function fixture({
 }
 
 describe("MCP OAuth", () => {
+  it("cancels oversized app token responses before parsing them", async () => {
+    const cancel = vi.fn();
+    const response = new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(16 * 1024 * 1024));
+          controller.enqueue(new Uint8Array(1));
+        },
+        cancel,
+      }),
+    );
+    const spy = vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+    try {
+      const provider = createClientCredentialsProvider(
+        "app",
+        {
+          tokenUrl: "https://example.com/token",
+          clientId: "app",
+          clientSecret: "secret",
+        },
+        signal(),
+      );
+      await expect(provider.token()).rejects.toBeInstanceOf(McpAuthError);
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("reuses client credentials tokens and renews on expiry or rejection without browser login", async () => {
     const fx = await fixture();
     try {
@@ -268,10 +298,16 @@ describe("MCP OAuth", () => {
       };
       const { config, errors } = parseMcpServersConfig({ app }, "test");
       expect(errors).toEqual([]);
+      await fx.login();
+      const grant = fx.storage.read(fx.url);
+      expect(grant).toBeDefined();
       const client = fx.manager(config);
       const call = () => client.callTool("app", "dns", {}, signal());
       await call();
       expect(fx.exchanges).toBe(1);
+      expect(fx.storage.read(fx.url)).toEqual(grant);
+      await fx.logout({ cloudflare: app });
+      expect(fx.storage.read(fx.url)).toBeUndefined();
       const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3_590_000);
       try {
         await Promise.all([call(), call()]);
@@ -292,9 +328,10 @@ describe("MCP OAuth", () => {
       const denied = fx.manager({
         app: { ...app, clientCredentials: { ...app.clientCredentials, scope: "account.read" } },
       });
-      await expect(denied.callTool("app", "dns", {}, signal())).rejects.toBeInstanceOf(
-        McpAuthError,
-      );
+      const denial = denied.callTool("app", "dns", {}, signal());
+      await expect(denial).rejects.toBeInstanceOf(McpAuthError);
+      await expect(denial).rejects.not.toHaveProperty("code", "mcp_authorization_required");
+      await expect(denial).rejects.not.toHaveProperty("command");
       expect(fx.exchanges).toBe(4);
       expect(fx.calls).toBe(4);
     } finally {
@@ -362,7 +399,6 @@ describe("MCP OAuth", () => {
       expect(statSync(fx.authPath).mode & 0o777).toBe(0o600);
       await fx.logout();
       await expect(client.callTool("cloudflare", "dns", {}, signal())).rejects.toBeInstanceOf(
-        McpAuthError,
         McpAuthorizationError,
       );
     } finally {
@@ -676,7 +712,6 @@ describe("MCP OAuth", () => {
       expect(fx.registrations).toHaveLength(3);
       await fx.logout();
       await expect(client.listTools("cloudflare", signal())).rejects.toBeInstanceOf(
-        McpAuthError,
         McpAuthorizationError,
       );
     } finally {

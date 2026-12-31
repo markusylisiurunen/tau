@@ -17,6 +17,7 @@ import { Value } from "typebox/value";
 import { getAuthPath } from "../auth/auth_paths.js";
 import type { McpServerConfig, McpServersConfig } from "../config/mcp.js";
 import { APP_VERSION } from "../version.js";
+import { limitMcpResponse, MAX_MESSAGE_BYTES } from "./limits.js";
 import {
   authorizationErrorAfterRefresh,
   createClientCredentialsProvider,
@@ -29,7 +30,6 @@ import {
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 30_000;
 const DEFAULT_EXECUTION_TIMEOUT_MS = 300_000;
-const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 
 interface Connection {
   grantId: string | undefined;
@@ -379,28 +379,9 @@ function boundedFetch(server: string, configuredAuth: boolean, timeoutMs: number
         throw insufficientScopeError(server, challenge.scope);
       }
     }
-    if (
-      !response.body ||
-      response.headers.get("content-type")?.split(";")[0]?.trim() === "text/event-stream"
-    ) {
+    if (response.headers.get("content-type")?.split(";")[0]?.trim() === "text/event-stream")
       return response;
-    }
-    let bytes = 0;
-    const body = response.body.pipeThrough(
-      new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          bytes += chunk.byteLength;
-          if (bytes > MAX_MESSAGE_BYTES)
-            throw new Error("MCP HTTP response exceeded the 16 MiB limit.");
-          controller.enqueue(chunk);
-        },
-      }),
-    );
-    return new Response(body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
+    return limitMcpResponse(response);
   };
 }
 

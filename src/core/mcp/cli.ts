@@ -74,8 +74,6 @@ export async function runMcpCommand(options: {
   if (server?.type !== "http" || server.enabled === false) {
     throw new Error(`'${command.server}' must be an enabled HTTP MCP server`);
   }
-  if (server.clientCredentials)
-    throw new Error(`'${command.server}' uses configured client credentials, not browser sign-in`);
   const url = validateMcpOAuthUrl(server.url).href;
   const storage = new McpOAuthStorage(options.authPath);
   if (command.type === "logout") {
@@ -83,6 +81,8 @@ export async function runMcpCommand(options: {
     log(`removed local MCP authorization for '${command.server}'`);
     return;
   }
+  if (server.clientCredentials)
+    throw new Error(`'${command.server}' uses configured client credentials, not browser sign-in`);
   if (Object.keys(server.headers ?? {}).some((key) => key.toLowerCase() === "authorization")) {
     throw new Error("remove the configured Authorization header before using MCP OAuth login");
   }

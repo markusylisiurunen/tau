@@ -11,6 +11,7 @@ import { z } from "zod";
 import { AuthStorage } from "../auth/auth_storage.js";
 import type { StoredMcpOAuth } from "../auth/types.js";
 import type { McpClientCredentials } from "../config/mcp.js";
+import { limitMcpResponse } from "./limits.js";
 
 export function validateMcpOAuthUrl(value: string | URL): URL {
   const url = new URL(value);
@@ -305,7 +306,11 @@ export function createClientCredentialsProvider(
         `MCP client credentials exchange for '${server}' failed (HTTP ${response.status})`,
       );
     }
-    const parsed = bearerToken.safeParse(await response.json().catch(() => null));
+    const parsed = bearerToken.safeParse(
+      await limitMcpResponse(response)
+        .json()
+        .catch(() => null),
+    );
     if (!parsed.success)
       throw new McpAuthError(`invalid MCP client credentials response for '${server}'`);
     const { access_token: token, expires_in } = parsed.data;

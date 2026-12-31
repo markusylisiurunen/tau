@@ -7,8 +7,10 @@ import {
   refreshAuthorization,
   selectResource,
 } from "@earendil-works/pi-mcp/oauth";
+import { z } from "zod";
 import { AuthStorage } from "../auth/auth_storage.js";
 import type { StoredMcpOAuth } from "../auth/types.js";
+import type { McpClientCredentials } from "../config/mcp.js";
 
 export function validateMcpOAuthUrl(value: string | URL): URL {
   const url = new URL(value);
@@ -265,6 +267,71 @@ export function createMcpAuthProvider(
       if (challenge.error === "insufficient_scope")
         throw insufficientScopeError(server, challenge.scope);
       await refresh(context.token, true, challenge.resourceMetadataUrl);
+    },
+  };
+}
+
+const bearerToken = z.object({
+  access_token: z.string().regex(/^[A-Za-z0-9._~+/-]+=*$/),
+  token_type: z.string().regex(/^bearer$/i),
+  expires_in: z.number().positive().optional(),
+});
+
+export function createClientCredentialsProvider(
+  server: string,
+  credentials: McpClientCredentials,
+  signal: AbortSignal,
+): AuthProvider {
+  const endpoint = validateMcpOAuthUrl(credentials.tokenUrl);
+  let cached: { token: string; renewAt: number } | undefined;
+  let pending: Promise<string> | undefined;
+
+  async function exchange() {
+    const body = new URLSearchParams({
+      grant_type: "client_credentials",
+      client_id: credentials.clientId,
+      client_secret: credentials.clientSecret,
+    });
+    if (credentials.scope) body.set("scope", credentials.scope);
+    const started = Date.now();
+    const response = await mcpOAuthFetch(endpoint, {
+      method: "POST",
+      body,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new McpAuthError(
+        `MCP client credentials exchange for '${server}' failed (HTTP ${response.status})`,
+      );
+    }
+    const parsed = bearerToken.safeParse(await response.json().catch(() => null));
+    if (!parsed.success)
+      throw new McpAuthError(`invalid MCP client credentials response for '${server}'`);
+    const { access_token: token, expires_in } = parsed.data;
+    const lifetime = expires_in === undefined ? Infinity : expires_in * 1000;
+    cached = { token, renewAt: started + lifetime - Math.min(30_000, lifetime / 2) };
+    return token;
+  }
+
+  return {
+    async token() {
+      signal.throwIfAborted();
+      if (cached && Date.now() < cached.renewAt) return cached.token;
+      pending ??= exchange().finally(() => {
+        pending = undefined;
+      });
+      return pending;
+    },
+    async onUnauthorized({ response, token }) {
+      if (
+        response.status !== 401 ||
+        parseWwwAuthenticate(response.headers.get("www-authenticate")).error ===
+          "insufficient_scope"
+      )
+        throw new McpAuthError(`insufficient MCP client credentials scope for '${server}'`);
+      // Pi asks for a token again after a challenge. Another request may already have renewed it.
+      if (cached?.token === token) cached = undefined;
     },
   };
 }

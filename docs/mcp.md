@@ -39,7 +39,17 @@ type McpServer = {
       cwd?: string;
       env?: Record<string, string>;
     }
-  | { type: "http"; url: string; headers?: Record<string, string> } // streamable HTTP
+  | {
+      type: "http"; // streamable HTTP
+      url: string;
+      headers?: Record<string, string>;
+      clientCredentials?: {
+        tokenUrl: string;
+        clientId: string;
+        clientSecret: string;
+        scope?: string;
+      };
+    }
 );
 ```
 
@@ -54,6 +64,12 @@ Sessions on a remote execution environment, such as a Fly Sprite, have no MCP se
 ## Applying changes
 
 Run [`/reload`](sessions.md#reload) with all agents idle to apply new definitions. The main agent and all native workers share the refreshed servers. Restart the host after changing environment variables that servers use.
+
+## Authenticate as an application
+
+Set `clientCredentials` instead of an `Authorization` header or browser login. Both URLs need HTTPS except on loopback. Tau sends `client_id` and `client_secret` in the token request form (`client_secret_post`) with `grant_type=client_credentials` and the provider's `scope` string as given. Keep the config file private.
+
+Tau reuses the bearer token in memory and requests a new one on demand shortly before `expires_in` elapses or if the server rejects the token with HTTP 401.
 
 ## Sign in with OAuth
 

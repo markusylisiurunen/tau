@@ -74,6 +74,8 @@ export async function runMcpCommand(options: {
   if (server?.type !== "http" || server.enabled === false) {
     throw new Error(`'${command.server}' must be an enabled HTTP MCP server`);
   }
+  if (server.clientCredentials)
+    throw new Error(`'${command.server}' uses configured client credentials, not browser sign-in`);
   const url = validateMcpOAuthUrl(server.url).href;
   const storage = new McpOAuthStorage(options.authPath);
   if (command.type === "logout") {

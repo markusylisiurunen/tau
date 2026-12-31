@@ -19,10 +19,12 @@ import type { McpServerConfig, McpServersConfig } from "../config/mcp.js";
 import { APP_VERSION } from "../version.js";
 import {
   authorizationErrorAfterRefresh,
+  createClientCredentialsProvider,
   createMcpAuthProvider,
   insufficientScopeError,
   McpAuthError,
   McpOAuthStorage,
+  validateMcpOAuthUrl,
 } from "./oauth.js";
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 30_000;
@@ -197,11 +199,17 @@ export class McpManager {
     try {
       return await run();
     } catch (error) {
-      if (error instanceof McpAuthRequiredError)
-        throw authorizationErrorAfterRefresh(server, error.wwwAuthenticate);
+      if (error instanceof McpAuthRequiredError) throw this.authorizationError(server, error);
       if (error instanceof McpSessionExpiredError) await this.closeClient(client);
       throw error;
     }
+  }
+
+  private authorizationError(name: string, error: McpAuthRequiredError) {
+    const server = this.servers[name];
+    if (server?.type === "http" && server.clientCredentials)
+      return new McpAuthError(`MCP server '${name}' rejected its client credentials token`);
+    return authorizationErrorAfterRefresh(name, error.wwwAuthenticate);
   }
 
   private closeClient(client: McpClient): Promise<void> {
@@ -225,6 +233,7 @@ export class McpManager {
       throw new Error(`MCP server '${name}' is unavailable.`);
     const grantId =
       server.type === "http" &&
+      !server.clientCredentials &&
       !Object.keys(server.headers ?? {}).some((key) => key.toLowerCase() === "authorization")
         ? new McpOAuthStorage(this.authPath).read(new URL(server.url).href)?.grantId
         : undefined;
@@ -269,8 +278,7 @@ export class McpManager {
         },
         (error) => {
           if (error instanceof McpAuthError) throw error;
-          if (error instanceof McpAuthRequiredError)
-            throw authorizationErrorAfterRefresh(name, error.wwwAuthenticate);
+          if (error instanceof McpAuthRequiredError) throw this.authorizationError(name, error);
           throw new Error(
             `failed to connect MCP server '${name}'; check its configuration and authentication`,
           );
@@ -303,19 +311,26 @@ export class McpManager {
       const staticAuthorization = Object.keys(server.headers ?? {}).some(
         (key) => key.toLowerCase() === "authorization",
       );
+      if (server.clientCredentials) validateMcpOAuthUrl(server.url);
       return new StreamableHttpTransport({
         url: server.url,
         headers: expand(server.headers),
-        authProvider: createMcpAuthProvider(
-          name,
-          new URL(server.url).href,
-          new McpOAuthStorage(this.authPath),
-          this.authorization.signal,
-          staticAuthorization,
-        ),
+        authProvider: server.clientCredentials
+          ? createClientCredentialsProvider(
+              name,
+              server.clientCredentials,
+              this.authorization.signal,
+            )
+          : createMcpAuthProvider(
+              name,
+              new URL(server.url).href,
+              new McpOAuthStorage(this.authPath),
+              this.authorization.signal,
+              staticAuthorization,
+            ),
         fetch: boundedFetch(
           name,
-          staticAuthorization,
+          staticAuthorization || !!server.clientCredentials,
           Math.max(
             server.timeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS,
             server.discoveryTimeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS,
@@ -349,7 +364,7 @@ function stripContentMetadata(block: ContentBlock): ContentBlock {
   return { ...content, resource };
 }
 
-function boundedFetch(server: string, staticAuthorization: boolean, timeoutMs: number): McpFetch {
+function boundedFetch(server: string, configuredAuth: boolean, timeoutMs: number): McpFetch {
   return async (input, init) => {
     const signal =
       init?.method === "GET"
@@ -357,7 +372,7 @@ function boundedFetch(server: string, staticAuthorization: boolean, timeoutMs: n
         : AbortSignal.any([...(init?.signal ? [init.signal] : []), AbortSignal.timeout(timeoutMs)]);
     const response = await fetch(input, { ...init, signal });
     // Pi drops the challenge from a 403 after its authorization retry.
-    if (!staticAuthorization && init?.method !== "DELETE" && response.status === 403) {
+    if (!configuredAuth && init?.method !== "DELETE" && response.status === 403) {
       const challenge = parseWwwAuthenticate(response.headers.get("www-authenticate"));
       if (challenge.error === "insufficient_scope") {
         await response.body?.cancel().catch(() => {});

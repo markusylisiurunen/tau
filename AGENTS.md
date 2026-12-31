@@ -29,12 +29,12 @@ Tau has not reached v1, so it changes contracts freely to keep them clean. Break
 - When required data cannot be produced, fail at the owning boundary instead of silently leaving it out.
 - Increment each protocol or file format version at most once per PR, relative to the base branch. Start new formats at version 1.
 
-**Saved sessions are user data.** Leave unsupported files, including old session snapshots, untouched and out of session listings. Handle future log format changes at load time so the reducer sees only current events.
+**Saved sessions are user data.** Leave unsupported files, including old session snapshots, untouched and out of session listings. Handle future log format changes at load time so the reducer sees only current events. Verify recovery with a representative saved session through the affected consumer. Preserve semantic content even when presentation changes.
 
 ## Working in the repository
 
 - **Shared worktree.** Several agents and people often work here at once. Uncommitted changes you did not make are someone's work in progress, even when they look wrong or break the build. Leave them, and mention them if they get in your way.
-- **Git follows the request.** Commit, push, or release only when asked. Commands that discard uncommitted work, such as `git reset --hard`, `git checkout -- <file>`, `git restore`, and `git stash`, need an explicit request. A request can imply a history rewrite: "rebase onto main" includes the force-push. Deletion works the same way: go ahead when the request clearly covers it, and ask otherwise or when something nobody mentioned would be lost. Use skill `github-workflow`.
+- **Git follows the request.** Commit, push, or release only when asked. Commands that discard uncommitted work, such as `git reset --hard`, `git checkout -- <file>`, `git restore`, and `git stash`, need an explicit request. A request can imply a history rewrite: "rebase onto main" includes the force-push. Deletion works the same way: go ahead when the request clearly covers it, and ask otherwise or when something nobody mentioned would be lost.
 - **Do not run `npm start` or `node dist/main.js`.** They open the interactive TUI, which needs a real terminal. Ask the user to start long-running processes such as `npm run history:dev`.
 - **Do not edit durable state by hand:** auth storage, session documents, history databases and outboxes, Telegram runner state, or managed workspaces. A hand edit can leave state that recovery cannot open, so use the supported command, protocol, or recovery path.
 - **macOS and Linux only.** Do not add Windows support or fallbacks.

@@ -2,5 +2,5 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
-npm run setup
+bash scripts/setup.sh --provision
 npm run build

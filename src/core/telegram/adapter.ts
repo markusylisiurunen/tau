@@ -1347,6 +1347,7 @@ class TelegramAdapterImpl {
   private readonly inFlightUpdateTasks = new Set<Promise<void>>();
   private readonly notificationQueueTailByChat = new Map<number, Promise<void>>();
   private readonly inFlightNotificationTasks = new Set<Promise<void>>();
+  private readonly exportsByChat = new Map<number, Promise<void>>();
   private readonly ttsQueueTailBySession = new Map<string, Promise<void>>();
   private readonly inFlightTtsTasks = new Set<Promise<void>>();
 
@@ -1439,6 +1440,7 @@ class TelegramAdapterImpl {
     try {
       await this.loopPromise;
       await this.waitForInFlightUpdateTasks();
+      await Promise.allSettled(this.exportsByChat.values());
       await Promise.allSettled(Array.from(this.inFlightTtsTasks));
       this.ttsQueueTailBySession.clear();
       await Promise.allSettled(Array.from(this.inFlightNotificationTasks));
@@ -2756,12 +2758,31 @@ class TelegramAdapterImpl {
       await this.reply(chatId, "set markdownExport in the runner's global config.json first.");
       return;
     }
+    if (this.exportsByChat.has(chatId)) return;
     const session = await this.requireActiveSession(chatId);
     if (!session) return;
 
+    const task = this.exportAndReply(chatId, session.id, this.exportMarkdown)
+      .catch((error) => {
+        this.log("warn", "failed to send Telegram export reply", {
+          chatId,
+          cause: this.formatManagerError(error),
+        });
+      })
+      .finally(() => {
+        this.exportsByChat.delete(chatId);
+      });
+    this.exportsByChat.set(chatId, task);
+  }
+
+  private async exportAndReply(
+    chatId: number,
+    sessionId: string,
+    exportMarkdown: NonNullable<TelegramAdapterOptions["exportMarkdown"]>,
+  ): Promise<void> {
     let url: string;
     try {
-      const snapshot = this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
+      const snapshot = this.getSessionManagerForChat(chatId).getSessionSnapshot(sessionId);
       if (!snapshot) {
         await this.reply(chatId, "the session is still preparing.");
         return;
@@ -2771,12 +2792,18 @@ class TelegramAdapterImpl {
         await this.reply(chatId, "there’s no completed response with text to export.");
         return;
       }
-      url = await this.exportMarkdown(markdown, this.abortController.signal);
+      url = await exportMarkdown(markdown, this.abortController.signal);
     } catch (error) {
       await this.reply(chatId, `failed to export response: ${this.formatManagerError(error)}`);
       return;
     }
-    await this.reply(chatId, url);
+
+    if (Buffer.byteLength(url, "utf8") <= TELEGRAM_SAFE_MESSAGE_BYTES) {
+      await this.reply(chatId, url);
+      return;
+    }
+    const file = { data: Buffer.from(url), fileName: "export-url.txt", mimeType: "text/plain" };
+    await this.sendWithRetry((signal) => this.api.sendDocument(chatId, file, { signal }));
   }
 
   private async handleReload(chatId: number, args: string[]): Promise<void> {

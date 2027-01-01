@@ -2,6 +2,7 @@ import type { TelegramBotConfig } from "../config/schema.js";
 
 const descriptions = {
   new: "start a new session",
+  use: "choose the project for your next session",
   status: "show active session status",
   export_response: "export the last completed response as Markdown",
   persona: "choose a persona or preset",
@@ -12,21 +13,15 @@ const descriptions = {
   compact: "compact session context",
   interrupt: "interrupt active run",
   auto_compact: "inspect or set the automatic compaction threshold",
-  tts_on: "enable voice responses",
-  tts_off: "disable voice responses",
+  tts: "turn voice replies on or off",
 };
 
 export type TelegramBuiltinCommand = keyof typeof descriptions;
 
 export function telegramCommandMenu(projectIds: string[], presets: TelegramBotConfig["presets"]) {
   const hidePersona = presets !== undefined && Object.keys(presets).length === 0;
-  const commands = Object.entries(descriptions)
+  return Object.entries(descriptions)
     .filter(([command]) => command !== "persona" || !hidePersona)
+    .filter(([command]) => command !== "use" || projectIds.length > 1)
     .map(([command, description]) => ({ command, description }));
-  if (projectIds.length > 1) {
-    for (const id of projectIds) {
-      commands.push({ command: `use_${id}`, description: `use ${id} for new sessions` });
-    }
-  }
-  return commands;
 }

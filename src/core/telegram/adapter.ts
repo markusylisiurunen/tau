@@ -44,6 +44,10 @@ import {
 } from "./session_manager.js";
 import { type GenerateTelegramVoiceOptions, generateTelegramVoice } from "./tts.js";
 
+type PickerName = "use" | "persona" | "prompt" | "effort" | "automations";
+type PickerButton = { text: string; select: (messageId: number) => Promise<void> };
+type Picker = { sessionId: string | undefined; token: string; buttons: PickerButton[] };
+
 type AutomationButton =
   { page: number; action?: AutomationAction } | { action: AutomationAction; id: string };
 
@@ -51,15 +55,13 @@ function automationPanel(
   items: AutomationStatus[],
   action: AutomationAction | undefined,
   page: number,
+  select: (selection: AutomationButton, messageId: number) => Promise<void>,
 ) {
-  const token = randomUUID();
-  const buttons: AutomationButton[] = [];
-  const button = (text: string, selection: AutomationButton) => {
-    const index = buttons.length;
-    buttons.push(selection);
-    return { text, callback_data: `automation:${token}:${index}` };
-  };
-  const keyboard: TelegramInlineKeyboardButton[][] = [];
+  const button = (text: string, selection: AutomationButton): PickerButton => ({
+    text,
+    select: (messageId) => select(selection, messageId),
+  });
+  const keyboard: PickerButton[][] = [];
   const labels = { enable: "enable", disable: "disable", run: "run once" };
   const size = 12;
   const choices = action
@@ -94,7 +96,7 @@ function automationPanel(
   if (start + size < choices.length)
     navigation.push(button("next", { action, page: start / size + 1 }));
   if (navigation.length) keyboard.push(navigation);
-  return { text, replyMarkup: { inline_keyboard: keyboard }, token, buttons };
+  return { text, keyboard };
 }
 
 type TelegramChat = {
@@ -205,7 +207,7 @@ export type TelegramApi = {
   downloadFile(fileId: string, options: { maxBytes: number; signal: AbortSignal }): Promise<Buffer>;
   setCommands(commands: TelegramBotCommand[]): Promise<void>;
   setMessageReaction(chatId: number, messageId: number): Promise<void>;
-  answerCallbackQuery(callbackQueryId: string, text?: string): Promise<void>;
+  answerCallbackQuery(callbackQueryId: string): Promise<void>;
 };
 
 export type TelegramLogLevel = "info" | "warn" | "error";
@@ -1291,12 +1293,11 @@ export function createTelegramApi(botToken: string, fetchImpl: typeof fetch = fe
         TelegramAckResultSchema,
       );
     },
-    async answerCallbackQuery(callbackQueryId, text) {
+    async answerCallbackQuery(callbackQueryId) {
       await callTelegramMethod(
         "answerCallbackQuery",
         {
           callback_query_id: callbackQueryId,
-          ...(text ? { text } : {}),
         },
         TelegramAckResultSchema,
       );
@@ -1331,28 +1332,13 @@ class TelegramAdapterImpl {
   private readonly commandHandlers: Map<string, TelegramCommandHandler>;
   private readonly callbackActionHandlers: Map<QuickAction, TelegramCommandHandler>;
   private readonly abortController = new AbortController();
-  private readonly automationPickers = new Map<
-    number,
-    { sessionId: string; token: string; buttons: AutomationButton[] }
-  >();
-  private readonly personaPickers = new Map<
-    number,
-    {
-      token: string;
-      sessionId: string;
-      personas: TelegramPersonaChoice[];
-      text: string;
-    }
-  >();
-  private readonly promptPickers = new Map<
-    number,
-    {
-      token: string;
-      sessionId: string;
-      prompts: SessionProtocolSnapshot["catalog"]["prompts"];
-    }
-  >();
-  private readonly effortPickers = new Map<number, { token: string; sessionId: string }>();
+  private readonly pickers: Record<PickerName, Map<number, Picker>> = {
+    use: new Map(),
+    persona: new Map(),
+    prompt: new Map(),
+    effort: new Map(),
+    automations: new Map(),
+  };
   private readonly activeSessionsByChat = new Map<number, string>();
   private readonly sessionsByChat = new Map<number, Set<string>>();
   private readonly chatsBySession = new Map<string, Set<number>>();
@@ -1417,11 +1403,6 @@ class TelegramAdapterImpl {
     this.commandHandlers = new Map(
       Object.entries(handlers).map(([command, handler]) => [`/${command}`, handler]),
     );
-    for (const projectId of this.allowedProjectIds) {
-      this.commandHandlers.set(`/use_${projectId}`, (chatId, args) =>
-        this.handleUseProject(chatId, projectId, args),
-      );
-    }
     this.callbackActionHandlers = new Map([
       ["new", handlers.new],
       ["status", handlers.status],
@@ -1483,6 +1464,7 @@ class TelegramAdapterImpl {
   private createCommandHandlers(): Record<TelegramBuiltinCommand, TelegramCommandHandler> {
     return {
       new: (chatId, args, sourceMessageId) => this.handleNew(chatId, args, sourceMessageId),
+      use: (chatId, args) => this.handleUseProject(chatId, args),
       status: (chatId) => this.handleStatus(chatId),
       export_response: (chatId, args) => this.handleExportResponse(chatId, args),
       persona: (chatId, args) => this.handlePersona(chatId, args),
@@ -1496,8 +1478,7 @@ class TelegramAdapterImpl {
       compact: (chatId, args) => this.handleCompact(chatId, args),
       interrupt: (chatId) => this.handleInterrupt(chatId),
       auto_compact: (chatId, args) => this.handleAutoCompact(chatId, args),
-      tts_on: (chatId, args) => this.handleTtsPreference(chatId, true, args),
-      tts_off: (chatId, args) => this.handleTtsPreference(chatId, false, args),
+      tts: (chatId, args) => this.handleTtsPreference(chatId, args),
     };
   }
 
@@ -1796,38 +1777,20 @@ class TelegramAdapterImpl {
   }
 
   private async handleCallbackQueryUpdate(callbackQuery: TelegramCallbackQuery): Promise<void> {
-    const chat = callbackQuery.message?.chat;
-    if (!chat) {
+    try {
+      const chat = callbackQuery.message?.chat;
+      const callbackData = callbackQuery.data?.trim();
+      if (!chat || !callbackData || !this.isUserAllowed(callbackQuery.from?.id)) return;
+      const isAllowedChat =
+        chat.type === "private"
+          ? this.isChatAllowed(chat.id)
+          : (chat.type === "group" || chat.type === "supergroup") &&
+            this.isGroupChatAllowed(chat.id);
+      if (!isAllowedChat) return;
+      await this.handleCallback(chat.id, callbackData, callbackQuery.message?.message_id);
+    } finally {
       await this.answerCallbackQuery(callbackQuery.id);
-      return;
     }
-
-    const isAllowedChat =
-      chat.type === "private"
-        ? this.isChatAllowed(chat.id)
-        : (chat.type === "group" || chat.type === "supergroup") && this.isGroupChatAllowed(chat.id);
-    if (!isAllowedChat) {
-      await this.answerCallbackQuery(callbackQuery.id);
-      return;
-    }
-
-    if (!this.isUserAllowed(callbackQuery.from?.id)) {
-      await this.answerCallbackQuery(callbackQuery.id);
-      return;
-    }
-
-    const callbackData = callbackQuery.data?.trim();
-    if (!callbackData) {
-      await this.answerCallbackQuery(callbackQuery.id);
-      return;
-    }
-
-    const callbackHandled = await this.handleCallback(
-      chat.id,
-      callbackData,
-      callbackQuery.message?.message_id,
-    );
-    await this.answerCallbackQuery(callbackQuery.id, callbackHandled ? "done" : undefined);
   }
 
   private async queueMessageAttachments(
@@ -2149,65 +2112,106 @@ class TelegramAdapterImpl {
     chatId: number,
     callbackData: string,
     messageId?: number,
-  ): Promise<boolean> {
-    if (callbackData.startsWith("automation:")) {
-      const picker = this.automationPickers.get(chatId);
-      const match = /^automation:([^:]+):(\d+)$/.exec(callbackData);
+  ): Promise<void> {
+    const match = /^([a-z]+):([^:]+):(\d+)$/.exec(callbackData);
+    if (match?.[1] && Object.hasOwn(this.pickers, match[1])) {
+      const name = match[1] as PickerName;
+      const pickers = this.pickers[name];
+      const picker = pickers.get(chatId);
       const button =
-        match && picker?.token === match[1] ? picker?.buttons[Number(match[2])] : undefined;
+        picker && picker.token === match[2] ? picker.buttons[Number(match[3])] : undefined;
       if (
         !picker ||
         !button ||
         messageId === undefined ||
         this.getActiveSession(chatId)?.id !== picker.sessionId
       ) {
-        await this.reply(
-          chatId,
-          "this automation picker has expired. use /automations to open a new one.",
-        );
-        return true;
+        await this.reply(chatId, `this picker has expired. use /${name} to open a new one.`);
+        return;
       }
-      this.automationPickers.delete(chatId);
-      await this.showAutomations(chatId, picker.sessionId, button, messageId);
-      return true;
-    }
-    if (callbackData.startsWith("persona:")) {
-      await this.handlePersonaCallback(chatId, callbackData, messageId);
-      return true;
-    }
-    if (callbackData.startsWith("effort:")) {
-      await this.handleEffortCallback(chatId, callbackData, messageId);
-      return true;
-    }
-    if (callbackData.startsWith("prompt:")) {
-      await this.handlePromptCallback(chatId, callbackData, messageId);
-      return true;
+      if (name === "automations") pickers.delete(chatId);
+      await button.select(messageId);
+      return;
     }
     if (!callbackData.startsWith(CALLBACK_ACTION_PREFIX)) {
-      return false;
+      return;
     }
 
     const action = callbackData.slice(CALLBACK_ACTION_PREFIX.length).trim() as QuickAction;
     const handler = this.callbackActionHandlers.get(action);
     if (!handler) {
-      return false;
+      return;
     }
 
     await handler(chatId, []);
-    return true;
+  }
+
+  private async showPicker(
+    chatId: number,
+    name: PickerName,
+    sessionId: string | undefined,
+    text: string,
+    keyboard: PickerButton[][],
+    messageId?: number,
+  ): Promise<void> {
+    // Only the buttons on this page are valid. Keep identifiers out of Telegram's 64-byte callbacks.
+    const token = randomUUID();
+    const buttons: PickerButton[] = [];
+    const replyMarkup = {
+      inline_keyboard: keyboard.map((row) =>
+        row.map((button) => {
+          const index = buttons.length;
+          buttons.push(button);
+          return { text: button.text, callback_data: `${name}:${token}:${index}` };
+        }),
+      ),
+    };
+    this.pickers[name].set(chatId, { sessionId, token, buttons });
+    if (messageId === undefined) await this.reply(chatId, text, { replyMarkup });
+    else
+      await this.sendWithRetry((signal) =>
+        this.api.editMessage(chatId, messageId, text, { replyMarkup, signal }),
+      );
+  }
+
+  private async showChoices<T>(
+    chatId: number,
+    name: Exclude<PickerName, "automations">,
+    sessionId: string | undefined,
+    text: string,
+    choices: readonly T[],
+    label: (choice: T) => string,
+    select: (choice: T, messageId: number) => Promise<void>,
+  ): Promise<void> {
+    const size = 20;
+    const showPage = (page: number, messageId?: number): Promise<void> => {
+      const start = page * size;
+      const keyboard: PickerButton[][] = choices.slice(start, start + size).map((choice) => [
+        {
+          text: label(choice),
+          select: (id) => select(choice, id),
+        },
+      ]);
+      const navigation: PickerButton[] = [];
+      if (page > 0) navigation.push({ text: "previous", select: (id) => showPage(page - 1, id) });
+      if (start + size < choices.length)
+        navigation.push({ text: "next", select: (id) => showPage(page + 1, id) });
+      if (navigation.length) keyboard.push(navigation);
+      return this.showPicker(chatId, name, sessionId, text, keyboard, messageId);
+    };
+    await showPage(0);
   }
 
   private getPreferredProjectId(chatId: number): string | undefined {
     const storedProjectId = this.projectPreferences.get(this.ownerIdForChat(chatId));
-    if (storedProjectId && this.projects[storedProjectId]) {
+    if (storedProjectId && this.allowedProjectIds.includes(storedProjectId)) {
       return storedProjectId;
     }
     if (this.defaultProjectId) {
       return this.defaultProjectId;
     }
 
-    const projectIds = Object.keys(this.projects);
-    return projectIds.length === 1 ? projectIds[0] : undefined;
+    return this.allowedProjectIds.length === 1 ? this.allowedProjectIds[0] : undefined;
   }
 
   private resolveNewCommand(chatId: number, args: string[]): NewCommandResolution {
@@ -2223,53 +2227,77 @@ class TelegramAdapterImpl {
       return { error: "no telegram projects configured" };
     }
 
-    return { error: "select a project with /use_<project> before using /new" };
+    return { error: "select a project with /use before using /new" };
   }
 
-  private async handleUseProject(chatId: number, projectId: string, args: string[]): Promise<void> {
-    if (args.length > 0) {
-      await this.reply(chatId, `usage: /use_${projectId}`);
+  private async handleUseProject(chatId: number, args: string[]): Promise<void> {
+    if (!this.allowedProjectIds.length) {
+      await this.reply(chatId, "no Telegram projects configured.");
       return;
     }
+    if (args.length) {
+      const projectId = args.join(" ");
+      if (!this.allowedProjectIds.includes(projectId)) {
+        await this.reply(chatId, "unknown project. use /use to see the choices.");
+        return;
+      }
+      await this.applyProject(chatId, projectId);
+      return;
+    }
+    const current = this.getPreferredProjectId(chatId);
+    await this.showChoices(
+      chatId,
+      "use",
+      this.getActiveSession(chatId)?.id,
+      `choose a project for your next session. ${current ? `/new currently uses ${current}.` : "no project selected yet."}`,
+      this.allowedProjectIds,
+      (id) => (id === current ? `${id} (selected)` : id),
+      (id, messageId) => this.applyProject(chatId, id, messageId),
+    );
+  }
 
+  private async applyProject(chatId: number, projectId: string, messageId?: number): Promise<void> {
     try {
       await this.projectPreferences.set(this.ownerIdForChat(chatId), projectId);
-      await this.reply(chatId, `new chats will use ${projectId}.`);
     } catch (error) {
       await this.reply(
         chatId,
-        `failed to save project preference: ${error instanceof Error ? error.message : String(error)}`,
+        `failed to save project preference: ${this.formatManagerError(error)}`,
       );
+      return;
     }
+    this.pickers.use.delete(chatId);
+    await this.sendSelectionResult(chatId, `/new will use ${projectId}.`, messageId);
   }
 
-  private async handleTtsPreference(
-    chatId: number,
-    enabled: boolean,
-    args: string[],
-  ): Promise<void> {
-    const command = enabled ? "/tts_on" : "/tts_off";
+  private async handleTtsPreference(chatId: number, args: string[]): Promise<void> {
     if (args.length > 0) {
-      await this.reply(chatId, `usage: ${command}`);
+      await this.reply(chatId, "usage: /tts");
       return;
     }
-    if (enabled && !this.elevenLabsApiKey) {
+    const ownerId = this.ownerIdForChat(chatId);
+    const enabled = !this.projectPreferences.isTtsEnabled(ownerId);
+    if (enabled && (!this.elevenLabsApiKey || !this.openAIApiKey)) {
+      const missing = [
+        !this.elevenLabsApiKey && "ELEVENLABS_API_KEY",
+        !this.openAIApiKey && "OPENAI_API_KEY",
+      ].filter(Boolean);
       await this.reply(
         chatId,
-        "set ELEVENLABS_API_KEY or apiKeys.elevenlabs to enable voice responses.",
+        `voice replies are off. set ${missing.join(" and ")} to turn them on.`,
       );
       return;
     }
-
     try {
-      await this.projectPreferences.setTtsEnabled(this.ownerIdForChat(chatId), enabled);
-      await this.reply(chatId, `voice responses ${enabled ? "enabled" : "disabled"}.`);
+      await this.projectPreferences.setTtsEnabled(ownerId, enabled);
     } catch (error) {
       await this.reply(
         chatId,
-        `failed to save voice response preference: ${error instanceof Error ? error.message : String(error)}`,
+        `failed to save voice reply preference: ${this.formatManagerError(error)}`,
       );
+      return;
     }
+    await this.reply(chatId, `voice replies are now ${enabled ? "on" : "off"}.`);
   }
 
   private getPersonaChoices(snapshot: SessionProtocolSnapshot): TelegramPersonaChoice[] {
@@ -2315,17 +2343,13 @@ class TelegramAdapterImpl {
         await this.sendSelectionResult(chatId, "no automations available.", messageId);
         return;
       }
-      const { text, replyMarkup, token, buttons } = automationPanel(
+      const { text, keyboard } = automationPanel(
         items,
         selection.action,
         selection.page,
+        (button, id) => this.showAutomations(chatId, sessionId, button, id),
       );
-      this.automationPickers.set(chatId, { sessionId, token, buttons });
-      if (messageId === undefined) await this.reply(chatId, text, { replyMarkup });
-      else
-        await this.sendWithRetry((signal) =>
-          this.api.editMessage(chatId, messageId, text, { replyMarkup, signal }),
-        );
+      await this.showPicker(chatId, "automations", sessionId, text, keyboard, messageId);
     } catch (error) {
       await this.reply(chatId, this.formatManagerError(error));
     }
@@ -2362,73 +2386,22 @@ class TelegramAdapterImpl {
         await this.applyPersona(chatId, session.id, persona);
         return;
       }
-      this.personaPickers.set(chatId, {
-        token: randomUUID(),
-        sessionId: session.id,
+      const current = mainAgent(snapshot).settings.personaId;
+      await this.showChoices(
+        chatId,
+        "persona",
+        session.id,
+        `choose a persona or preset while Tau is idle. the current persona is ${current}.`,
         personas,
-        text: "choose a persona or preset for this session. this works only while Tau is idle.",
-      });
-      await this.showPersonaPage(chatId, 0);
+        (persona) =>
+          this.presets === undefined && persona.id === current
+            ? `${persona.label} (selected)`
+            : persona.label,
+        (persona, id) => this.applyPersona(chatId, session.id, persona, id),
+      );
     } catch (error) {
       await this.reply(chatId, this.formatManagerError(error));
     }
-  }
-
-  private async showPersonaPage(chatId: number, page: number, messageId?: number): Promise<void> {
-    const picker = this.personaPickers.get(chatId);
-    if (!picker) return;
-    const start = page * 20;
-    const keyboard = picker.personas.slice(start, start + 20).map((persona, index) => [
-      {
-        text: persona.label,
-        callback_data: `persona:${picker.token}:select:${start + index}`,
-      },
-    ]);
-    const navigation: TelegramInlineKeyboardButton[] = [];
-    if (page > 0)
-      navigation.push({
-        text: "previous",
-        callback_data: `persona:${picker.token}:page:${page - 1}`,
-      });
-    if (start + 20 < picker.personas.length)
-      navigation.push({ text: "next", callback_data: `persona:${picker.token}:page:${page + 1}` });
-    if (navigation.length > 0) keyboard.push(navigation);
-    const text = picker.text;
-    const replyMarkup = { inline_keyboard: keyboard };
-    if (messageId !== undefined) {
-      await this.sendWithRetry((signal) =>
-        this.api.editMessage(chatId, messageId, text, { replyMarkup, signal }),
-      );
-    } else {
-      await this.reply(chatId, text, { replyMarkup });
-    }
-  }
-
-  private async handlePersonaCallback(
-    chatId: number,
-    data: string,
-    messageId?: number,
-  ): Promise<void> {
-    const match = /^persona:([^:]+):(select|page):(0|[1-9][0-9]*)$/.exec(data);
-    const picker = this.personaPickers.get(chatId);
-    if (
-      !match ||
-      !picker ||
-      picker.token !== match[1] ||
-      this.getActiveSession(chatId)?.id !== picker.sessionId ||
-      messageId === undefined
-    ) {
-      await this.reply(chatId, "this persona picker has expired. use /persona to open a new one.");
-      return;
-    }
-    const index = Number(match[3]);
-    if (match[2] === "page") {
-      if (index * 20 < picker.personas.length) await this.showPersonaPage(chatId, index, messageId);
-      return;
-    }
-    const persona = picker.personas[index];
-    if (!persona) return;
-    await this.applyPersona(chatId, picker.sessionId, persona, messageId);
   }
 
   private async applyPersona(
@@ -2448,7 +2421,8 @@ class TelegramAdapterImpl {
       await this.reply(chatId, this.formatManagerError(error));
       return;
     }
-    this.personaPickers.delete(chatId);
+    this.pickers.persona.delete(chatId);
+    this.pickers.effort.delete(chatId);
     const { model, settings } = mainAgent(snapshot);
     await this.sendSelectionResult(
       chatId,
@@ -2505,69 +2479,18 @@ class TelegramAdapterImpl {
         await this.applyPrompt(chatId, session.id, prompt.id);
         return;
       }
-      this.promptPickers.set(chatId, { token: randomUUID(), sessionId: session.id, prompts });
-      await this.showPromptPage(chatId, 0);
+      await this.showChoices(
+        chatId,
+        "prompt",
+        session.id,
+        "choose a saved prompt to add while Tau is idle. this won't start a turn.",
+        prompts,
+        (prompt) => prompt.label,
+        (prompt, id) => this.applyPrompt(chatId, session.id, prompt.id, id),
+      );
     } catch (error) {
       await this.reply(chatId, this.formatManagerError(error));
     }
-  }
-
-  private async showPromptPage(chatId: number, page: number, messageId?: number): Promise<void> {
-    const picker = this.promptPickers.get(chatId);
-    if (!picker) return;
-    const start = page * 20;
-    const keyboard = picker.prompts.slice(start, start + 20).map((prompt, index) => [
-      {
-        text: prompt.label,
-        callback_data: `prompt:${picker.token}:select:${start + index}`,
-      },
-    ]);
-    const navigation: TelegramInlineKeyboardButton[] = [];
-    if (page > 0)
-      navigation.push({
-        text: "previous",
-        callback_data: `prompt:${picker.token}:page:${page - 1}`,
-      });
-    if (start + 20 < picker.prompts.length)
-      navigation.push({ text: "next", callback_data: `prompt:${picker.token}:page:${page + 1}` });
-    if (navigation.length > 0) keyboard.push(navigation);
-    const text =
-      "choose a saved prompt to add to the conversation without starting a turn. selection is available only while Tau is idle.";
-    const replyMarkup = { inline_keyboard: keyboard };
-    if (messageId !== undefined) {
-      await this.sendWithRetry((signal) =>
-        this.api.editMessage(chatId, messageId, text, { replyMarkup, signal }),
-      );
-    } else {
-      await this.reply(chatId, text, { replyMarkup });
-    }
-  }
-
-  private async handlePromptCallback(
-    chatId: number,
-    data: string,
-    messageId?: number,
-  ): Promise<void> {
-    const match = /^prompt:([^:]+):(select|page):(0|[1-9][0-9]*)$/.exec(data);
-    const picker = this.promptPickers.get(chatId);
-    if (
-      !match ||
-      !picker ||
-      picker.token !== match[1] ||
-      this.getActiveSession(chatId)?.id !== picker.sessionId ||
-      messageId === undefined
-    ) {
-      await this.reply(chatId, "this prompt picker has expired. use /prompt to open a new one.");
-      return;
-    }
-    const index = Number(match[3]);
-    if (match[2] === "page") {
-      if (index * 20 < picker.prompts.length) await this.showPromptPage(chatId, index, messageId);
-      return;
-    }
-    const prompt = picker.prompts[index];
-    if (!prompt) return;
-    await this.applyPrompt(chatId, picker.sessionId, prompt.id, messageId);
   }
 
   private async applyPrompt(
@@ -2583,7 +2506,7 @@ class TelegramAdapterImpl {
       await this.reply(chatId, this.formatManagerError(error));
       return;
     }
-    this.promptPickers.delete(chatId);
+    this.pickers.prompt.delete(chatId);
     await this.sendSelectionResult(
       chatId,
       `added this prompt to the conversation. send a message when you're ready for Tau to respond.\n\n${text}`,
@@ -2610,45 +2533,19 @@ class TelegramAdapterImpl {
         await this.reply(chatId, TELEGRAM_NO_REASONING_EFFORT_MESSAGE);
         return;
       }
-      const token = randomUUID();
-      this.effortPickers.set(chatId, { token, sessionId: session.id });
-      await this.reply(
+      const current = agent.settings.reasoning;
+      await this.showChoices(
         chatId,
-        `choose the reasoning effort for the next model call. this session is using ${agent.settings.reasoning ?? "none"}.`,
-        {
-          replyMarkup: {
-            inline_keyboard: [
-              efforts.map((effort) => ({
-                text: effort,
-                callback_data: `effort:${token}:select:${effort}`,
-              })),
-            ],
-          },
-        },
+        "effort",
+        session.id,
+        `choose the reasoning effort for the next model call. this session is using ${current ?? "none"}.`,
+        efforts,
+        (effort) => (effort === current ? `${effort} (selected)` : effort),
+        (effort, id) => this.applyEffort(chatId, session.id, effort, id),
       );
     } catch (error) {
       await this.reply(chatId, this.formatManagerError(error));
     }
-  }
-
-  private async handleEffortCallback(
-    chatId: number,
-    data: string,
-    messageId?: number,
-  ): Promise<void> {
-    const match = /^effort:([^:]+):select:([a-z]+)$/.exec(data);
-    const picker = this.effortPickers.get(chatId);
-    if (
-      !match?.[2] ||
-      !picker ||
-      picker.token !== match[1] ||
-      this.getActiveSession(chatId)?.id !== picker.sessionId ||
-      messageId === undefined
-    ) {
-      await this.reply(chatId, "this effort picker has expired. use /effort to open a new one.");
-      return;
-    }
-    await this.applyEffort(chatId, picker.sessionId, match[2], messageId);
   }
 
   // The persona can change while a picker is open, so every choice is checked against the current
@@ -2680,7 +2577,7 @@ class TelegramAdapterImpl {
         return;
       }
       const { settings } = await sessionManager.setReasoning(sessionId, reasoning);
-      this.effortPickers.delete(chatId);
+      this.pickers.effort.delete(chatId);
       await this.sendSelectionResult(
         chatId,
         `reasoning effort set to ${settings.reasoning} from the next model call.`,
@@ -2751,7 +2648,7 @@ class TelegramAdapterImpl {
         chatId,
         preferredProjectId
           ? `new chats will use ${preferredProjectId}.`
-          : "no active session. select a project with /use_<project>.",
+          : "no active session. select a project with /use.",
       );
       return;
     }
@@ -2861,9 +2758,9 @@ class TelegramAdapterImpl {
       });
     }
 
-    this.personaPickers.delete(chatId);
-    this.promptPickers.delete(chatId);
-    this.effortPickers.delete(chatId);
+    this.pickers.persona.delete(chatId);
+    this.pickers.prompt.delete(chatId);
+    this.pickers.effort.delete(chatId);
     await this.reply(chatId, formatReloadResult(result.warnings));
   }
 
@@ -3956,14 +3853,14 @@ class TelegramAdapterImpl {
     }
   }
 
-  private async answerCallbackQuery(callbackQueryId?: string, text?: string): Promise<void> {
+  private async answerCallbackQuery(callbackQueryId?: string): Promise<void> {
     const trimmedCallbackQueryId = callbackQueryId?.trim();
     if (!trimmedCallbackQueryId) {
       return;
     }
 
     try {
-      await this.api.answerCallbackQuery(trimmedCallbackQueryId, text);
+      await this.api.answerCallbackQuery(trimmedCallbackQueryId);
     } catch (error) {
       this.log("warn", "failed to answer telegram callback query", {
         callbackQueryId: trimmedCallbackQueryId,

@@ -9,7 +9,6 @@ import {
 } from "../config/schema.js";
 import { ReasoningEffortSchema } from "../types.js";
 import { speechCleanupStyleSchema } from "../utils/speech_cleanup.js";
-import { telegramCommandMenu } from "./commands.js";
 
 export type TelegramBotConfig = SchemaTelegramBotConfig;
 export type TelegramProjectConfig = SchemaTelegramProjectConfig;
@@ -28,11 +27,8 @@ export class TelegramConfigError extends Error {
   }
 }
 
-const TELEGRAM_MAX_COMMAND_COUNT = 100;
-const TELEGRAM_PROJECT_COMMAND_PREFIX = "use_";
-const TELEGRAM_MAX_COMMAND_LENGTH = 32;
-const TELEGRAM_MAX_PROJECT_ID_LENGTH =
-  TELEGRAM_MAX_COMMAND_LENGTH - TELEGRAM_PROJECT_COMMAND_PREFIX.length;
+// Repository caches use <projectId>.git as a single filesystem component.
+const TELEGRAM_MAX_PROJECT_ID_LENGTH = 255 - ".git".length;
 
 const nonEmptyStringSchema = z.string().trim().min(1, "must be a non-empty string.");
 
@@ -213,13 +209,6 @@ function parseTelegramBotConfig(
   ) {
     errors.push(
       `${sourceLabel}: ${fieldPath}.defaultProjectId must be included in ${fieldPath}.allowedProjectIds.`,
-    );
-  }
-
-  const projectIds = config.allowedProjectIds ?? [...knownProjectIds];
-  if (telegramCommandMenu(projectIds, config.presets).length > TELEGRAM_MAX_COMMAND_COUNT) {
-    errors.push(
-      `${sourceLabel}: ${fieldPath} exposes ${projectIds.length} projects, exceeding Telegram's ${TELEGRAM_MAX_COMMAND_COUNT}-command limit with built-in commands.`,
     );
   }
 

@@ -42,7 +42,7 @@ The runner needs `tau`, `git`, and a signed-in `gh` on its login-shell `PATH`, a
 ```ts
 type TelegramConfig = {
   bots: Record<string, Bot>;
-  projects: Record<string, Project>; // IDs: lowercase, digits, "_", at most 28 characters
+  projects: Record<string, Project>; // IDs: lowercase, digits, "_", at most 251 characters
   workspaceRoot?: string; // default .tau/telegram-workspaces beside this file
   maxSessions?: number; // active sessions across all bots
 };
@@ -129,7 +129,7 @@ Each session works in a project:
 }
 ```
 
-If a bot allows one project, Tau selects it automatically. Otherwise the chat picks one with `/use_<projectId>` or gets `defaultProjectId`. Telegram limits each bot to 100 menu commands, including project commands. Relative `workspaceRoot` and `directory` paths resolve from the config file's directory.
+If a bot allows one project, Tau selects it automatically. Otherwise `/new` uses the project chosen with `/use`, or `defaultProjectId` if the chat hasn’t picked one. Relative `workspaceRoot` and `directory` paths resolve from the config file's directory.
 
 Sessions read `~/.config/tau` and the `.tau` directories above the workspace as usual. A project's `.tau/config.json` can start [MCP servers](mcp.md) on the runner machine, so review what you add as a project.
 
@@ -146,7 +146,7 @@ A repository can include an executable `.tau/scripts/provision` with a shebang. 
 | Command | Behavior |
 | --- | --- |
 | `/new` | Replace the active session using the preferred project. |
-| `/use_<projectId>` | Select the project for future `/new` sessions. |
+| `/use [projectId]` | Show or change the project for the next `/new` without affecting the active session. |
 | `/status` | Show session state, project, model, reasoning, context use, and cost. |
 | `/export_response` | Send the last completed response in full to the [Markdown service](tui.md#exporting-a-response) set in the runner’s global `markdownExport` and return the link. |
 | `/persona [key]` | Apply a persona or preset while idle, keeping the conversation. |
@@ -157,9 +157,9 @@ A repository can include an executable `.tau/scripts/provision` with a shebang. 
 | `/reload` | [Reload instructions and MCP definitions](sessions.md#reload) from the current workspace while all agents are idle. |
 | `/compact` | Compact the conversation while the main agent is idle. |
 | `/interrupt` | Interrupt the main agent and cancel pending input. |
-| `/tts_on`, `/tts_off` | Turn voice replies on or off. |
+| `/tts` | Toggle voice replies for this chat and show whether they’re on or off. |
 
-`/persona`, `/effort`, and `/prompt` show buttons when sent alone. With a value they apply it directly, as in `/persona astra`, `/effort low`, or `/prompt release-summary`. A persona value is the preset key when the bot has `presets`, and otherwise the persona ID, never the button label. Values are case-sensitive.
+`/use`, `/persona`, `/effort`, and `/prompt` show buttons when sent alone. With a value they apply it directly, as in `/use ledger` or `/effort low`. A persona value is the preset key when the bot has `presets`, and otherwise the persona ID, never the button label. Values are case-sensitive.
 
 `/reload` keeps the conversation and selected model. Restart the runner for changes to its environment variables or Telegram configuration. See [bot environments](#bot-environments) before changing `env`.
 
@@ -171,7 +171,7 @@ While Tau is working, it reads new messages before its next model call. To start
 
 The bot accepts documents, photos, videos, and audio, up to 20 MiB per file, 100 MiB per turn, and 32 files per turn. Sending a file only queues it, and the next text or voice message starts a turn with the file paths. Files go to a temporary directory on the runner machine, where system cleanup can remove them.
 
-Voice notes up to 20 minutes are transcribed with `ELEVENLABS_API_KEY`. With `speechCleanupStyle: "default"`, the transcript is also cleaned up as in the [TUI](tui.md#speech), which needs OpenAI credentials, and the raw transcript is used if cleanup fails. `/tts_on` needs OpenAI and ElevenLabs keys and `ffmpeg` with Opus on the runner. See [models and credentials](models-and-credentials.md).
+Voice notes up to 20 minutes are transcribed with `ELEVENLABS_API_KEY`. With `speechCleanupStyle: "default"`, the transcript is also cleaned up as in the [TUI](tui.md#speech), which needs OpenAI credentials, and the raw transcript is used if cleanup fails. Turning on voice replies needs OpenAI and ElevenLabs keys and `ffmpeg` with Opus on the runner. See [models and credentials](models-and-credentials.md).
 
 The agent can send files back with these tools, which take `{ path, caption? }`:
 
@@ -222,6 +222,6 @@ A normal shutdown interrupts running work and disconnects sessions. After a rest
 
 - **In a DM:** check that the chat and the sender are in the allowlists that are set.
 - **In a group:** the group must be in `allowedChatIds`, the message must mention the bot, and the sender must be in `allowedUserIds` when that is set.
-- **`/new` asks for a project:** set `defaultProjectId` or run `/use_<projectId>`.
+- **`/new` asks for a project:** set `defaultProjectId` or run `/use`.
 
 The runner log names the failing step for repository preparation, attachments, and delivery.

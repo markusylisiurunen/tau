@@ -51,6 +51,19 @@ export function createMemorySubagentStateStore(): SubagentStateStore {
     observe(event) {
       const { id } = event.state;
       if (event.type === "subagent_event") record(id, event.event);
+      if (event.type === "subagent_forked") {
+        const source = states.get(event.sourceId)!;
+        const { modelContextKey } = event;
+        states.set(id, {
+          ...source,
+          agentId: id,
+          modelContextKey,
+          ...(source.usageCheckpoint && {
+            usageCheckpoint: { ...source.usageCheckpoint, modelContextKey },
+          }),
+        });
+        transcripts.set(id, transcript(event.sourceId).fork());
+      }
       if (event.type === "subagent_spawned" && event.config.runtime === "native") {
         states.set(id, {
           agentId: id,

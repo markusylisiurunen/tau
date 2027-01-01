@@ -493,6 +493,31 @@ describe("session history", () => {
     }
   });
 
+  it("replicates a fork's complete prefix in order, exactly once", async () => {
+    const store = new LocalHistoryStore(":memory:");
+    const remote = { endpoint: "https://history.example.com", apiKey: "secret" };
+    const copy = { sessionId: "copy", attributes: {}, createdAt: 50 };
+    try {
+      store.createSession({ sessionId: "source", attributes: {}, createdAt: 1 });
+      const entries = Array.from({ length: 30 }, (_, i) =>
+        createTextEntry(`entry-${i}`, "user", "investigate", i + 2),
+      );
+      store.append("source", entries);
+      store.createSession(copy, remote, "source");
+      store.append("source", [createTextEntry("later", "user", "continue", 60)]);
+      store.createSession(copy, remote, "source");
+      const operations = store
+        .listPendingOperations(remote.endpoint, 10)
+        .map((row) => row.operation);
+      expect(operations[0]).toMatchObject({ type: "create", session: copy });
+      expect(operations.every((op) => op.sessionId === "copy")).toBe(true);
+      expect(operations.slice(1).flatMap((op) => op.entries)).toEqual(entries);
+      expect((await store.read({ sessionId: "copy", limit: 100 })).entries).toEqual(entries);
+    } finally {
+      store.close();
+    }
+  });
+
   it("uses the configured remote for Code Mode history reads and lists", async () => {
     const store = new LocalHistoryStore(":memory:");
     const history = new HistoryManager(store);

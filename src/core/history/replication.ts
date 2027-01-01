@@ -42,14 +42,14 @@ export function projectHistoryEntryForRemote(entry: HistoryEntry): HistoryEntry 
   };
 }
 
-export function batchHistoryEntriesForRemote(
+export function* batchHistoryEntriesForRemote(
   sessionId: string,
-  entries: HistoryEntry[],
-): HistoryEntry[][] {
-  const batches: HistoryEntry[][] = [];
+  entries: Iterable<HistoryEntry>,
+): Generator<HistoryEntry[]> {
   let batch: HistoryEntry[] = [];
 
-  for (const entry of entries.map(projectHistoryEntryForRemote)) {
+  for (const original of entries) {
+    const entry = projectHistoryEntryForRemote(original);
     const candidate = [...batch, entry];
     if (
       candidate.length <= MAX_REPLICATION_ENTRIES &&
@@ -58,12 +58,11 @@ export function batchHistoryEntriesForRemote(
       batch = candidate;
       continue;
     }
-    if (batch.length > 0) batches.push(batch);
+    if (batch.length > 0) yield batch;
     batch = [entry];
   }
 
-  if (batch.length > 0) batches.push(batch);
-  return batches;
+  if (batch.length > 0) yield batch;
 }
 
 function projectRemoteValue(value: string, maxBytes: number): string;

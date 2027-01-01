@@ -8,7 +8,7 @@ An agent starts subagents only when you or active instructions ask for delegatio
 
 A native worker inherits its parent's saved instructions and settings. With another `workingDirectory`, it gets that directory's `AGENTS.md` files and skills. It has Tau's built-in tools but no client tools.
 
-The worker starts with a separate conversation, so the launch prompt must contain the context it needs.
+A new worker starts with an empty conversation. A parent can also fork an idle native worker to pursue independent follow-ups. The copy starts idle with the same conversation and its own copy of the full searchable history. Files remain shared. Running jobs and child agents stay with the original.
 
 ## Levels and limits
 

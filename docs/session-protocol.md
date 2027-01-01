@@ -7,14 +7,14 @@ Clients use this WebSocket protocol to control sessions on `tau serve`. Node app
 Each WebSocket text message is one JSON object. Authentication and deployment are in [remote sessions](remote-sessions.md). The server speaks first, and the versions must match exactly:
 
 ```json
-{ "version": 23, "type": "ready", "methods": ["initialize", "session.create"] }
+{ "version": 24, "type": "ready", "methods": ["initialize", "session.create"] }
 ```
 
 Check `version` before sending `initialize`, optionally advertising client tools:
 
 ```json
 {
-  "version": 23,
+  "version": 24,
   "type": "request",
   "id": "init-1",
   "method": "initialize",
@@ -26,7 +26,7 @@ Route responses by request `id` and updates by `sessionId`. Updates can arrive b
 
 ```json
 {
-  "version": 23,
+  "version": 24,
   "type": "response",
   "id": "req-42",
   "ok": false,
@@ -70,7 +70,7 @@ Ignore a `session.delta` if `toRevision` is at or below your snapshot's `revisio
 
 ```json
 {
-  "version": 23,
+  "version": 24,
   "type": "session.delta",
   "sessionId": "...",
   "fromRevision": 8,
@@ -105,7 +105,7 @@ Two channels carry live updates outside the snapshot:
 
 ```json
 {
-  "version": 23,
+  "version": 24,
   "type": "request",
   "id": "req-43",
   "method": "session.send",

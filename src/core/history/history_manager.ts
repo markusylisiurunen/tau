@@ -52,7 +52,8 @@ export type HistoryManagerOptions = {
   requireCompleteRecording?: boolean;
 };
 
-type RecordingChange = { type: "register" } | { type: "append"; entries: HistoryEntry[] };
+type RecordingChange =
+  { type: "register"; sourceId?: string } | { type: "append"; entries: HistoryEntry[] };
 type PendingRecording = {
   session: HistorySessionRecord;
   remote?: HistoryRemoteTarget;
@@ -91,10 +92,14 @@ export class HistoryManager {
     return new HistoryManager(new ThreadedHistoryStore(path), options);
   }
 
-  openSession(session: HistorySessionRecord, remote?: HistoryRemoteTarget): HistorySessionWriter {
+  openSession(
+    session: HistorySessionRecord,
+    remote?: HistoryRemoteTarget,
+    sourceId?: string,
+  ): HistorySessionWriter {
     const record = structuredClone(session);
     const target = remote ? { ...remote } : undefined;
-    this.enqueue(record, { type: "register" }, target);
+    this.enqueue(record, { type: "register", sourceId }, target);
     return {
       append: (entries) =>
         entries.length === 0
@@ -220,7 +225,11 @@ export class HistoryManager {
       const item = this.pending[0];
       try {
         // Registration may have been dropped during an earlier buffer overflow.
-        await this.local.createSession(item.session, item.remote);
+        await this.local.createSession(
+          item.session,
+          item.remote,
+          item.change.type === "register" ? item.change.sourceId : undefined,
+        );
         if (item.change.type === "append")
           await this.local.append(item.session.sessionId, item.change.entries, item.remote);
         if (this.closed) return;

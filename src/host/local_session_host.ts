@@ -378,6 +378,7 @@ export class LocalSessionHost implements TauSessionHost {
               createdAt: child.createdAt,
             },
             this.historyRemote,
+            child.forkFrom,
           ),
         );
         return async (event) => {
@@ -2279,7 +2280,19 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     const events: SessionProtocolEvent[] = [];
     const worker = this.committedSnapshot.agents[agentId];
     const timestamp = Date.now();
-    if (event.type === "subagent_spawned") {
+    if (event.type === "subagent_forked") {
+      const reason = this.committedSnapshot.unavailable[event.sourceId];
+      if (reason) throw new AgentRequestError("unavailable", reason);
+      events.push({
+        type: "agent.forked",
+        agentId,
+        sourceId: event.sourceId,
+        timestamp: agent.createdAt,
+        title: agent.title,
+        identity: event.identity,
+        modelContextKey: event.modelContextKey,
+      });
+    } else if (event.type === "subagent_spawned") {
       events.push({
         type: "agent.created",
         agentId,

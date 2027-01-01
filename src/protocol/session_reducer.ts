@@ -81,6 +81,37 @@ export function applySessionBatch(
       continue;
     }
     const { agentId } = event;
+    if (event.type === "agent.forked") {
+      const source = session.agents[event.sourceId];
+      if (
+        Object.hasOwn(session.agents, agentId) ||
+        source?.runtime !== "native" ||
+        !source.parentId ||
+        source.lifecycle !== "idle" ||
+        !source.execution ||
+        !source.idleReason ||
+        source.pendingUserMessages.messages.length ||
+        source.draft ||
+        source.pendingCalls.length
+      )
+        throw new Error("invalid worker fork");
+      // Like earlier revisions, the shared conversation prefix is immutable.
+      const { modelContextKey } = event;
+      session.agents[agentId] = {
+        ...source,
+        id: agentId,
+        title: event.title,
+        createdAt: event.timestamp,
+        prompt: { ...source.prompt, identity: event.identity },
+        modelContextKey,
+        ...(source.usageCheckpoint && {
+          usageCheckpoint: { ...source.usageCheckpoint, modelContextKey },
+        }),
+        usage: { ...source.usage, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        costTotal: 0,
+      };
+      continue;
+    }
     if (event.type === "agent.created") {
       const parent = event.parentId === null ? undefined : session.agents[event.parentId];
       if (!event.title || parent?.runtime !== "native" || Object.hasOwn(session.agents, agentId))
@@ -142,7 +173,7 @@ function createAgent(event: Extract<Event, { type: "agent.created" }>, depth: nu
 
 type AgentEvent = Exclude<
   Extract<Event, { agentId: string }>,
-  { type: "agent.created" | "agent.availabilityChanged" }
+  { type: "agent.created" | "agent.forked" | "agent.availabilityChanged" }
 >;
 
 function applyAgentEvent(session: Session, agent: Agent, event: AgentEvent) {

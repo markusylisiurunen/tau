@@ -9,6 +9,7 @@ import {
 } from "../config/schema.js";
 import { ReasoningEffortSchema } from "../types.js";
 import { speechCleanupStyleSchema } from "../utils/speech_cleanup.js";
+import { telegramCommandMenu } from "./commands.js";
 
 export type TelegramBotConfig = SchemaTelegramBotConfig;
 export type TelegramProjectConfig = SchemaTelegramProjectConfig;
@@ -27,7 +28,6 @@ export class TelegramConfigError extends Error {
   }
 }
 
-const TELEGRAM_BUILTIN_COMMAND_COUNT = 10;
 const TELEGRAM_MAX_COMMAND_COUNT = 100;
 const TELEGRAM_PROJECT_COMMAND_PREFIX = "use_";
 const TELEGRAM_MAX_COMMAND_LENGTH = 32;
@@ -216,16 +216,10 @@ function parseTelegramBotConfig(
     );
   }
 
-  const projectCount = config.allowedProjectIds?.length ?? knownProjectIds.size;
-  const hiddenPersonaCommand =
-    config.presets !== undefined && Object.keys(config.presets).length === 0;
-  const commandCount =
-    TELEGRAM_BUILTIN_COMMAND_COUNT -
-    Number(hiddenPersonaCommand) +
-    (projectCount === 1 ? 0 : projectCount);
-  if (commandCount > TELEGRAM_MAX_COMMAND_COUNT) {
+  const projectIds = config.allowedProjectIds ?? [...knownProjectIds];
+  if (telegramCommandMenu(projectIds, config.presets).length > TELEGRAM_MAX_COMMAND_COUNT) {
     errors.push(
-      `${sourceLabel}: ${fieldPath} exposes ${projectCount} projects, exceeding Telegram's ${TELEGRAM_MAX_COMMAND_COUNT}-command limit with built-in commands.`,
+      `${sourceLabel}: ${fieldPath} exposes ${projectIds.length} projects, exceeding Telegram's ${TELEGRAM_MAX_COMMAND_COUNT}-command limit with built-in commands.`,
     );
   }
 

@@ -201,12 +201,9 @@ function parseConfigJson(
 } {
   try {
     return { data: JSON.parse(content) as unknown, errors: [] };
-  } catch (err) {
-    return {
-      errors: [
-        `${sourceLabel}: failed to parse json: ${err instanceof Error ? err.message : String(err)}`,
-      ],
-    };
+  } catch {
+    // JSON.parse errors can quote secrets from the file in a reload warning.
+    return { errors: [`${sourceLabel}: invalid JSON.`] };
   }
 }
 

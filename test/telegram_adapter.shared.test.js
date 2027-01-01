@@ -327,6 +327,7 @@ function createSessionManagerHarness(initialSessions = [], options = {}) {
       }),
     ),
     recordPrompt: vi.fn(async () => "Saved prompt body"),
+    reloadSession: vi.fn(async () => ({ warnings: ["warning from host"] })),
     compactSession: vi.fn(async (sessionId) => {
       const session = sessions.get(sessionId);
       if (!session) throw new Error("missing session");
@@ -1689,6 +1690,7 @@ describe("telegram adapter", () => {
   it.each([
     ["persona", "/persona", "setPersona"],
     ["prompt", "/new", "recordPrompt"],
+    ["prompt", "/reload", "recordPrompt"],
   ])("expires the %s picker after %s", async (kind, command, action) => {
     const chat = { id: 329, type: "private" };
     const from = { id: 7 };
@@ -1730,6 +1732,10 @@ describe("telegram adapter", () => {
         command === "/new" ? 2 : 1,
       );
       expect(managerHarness.manager[action]).not.toHaveBeenCalled();
+      if (command === "/reload") {
+        expect(managerHarness.manager.reloadSession).toHaveBeenCalledExactlyOnceWith("s1");
+        expect(apiHarness.sendMessages.at(-2).text).toContain("warning from host");
+      }
       expect(apiHarness.sendMessages.at(-1).text).toContain("expired");
     } finally {
       await adapter.close();

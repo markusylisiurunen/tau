@@ -6,6 +6,7 @@ import type {
   SessionProtocolNativeAgent,
   SessionProtocolPersonaOverrides,
   SessionProtocolReasoningEffort,
+  SessionProtocolReloadResult,
   SessionProtocolSnapshot,
 } from "../../protocol/session_protocol.js";
 import { mainAgent } from "../../protocol/session_protocol.js";
@@ -31,6 +32,7 @@ import { collectSpeechToTextContext } from "../utils/speech_to_text_context.js";
 import { composeSpeechVocabulary } from "../utils/speech_to_text_keywords.js";
 import { formatTauUserText, splitTauUserText } from "../utils/user_text.js";
 import { formatZodError } from "../utils/zod.js";
+import { type TelegramBuiltinCommand, telegramCommandMenu } from "./commands.js";
 import type { TelegramProjectPreferenceStore } from "./project_preferences.js";
 import {
   createScopedTelegramSessionManager,
@@ -391,14 +393,6 @@ type TelegramPersonaChoice = {
   id: string | null;
   label: string;
   overrides?: SessionProtocolPersonaOverrides;
-};
-
-type TelegramCommandDefinition = {
-  command: `/${string}`;
-  description: string;
-  callbackAction?: QuickAction;
-  hiddenFromMenu?: boolean;
-  handler: TelegramCommandHandler;
 };
 
 function splitCommandText(text: string): string[] {
@@ -1310,7 +1304,6 @@ class TelegramAdapterImpl {
   private readonly fetchImpl?: typeof fetch;
   private readonly generateVoice: (options: GenerateTelegramVoiceOptions) => Promise<Buffer>;
   private readonly onLog?: (entry: TelegramLogEntry) => void;
-  private readonly commandDefinitions: TelegramCommandDefinition[];
   private readonly commandHandlers: Map<string, TelegramCommandHandler>;
   private readonly callbackActionHandlers: Map<QuickAction, TelegramCommandHandler>;
   private readonly abortController = new AbortController();
@@ -1394,16 +1387,20 @@ class TelegramAdapterImpl {
     this.fetchImpl = options.fetchImpl;
     this.generateVoice = options.generateVoice ?? generateTelegramVoice;
     this.onLog = options.onLog;
-    this.commandDefinitions = this.createCommandDefinitions();
-    this.commandHandlers = new Map();
-    this.callbackActionHandlers = new Map();
-
-    for (const definition of this.commandDefinitions) {
-      this.commandHandlers.set(definition.command, definition.handler);
-      if (definition.callbackAction) {
-        this.callbackActionHandlers.set(definition.callbackAction, definition.handler);
-      }
+    const handlers = this.createCommandHandlers();
+    this.commandHandlers = new Map(
+      Object.entries(handlers).map(([command, handler]) => [`/${command}`, handler]),
+    );
+    for (const projectId of this.allowedProjectIds) {
+      this.commandHandlers.set(`/use_${projectId}`, (chatId, args) =>
+        this.handleUseProject(chatId, projectId, args),
+      );
     }
+    this.callbackActionHandlers = new Map([
+      ["new", handlers.new],
+      ["status", handlers.status],
+      ["interrupt", handlers.interrupt],
+    ]);
 
     this.restoreSessionMappings();
     this.unsubscribeSessionEvents = this.sessionManager.onEvent((event) => {
@@ -1456,92 +1453,28 @@ class TelegramAdapterImpl {
     this.onLog?.({ level, message, ...(data === undefined ? {} : { data }) });
   }
 
-  private createCommandDefinitions(): TelegramCommandDefinition[] {
-    const definitions: TelegramCommandDefinition[] = [
-      {
-        command: "/new",
-        description: "start a new session",
-        callbackAction: "new",
-        handler: async (chatId, args, sourceMessageId) =>
-          this.handleNew(chatId, args, sourceMessageId),
+  private createCommandHandlers(): Record<TelegramBuiltinCommand, TelegramCommandHandler> {
+    return {
+      new: (chatId, args, sourceMessageId) => this.handleNew(chatId, args, sourceMessageId),
+      status: (chatId) => this.handleStatus(chatId),
+      persona: (chatId, args) => this.handlePersona(chatId, args),
+      effort: (chatId, args) => this.handleEffort(chatId, args),
+      prompt: (chatId, args) => this.handlePrompt(chatId, args),
+      automations: async (chatId) => {
+        const session = await this.requireActiveSession(chatId);
+        if (session) await this.showAutomations(chatId, session.id, { page: 0 });
       },
-      {
-        command: "/status",
-        description: "show active session status",
-        callbackAction: "status",
-        handler: async (chatId) => this.handleStatus(chatId),
-      },
-      {
-        command: "/persona",
-        description: "choose a persona or preset",
-        hiddenFromMenu: this.presets !== undefined && Object.keys(this.presets).length === 0,
-        handler: async (chatId, args) => this.handlePersona(chatId, args),
-      },
-      {
-        command: "/effort",
-        description: "choose the reasoning effort for the next model call",
-        handler: async (chatId, args) => this.handleEffort(chatId, args),
-      },
-      {
-        command: "/prompt",
-        description: "add a saved prompt without starting a turn",
-        handler: async (chatId, args) => this.handlePrompt(chatId, args),
-      },
-      {
-        command: "/automations",
-        description: "view and control session automations",
-        handler: async (chatId) => {
-          const session = await this.requireActiveSession(chatId);
-          if (session) await this.showAutomations(chatId, session.id, { page: 0 });
-        },
-      },
-      {
-        command: "/compact",
-        description: "compact session context",
-        handler: async (chatId, args) => this.handleCompact(chatId, args),
-      },
-      {
-        command: "/interrupt",
-        description: "interrupt active run",
-        callbackAction: "interrupt",
-        handler: async (chatId) => this.handleInterrupt(chatId),
-      },
-      {
-        command: "/auto_compact",
-        description: "inspect or set the automatic compaction threshold",
-        handler: async (chatId, args) => this.handleAutoCompact(chatId, args),
-      },
-      {
-        command: "/tts_on",
-        description: "enable voice responses",
-        handler: async (chatId, args) => this.handleTtsPreference(chatId, true, args),
-      },
-      {
-        command: "/tts_off",
-        description: "disable voice responses",
-        handler: async (chatId, args) => this.handleTtsPreference(chatId, false, args),
-      },
-    ];
-
-    for (const projectId of this.allowedProjectIds) {
-      definitions.push({
-        command: `/use_${projectId}`,
-        description: `use ${projectId} for new sessions`,
-        hiddenFromMenu: this.allowedProjectIds.length === 1,
-        handler: async (chatId, args) => this.handleUseProject(chatId, projectId, args),
-      });
-    }
-
-    return definitions;
+      reload: (chatId, args) => this.handleReload(chatId, args),
+      compact: (chatId, args) => this.handleCompact(chatId, args),
+      interrupt: (chatId) => this.handleInterrupt(chatId),
+      auto_compact: (chatId, args) => this.handleAutoCompact(chatId, args),
+      tts_on: (chatId, args) => this.handleTtsPreference(chatId, true, args),
+      tts_off: (chatId, args) => this.handleTtsPreference(chatId, false, args),
+    };
   }
 
   private async syncCommands(): Promise<void> {
-    const commands: TelegramBotCommand[] = this.commandDefinitions
-      .filter((definition) => !definition.hiddenFromMenu)
-      .map((definition) => ({
-        command: definition.command.slice(1),
-        description: definition.description,
-      }));
+    const commands = telegramCommandMenu(this.allowedProjectIds, this.presets);
 
     try {
       await this.api.setCommands(commands);
@@ -2176,7 +2109,7 @@ class TelegramAdapterImpl {
     if (!handler) {
       await this.reply(
         chatId,
-        `unsupported command. supported commands: ${this.commandDefinitions.map((definition) => definition.command).join(", ")}`,
+        `unsupported command. supported commands: ${[...this.commandHandlers.keys()].join(", ")}`,
       );
       return;
     }
@@ -2806,6 +2739,43 @@ class TelegramAdapterImpl {
     await this.reply(
       chatId,
       formatSessionStatus(session, this.projects[session.projectId]!, snapshot, preferredProjectId),
+    );
+  }
+
+  private async handleReload(chatId: number, args: string[]): Promise<void> {
+    if (args.length > 0) {
+      await this.reply(chatId, "usage: /reload");
+      return;
+    }
+    const session = await this.requireActiveSession(chatId);
+    if (!session) return;
+
+    const manager = this.getSessionManagerForChat(chatId);
+    let result: SessionProtocolReloadResult;
+    try {
+      result = await manager.reloadSession(session.id);
+    } catch (error) {
+      if (
+        (error instanceof TelegramSessionManagerError ||
+          error instanceof TauSessionProtocolResponseError) &&
+        error.code === "busy"
+      ) {
+        await this.reply(chatId, "wait for all agents to finish, then use /reload again.");
+        return;
+      }
+      await this.reply(chatId, `failed to reload: ${this.formatManagerError(error)}`);
+      return;
+    }
+
+    this.personaPickers.delete(chatId);
+    this.promptPickers.delete(chatId);
+    this.effortPickers.delete(chatId);
+    await this.reply(
+      chatId,
+      [
+        "reloaded session instructions, configuration and MCP definitions.",
+        ...result.warnings.map((warning) => `configuration warning: ${warning}`),
+      ].join("\n"),
     );
   }
 

@@ -20,7 +20,7 @@ type Config = {
   modelSystemNotices?: Record<string, string>; // keyed by "<provider>/<model>"
   mcpServers?: Record<string, McpServer>; // see mcp.md
   speech?: {
-    voiceId?: string; // ElevenLabs voice for /speak and Telegram /tts_on
+    voiceId?: string; // ElevenLabs voice for /speak and Telegram /tts
     recordingShortcut?: {
       key: string; // one printable character, "ctrl+y", or "f1" to "f12"
       gesture: "press" | "double-tap";

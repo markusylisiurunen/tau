@@ -460,16 +460,10 @@ describe("telegram adapter", () => {
       }),
     };
     const apiHarness = createApiHarness([
-      [
-        {
-          update_id: 1,
-          message: {
-            chat: { id: chatId, type: "private" },
-            from: { id: 7 },
-            text: "/tts_on",
-          },
-        },
-      ],
+      [1, 2, 3].map((update_id) => ({
+        update_id,
+        message: { chat: { id: chatId, type: "private" }, from: { id: 7 }, text: "/tts" },
+      })),
     ]);
     const managerHarness = createSessionManagerHarness([
       createManagedSession({
@@ -489,12 +483,17 @@ describe("telegram adapter", () => {
     });
 
     try {
-      await waitFor(() => apiHarness.sendMessages.length === 1);
+      await waitFor(() => apiHarness.sendMessages.length === 3);
       expect(apiHarness.chatActions).toContainEqual(
         expect.objectContaining({ chatId, action: "typing" }),
       );
-      expect(apiHarness.sendMessages[0].text).toBe("voice responses enabled.");
-      expect(projectPreferences.setTtsEnabled).toHaveBeenCalledWith(ownerId, true);
+      expect(projectPreferences.setTtsEnabled.mock.calls).toEqual([
+        [ownerId, true],
+        [ownerId, false],
+        [ownerId, true],
+      ]);
+      expect(apiHarness.sendMessages[0].text).not.toBe(apiHarness.sendMessages[1].text);
+      expect(apiHarness.sendMessages[0].text).toBe(apiHarness.sendMessages[2].text);
 
       managerHarness.manager.emit({
         type: "session-progress",
@@ -737,81 +736,6 @@ describe("telegram adapter", () => {
 
       expect(apiHarness.sendVoices).toHaveLength(0);
       expect(apiHarness.sendMessages).toHaveLength(0);
-    } finally {
-      await adapter.close();
-    }
-  });
-
-  it("uses project selectors only for future sessions", async () => {
-    const apiHarness = createApiHarness([
-      [
-        {
-          update_id: 1,
-          message: {
-            chat: { id: 18, type: "private" },
-            from: { id: 7 },
-            text: "/new",
-          },
-        },
-        {
-          update_id: 2,
-          message: {
-            chat: { id: 18, type: "private" },
-            from: { id: 7 },
-            text: "/use_beta",
-          },
-        },
-        {
-          update_id: 3,
-          message: {
-            chat: { id: 18, type: "private" },
-            from: { id: 7 },
-            text: "/status",
-          },
-        },
-        {
-          update_id: 4,
-          message: {
-            chat: { id: 18, type: "private" },
-            from: { id: 7 },
-            text: "/new",
-          },
-        },
-      ],
-    ]);
-    const managerHarness = createSessionManagerHarness();
-
-    const adapter = await startAdapter({
-      projects: {
-        alpha: { repo: "owner/alpha" },
-        beta: { repo: "owner/beta" },
-      },
-      defaultProjectId: "alpha",
-      sessionManager: managerHarness.manager,
-      api: apiHarness.api,
-    });
-
-    try {
-      await waitFor(() => managerHarness.manager.createSession.mock.calls.length === 2);
-      expect(managerHarness.manager.createSession.mock.calls).toEqual([
-        [
-          {
-            projectId: "alpha",
-            ownerId: ownerIdForChat(18),
-          },
-        ],
-        [
-          {
-            projectId: "beta",
-            ownerId: ownerIdForChat(18),
-          },
-        ],
-      ]);
-      expect(managerHarness.manager.closeSession).toHaveBeenCalledTimes(1);
-      expect(apiHarness.sendMessages.map((entry) => entry.text)).toEqual([
-        "new chats will use beta.",
-        "your alpha session s1 is waiting for input. new chats will use beta.",
-      ]);
     } finally {
       await adapter.close();
     }
@@ -1666,9 +1590,16 @@ describe("telegram adapter", () => {
       const edits = [];
       const answers = [];
       const managerHarness = createSessionManagerHarness([], {
-        createSnapshot: () => ({
-          catalog: { [`${kind}s`]: Array.from({ length: 21 }, (_, i) => ({ id: `${kind}-${i}` })) },
-        }),
+        createSnapshot: () =>
+          createStatusSnapshot({
+            catalog: {
+              [`${kind}s`]: Array.from({ length: 21 }, (_, i) => ({
+                id: `${kind}-${i}`,
+                label: `${kind}-${i}`,
+                ...(kind === "persona" ? { source: "project", subagentLaunchModels: [] } : {}),
+              })),
+            },
+          }),
       });
       const callback = (id, data) => ({
         update_id: id,
@@ -1760,9 +1691,10 @@ describe("telegram adapter", () => {
     const from = { id: 7 };
     const apiHarness = createApiHarness([]);
     const managerHarness = createSessionManagerHarness([], {
-      createSnapshot: () => ({
-        catalog: { [`${kind}s`]: [{ id: "review" }] },
-      }),
+      createSnapshot: () =>
+        createStatusSnapshot({
+          catalog: { prompts: [{ id: "review", label: "Review" }] },
+        }),
     });
     apiHarness.api.getUpdates
       .mockImplementationOnce(async () => [
@@ -1883,6 +1815,70 @@ describe("telegram adapter", () => {
         ...adapterOptions,
       });
     };
+
+    it("keeps the active session until /new and scopes project choices to the latest page and chat", async () => {
+      const apiHarness = createApiHarness([]);
+      const managerHarness = createSessionManagerHarness();
+      const { manager } = managerHarness;
+      const projects = Object.fromEntries(
+        Array.from({ length: 110 }, (_, i) => [`project_${i}`, { directory: "/repo" }]),
+      );
+      const other = { id: 330, type: "private" };
+      const options = { projects, defaultProjectId: "project_0" };
+      const adapter = await runUpdates(apiHarness, managerHarness, options, [
+        () => [message(1, "/new"), message(2, "/use")],
+        async () => {
+          await waitFor(() => pickers(apiHarness).length === 1);
+          return [press(3, buttons(pickers(apiHarness)[0]).at(-1).callback_data)];
+        },
+        async () => {
+          await waitFor(() => apiHarness.api.editMessage.mock.calls.length === 1);
+          const nextPage = apiHarness.api.editMessage.mock.calls[0][3].replyMarkup.inline_keyboard;
+          const choice = nextPage[0][0].callback_data;
+          const foreign = press(4, choice);
+          foreign.callback_query.message.chat = other;
+          return [
+            foreign,
+            press(5, buttons(pickers(apiHarness)[0])[1].callback_data),
+            press(6, choice),
+            message(7, "/status"),
+            message(8, "/use"),
+          ];
+        },
+        async () => {
+          await waitFor(() => pickers(apiHarness).length === 2);
+          return [
+            message(9, "/new"),
+            { update_id: 10, message: { chat: other, from, text: "/new" } },
+          ];
+        },
+      ]);
+      try {
+        await waitFor(() => manager.createSession.mock.calls.length === 3);
+        const commands = apiHarness.setCommandsCalls[0].map(({ command }) => command);
+        expect(commands.filter((name) => name.startsWith("use") || name.startsWith("tts"))).toEqual(
+          ["use", "tts"],
+        );
+        expect(manager.getSessionSnapshot).toHaveBeenCalledExactlyOnceWith("s1");
+        expect(pickers(apiHarness)[0].text).toContain("project_0");
+        expect(pickers(apiHarness)[1].text).toContain("project_20");
+        expect(
+          manager.createSession.mock.calls
+            .map(([options]) => options)
+            .filter(({ ownerId }) => ownerId === ownerIdForChat(chat.id))
+            .map(({ projectId }) => projectId),
+        ).toEqual(["project_0", "project_20"]);
+        expect(manager.createSession).toHaveBeenCalledWith({
+          projectId: "project_0",
+          ownerId: ownerIdForChat(other.id),
+        });
+        expect(manager.closeSession).toHaveBeenCalledExactlyOnceWith("s1");
+        expect(apiHarness.api.editMessage).toHaveBeenCalledTimes(2);
+        expect(apiHarness.api.editMessage.mock.calls[1][3].replyMarkup).toBeUndefined();
+      } finally {
+        await adapter.close();
+      }
+    });
 
     it.each([
       ["enable", "summary"],

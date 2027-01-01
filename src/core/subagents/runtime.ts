@@ -49,7 +49,7 @@ export type SubagentRuntimeOptions = {
   backend: ToolExecutionBackend;
   jobs: AgentJobRegistry;
   history: HistoryQuery;
-  openHistory?: () => HistoryRecordSink;
+  openHistory?: (sourceId?: string) => HistoryRecordSink;
   mcp: () => McpManager;
   deps: CoreDeps;
   onEvent: (event: SubagentRuntimeEvent) => Promise<void>;

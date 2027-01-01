@@ -53,6 +53,8 @@ type RegisterOptions = {
   personaId: string;
 };
 
+type ForkOptions = Omit<RegisterOptions, "parentId" | "personaId">;
+
 type SpawnOptions = RegisterOptions & {
   launchEpoch: number;
   runtimeConfig: SubagentRuntimeConfig;
@@ -272,22 +274,72 @@ export class AgentSupervisor {
     return this.read(record.id);
   }
 
+  async fork(callerId: string, sourceId: string, options: ForkOptions, signal: AbortSignal) {
+    const source = this.requireRecord(sourceId);
+    if (options.notifyOnCompletion && callerId !== this.mainAgentId)
+      throw new AgentRequestError("invalid_arguments", "Only main can subscribe to completions");
+    if (source.parentId !== callerId)
+      throw new AgentRequestError("unknown_agent", `Unknown direct child: ${sourceId}`);
+    if (!source.scheduler)
+      throw new AgentRequestError("operation_failed", "Only native workers can be forked");
+    const epoch = this.prepareSpawn(callerId);
+    const fork = async () => {
+      signal.throwIfAborted();
+      if (epoch !== this.prepareSpawn(callerId) || source.subtreeStops)
+        throw new AgentRequestError("operation_failed", "Delegation was interrupted");
+      this.requireRecord(sourceId);
+      if (source.modelUnavailable)
+        throw new AgentRequestError("unavailable", source.modelUnavailable);
+      if (source.run.status === "running" || this.options.store.pending(sourceId).length)
+        throw new AgentRequestError("operation_failed", "Only idle workers can be forked");
+      const record = this.createRecord(
+        { ...options, parentId: callerId, personaId: source.personaId },
+        source.runtime,
+      );
+      if (!record.scheduler) throw new Error("expected a native worker");
+      record.run = structuredClone(source.run);
+      record.usage.contextWindowUsageTokens = source.usage.contextWindowUsageTokens;
+      try {
+        await this.emit({
+          type: "subagent_forked",
+          state: this.toSnapshot(record),
+          sourceId,
+          identity: record.runtime.agentConfig.prompt.identity,
+          modelContextKey: record.runtime.agent.modelContextKey,
+        });
+        if (this.disposed)
+          throw new AgentRequestError("operation_failed", "Agent pool is disposed");
+        record.runtime.openHistory(sourceId);
+        this.records.set(record.id, record);
+        return this.read(record.id);
+      } catch (error) {
+        record.runtime.dispose();
+        throw error;
+      }
+    };
+    // Source input must wait for the history copy. Reload must see the fork or finish before it binds.
+    return source.scheduler.admit(() => this.options.store.admitFork(fork));
+  }
+
   private register(
     options: RegisterOptions,
     config: SubagentRuntimeConfig,
     saved?: SubagentStateSnapshot,
   ): SubagentRecord {
+    const record = this.createRecord(options, config, saved);
+    if (record.scheduler) record.runtime.openHistory();
+    this.records.set(record.id, record);
+    return record;
+  }
+
+  private createRecord(
+    options: RegisterOptions,
+    launch: SubagentRuntimeConfig | NativeSubagentRuntime,
+    saved?: SubagentStateSnapshot,
+  ): SubagentRecord {
     const parentId = options.parentId;
     const depth =
       saved?.depth ?? (parentId === this.mainAgentId ? 1 : this.requireRecord(parentId).depth + 1);
-    const workingDirectory = config.workingDirectory;
-    if (!workingDirectory.trim()) {
-      throw new AgentRequestError(
-        "invalid_arguments",
-        "Subagent workingDirectory must not be blank.",
-      );
-    }
-
     const id = saved?.id ?? randomUUID();
     const delegation =
       depth < MAX_DELEGATION_DEPTH
@@ -301,6 +353,16 @@ export class AgentSupervisor {
         this.unavailable.get(ancestorId)?.state.parentId ?? this.requireRecord(ancestorId).parentId;
     }
     sessionIds.unshift(this.mainAgentId);
+    const forking = launch instanceof NativeSubagentRuntime;
+    const config = forking ? launch.forkConfig(sessionIds) : launch;
+    const workingDirectory = config.workingDirectory;
+    if (!workingDirectory.trim()) {
+      throw new AgentRequestError(
+        "invalid_arguments",
+        "Subagent workingDirectory must not be blank.",
+      );
+    }
+
     const createdAt = saved?.createdAt ?? this.deps.clock.now();
     const openHistory = this.options.openHistory;
     const runtime = createSubagentRuntime(
@@ -314,8 +376,14 @@ export class AgentSupervisor {
         delegation,
         deps: this.deps,
         openHistory: openHistory
-          ? () =>
-              openHistory({ sessionId: id, parentSessionId: parentId, workingDirectory, createdAt })
+          ? (sourceId) =>
+              openHistory({
+                sessionId: id,
+                parentSessionId: parentId,
+                workingDirectory,
+                createdAt,
+                ...(sourceId && { forkFrom: sourceId }),
+              })
           : undefined,
         onEvent: (event) => this.recordRuntimeEvent(id, event),
       },
@@ -338,7 +406,10 @@ export class AgentSupervisor {
       ...(saved?.externalSessionId ? { externalSessionId: saved.externalSessionId } : {}),
       personaId: options.personaId,
       ...(runtime instanceof NativeSubagentRuntime
-        ? { runtime, scheduler: this.nativeScheduler(id, runtime, !saved) }
+        ? {
+            runtime,
+            scheduler: this.nativeScheduler(id, runtime, !saved && !forking),
+          }
         : {
             runtime,
             scheduler: undefined,
@@ -364,7 +435,6 @@ export class AgentSupervisor {
       admission: Promise.resolve(),
       starting: false,
     };
-    this.records.set(id, record);
     return record;
   }
 
@@ -964,6 +1034,10 @@ export class ScopedAgentSupervisor {
   }
   spawn(options: Omit<Parameters<AgentSupervisor["spawn"]>[0], "parentId">) {
     return this.supervisor.accepted(this.supervisor.spawn({ ...options, parentId: this.callerId }));
+  }
+  fork(id: string, options: ForkOptions, signal: AbortSignal) {
+    this.check(id);
+    return this.supervisor.fork(this.callerId, id, options, signal);
   }
   list() {
     return this.supervisor

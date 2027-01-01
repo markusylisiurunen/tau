@@ -28,6 +28,10 @@ function launchOptions(): Promise<{
   capacity: Capacity;
 }>;
 function spawn(prompt: string, options: SpawnOptions): Promise<Worker>;
+function fork(
+  id: string,
+  options: { title: string; notifyOnCompletion?: boolean },
+): Promise<Worker>;
 function list(): Promise<{ agents: Worker[]; capacity: Capacity }>;
 function read(id: string): Promise<Worker>;
 function sendInput(
@@ -86,7 +90,9 @@ type Worker = {
 
 ## Workers
 
-The prompt must carry all the context a worker needs. A worker inherits your model and working directory. Pass a `model` only when your instructions call for one of the allowed overrides.
+`spawn` starts a fresh conversation. The prompt must carry all the context a worker needs. A worker inherits your model and working directory. Pass a `model` only when your instructions call for one of the allowed overrides.
+
+Use `fork` to explore different follow-ups to the same investigation. It copies an idle native worker you started, including its conversation, last outcome, model and working directory. The copy has a new ID and stays idle until you call `sendInput`. Its conversation is independent, but files are shared. Jobs and child workers stay with the original. Notification defaults match `spawn` and apply to future turns.
 
 `sendInput` with `"queue"` starts a separate turn after current work, and `"steer"` delivers the message during the current turn as soon as possible. Either starts a turn when the worker is idle. `interrupt` stops the turn and drops pending input, and by default waits until the worker has stopped. `scope: "subtree"` includes the worker's descendants. Background jobs that workers started keep running.
 

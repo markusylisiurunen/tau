@@ -57,6 +57,13 @@ export type SubagentActivity =
 export type SubagentEvent =
   | { type: "subagent_event"; state: SubagentStateSnapshot; event: AgentEvent }
   | { type: "subagent_usage"; state: SubagentStateSnapshot }
+  | {
+      type: "subagent_forked";
+      state: SubagentStateSnapshot;
+      sourceId: string;
+      identity: string;
+      modelContextKey: string;
+    }
   | { type: "subagent_session_bound"; state: SubagentStateSnapshot & { externalSessionId: string } }
   | {
       type: "subagent_spawned";

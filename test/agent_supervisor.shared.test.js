@@ -674,13 +674,14 @@ it("isolates main and sibling jobs while retaining child jobs across follow-ups"
       },
     );
   try {
-    const children = [0, 1].map(() => {
-      const options = createSpawnOptions({ backend, jobs });
-      const result = supervisor.spawn(options);
-
-      return result.id;
-    });
-    await supervisor.waitForAgents(children);
+    const options = createSpawnOptions({ backend, jobs });
+    const source = supervisor.spawn(options);
+    await supervisor.waitForAgents([source.id]);
+    const copy = await supervisor
+      .scope("main")
+      .fork(source.id, options, new AbortController().signal);
+    expect(await supervisor.getLastResponse(copy.id)).toBe("done");
+    const children = [source.id, copy.id];
     const registries = [
       main,
       ...children.map((id) => getRecord(supervisor, id).runtime.agent.spec.tools),
@@ -1100,6 +1101,7 @@ describe("nested supervision", () => {
       for (const id of [a.id, sibling.id, "main"]) {
         for (const call of [
           () => scope.read(id),
+          () => scope.fork(id, createSpawnOptions(), leafContext.signal),
           () => scope.getSnapshot(id),
           () => scope.getLastResponse(id),
           () => scope.sendInput({ id, mode: "queue", prompt: "no" }),
@@ -1157,6 +1159,9 @@ describe("nested supervision", () => {
       );
       await supervisor.interrupt(a.id);
       expect(supervisor.read(b.id).status).toBe("working");
+      const fork = () =>
+        supervisor.scope(a.id).fork(b.id, createSpawnOptions(), new AbortController().signal);
+      await expect(fork()).rejects.toMatchObject({ code: "operation_failed" });
       const epoch = supervisor.scope(a.id).prepareSpawn();
       await supervisor.interrupt(a.id, undefined, false, "subtree");
       expect(supervisor.read(b.id).status).toBe("stopping");
@@ -1165,6 +1170,15 @@ describe("nested supervision", () => {
       release();
       await supervisor.interrupt(a.id, undefined, true, "subtree");
       expect(supervisor.read(b.id)).toMatchObject({ status: "idle", reason: "interrupted" });
+      const copy = await fork();
+      expect(copy).toMatchObject({
+        parentId: a.id,
+        depth: 2,
+        status: "idle",
+        reason: "interrupted",
+      });
+      const identity = getRecord(supervisor, copy.id).runtime.agentConfig.prompt.identity;
+      expect(identity).toBe(renderSubagentPrefixPrompt({ sessionIds: ["main", a.id, copy.id] }));
       expect(() =>
         supervisor.scope(a.id).spawn({ ...createSpawnOptions(), launchEpoch: epoch }),
       ).toThrow();

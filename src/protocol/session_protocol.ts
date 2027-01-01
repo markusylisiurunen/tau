@@ -41,7 +41,7 @@ import {
   notificationBatch,
 } from "./notifications.js";
 
-export const SESSION_PROTOCOL_VERSION = 23 as const;
+export const SESSION_PROTOCOL_VERSION = 24 as const;
 export const MIN_AUTO_COMPACT_THRESHOLD_TOKENS = 50_000;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_IMAGES = 16;
 export const SESSION_PROTOCOL_MAX_CLIENT_TOOL_CONTENT_BLOCKS = 1024;
@@ -2738,6 +2738,14 @@ const sessionProtocolEventSchema = z.discriminatedUnion("type", [
     parentId: agentId.nullable(),
     title: nonEmptyStringSchema.optional(),
     config: sessionProtocolAgentConfigSchema,
+  }),
+  z.strictObject({
+    type: z.literal("agent.forked"),
+    ...agentEvent,
+    sourceId: agentId,
+    title: nonEmptyStringSchema,
+    identity: nonEmptyStringSchema,
+    modelContextKey: nonEmptyStringSchema,
   }),
   z.strictObject({
     type: z.literal("agent.availabilityChanged"),

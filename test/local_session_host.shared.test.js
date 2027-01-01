@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { describe, expect, it, vi } from "vitest";
+import { createAgentsPackage } from "../dist/core/code_mode/agents.js";
 import { toSessionConfig } from "../dist/core/config/ownership.js";
 import { HistoryManager } from "../dist/core/history/history_manager.js";
 import { LocalHistoryStore } from "../dist/core/history/local_history_store.js";
@@ -1180,21 +1181,46 @@ describe("LocalSessionHost", () => {
 
       current = undefined;
       const commit = store.commitSessionBatch.bind(store);
+      const saving = deferred();
+      const resume = deferred();
+      let fail = true;
       vi.spyOn(store, "commitSessionBatch").mockImplementation(async (header, batch) => {
         if (
           batch.events.some(
             (event) => event.type === "operation.finished" && event.outcome.status === "succeeded",
           )
-        )
-          throw new Error("reload write failed");
+        ) {
+          if (fail) throw new Error("reload write failed");
+          saving.resolve();
+          await resume.promise;
+        }
         await commit(header, batch);
       });
       await expect(session.reload()).rejects.toThrow("reload write failed");
-      store.commitSessionBatch.mockRestore();
       await send("worker");
       await supervisor.waitForAgents(["worker"]);
       expect(stream.mock.calls[0][0]).toEqual({ ...config.model, headers });
 
+      const options = session.runtime.toolOptions();
+      const { api } = createAgentsPackage(
+        { ...options, callerId: sessionId },
+        options.capabilities,
+      );
+      fail = false;
+      current = config.model;
+      const reload = session.reload();
+      await saving.promise;
+      const fork = api.fork(["worker", { title: "copy", notifyOnCompletion: false }], {
+        signal: new AbortController().signal,
+      });
+      resume.resolve();
+      const [, copy] = await Promise.all([reload, fork]);
+      store.commitSessionBatch.mockRestore();
+      await send(copy.id);
+      await supervisor.waitForAgents([copy.id]);
+      expect(stream.mock.calls[1][0]).toEqual(config.model);
+
+      current = undefined;
       await session.reload();
       await expect(send("worker")).rejects.toMatchObject(unavailable);
       await expect(supervisor.getLastResponse("worker")).resolves.toBe("done");
@@ -1202,7 +1228,7 @@ describe("LocalSessionHost", () => {
       await session.reload();
       await send("worker");
       await supervisor.waitForAgents(["worker"]);
-      expect(stream.mock.calls[1][0]).toEqual(config.model);
+      expect(stream.mock.calls[2][0]).toEqual(config.model);
       const after = await session.snapshot();
       expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(after);
       expect(JSON.stringify([deltas, after, await store.loadSession(sessionId)])).not.toContain(
@@ -4500,6 +4526,127 @@ describe("LocalSessionHost", () => {
       ).resolves.toEqual(entries[2]);
     } finally {
       completed.resolve();
+      await host.shutdown();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("forks a compacted worker into independent idle conversations that reopen under their own identities", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "tau-worker-fork-"));
+    const historyPath = join(directory, "history.sqlite");
+    const recordUsage = vi.fn();
+    const open = () =>
+      createHost(new FileSessionStore({ directory }), {
+        history: HistoryManager.open(historyPath),
+        recordUsage,
+      });
+    let host = open();
+    const stream = vi
+      .spyOn(ModelRuntime.prototype, "streamModel")
+      .mockImplementation((model, context) => ({
+        async *[Symbol.asyncIterator]() {},
+        async result() {
+          return {
+            ...fauxAssistantMessage(JSON.stringify(context.messages.at(-1).content)),
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            usage: {
+              input: 10,
+              output: 5,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 15,
+              cost: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, total: 1 },
+            },
+          };
+        },
+      }));
+    try {
+      const session = await host.createSession({ ...localCreateInput, notifications: false });
+      const { sessionId } = session;
+      const options = session.runtime.toolOptions();
+      const api = createAgentsPackage(
+        { ...options, callerId: sessionId },
+        options.capabilities,
+      ).api;
+      const ctx = { signal: new AbortController().signal };
+      const source = spawnNative(session, "investigate");
+      const supervisor = session.runtime.supervisor;
+      await supervisor.waitForIdle();
+      await source.agent.compact();
+      await api.sendInput([source.id, "report", { mode: "queue" }], ctx);
+      await supervisor.waitForIdle();
+      const before = await session.snapshot();
+      const original = before.agents[source.id];
+      expect(original.windows).toHaveLength(2);
+      expect(original.costTotal).toBeGreaterThan(0);
+      let observed = before;
+      session.onDelta((delta) => {
+        observed = applySessionProtocolDelta(observed, delta);
+      });
+      stream.mockClear();
+      recordUsage.mockClear();
+      const copies = await Promise.all(
+        ["first", "second"].map((title) => api.fork([source.id, { title }], ctx)),
+      );
+      expect(stream).not.toHaveBeenCalled();
+      expect(recordUsage).not.toHaveBeenCalled();
+      expect(supervisor.getActiveCount()).toBe(0);
+      expect(observed).toEqual(await session.snapshot());
+      expect(observed.costTotal).toBe(before.costTotal);
+      const read = async (id) =>
+        (await options.history.read({ sessionId: id, limit: 100 })).entries;
+      const history = await read(source.id);
+      expect(history).toHaveLength(4);
+      for (const copy of copies) {
+        expect(copy).toMatchObject({
+          parentId: sessionId,
+          status: "idle",
+          reason: "completed",
+          usage: { input: 0, output: 0, cost: 0, contextTokens: 15 },
+        });
+        expect(await api.readResponse([copy.id], ctx)).toBe(
+          await api.readResponse([source.id], ctx),
+        );
+        expect(await read(copy.id)).toEqual(history);
+        const saved = observed.agents[copy.id];
+        expect(saved.windows).toEqual(original.windows);
+        expect(saved.prompt.identity).toContain(copy.id);
+        expect(saved.prompt.identity).toContain(sessionId);
+        expect(saved.prompt.identity).not.toContain(source.id);
+        expect(saved.modelContextKey).not.toBe(original.modelContextKey);
+        expect(saved.usageCheckpoint).toEqual({
+          ...original.usageCheckpoint,
+          modelContextKey: saved.modelContextKey,
+        });
+        const runtime = supervisor.records.get(copy.id).runtime.agent;
+        expect(runtime.spec.systemPrompt).toBe(agentSystemPrompt(saved.prompt));
+        expect(runtime.agentIdValue).toBe(copy.id);
+      }
+      await api.sendInput([source.id, "original only", { mode: "queue" }], ctx);
+      await supervisor.waitForIdle();
+      await host.shutdown();
+      host = open();
+      const reopened = await host.observeSession(sessionId);
+      const restored = reopened.runtime.supervisor;
+      const [first, second] = copies;
+      const frozen = observed.agents[first.id];
+      const worker = restored.records.get(first.id).runtime.agent;
+      expect(worker.spec.systemPrompt).toBe(agentSystemPrompt(frozen.prompt));
+      expect(worker.modelContextKey).toBe(frozen.modelContextKey);
+      expect(worker.rawHistoryEntriesSnapshot).toEqual(currentEntries(original));
+      await restored.sendInput({ id: first.id, mode: "queue", prompt: "first only" });
+      await restored.waitForIdle();
+      expect(stream.mock.lastCall[2].sessionId).toBe(first.id);
+      expect(await restored.getLastResponse(first.id)).toContain("first only");
+      expect(await restored.getLastResponse(source.id)).toContain("original only");
+      expect((await reopened.snapshot()).agents[second.id].windows).toEqual(original.windows);
+      const query = reopened.runtime.toolOptions().history;
+      expect((await query.read({ sessionId: second.id, limit: 100 })).entries).toEqual(history);
+      expect((await query.read({ sessionId: first.id, limit: 100 })).entries).toHaveLength(6);
+    } finally {
+      stream.mockRestore();
       await host.shutdown();
       rmSync(directory, { recursive: true, force: true });
     }

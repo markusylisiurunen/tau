@@ -29,7 +29,7 @@ import type { NativeSubagentConfig } from "./types.js";
 export class NativeSubagentRuntime implements SubagentRuntime {
   readonly agent: AgentRuntime;
   private readonly jobs: AgentJobs;
-  private readonly historySink?: HistoryRecordSink;
+  private historySink?: HistoryRecordSink;
   private readonly historyAdapter = new NativeHistoryAdapter();
   private readonly toolPresentations = new Map<string, ToolRunPresentation>();
   readonly agentConfig: SessionProtocolNativeAgentConfig;
@@ -118,11 +118,26 @@ export class NativeSubagentRuntime implements SubagentRuntime {
         policy,
         prompt,
       });
-      this.historySink = options.openHistory?.();
     } catch (error) {
       this.jobs.release();
       throw error;
     }
+  }
+
+  openHistory(sourceId?: string): void {
+    this.historySink = this.options.openHistory?.(sourceId);
+  }
+
+  forkConfig(sessionIds: string[]): NativeSubagentConfig {
+    const { workingDirectory, settings, policy, prompt } = this.agentConfig;
+    return {
+      kind: "native",
+      workingDirectory,
+      model: this.boundModel,
+      settings,
+      policy,
+      prompt: { ...prompt, identity: renderSubagentPrefixPrompt({ sessionIds }) },
+    };
   }
 
   async readTranscript<R extends TranscriptRequest>(

@@ -179,6 +179,11 @@ describe("Claude Code supervised lifecycle", () => {
     const [first] = await f.supervisor.waitForAgents([id]);
     expect(first).toMatchObject({ status: "idle", reason: "completed" });
     await expect(f.supervisor.getLastResponse(id)).resolves.toBeUndefined();
+    await expect(
+      f.supervisor
+        .scope("main")
+        .fork(id, { ...f.agents, title: "copy" }, new AbortController().signal),
+    ).rejects.toMatchObject({ code: "operation_failed" });
     expect(f.reads).toHaveLength(1);
     expect(f.calls[0].input).toMatchObject({
       cwd: "/remote/workspace",

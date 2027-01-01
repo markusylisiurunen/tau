@@ -33,6 +33,7 @@ export type OpenSubagentHistory = (session: {
   parentSessionId: string;
   workingDirectory: string;
   createdAt: number;
+  forkFrom?: string;
 }) => HistoryRecordSink;
 
 export class HistoryRecorder {

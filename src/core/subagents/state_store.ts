@@ -10,6 +10,7 @@ export interface SubagentStateStore {
   transcript(id: string): Transcript;
   read(id: string): AgentState | undefined;
   pending(id: string): readonly SessionProtocolPendingUserMessage[];
+  admitFork<T>(operation: () => Promise<T>): Promise<T>;
   recover(id: string): Promise<void>;
   observe?(event: SubagentEvent): void;
   observeMain?(id: string, event: AgentEvent): void;
@@ -46,11 +47,25 @@ export function createMemorySubagentStateStore(): SubagentStateStore {
     transcript,
     read: (id) => states.get(id),
     pending: (id) => inputs.get(id) ?? [],
+    admitFork: (operation) => operation(),
     recover: async () => {},
     observeMain: record,
     observe(event) {
       const { id } = event.state;
       if (event.type === "subagent_event") record(id, event.event);
+      if (event.type === "subagent_forked") {
+        const source = states.get(event.sourceId)!;
+        const { modelContextKey } = event;
+        states.set(id, {
+          ...source,
+          agentId: id,
+          modelContextKey,
+          ...(source.usageCheckpoint && {
+            usageCheckpoint: { ...source.usageCheckpoint, modelContextKey },
+          }),
+        });
+        transcripts.set(id, transcript(event.sourceId).fork());
+      }
       if (event.type === "subagent_spawned" && event.config.runtime === "native") {
         states.set(id, {
           agentId: id,

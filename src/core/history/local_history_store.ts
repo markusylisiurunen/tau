@@ -76,7 +76,11 @@ export class LocalHistoryStore {
     this.database.close();
   }
 
-  createSession(session: HistorySessionRecord, remote?: HistoryRemoteTarget): void {
+  createSession(
+    session: HistorySessionRecord,
+    remote?: HistoryRemoteTarget,
+    sourceId?: string,
+  ): void {
     if (session.parentSessionId === session.sessionId) {
       throw new Error(`history session '${session.sessionId}' cannot be its own parent`);
     }
@@ -131,7 +135,34 @@ export class LocalHistoryStore {
           });
         }
       }
+      if (!existing && sourceId) {
+        this.requireSession(sourceId);
+        this.database
+          .prepare(`INSERT INTO history_entries
+          (session_id, position, entry_id, type, timestamp, payload_json, search_text)
+          SELECT ?, position, entry_id, type, timestamp, payload_json, search_text
+          FROM history_entries WHERE session_id = ?`)
+          .run(session.sessionId, sourceId);
+        if (remote) {
+          const rows = this.database
+            .prepare(
+              "SELECT payload_json FROM history_entries WHERE session_id = ? ORDER BY position",
+            )
+            .iterate(session.sessionId);
+          this.enqueueEntries(
+            remote.endpoint,
+            session.sessionId,
+            rows.map((row) => JSON.parse(String(row.payload_json)) as HistoryEntry),
+          );
+        }
+      }
     });
+  }
+
+  private enqueueEntries(endpoint: string, sessionId: string, entries: Iterable<HistoryEntry>) {
+    for (const batch of batchHistoryEntriesForRemote(sessionId, entries)) {
+      this.enqueue(endpoint, { id: randomUUID(), sessionId, type: "append", entries: batch });
+    }
   }
 
   hasEntry(sessionId: string, entryId: string): boolean {
@@ -191,16 +222,7 @@ export class LocalHistoryStore {
       this.database
         .prepare("UPDATE history_sessions SET updated_at = MAX(updated_at, ?) WHERE session_id = ?")
         .run(updatedAt, sessionId);
-      if (remote) {
-        for (const entries of batchHistoryEntriesForRemote(sessionId, inserted)) {
-          this.enqueue(remote.endpoint, {
-            id: randomUUID(),
-            sessionId,
-            type: "append",
-            entries,
-          });
-        }
-      }
+      if (remote) this.enqueueEntries(remote.endpoint, sessionId, inserted);
       return inserted;
     });
   }

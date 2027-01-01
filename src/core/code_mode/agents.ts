@@ -161,6 +161,7 @@ export const agentsPackageDescription =
 const AGENTS_FUNCTIONS = [
   "launchOptions",
   "spawn",
+  "fork",
   "list",
   "read",
   "sendInput",
@@ -240,6 +241,22 @@ export function createAgentsPackage(
         personaId: options.persona.id,
       });
     }),
+    fork: method(
+      z.tuple([id, spawnOptions.pick({ title: true, notifyOnCompletion: true })]),
+      ([sourceId, input], { signal }) => {
+        if (input.notifyOnCompletion) requireCapability(notifications, COMPLETION_NOTIFICATIONS);
+        return supervisor.fork(
+          sourceId,
+          {
+            ...options,
+            agents: options,
+            title: input.title,
+            notifyOnCompletion: input.notifyOnCompletion ?? notifications.available,
+          },
+          signal,
+        );
+      },
+    ),
     list: method(z.tuple([]), () => ({
       agents: supervisor.list(),
       capacity: supervisor.getCapacity(),

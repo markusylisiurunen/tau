@@ -1,11 +1,31 @@
 import {
+  allEntries,
+  mainAgent,
+  type SessionProtocolSnapshot,
+} from "../../protocol/session_protocol.js";
+import {
   type MarkdownExportConfig,
   markdownExportConfigSchema,
   parseMarkdownExportUrl,
-} from "../core/config/markdown_export.js";
+} from "../config/markdown_export.js";
 
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
+
+export function lastCompletedResponseMarkdown(
+  snapshot: SessionProtocolSnapshot,
+): string | undefined {
+  const entry = allEntries(mainAgent(snapshot)).findLast(
+    ({ message }) =>
+      message.role === "assistant" &&
+      (message.stopReason === "stop" || message.stopReason === "length"),
+  );
+  if (entry?.message.role !== "assistant") return undefined;
+  return entry.message.content
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("\n");
+}
 
 export async function exportMarkdown(options: {
   config: MarkdownExportConfig;

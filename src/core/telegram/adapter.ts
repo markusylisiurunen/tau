@@ -19,6 +19,7 @@ import {
   automationChoices,
   automationSummary,
 } from "../commands/automations.js";
+import { lastCompletedResponseMarkdown } from "../commands/markdown_export.js";
 import type { TelegramBotConfig, TelegramProjectConfig } from "../config/schema.js";
 import { getEffectiveAutoCompactThresholdTokens } from "../session/auto_compaction_threshold.js";
 import { formatAdaptiveNumber, formatTokenWindow } from "../utils/format.js";
@@ -225,6 +226,7 @@ export type TelegramAdapterOptions = {
   allowedUserIds?: number[];
   allowedChatIds?: number[];
   speechCleanupStyle?: SpeechCleanupStyle;
+  exportMarkdown?: (markdown: string, signal: AbortSignal) => Promise<string>;
   openAIApiKey?: string;
   elevenLabsApiKey?: string;
   speechVoiceId?: string;
@@ -1290,6 +1292,7 @@ class TelegramAdapterImpl {
   private readonly allowedChatIds?: Set<number>;
   private readonly botUsername: string;
   private readonly speechCleanupStyle: SpeechCleanupStyle;
+  private readonly exportMarkdown: TelegramAdapterOptions["exportMarkdown"];
   private readonly openAIApiKey?: string;
   private readonly elevenLabsApiKey?: string;
   private readonly speechVoiceId?: string;
@@ -1373,6 +1376,7 @@ class TelegramAdapterImpl {
         : undefined;
     this.botUsername = options.botUsername;
     this.speechCleanupStyle = options.speechCleanupStyle ?? "off";
+    this.exportMarkdown = options.exportMarkdown;
     this.openAIApiKey = options.openAIApiKey?.trim() || undefined;
     this.elevenLabsApiKey = options.elevenLabsApiKey?.trim() || undefined;
     this.speechVoiceId = options.speechVoiceId;
@@ -1457,6 +1461,7 @@ class TelegramAdapterImpl {
     return {
       new: (chatId, args, sourceMessageId) => this.handleNew(chatId, args, sourceMessageId),
       status: (chatId) => this.handleStatus(chatId),
+      export_response: (chatId, args) => this.handleExportResponse(chatId, args),
       persona: (chatId, args) => this.handlePersona(chatId, args),
       effort: (chatId, args) => this.handleEffort(chatId, args),
       prompt: (chatId, args) => this.handlePrompt(chatId, args),
@@ -2740,6 +2745,38 @@ class TelegramAdapterImpl {
       chatId,
       formatSessionStatus(session, this.projects[session.projectId]!, snapshot, preferredProjectId),
     );
+  }
+
+  private async handleExportResponse(chatId: number, args: string[]): Promise<void> {
+    if (args.length > 0) {
+      await this.reply(chatId, "usage: /export_response");
+      return;
+    }
+    if (!this.exportMarkdown) {
+      await this.reply(chatId, "set markdownExport in the runner's global config.json first.");
+      return;
+    }
+    const session = await this.requireActiveSession(chatId);
+    if (!session) return;
+
+    let url: string;
+    try {
+      const snapshot = this.getSessionManagerForChat(chatId).getSessionSnapshot(session.id);
+      if (!snapshot) {
+        await this.reply(chatId, "the session is still preparing.");
+        return;
+      }
+      const markdown = lastCompletedResponseMarkdown(snapshot);
+      if (!markdown?.trim()) {
+        await this.reply(chatId, "there’s no completed response with text to export.");
+        return;
+      }
+      url = await this.exportMarkdown(markdown, this.abortController.signal);
+    } catch (error) {
+      await this.reply(chatId, `failed to export response: ${this.formatManagerError(error)}`);
+      return;
+    }
+    await this.reply(chatId, url);
   }
 
   private async handleReload(chatId: number, args: string[]): Promise<void> {

@@ -1133,6 +1133,48 @@ describe("telegram adapter", () => {
     }
   });
 
+  it("exports the full completed response from the active chat without starting a turn", async () => {
+    const chat = { id: 241, type: "private" };
+    const apiHarness = createApiHarness([
+      [{ update_id: 1, message: { chat, from: { id: 7 }, text: "/export_response" } }],
+    ]);
+    const markdown = `  # Report\n${"paragraph\n\n".repeat(900)}`;
+    const { manager } = createSessionManagerHarness([
+      createManagedSession({
+        id: "s1",
+        ownerId: ownerIdForChat(chat.id),
+        state: "running",
+        snapshot: createStatusSnapshot({
+          lifecycle: "running",
+          historyEntries: [
+            {
+              id: "answer",
+              message: {
+                role: "assistant",
+                stopReason: "stop",
+                content: [{ type: "text", text: markdown }],
+              },
+            },
+          ],
+        }),
+      }),
+    ]);
+    const url = "https://example.com/doc/1";
+    const exportMarkdown = vi.fn(async () => url);
+    const adapter = await startAdapter({
+      sessionManager: manager,
+      api: apiHarness.api,
+      exportMarkdown,
+    });
+    try {
+      await waitFor(() => apiHarness.sendMessages.some((message) => message.text === url));
+      expect(exportMarkdown).toHaveBeenCalledExactlyOnceWith(markdown, expect.any(AbortSignal));
+      expect(manager.sendMessage).not.toHaveBeenCalled();
+    } finally {
+      await adapter.close();
+    }
+  });
+
   it("requires bot mentions for group commands", async () => {
     const groupChatId = -1004;
     const apiHarness = createApiHarness([

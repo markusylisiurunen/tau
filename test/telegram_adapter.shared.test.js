@@ -145,6 +145,7 @@ function createApiHarness(updateBatches, options = {}) {
     sendRichMessage: vi.fn(async (chatId, markdown, options) => {
       sendRichMessages.push({ chatId, markdown, options, sentAt: Date.now() });
     }),
+    sendDocument: vi.fn(async () => {}),
     sendVoice: vi.fn(async (chatId, voice, options) => {
       sendVoices.push({ chatId, voice, options, sentAt: Date.now() });
     }),
@@ -1132,6 +1133,67 @@ describe("telegram adapter", () => {
       await adapter.close();
     }
   });
+
+  it.each(["message", "document"])(
+    "exports once as a %s without blocking interrupts",
+    async (delivery) => {
+      const chat = { id: 241, type: "private" };
+      const apiHarness = createApiHarness([
+        ["/export_response", "/export_response", "/interrupt"].map((text, index) => ({
+          update_id: index + 1,
+          message: { chat, from: { id: 7 }, text },
+        })),
+      ]);
+      const markdown = `  # Report\n${"paragraph\n\n".repeat(900)}`;
+      const { manager } = createSessionManagerHarness([
+        createManagedSession({
+          id: "s1",
+          ownerId: ownerIdForChat(chat.id),
+          state: "running",
+          snapshot: createStatusSnapshot({
+            lifecycle: "running",
+            historyEntries: [
+              {
+                id: "answer",
+                message: {
+                  role: "assistant",
+                  stopReason: "stop",
+                  content: [{ type: "text", text: markdown }],
+                },
+              },
+            ],
+          }),
+        }),
+      ]);
+      const url = `https://example.com/doc/1${delivery === "document" ? "é".repeat(2000) : ""}`;
+      const pending = deferred();
+      const exportMarkdown = vi.fn(() => pending.promise);
+      const adapter = await startAdapter({
+        sessionManager: manager,
+        api: apiHarness.api,
+        exportMarkdown,
+      });
+      try {
+        await waitFor(() => manager.interruptSession.mock.calls.length === 1);
+        pending.resolve(url);
+        if (delivery === "document") {
+          await waitFor(() => apiHarness.api.sendDocument.mock.calls.length === 1);
+          expect(apiHarness.api.sendDocument).toHaveBeenCalledWith(
+            chat.id,
+            expect.objectContaining({ data: Buffer.from(url), mimeType: "text/plain" }),
+            expect.anything(),
+          );
+        } else {
+          await waitFor(() => apiHarness.sendMessages.some((message) => message.text === url));
+        }
+        expect(exportMarkdown).toHaveBeenCalledExactlyOnceWith(markdown, expect.any(AbortSignal));
+        expect(manager.sendMessage).not.toHaveBeenCalled();
+      } finally {
+        pending.resolve(url);
+        await adapter.close();
+      }
+    },
+  );
 
   it("requires bot mentions for group commands", async () => {
     const groupChatId = -1004;

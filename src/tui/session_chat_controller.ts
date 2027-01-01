@@ -11,6 +11,7 @@ import {
   type CommandRegistry,
   createCommandRegistry,
 } from "../core/commands/index.js";
+import { exportMarkdown, lastCompletedResponseMarkdown } from "../core/commands/markdown_export.js";
 import { getElevenLabsApiKey, getOpenAIApiKey } from "../core/config/index.js";
 import type { ClientConfig } from "../core/config/ownership.js";
 import type {
@@ -114,7 +115,6 @@ import {
   resolveSpeechToTextCredentials,
   startListenAudioCapture,
 } from "./listen_capture.js";
-import { exportMarkdown } from "./markdown_export.js";
 import {
   createSdkDiffSnapshotDeps,
   createSdkToolExecutionBackend,
@@ -2332,19 +2332,11 @@ export class SessionChatController {
       ]);
       return;
     }
-    const entry = allEntries(mainAgent(this.snapshot)).findLast(
-      ({ message }) =>
-        message.role === "assistant" &&
-        (message.stopReason === "stop" || message.stopReason === "length"),
-    );
-    if (entry?.message.role !== "assistant") {
+    const markdown = lastCompletedResponseMarkdown(this.snapshot);
+    if (markdown === undefined) {
       this.view.showFooterNotice("no completed response to export", "default");
       return;
     }
-    const markdown = entry.message.content
-      .filter((block) => block.type === "text")
-      .map((block) => block.text)
-      .join("\n");
     if (!markdown.trim()) {
       this.view.showFooterNotice("no response text to export", "default");
       return;

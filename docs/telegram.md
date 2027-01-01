@@ -148,6 +148,7 @@ A repository can include an executable `.tau/scripts/provision` with a shebang. 
 | `/new` | Replace the active session using the preferred project. |
 | `/use_<projectId>` | Select the project for future `/new` sessions. |
 | `/status` | Show session state, project, model, reasoning, context use, and cost. |
+| `/export_response` | Send the last completed response in full to the [Markdown service](tui.md#exporting-a-response) set in the runner’s global `markdownExport` and return the link. |
 | `/persona [key]` | Apply a persona or preset while idle, keeping the conversation. |
 | `/effort [level]` | Set reasoning from the next model call, even while Tau is working. |
 | `/prompt [id]` | While idle, add a saved prompt without starting a turn. |

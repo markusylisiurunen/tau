@@ -3,6 +3,7 @@ import type { TelegramBotConfig } from "../config/schema.js";
 const descriptions = {
   new: "start a new session",
   status: "show active session status",
+  export_response: "export the last completed response as Markdown",
   persona: "choose a persona or preset",
   effort: "choose the reasoning effort for the next model call",
   prompt: "add a saved prompt without starting a turn",

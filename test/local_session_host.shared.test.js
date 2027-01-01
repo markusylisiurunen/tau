@@ -1181,21 +1181,46 @@ describe("LocalSessionHost", () => {
 
       current = undefined;
       const commit = store.commitSessionBatch.bind(store);
+      const saving = deferred();
+      const resume = deferred();
+      let fail = true;
       vi.spyOn(store, "commitSessionBatch").mockImplementation(async (header, batch) => {
         if (
           batch.events.some(
             (event) => event.type === "operation.finished" && event.outcome.status === "succeeded",
           )
-        )
-          throw new Error("reload write failed");
+        ) {
+          if (fail) throw new Error("reload write failed");
+          saving.resolve();
+          await resume.promise;
+        }
         await commit(header, batch);
       });
       await expect(session.reload()).rejects.toThrow("reload write failed");
-      store.commitSessionBatch.mockRestore();
       await send("worker");
       await supervisor.waitForAgents(["worker"]);
       expect(stream.mock.calls[0][0]).toEqual({ ...config.model, headers });
 
+      const options = session.runtime.toolOptions();
+      const { api } = createAgentsPackage(
+        { ...options, callerId: sessionId },
+        options.capabilities,
+      );
+      fail = false;
+      current = config.model;
+      const reload = session.reload();
+      await saving.promise;
+      const fork = api.fork(["worker", { title: "copy", notifyOnCompletion: false }], {
+        signal: new AbortController().signal,
+      });
+      resume.resolve();
+      const [, copy] = await Promise.all([reload, fork]);
+      store.commitSessionBatch.mockRestore();
+      await send(copy.id);
+      await supervisor.waitForAgents([copy.id]);
+      expect(stream.mock.calls[1][0]).toEqual(config.model);
+
+      current = undefined;
       await session.reload();
       await expect(send("worker")).rejects.toMatchObject(unavailable);
       await expect(supervisor.getLastResponse("worker")).resolves.toBe("done");
@@ -1203,7 +1228,7 @@ describe("LocalSessionHost", () => {
       await session.reload();
       await send("worker");
       await supervisor.waitForAgents(["worker"]);
-      expect(stream.mock.calls[1][0]).toEqual(config.model);
+      expect(stream.mock.calls[2][0]).toEqual(config.model);
       const after = await session.snapshot();
       expect(deltas.reduce(applySessionProtocolDelta, before)).toEqual(after);
       expect(JSON.stringify([deltas, after, await store.loadSession(sessionId)])).not.toContain(

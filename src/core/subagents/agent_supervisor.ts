@@ -283,8 +283,7 @@ export class AgentSupervisor {
     if (!source.scheduler)
       throw new AgentRequestError("operation_failed", "Only native workers can be forked");
     const epoch = this.prepareSpawn(callerId);
-    // Keep new input behind both the durable fork and its place in the history queue.
-    return source.scheduler.admit(async () => {
+    const fork = async () => {
       signal.throwIfAborted();
       if (epoch !== this.prepareSpawn(callerId) || source.subtreeStops)
         throw new AgentRequestError("operation_failed", "Delegation was interrupted");
@@ -317,7 +316,9 @@ export class AgentSupervisor {
         record.runtime.dispose();
         throw error;
       }
-    });
+    };
+    // Source input must wait for the history copy. Reload must see the fork or finish before it binds.
+    return source.scheduler.admit(() => this.options.store.admitFork(fork));
   }
 
   private register(

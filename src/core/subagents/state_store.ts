@@ -10,6 +10,7 @@ export interface SubagentStateStore {
   transcript(id: string): Transcript;
   read(id: string): AgentState | undefined;
   pending(id: string): readonly SessionProtocolPendingUserMessage[];
+  admitFork<T>(operation: () => Promise<T>): Promise<T>;
   recover(id: string): Promise<void>;
   observe?(event: SubagentEvent): void;
   observeMain?(id: string, event: AgentEvent): void;
@@ -46,6 +47,7 @@ export function createMemorySubagentStateStore(): SubagentStateStore {
     transcript,
     read: (id) => states.get(id),
     pending: (id) => inputs.get(id) ?? [],
+    admitFork: (operation) => operation(),
     recover: async () => {},
     observeMain: record,
     observe(event) {

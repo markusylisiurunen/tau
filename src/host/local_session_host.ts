@@ -366,6 +366,7 @@ export class LocalSessionHost implements TauSessionHost {
         transcript: (id) => hostedSession.transcript(id),
         read: (id) => hostedSession?.readAgent(id),
         pending: (id) => hostedSession.pendingInputs(id),
+        admitFork: (operation) => hostedSession.admit(operation),
         recover: (id) => hostedSession.recoverExecution(id),
       },
       openSubagentHistory: (child) => {
@@ -1086,7 +1087,7 @@ class LocalHostedSessionHandle implements LocalHostedSession {
     return this.enqueueMutation(() => this.recoverAgent(id));
   }
 
-  private admit<T>(operation: () => Promise<T>): Promise<T> {
+  admit<T>(operation: () => Promise<T>): Promise<T> {
     return this.scheduler.admit(operation);
   }
 

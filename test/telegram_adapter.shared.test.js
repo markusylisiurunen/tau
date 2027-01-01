@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import { parseMarkdownFrontMatter } from "../dist/core/config/markdown_frontmatter.js";
 import {
   createTelegramApi,
   startTelegramAdapter,
@@ -8,6 +9,7 @@ import {
 } from "../dist/core/telegram/adapter.js";
 import { splitTauUserText } from "../dist/core/utils/user_text.js";
 import { mainAgent } from "../dist/protocol/session_protocol.js";
+import { TauSessionProtocolResponseError } from "../dist/transport/errors.js";
 import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
 
 function createTtsPreferences(isTtsEnabled) {
@@ -1799,6 +1801,58 @@ describe("telegram adapter", () => {
         expect(apiHarness.sendMessages.at(-2).text).toContain("warning from host");
       }
       expect(apiHarness.sendMessages.at(-1).text).toContain("expired");
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("summarizes reload warnings in chat and logs every warning and failure cause", async () => {
+    const chat = { id: 330, type: "private" };
+    const from = { id: 7 };
+    const apiHarness = createApiHarness([
+      ["/new", "/reload", "/reload"].map((text, index) => ({
+        update_id: index + 1,
+        message: { chat, from, text },
+      })),
+    ]);
+    const managerHarness = createSessionManagerHarness();
+    const { message } = parseMarkdownFrontMatter(
+      "---\nname: review\ndescription: Internal: source excerpt\n---\n",
+    );
+    const warnings = Array.from({ length: 20 }, (_, i) => `/skills/${i}.md: ${message}. skipped.`);
+    managerHarness.manager.reloadSession
+      .mockRejectedValueOnce(
+        new TauSessionProtocolResponseError({
+          requestId: "reload-1",
+          error: {
+            code: "internal_error",
+            message: "session protocol request failed",
+            data: { cause: "workspace is unreadable" },
+          },
+        }),
+      )
+      .mockResolvedValueOnce({ warnings });
+    const logs = [];
+    const adapter = await startAdapter({
+      sessionManager: managerHarness.manager,
+      api: apiHarness.api,
+      onLog: (entry) => logs.push(entry),
+    });
+    try {
+      await waitFor(() =>
+        apiHarness.sendMessages.some((sent) => sent.text.includes("/skills/0.md")),
+      );
+      const [failure, success] = apiHarness.sendMessages.slice(-2).map((sent) => sent.text);
+      expect(failure).toContain("workspace is unreadable");
+      expect(success).toContain(message.split("\n")[0].replace(/:$/, ""));
+      expect(success).not.toContain("source excerpt");
+      expect(success).not.toContain("/skills/19.md");
+      expect(logs.map((entry) => entry.data)).toEqual(
+        expect.arrayContaining([
+          { sessionId: "s1", cause: expect.stringContaining("workspace is unreadable") },
+          ...warnings.map((cause) => ({ sessionId: "s1", cause })),
+        ]),
+      );
     } finally {
       await adapter.close();
     }

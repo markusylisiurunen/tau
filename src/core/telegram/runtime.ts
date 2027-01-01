@@ -1,4 +1,9 @@
-import { createTelegramApi, startTelegramAdapter, type TelegramAdapterHandle } from "./adapter.js";
+import {
+  createTelegramApi,
+  startTelegramAdapter,
+  type TelegramAdapterHandle,
+  type TelegramAdapterOptions,
+} from "./adapter.js";
 import type { TelegramConfig } from "./config.js";
 import {
   createTelegramProjectPreferenceStore,
@@ -21,6 +26,7 @@ export type TelegramRuntimeDependencies = {
 
 export type StartTelegramRuntimeOptions = {
   config: TelegramConfig;
+  exportMarkdown?: TelegramAdapterOptions["exportMarkdown"];
   openAIApiKey?: string;
   elevenLabsApiKey?: string;
   speechVoiceId?: string;
@@ -222,6 +228,7 @@ export async function startTelegramRuntime(
         allowedUserIds: botConfig.allowedUserIds,
         allowedChatIds: botConfig.allowedChatIds,
         speechCleanupStyle: botConfig.speechCleanupStyle,
+        exportMarkdown: options.exportMarkdown,
         openAIApiKey: options.openAIApiKey,
         elevenLabsApiKey: options.elevenLabsApiKey,
         speechVoiceId: options.speechVoiceId,

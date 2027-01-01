@@ -14,6 +14,7 @@ import type {
   SessionProtocolNativeAgent,
   SessionProtocolPersonaOverrides,
   SessionProtocolReasoningEffort,
+  SessionProtocolReloadResult,
   SessionProtocolSettingsUpdateResult,
   SessionProtocolSnapshot,
   SessionProtocolTimelineNotice,
@@ -454,6 +455,7 @@ export type TelegramTauSession = Pick<
   | "resolvePrompt"
   | "automations"
   | "compact"
+  | "reload"
   | "setPersona"
   | "setAutoCompactThreshold"
   | "setReasoning"
@@ -498,6 +500,7 @@ export type TelegramSessionManager = {
   interruptSession(sessionId: string): Promise<TelegramSessionInterruptResult>;
   recordPrompt(sessionId: string, promptId: string): Promise<string>;
   automations(sessionId: string, command: AutomationCommand): Promise<AutomationStatus[]>;
+  reloadSession(sessionId: string): Promise<SessionProtocolReloadResult>;
   compactSession(sessionId: string): Promise<SessionProtocolCompactResult>;
   setPersona(
     sessionId: string,
@@ -829,13 +832,21 @@ class TelegramSessionManagerImpl implements TelegramSessionManager {
     return session.automations(command);
   }
 
-  async compactSession(sessionId: string): Promise<SessionProtocolCompactResult> {
+  private requireSessionForMaintenance(sessionId: string): TelegramTauSession {
     const entry = this.requireSession(sessionId);
     if (entry.activeSubmit) throw new TelegramSessionManagerError("busy", "session is busy");
     if (!entry.tauSession) {
       throw new TelegramSessionManagerError("not_ready", "session is still preparing");
     }
-    return await entry.tauSession.compact();
+    return entry.tauSession;
+  }
+
+  async reloadSession(sessionId: string): Promise<SessionProtocolReloadResult> {
+    return await this.requireSessionForMaintenance(sessionId).reload();
+  }
+
+  async compactSession(sessionId: string): Promise<SessionProtocolCompactResult> {
+    return await this.requireSessionForMaintenance(sessionId).compact();
   }
 
   async setPersona(
@@ -2145,6 +2156,11 @@ class ScopedTelegramSessionManager implements TelegramSessionManager {
   async automations(sessionId: string, command: AutomationCommand) {
     this.requireSession(sessionId);
     return this.sessionManager.automations(sessionId, command);
+  }
+
+  async reloadSession(sessionId: string): Promise<SessionProtocolReloadResult> {
+    this.requireSession(sessionId);
+    return await this.sessionManager.reloadSession(sessionId);
   }
 
   async compactSession(sessionId: string): Promise<SessionProtocolCompactResult> {

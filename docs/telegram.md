@@ -129,7 +129,7 @@ Each session works in a project:
 }
 ```
 
-If a bot allows one project, Tau selects it automatically. Otherwise the chat picks one with `/use_<projectId>` or gets `defaultProjectId`. Telegram allows 100 commands per bot, which leaves room for 90 project commands. Relative `workspaceRoot` and `directory` paths resolve from the config file's directory.
+If a bot allows one project, Tau selects it automatically. Otherwise the chat picks one with `/use_<projectId>` or gets `defaultProjectId`. Telegram limits each bot to 100 menu commands, including project commands. Relative `workspaceRoot` and `directory` paths resolve from the config file's directory.
 
 Sessions read `~/.config/tau` and the `.tau` directories above the workspace as usual. A project's `.tau/config.json` can start [MCP servers](mcp.md) on the runner machine, so review what you add as a project.
 
@@ -148,16 +148,20 @@ A repository can include an executable `.tau/scripts/provision` with a shebang. 
 | `/new` | Replace the active session using the preferred project. |
 | `/use_<projectId>` | Select the project for future `/new` sessions. |
 | `/status` | Show session state, project, model, reasoning, context use, and cost. |
+| `/export_response` | Send the last completed response in full to the [Markdown service](tui.md#exporting-a-response) set in the runner’s global `markdownExport` and return the link. |
 | `/persona [key]` | Apply a persona or preset while idle, keeping the conversation. |
 | `/effort [level]` | Set reasoning from the next model call, even while Tau is working. |
 | `/prompt [id]` | While idle, add a saved prompt without starting a turn. |
 | `/auto_compact [tokens\|default]` | Show or set the compaction threshold. |
 | `/automations` | View active [automations](code-mode.md#automations). Tap enable, disable or run once, then choose a program. Telegram shows notification titles when the agent receives them. |
+| `/reload` | [Reload instructions and MCP definitions](sessions.md#reload) from the current workspace while all agents are idle. |
 | `/compact` | Compact the conversation while the main agent is idle. |
 | `/interrupt` | Interrupt the main agent and cancel pending input. |
 | `/tts_on`, `/tts_off` | Turn voice replies on or off. |
 
 `/persona`, `/effort`, and `/prompt` show buttons when sent alone. With a value they apply it directly, as in `/persona astra`, `/effort low`, or `/prompt release-summary`. A persona value is the preset key when the bot has `presets`, and otherwise the persona ID, never the button label. Values are case-sensitive.
+
+`/reload` keeps the conversation and selected model. Restart the runner for changes to its environment variables or Telegram configuration. See [bot environments](#bot-environments) before changing `env`.
 
 In groups, commands must mention the bot, as in `/status@tau_engineering_bot`.
 

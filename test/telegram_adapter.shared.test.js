@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import { parseMarkdownFrontMatter } from "../dist/core/config/markdown_frontmatter.js";
 import {
   createTelegramApi,
   startTelegramAdapter,
@@ -8,6 +9,7 @@ import {
 } from "../dist/core/telegram/adapter.js";
 import { splitTauUserText } from "../dist/core/utils/user_text.js";
 import { mainAgent } from "../dist/protocol/session_protocol.js";
+import { TauSessionProtocolResponseError } from "../dist/transport/errors.js";
 import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
 
 function createTtsPreferences(isTtsEnabled) {
@@ -145,6 +147,7 @@ function createApiHarness(updateBatches, options = {}) {
     sendRichMessage: vi.fn(async (chatId, markdown, options) => {
       sendRichMessages.push({ chatId, markdown, options, sentAt: Date.now() });
     }),
+    sendDocument: vi.fn(async () => {}),
     sendVoice: vi.fn(async (chatId, voice, options) => {
       sendVoices.push({ chatId, voice, options, sentAt: Date.now() });
     }),
@@ -327,6 +330,7 @@ function createSessionManagerHarness(initialSessions = [], options = {}) {
       }),
     ),
     recordPrompt: vi.fn(async () => "Saved prompt body"),
+    reloadSession: vi.fn(async () => ({ warnings: ["warning from host"] })),
     compactSession: vi.fn(async (sessionId) => {
       const session = sessions.get(sessionId);
       if (!session) throw new Error("missing session");
@@ -1132,6 +1136,67 @@ describe("telegram adapter", () => {
     }
   });
 
+  it.each(["message", "document"])(
+    "exports once as a %s without blocking interrupts",
+    async (delivery) => {
+      const chat = { id: 241, type: "private" };
+      const apiHarness = createApiHarness([
+        ["/export_response", "/export_response", "/interrupt"].map((text, index) => ({
+          update_id: index + 1,
+          message: { chat, from: { id: 7 }, text },
+        })),
+      ]);
+      const markdown = `  # Report\n${"paragraph\n\n".repeat(900)}`;
+      const { manager } = createSessionManagerHarness([
+        createManagedSession({
+          id: "s1",
+          ownerId: ownerIdForChat(chat.id),
+          state: "running",
+          snapshot: createStatusSnapshot({
+            lifecycle: "running",
+            historyEntries: [
+              {
+                id: "answer",
+                message: {
+                  role: "assistant",
+                  stopReason: "stop",
+                  content: [{ type: "text", text: markdown }],
+                },
+              },
+            ],
+          }),
+        }),
+      ]);
+      const url = `https://example.com/doc/1${delivery === "document" ? "é".repeat(2000) : ""}`;
+      const pending = deferred();
+      const exportMarkdown = vi.fn(() => pending.promise);
+      const adapter = await startAdapter({
+        sessionManager: manager,
+        api: apiHarness.api,
+        exportMarkdown,
+      });
+      try {
+        await waitFor(() => manager.interruptSession.mock.calls.length === 1);
+        pending.resolve(url);
+        if (delivery === "document") {
+          await waitFor(() => apiHarness.api.sendDocument.mock.calls.length === 1);
+          expect(apiHarness.api.sendDocument).toHaveBeenCalledWith(
+            chat.id,
+            expect.objectContaining({ data: Buffer.from(url), mimeType: "text/plain" }),
+            expect.anything(),
+          );
+        } else {
+          await waitFor(() => apiHarness.sendMessages.some((message) => message.text === url));
+        }
+        expect(exportMarkdown).toHaveBeenCalledExactlyOnceWith(markdown, expect.any(AbortSignal));
+        expect(manager.sendMessage).not.toHaveBeenCalled();
+      } finally {
+        pending.resolve(url);
+        await adapter.close();
+      }
+    },
+  );
+
   it("requires bot mentions for group commands", async () => {
     const groupChatId = -1004;
     const apiHarness = createApiHarness([
@@ -1689,6 +1754,7 @@ describe("telegram adapter", () => {
   it.each([
     ["persona", "/persona", "setPersona"],
     ["prompt", "/new", "recordPrompt"],
+    ["prompt", "/reload", "recordPrompt"],
   ])("expires the %s picker after %s", async (kind, command, action) => {
     const chat = { id: 329, type: "private" };
     const from = { id: 7 };
@@ -1730,7 +1796,63 @@ describe("telegram adapter", () => {
         command === "/new" ? 2 : 1,
       );
       expect(managerHarness.manager[action]).not.toHaveBeenCalled();
+      if (command === "/reload") {
+        expect(managerHarness.manager.reloadSession).toHaveBeenCalledExactlyOnceWith("s1");
+        expect(apiHarness.sendMessages.at(-2).text).toContain("warning from host");
+      }
       expect(apiHarness.sendMessages.at(-1).text).toContain("expired");
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("summarizes reload warnings in chat and logs every warning and failure cause", async () => {
+    const chat = { id: 330, type: "private" };
+    const from = { id: 7 };
+    const apiHarness = createApiHarness([
+      ["/new", "/reload", "/reload"].map((text, index) => ({
+        update_id: index + 1,
+        message: { chat, from, text },
+      })),
+    ]);
+    const managerHarness = createSessionManagerHarness();
+    const { message } = parseMarkdownFrontMatter(
+      "---\nname: review\ndescription: Internal: source excerpt\n---\n",
+    );
+    const warnings = Array.from({ length: 20 }, (_, i) => `/skills/${i}.md: ${message}. skipped.`);
+    managerHarness.manager.reloadSession
+      .mockRejectedValueOnce(
+        new TauSessionProtocolResponseError({
+          requestId: "reload-1",
+          error: {
+            code: "internal_error",
+            message: "session protocol request failed",
+            data: { cause: "workspace is unreadable" },
+          },
+        }),
+      )
+      .mockResolvedValueOnce({ warnings });
+    const logs = [];
+    const adapter = await startAdapter({
+      sessionManager: managerHarness.manager,
+      api: apiHarness.api,
+      onLog: (entry) => logs.push(entry),
+    });
+    try {
+      await waitFor(() =>
+        apiHarness.sendMessages.some((sent) => sent.text.includes("/skills/0.md")),
+      );
+      const [failure, success] = apiHarness.sendMessages.slice(-2).map((sent) => sent.text);
+      expect(failure).toContain("workspace is unreadable");
+      expect(success).toContain(message.split("\n")[0].replace(/:$/, ""));
+      expect(success).not.toContain("source excerpt");
+      expect(success).not.toContain("/skills/19.md");
+      expect(logs.map((entry) => entry.data)).toEqual(
+        expect.arrayContaining([
+          { sessionId: "s1", cause: expect.stringContaining("workspace is unreadable") },
+          ...warnings.map((cause) => ({ sessionId: "s1", cause })),
+        ]),
+      );
     } finally {
       await adapter.close();
     }

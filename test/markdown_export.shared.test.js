@@ -1,7 +1,11 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
-import { exportMarkdown } from "../dist/tui/markdown_export.js";
+import {
+  exportMarkdown,
+  lastCompletedResponseMarkdown,
+} from "../dist/core/commands/markdown_export.js";
+import { createProtocolSnapshot } from "./helpers/session_protocol_fixtures.js";
 
 const markdown = "  # Proposal\n\n```ts\nconst n = 1;\n```\n";
 const servers = [];
@@ -52,6 +56,29 @@ afterEach(async () => {
 });
 
 describe("Markdown export", () => {
+  it("preserves all text of the last completed response across compaction", () => {
+    const response = (id, stopReason, content) => ({
+      id,
+      message: { role: "assistant", stopReason, content },
+    });
+    const snapshot = createProtocolSnapshot({
+      windows: [
+        {
+          entries: [
+            response("earlier", "stop", [{ type: "text", text: "earlier" }]),
+            response("answer", "length", [
+              { type: "text", text: "  # Proposal\n" },
+              { type: "thinking", thinking: "private" },
+              { type: "text", text: "```ts\nconst n = 1;\n```\n" },
+            ]),
+          ],
+        },
+        { entries: [response("progress", "toolUse", [{ type: "text", text: "working" }])] },
+      ],
+    });
+    expect(lastCompletedResponseMarkdown(snapshot)).toBe(markdown);
+  });
+
   it.each([
     [
       { token: "inline", tokenEnv: "EXPORT_TOKEN" },

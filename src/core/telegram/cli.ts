@@ -1,3 +1,4 @@
+import { exportMarkdown } from "../commands/markdown_export.js";
 import { createDefaultConfigDeps } from "../config/deps.js";
 import { type ClientConfig, loadClientConfig } from "../config/ownership.js";
 import { getElevenLabsApiKey, getOpenAIApiKey } from "../config/schema.js";
@@ -131,6 +132,7 @@ export async function runTelegramCommand(
   const env = options.env ?? process.env;
   const config = options.config ?? loadClientConfig(cwd, createDefaultConfigDeps());
 
+  const { markdownExport } = config;
   const createSessionClient = options.createSessionClient;
   if (!createSessionClient) {
     throw new TelegramCliError("missing telegram session client factory");
@@ -140,6 +142,9 @@ export async function runTelegramCommand(
     try {
       return await startTelegramRuntime({
         config: telegramConfig,
+        exportMarkdown: markdownExport
+          ? (markdown, signal) => exportMarkdown({ config: markdownExport, markdown, env, signal })
+          : undefined,
         openAIApiKey: getOpenAIApiKey(config, env),
         elevenLabsApiKey: getElevenLabsApiKey(config, env),
         speechVoiceId: config.speech.voiceId,

@@ -295,8 +295,9 @@ export function createCommandRegistry(): CommandRegistry<CommandDispatchContext>
   registry.register({
     id: "reload",
     usage: "/reload",
-    description: "reload prompts, skills, themes, and AGENTS.md",
-    autocompleteDescription: "reload prompts, skills, themes, and AGENTS.md",
+    description: "reload instructions, MCP servers, prompts, skills and session configuration",
+    autocompleteDescription:
+      "reload instructions, MCP servers, prompts, skills and session configuration",
     argument: "none",
     parse: (raw) => {
       const { command, extra } = splitCommandInput(raw);

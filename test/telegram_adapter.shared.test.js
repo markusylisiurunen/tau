@@ -1582,7 +1582,7 @@ describe("telegram adapter", () => {
       action: "recordPrompt",
     },
   ])(
-    "paginates the $kind picker and applies a duplicate selection only once without starting a turn",
+    "paginates the $kind picker, allows a retry after rejection and ignores duplicates after success",
     async ({ kind, action }) => {
       const chat = { id: 329, type: "private" };
       const from = { id: 7 };
@@ -1601,6 +1601,7 @@ describe("telegram adapter", () => {
             },
           }),
       });
+      managerHarness.manager[action].mockRejectedValueOnce(new Error("busy"));
       const callback = (id, data) => ({
         update_id: id,
         callback_query: { id: `${id}`, from, message: { chat, message_id: 42 }, data },
@@ -1644,7 +1645,7 @@ describe("telegram adapter", () => {
             const keyboard = edits[0].reply_markup.inline_keyboard;
             return createJsonResponse({
               ok: true,
-              result: [4, 5].map((id) => callback(id, keyboard[0][0].callback_data)),
+              result: [4, 5, 6].map((id) => callback(id, keyboard[0][0].callback_data)),
             });
           }
           return pendingTelegramCall();
@@ -1655,8 +1656,9 @@ describe("telegram adapter", () => {
         fetchImpl,
       });
       try {
-        await waitFor(() => answers.length === 3);
-        expect(managerHarness.manager[action]).toHaveBeenCalledExactlyOnceWith(
+        await waitFor(() => answers.length === 4);
+        expect(managerHarness.manager[action]).toHaveBeenCalledTimes(2);
+        expect(managerHarness.manager[action]).toHaveBeenLastCalledWith(
           "s1",
           `${kind}-20`,
           ...(kind === "persona" ? [undefined] : []),

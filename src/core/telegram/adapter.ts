@@ -2129,7 +2129,7 @@ class TelegramAdapterImpl {
         await this.reply(chatId, `this picker has expired. use /${name} to open a new one.`);
         return;
       }
-      pickers.delete(chatId);
+      if (name === "automations") pickers.delete(chatId);
       await button.select(messageId);
       return;
     }

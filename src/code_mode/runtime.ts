@@ -64,6 +64,7 @@ export type TauCodeModePackage = {
   name: string;
   documentation: string;
   api: TauCodeModeApi;
+  dispose?(): Promise<void>;
 };
 
 export type TauCodeModeExecutionStatus = "succeeded" | "failed" | "timed-out" | "cancelled";
@@ -349,6 +350,23 @@ export async function executeCodeModeProgram(
     }
   } finally {
     clearTimeout(timeout);
+  }
+  for (const pkg of options.packages) {
+    if (!pkg.dispose) continue;
+    const controller = new AbortController();
+    try {
+      await Promise.race([
+        pkg.dispose(),
+        delay(35_000, undefined, { signal: controller.signal }).then(() => {
+          throw new Error(`Timed out cleaning up ${pkg.name}`);
+        }),
+      ]);
+    } catch (error) {
+      orderedOutput.appendText(`${error instanceof Error ? error.message : String(error)}\n`);
+      if (exitCode === 0) exitCode = 1;
+    } finally {
+      controller.abort();
+    }
   }
   const timedOut =
     exitCode === null && deadline.signal.aborted && runSignal.reason === deadline.signal.reason;

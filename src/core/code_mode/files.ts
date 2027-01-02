@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import { codeModeError } from "../../code_mode/errors.js";
 import {
@@ -16,8 +18,67 @@ const pathValue = z
   .regex(/^[^\r\n\0]+$/);
 const replacement = z.strictObject({ oldText: z.string().min(1), newText: z.string() });
 
-/** Whole-file reads, writes, and exact edits. */
+const cursor = z.strictObject({ offset: z.int().nonnegative(), fileId: z.string() });
+const writeOperation = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("open"), path: pathValue }),
+  z.strictObject({ type: z.literal("append"), token: z.string(), text: z.string() }),
+  z.strictObject({ type: z.literal("commit"), token: z.string() }),
+  z.strictObject({ type: z.literal("discard"), token: z.string() }),
+]);
+
+type StagedWrite = { path: string; version: string | null; bytes: number };
+
 export function createFilesPackage(backend: ToolExecutionBackend): CodeModePackage {
+  const writes = new Map<string, StagedWrite>();
+  const pending = new Set<Promise<unknown>>();
+  const discard = async (token: string, write: StagedWrite) => {
+    await backend.stageFile(write.path, { type: "discard", token });
+    writes.delete(token);
+  };
+  const writeChunk = async (operation: z.output<typeof writeOperation>, signal: AbortSignal) => {
+    if (operation.type === "open") {
+      const target = await backend.stageFile(operation.path, { type: "prepare" });
+      if (!target) throw new Error("Missing staging destination");
+      signal.throwIfAborted();
+      const token = randomUUID();
+      const write = { ...target, bytes: 0 };
+      writes.set(token, write);
+      try {
+        await backend.stageFile(write.path, { type: "create", token });
+        signal.throwIfAborted();
+        return token;
+      } catch (error) {
+        // Creation may have succeeded even if its response was lost. Retry cleanup on exit.
+        await discard(token, write).catch(() => {});
+        throw error;
+      }
+    }
+    const { token, type } = operation;
+    const write = writes.get(token);
+    if (type === "discard") {
+      if (write) await discard(token, write);
+      return null;
+    }
+    if (!write) throw new Error("Unknown staged write");
+    if (type === "append") {
+      if (!operation.text.isWellFormed())
+        throw codeModeError("invalid_arguments", "Expected well-formed Unicode text");
+      const bytes = Buffer.from(operation.text);
+      await backend.stageFile(write.path, { type, token, data: bytes.toString("base64") });
+      write.bytes += bytes.length;
+      return null;
+    }
+    // Once dispatched, publication can no longer be cancelled, even if the response is lost.
+    signal.throwIfAborted();
+    await backend.stageFile(write.path, {
+      type,
+      token,
+      version: write.version,
+      bytes: write.bytes,
+    });
+    writes.delete(token);
+    return { path: write.path, bytes: write.bytes };
+  };
   const readBytes = async (path: string) => {
     try {
       return (await backend.readFileBinary(path, { maxBytes: MAX_FILE_BYTES })).content;
@@ -37,7 +98,32 @@ export function createFilesPackage(backend: ToolExecutionBackend): CodeModePacka
   const checkSize = (size: number) => {
     if (size > MAX_FILE_BYTES) throw codeModeError("file_too_large", "File exceeds 16 MiB");
   };
-  return definePackage("files", "Read, write, and edit files as text or bytes.", {
+  const files = definePackage("files", "Read, write, and edit files as text or bytes.", {
+    readTextChunks: method(z.tuple([pathValue, cursor.nullable()]), async ([path, current]) => {
+      const offset = current?.offset ?? 0;
+      const { data, fileId, done } = await backend.readFileChunk(path, {
+        offset,
+        size: 1024 * 1024,
+        fileId: current?.fileId,
+      });
+      const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      try {
+        // Reread any incomplete trailing character at the start of the next chunk.
+        const text = decoder.decode(Buffer.from(data, "base64"), { stream: !done });
+        return { text, next: done ? null : { offset: offset + Buffer.byteLength(text), fileId } };
+      } catch {
+        throw codeModeError("invalid_utf8", `File is not valid UTF-8: ${path}`);
+      }
+    }),
+    writeTextChunks: method(z.tuple([writeOperation]), async ([operation], { signal }) => {
+      const request = writeChunk(operation, signal);
+      pending.add(request);
+      try {
+        return await request;
+      } finally {
+        pending.delete(request);
+      }
+    }),
     readText: method(z.tuple([pathValue]), ([path]) => readText(path)),
     readBytes: method(z.tuple([pathValue]), ([path]) => readBytes(path)),
     writeText: method(z.tuple([pathValue, z.string()]), async ([path, text]) => {
@@ -65,4 +151,19 @@ export function createFilesPackage(backend: ToolExecutionBackend): CodeModePacka
       },
     ),
   });
+  return {
+    ...files,
+    async dispose() {
+      await Promise.allSettled(pending);
+      const results = await Promise.allSettled(
+        [...writes].map(([token, write]) => discard(token, write)),
+      );
+      if (results.some((result) => result.status === "rejected")) {
+        const paths = [...writes].map(([token, write]) =>
+          join(dirname(write.path), `.tau-${token}.tmp`),
+        );
+        throw new Error(`Failed to discard staged files: ${paths.join(", ")}`);
+      }
+    },
+  };
 }

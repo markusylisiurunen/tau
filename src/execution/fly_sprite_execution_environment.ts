@@ -12,6 +12,12 @@ import {
   normalizeToolExecutionBackendError,
   type ToolExecutionBackend,
 } from "../core/tools/execution_backend.js";
+import {
+  type ReadFileChunkOptions,
+  readFileChunk,
+  type StageFileOperation,
+  stageFile,
+} from "../core/tools/file_chunks.js";
 import type {
   SessionProtocolExecutionEnvironmentInput,
   SessionProtocolExecutionEnvironmentSnapshot,
@@ -160,6 +166,10 @@ export function createFlySpriteToolExecutionBackend(options: {
     runNodeScript,
     runNodeHelper: (script, args = [], options = {}) => run("node", script, { ...options, args }),
 
+    readFileChunk: (path, operation) =>
+      worker.request("readFileChunk", { path, operation, timeoutMs: HELPER_COMMAND_TIMEOUT_MS }),
+    stageFile: (path, operation) =>
+      worker.request("stageFile", { path, operation, timeoutMs: HELPER_COMMAND_TIMEOUT_MS }),
     async readFile(path) {
       const result = await worker.request("readFile", {
         path,
@@ -228,6 +238,8 @@ type FlySpriteWorkerRequestByMethod = {
     env?: Record<string, string>;
     maxCaptureBytes?: number;
   };
+  readFileChunk: { path: string; operation: ReadFileChunkOptions; timeoutMs: number };
+  stageFile: { path: string; operation: StageFileOperation; timeoutMs: number };
   readFile: {
     path: string;
     timeoutMs: number;
@@ -255,6 +267,8 @@ type FlySpriteWorkerRequestByMethod = {
 };
 
 type FlySpriteWorkerResultByMethod = {
+  readFileChunk: Awaited<ReturnType<typeof readFileChunk>>;
+  stageFile: Awaited<ReturnType<typeof stageFile>>;
   exec: BashExecutionResult;
   readFile: {
     content: string;
@@ -608,6 +622,7 @@ const { spawn } = require("node:child_process");
 const DEFAULT_COMMAND_CAPTURE_BYTES = ${DEFAULT_COMMAND_CAPTURE_BYTES};
 const COMMAND_STOP_GRACE_MS = ${COMMAND_STOP_GRACE_MS};
 const running = new Map();
+const staging = new Map();
 const rl = readline.createInterface({ input: process.stdin });
 
 console.log(JSON.stringify({ type: "ready" }));
@@ -631,6 +646,7 @@ async function handleLine(line) {
         runningRequest.cancel("abort");
       }
       await Promise.all(active.map((runningRequest) => runningRequest.stopped));
+      await Promise.allSettled(staging.values());
       respond(request.id, { exitCode: 0 });
       process.exit(0);
       return;
@@ -661,6 +677,26 @@ async function handleLine(line) {
         },
       );
       respond(request.id, result);
+      return;
+    }
+
+    if (request.method === "readFileChunk") {
+      respond(request.id, await (${readFileChunk})(request.path, request.operation));
+      return;
+    }
+
+    if (request.method === "stageFile") {
+      const { token } = request.operation;
+      // A timed-out request can still be running when its discard arrives.
+      const previous = staging.get(token);
+      const operation = Promise.resolve(previous).catch(() => {}).then(() =>
+        (${stageFile})(request.path, request.operation));
+      if (token) staging.set(token, operation);
+      try {
+        respond(request.id, await operation);
+      } finally {
+        if (staging.get(token) === operation) staging.delete(token);
+      }
       return;
     }
 

@@ -1,7 +1,7 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { BashJobRegistry } from "../dist/core/tools/bash_jobs.js";
 import { createCodeToolDefinition } from "../dist/core/tools/code.js";
 import { CodeJobRegistry } from "../dist/core/tools/code_jobs.js";
@@ -25,7 +25,7 @@ async function withTool(test) {
     bashJobs,
     codeJobs,
   });
-  const run = (code, options = {}) =>
+  const run = (code, options = {}, signal = new AbortController().signal) =>
     tool.execute(
       {
         id: "call",
@@ -35,12 +35,12 @@ async function withTool(test) {
       {
         agentId: "agent",
         turnId: "turn",
-        signal: new AbortController().signal,
+        signal,
         emitActivity: async () => {},
       },
     );
   try {
-    await test(run, cwd);
+    await test(run, cwd, backend);
   } finally {
     await codeJobs.dispose();
     await bashJobs.dispose();
@@ -147,6 +147,103 @@ it("does exact batch edits in one write and passes file bytes directly to image 
     expect(result.content.at(-1)?.type).toBe("image");
     expect(await readFile(join(cwd, "reports/test.md"), "utf8")).toBe("third\n$$$&\n");
     expect(await readFile(join(cwd, "reports/sample.png"))).toEqual(image);
+  });
+});
+
+it("streams UTF-8 across byte and producer boundaries and publishes only completed writes", async () => {
+  await withTool(async (run, cwd) => {
+    const result = await run(`
+      import { printText } from "@tau/core";
+      import { readTextChunks, writeTextChunks } from "@tau/files";
+      async function* source() {
+        yield "\\ufeff" + "x".repeat(1024 * 1024 - 4) + "\\ud83d";
+        yield "\\ude42\\r\\n";
+      }
+      const { path, bytes } = await writeTextChunks("out/text", source());
+      async function* interrupted() { yield* source(); throw new Error("stop"); }
+      try { await writeTextChunks(path, interrupted()); } catch { printText("caught"); }
+      let text = "";
+      for await (const chunk of readTextChunks(path)) text += chunk;
+      printText(JSON.stringify([bytes, text.length, text[0], text.slice(-4)]));
+    `);
+    expect(result.outcome).toBe("succeeded");
+    const size = 1024 * 1024;
+    expect(output(result)).toContain(
+      `caught\n${JSON.stringify([size + 5, size + 1, "\ufeff", "🙂\r\n"])}`,
+    );
+    expect(await readFile(join(cwd, "out/text"), "utf8")).toBe(
+      `\ufeff${"x".repeat(size - 4)}🙂\r\n`,
+    );
+  });
+});
+
+it("follows dangling links and protects concurrent edits and creations", async () => {
+  await withTool(async (run, cwd) => {
+    await symlink("target", join(cwd, "link"));
+    const result = await run(`
+      import { printText } from "@tau/core";
+      import { writeText, writeTextChunks } from "@tau/files";
+      await writeTextChunks("link", ["original"]);
+      for (const path of ["link", "new"]) {
+        async function* source() { await writeText(path, "intervening edit"); yield "replacement"; }
+        try { await writeTextChunks(path, source()); } catch { printText(path); }
+      }
+    `);
+    expect(result.outcome).toBe("succeeded");
+    expect(output(result).trim()).toBe("link\nnew");
+    expect(await readlink(join(cwd, "link"))).toBe("target");
+    for (const path of ["target", "new"]) {
+      expect(await readFile(join(cwd, path), "utf8")).toBe("intervening edit");
+    }
+    expect((await readdir(cwd)).sort()).toEqual(["link", "new", "target"]);
+  });
+});
+
+it("cleans up a staged file even when the create response is lost", async () => {
+  await withTool(async (run, cwd, backend) => {
+    const stage = backend.stageFile;
+    backend.stageFile = async (path, operation) => {
+      const result = await stage(path, operation);
+      if (operation.type === "create") throw new Error("lost response");
+      return result;
+    };
+    const result = await run(`
+      import { writeTextChunks } from "@tau/files";
+      await writeTextChunks("out", ["data"]);
+    `);
+    expect(result.outcome).toBe("failed");
+    expect(await readdir(cwd)).toEqual([]);
+  });
+});
+
+it("waits for discard when cancelled between chunks", async () => {
+  await withTool(async (run, cwd, backend) => {
+    await writeFile(join(cwd, "file"), "original");
+    const controller = new AbortController();
+    const stage = backend.stageFile;
+    backend.stageFile = async (path, operation) => {
+      if (operation.type === "discard") await new Promise((resolve) => setTimeout(resolve, 50));
+      return stage(path, operation);
+    };
+    const running = run(
+      `
+      import { sleep } from "@tau/core";
+      import { writeText, writeTextChunks } from "@tau/files";
+      async function* source() {
+        yield "x".repeat(1024 * 1024);
+        await writeText("ready", "");
+        await sleep(60000);
+      }
+      await writeTextChunks("file", source());
+    `,
+      {},
+      controller.signal,
+    );
+    await vi.waitFor(async () => expect(await readdir(cwd)).toContain("ready"), { timeout: 5000 });
+    controller.abort();
+    expect((await running).outcome).toBe("cancelled");
+    expect(await readFile(join(cwd, "file"), "utf8")).toBe("original");
+    expect((await readdir(cwd)).sort()).toEqual(["file", "ready"]);
   });
 });
 

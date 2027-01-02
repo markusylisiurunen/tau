@@ -131,6 +131,7 @@ const compartment = new Compartment({
     _requestApi: harden(requestApi),
     _writeOutput: harden(writeOutput),
     _encodeValue: harden(encodeBridgeValue),
+    _copyText: harden((text) => Buffer.from(text, "utf16le").toString("utf16le")),
     _inputJson: workerData.inputJson ?? "null",
   },
   __options__: true,
@@ -143,7 +144,8 @@ const packages = compartment.evaluate(String.raw`
   const requestApi = _requestApi;
   const writeOutput = _writeOutput;
   const encodeValue = _encodeValue;
-  for (const name of ["_inputJson", "_apis", "_requestApi", "_writeOutput", "_encodeValue", "console"]) {
+  const copyText = _copyText;
+  for (const name of ["_inputJson", "_apis", "_requestApi", "_writeOutput", "_encodeValue", "_copyText", "console"]) {
     delete globalThis[name];
   }
 
@@ -186,6 +188,58 @@ const packages = compartment.evaluate(String.raw`
       target[method.path.at(-1)] = (...args) => requestApi(method.id, encodeValue(args, true));
     }
     packages[definition.name] = api;
+  }
+  const files = packages["@tau/files"];
+  if (files) {
+    function invalid(message) {
+      throw Object.assign(new TypeError(message), { code: "invalid_arguments" });
+    }
+    const read = files.readTextChunks;
+    const write = files.writeTextChunks;
+    if (read) files.readTextChunks = async function* (path) {
+      if (typeof path !== "string") invalid("Expected a file path");
+      let cursor = null;
+      do {
+        const { text, next } = await read(path, cursor);
+        if (text) yield text;
+        cursor = next;
+      } while (cursor);
+    };
+    if (write) files.writeTextChunks = async (path, chunks) => {
+      if (typeof path !== "string") invalid("Expected a file path");
+      if (typeof (chunks?.[Symbol.asyncIterator] ?? chunks?.[Symbol.iterator]) !== "function") {
+        invalid("Expected an iterable of text chunks");
+      }
+      const token = await write({ type: "open", path });
+      try {
+        const size = 1024 * 1024;
+        let pending = "";
+        for await (const text of chunks) {
+          if (typeof text !== "string") invalid("Expected a text chunk");
+          for (let start = 0; start < text.length;) {
+            const end = Math.min(start + size - pending.length, text.length);
+            const piece = text.slice(start, end);
+            start = end;
+            if (pending.length + piece.length < size) {
+              // Sparse matches can otherwise retain entire input chunks until the next flush.
+              pending += copyText(piece);
+              break;
+            }
+            const full = pending + piece;
+            // A producer can split a surrogate pair across two yields.
+            const last = full.charCodeAt(size - 1);
+            const cut = last >= 0xd800 && last <= 0xdbff ? size - 1 : size;
+            await write({ type: "append", token, text: full.slice(0, cut) });
+            pending = full.slice(cut);
+          }
+        }
+        if (pending) await write({ type: "append", token, text: pending });
+        return await write({ type: "commit", token });
+      } catch (error) {
+        try { await write({ type: "discard", token }); } catch {}
+        throw error;
+      }
+    };
   }
   const core = packages["@tau/core"];
   const printImage = core.printImage;

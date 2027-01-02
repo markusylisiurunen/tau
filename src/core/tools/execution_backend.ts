@@ -5,6 +5,7 @@ import type { CoreDeps } from "../runtime/deps.js";
 import { sanitizeEnvironment } from "../utils/sanitize_env.js";
 import { spawnWithCapture } from "../utils/spawn_capture.js";
 import { formatBytes } from "../utils/truncate.js";
+import { readFileChunk, stageFile } from "./file_chunks.js";
 
 export const DEFAULT_COMMAND_CAPTURE_BYTES = 1024 * 1024;
 export const MAX_COMMAND_CAPTURE_BYTES = SESSION_PROTOCOL_MAX_EXEC_CAPTURE_BYTES;
@@ -150,6 +151,8 @@ export interface ToolExecutionBackend {
     args?: string[],
     options?: BashExecutionOptions,
   ): Promise<BashExecutionResult>;
+  readFileChunk: typeof readFileChunk;
+  stageFile: typeof stageFile;
   readFile(path: string): Promise<ReadFileResult>;
   readFileBinary(path: string, options?: { maxBytes?: number }): Promise<ReadFileBinaryResult>;
   writeFile(path: string, content: string): Promise<WriteFileResult>;
@@ -230,6 +233,8 @@ export function createLocalToolExecutionBackend(
     runNodeHelper: (script, args = [], options = {}) =>
       run(process.execPath, ["-e", script, ...args], options),
 
+    readFileChunk: (path, options) => readFileChunk(resolvePath(path), options),
+    stageFile: (path, operation) => stageFile(resolvePath(path), operation),
     async readFile(path) {
       const resolvedPath = resolvePath(path);
       const content = readFileSync(resolvedPath, "utf-8");
@@ -332,6 +337,8 @@ export function scopeToolExecutionBackend(
         ...mergeEnvironment(options.env),
       });
     },
+    readFileChunk: (path, options) => backend.readFileChunk(resolvePath(path), options),
+    stageFile: (path, operation) => backend.stageFile(resolvePath(path), operation),
     readFile(path) {
       return backend.readFile(resolvePath(path));
     },

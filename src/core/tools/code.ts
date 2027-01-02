@@ -130,7 +130,6 @@ export function codeEnvironment(options: CodeOptions) {
   const models = createModelsPackage(options.backend, options.config, capabilities.models);
   const packages: CodeModePackage[] = [
     createBashPackage(options.backend, options.cwd, options.bashJobs),
-    createFilesPackage(options.backend),
     createPdfPackage(options.backend, options.config),
     createWebPackage(options.backend, options.config, capabilities.web),
     models,
@@ -147,12 +146,14 @@ export function codeEnvironment(options: CodeOptions) {
     inbox,
     summaries: [
       ...packages,
+      createFilesPackage(options.backend),
       ...(options.automations ? [createAutomationsPackage(options.automations)] : []),
       createNotificationsPackage(options.notifications),
       { name: "@tau/agents", description: agentsPackageDescription },
     ],
     packagesFor: (source: ProgramSource) => [
       ...packages,
+      createFilesPackage(options.backend),
       ...(options.automations
         ? [
             createAutomationsPackage(

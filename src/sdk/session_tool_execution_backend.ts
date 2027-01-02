@@ -6,6 +6,7 @@ import {
   type ListDirEntry,
   type ToolExecutionBackend,
 } from "../core/tools/execution_backend.js";
+import { readFileChunk, stageFile } from "../core/tools/file_chunks.js";
 import type { SpawnCaptureResult } from "../core/utils/spawn_capture.js";
 import { SESSION_PROTOCOL_MAX_EXEC_STDIN_BYTES } from "../protocol/session_protocol.js";
 import type { TauSdkClientToolExecutionEnvironment } from "./types.js";
@@ -52,12 +53,30 @@ export function createSdkToolExecutionBackend(options: {
       args: ["node", "-e", script, ...args],
     });
 
+  async function runFileHelper(
+    helper: typeof readFileChunk | typeof stageFile,
+    path: string,
+    operation: object,
+  ) {
+    const script = `(${helper})(process.argv[1], JSON.parse(require("node:fs").readFileSync(0,"utf8"))).then(result => console.log(JSON.stringify(result)))`;
+    return JSON.parse(
+      await runNodeHelper(runNodeScript, script, [path], {
+        cwd,
+        timeoutMs: HELPER_TIMEOUT_MS,
+        stdin: Buffer.from(JSON.stringify(operation)),
+        maxCaptureBytes: MAX_FILE_READ_CAPTURE_BYTES,
+      }),
+    );
+  }
+
   return {
     async dispose() {},
 
     runBash,
     runNodeScript,
 
+    readFileChunk: (path, options) => runFileHelper(readFileChunk, path, options),
+    stageFile: (path, operation) => runFileHelper(stageFile, path, operation),
     async readFile(path) {
       const result = await this.readFileBinary(path, { maxBytes: MAX_FILE_BYTES });
       return { path, content: result.content.toString("utf-8") };

@@ -26,7 +26,18 @@ const writeOperation = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("discard"), token: z.string() }),
 ]);
 
-type StagedWrite = { path: string; version: string | null; bytes: number };
+type StagedWrite = {
+  path: string;
+  requestedPath: string;
+  version: string | null;
+  bytes: number;
+  publishing: boolean;
+};
+
+function describeWrite(token: string, write: StagedWrite) {
+  const temp = join(dirname(write.path), `.tau-${token}.tmp`);
+  return `${write.path} (temporary file: ${temp})${write.publishing ? ": write may still complete" : ""}`;
+}
 
 export function createFilesPackage(backend: ToolExecutionBackend): CodeModePackage {
   const writes = new Map<string, StagedWrite>();
@@ -41,7 +52,7 @@ export function createFilesPackage(backend: ToolExecutionBackend): CodeModePacka
       if (!target) throw new Error("Missing staging destination");
       signal.throwIfAborted();
       const token = randomUUID();
-      const write = { ...target, bytes: 0 };
+      const write = { ...target, bytes: 0, publishing: false };
       writes.set(token, write);
       try {
         await backend.stageFile(write.path, { type: "create", token });
@@ -70,12 +81,21 @@ export function createFilesPackage(backend: ToolExecutionBackend): CodeModePacka
     }
     // Once dispatched, publication can no longer be cancelled, even if the response is lost.
     signal.throwIfAborted();
-    await backend.stageFile(write.path, {
-      type,
-      token,
-      version: write.version,
-      bytes: write.bytes,
-    });
+    write.publishing = true;
+    try {
+      await backend.stageFile(write.path, {
+        type,
+        token,
+        requestedPath: write.requestedPath,
+        version: write.version,
+        bytes: write.bytes,
+      });
+    } catch (error) {
+      if (isToolExecutionBackendError(error, "no-response"))
+        throw new Error(`${error.message}. ${describeWrite(token, write)}`, { cause: error });
+      write.publishing = false;
+      throw error;
+    }
     writes.delete(token);
     return { path: write.path, bytes: write.bytes };
   };
@@ -151,18 +171,18 @@ export function createFilesPackage(backend: ToolExecutionBackend): CodeModePacka
       },
     ),
   });
+  const cleanupDetails = () =>
+    [...writes].map(([token, write]) => describeWrite(token, write)).join("\n");
   return {
     ...files,
+    cleanupDetails,
     async dispose() {
       await Promise.allSettled(pending);
       const results = await Promise.allSettled(
         [...writes].map(([token, write]) => discard(token, write)),
       );
       if (results.some((result) => result.status === "rejected")) {
-        const paths = [...writes].map(([token, write]) =>
-          join(dirname(write.path), `.tau-${token}.tmp`),
-        );
-        throw new Error(`Failed to discard staged files: ${paths.join(", ")}`);
+        throw new Error(`Failed to discard staged files: ${cleanupDetails()}`);
       }
     },
   };

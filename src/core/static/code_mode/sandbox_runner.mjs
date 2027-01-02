@@ -197,6 +197,7 @@ const packages = compartment.evaluate(String.raw`
     const read = files.readTextChunks;
     const write = files.writeTextChunks;
     if (read) files.readTextChunks = async function* (path) {
+      if (arguments.length !== 1) invalid("Expected one argument for readTextChunks");
       if (typeof path !== "string") invalid("Expected a file path");
       let cursor = null;
       do {
@@ -205,7 +206,8 @@ const packages = compartment.evaluate(String.raw`
         cursor = next;
       } while (cursor);
     };
-    if (write) files.writeTextChunks = async (path, chunks) => {
+    if (write) files.writeTextChunks = async function (path, chunks) {
+      if (arguments.length !== 2) invalid("Expected two arguments for writeTextChunks");
       if (typeof path !== "string") invalid("Expected a file path");
       if (typeof (chunks?.[Symbol.asyncIterator] ?? chunks?.[Symbol.iterator]) !== "function") {
         invalid("Expected an iterable of text chunks");

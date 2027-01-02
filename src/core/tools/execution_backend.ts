@@ -71,7 +71,7 @@ export type ListDirResult = {
 
 export class ToolExecutionBackendError extends Error {
   constructor(
-    readonly code: "not-found" | "too-large",
+    readonly code: "not-found" | "too-large" | "no-response",
     message: string,
     options?: ErrorOptions,
   ) {

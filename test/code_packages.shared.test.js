@@ -199,6 +199,25 @@ it("follows dangling links and protects concurrent edits and creations", async (
   });
 });
 
+it("discards the staged file in the original directory when a parent link changes", async () => {
+  await withTool(async (run, cwd) => {
+    const result = await run(`
+      import { text } from "@tau/bash";
+      import { writeTextChunks } from "@tau/files";
+      await text("mkdir a b && ln -s a current", { timeout: 5000 });
+      async function* source() {
+        yield "data";
+        await text("unlink current && ln -s b current", { timeout: 5000 });
+      }
+      await writeTextChunks("current/report", source());
+    `);
+    expect(result.outcome).toBe("failed");
+    expect(await readlink(join(cwd, "current"))).toBe("b");
+    expect(await readdir(join(cwd, "a"))).toEqual([]);
+    expect(await readdir(join(cwd, "b"))).toEqual([]);
+  });
+});
+
 it("cleans up a staged file even when the create response is lost", async () => {
   await withTool(async (run, cwd, backend) => {
     const stage = backend.stageFile;

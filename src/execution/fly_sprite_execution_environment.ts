@@ -11,6 +11,7 @@ import {
   type ListDirEntry,
   normalizeToolExecutionBackendError,
   type ToolExecutionBackend,
+  ToolExecutionBackendError,
 } from "../core/tools/execution_backend.js";
 import {
   type ReadFileChunkOptions,
@@ -369,7 +370,10 @@ class FlySpriteWorker {
             this.sendCancel(id);
             this.rejectPendingRequest(
               id,
-              new Error(`Fly Sprite worker request '${method}' timed out after ${timeoutMs}ms`),
+              new ToolExecutionBackendError(
+                "no-response",
+                `Fly Sprite worker request '${method}' timed out after ${timeoutMs}ms`,
+              ),
             );
           },
           timeoutMs + COMMAND_STOP_GRACE_MS + 1_000,
@@ -415,7 +419,9 @@ class FlySpriteWorker {
         this.command = undefined;
       }
     }
-    this.rejectAllPending(new Error("Fly Sprite worker was disposed"));
+    this.rejectAllPending(
+      new ToolExecutionBackendError("no-response", "Fly Sprite worker was disposed"),
+    );
   }
 
   private async ensureStarted(): Promise<void> {
@@ -478,7 +484,12 @@ class FlySpriteWorker {
           cleanup();
           reject(new Error(`Fly Sprite worker exited before ready with code ${exitCode}`));
         }
-        this.rejectAllPending(new Error(`Fly Sprite worker exited with code ${exitCode}`));
+        this.rejectAllPending(
+          new ToolExecutionBackendError(
+            "no-response",
+            `Fly Sprite worker exited with code ${exitCode}`,
+          ),
+        );
       });
     });
   }

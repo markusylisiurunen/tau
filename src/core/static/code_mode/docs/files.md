@@ -70,7 +70,7 @@ Reads are not snapshots: they include text appended between chunks, and in-place
 
 `writeTextChunks` checks the destination before consuming your iterable and replaces the file atomically once every chunk is written. It fails if it detects that the destination changed in the meantime.
 
-If the write fails or is cancelled before the replacement, the destination stays as it was. If it is interrupted during the replacement, the complete new file may already be in place, so check before retrying.
+If the write fails or is cancelled before the replacement, the destination stays as it was. If interrupted during replacement, the new file may already be in place. If Tau warns that the write may still complete, checking the file once is not enough to know whether it is safe to retry.
 
 ## Errors
 
